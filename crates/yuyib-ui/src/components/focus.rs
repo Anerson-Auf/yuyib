@@ -3,21 +3,22 @@ use crate::{
     intersect_rect, to_i32,
 };
 
-fn visible(layout: &UiLayout, id: WidgetId) -> bool {
+pub(super) fn visible(layout: &UiLayout, id: WidgetId) -> bool {
     layout
         .bounds(id)
         .is_some_and(|bounds| visible_at(layout, id, bounds))
 }
 
 fn visible_at(layout: &UiLayout, id: WidgetId, bounds: Rect) -> bool {
-    layout
-        .viewport()
-        .and_then(|viewport| intersect_rect(bounds, viewport))
-        .is_some_and(|rect| {
-            layout
-                .clip(id)
-                .is_none_or(|clip| intersect_rect(rect, clip).is_some())
-        })
+    clipped_bounds(layout, id, bounds).is_some()
+}
+
+pub(super) fn clipped_bounds(layout: &UiLayout, id: WidgetId, bounds: Rect) -> Option<Rect> {
+    let rect = intersect_rect(bounds, layout.viewport()?)?;
+    match layout.clip(id) {
+        Some(clip) => intersect_rect(rect, clip),
+        None => Some(rect),
+    }
 }
 
 impl UiInputState {
@@ -37,12 +38,16 @@ impl UiInputState {
     /// For an ordinary scroll keep the state instead. A temporarily unmounted
     /// row can then regain focus by key when it reappears.
     pub fn reconcile(&mut self, layout: &UiLayout) {
+        self.reconcile_controls(layout);
+        self.scroll_offsets
+            .retain(|id, _| layout.bounds.contains_key(id));
+    }
+
+    pub(super) fn reconcile_controls(&mut self, layout: &UiLayout) {
         let enabled = |id: &WidgetId| layout.interactive.contains(id);
         self.focused = self.focused.filter(enabled);
         self.pressed = self.pressed.filter(enabled);
         self.hovered = self.hovered.filter(enabled);
-        self.scroll_offsets
-            .retain(|id, _| layout.bounds.contains_key(id));
         self.scroll_drag = self
             .scroll_drag
             .filter(|drag| layout.bounds.contains_key(&drag.scroll_view));
