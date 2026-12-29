@@ -925,6 +925,15 @@ pub struct UiLayout {
 }
 
 impl UiLayout {
+    // Both layout paths place the root first and give it the full viewport.
+    fn viewport(&self) -> Option<Rect> {
+        self.bounds(*self.paint_order.first()?)
+    }
+
+    fn accepts_pointer(&self, tree: &UiTree, point: Point) -> bool {
+        !tree.component_focus || self.viewport().is_some_and(|rect| rect.contains(point))
+    }
+
     /// Returns widget rectangle.
     #[must_use]
     pub fn bounds(&self, id: WidgetId) -> Option<Rect> {
@@ -1507,7 +1516,10 @@ pub fn handle_input(
         return Ok(response);
     }
 
-    if let PointerInput::PrimaryDown(point) = input
+    // A captured drag can continue outside the viewport, a new hit cannot.
+    let in_viewport = layout.accepts_pointer(tree, point);
+    if in_viewport
+        && let PointerInput::PrimaryDown(point) = input
         && let Some(hit) = hit_scrollbar(tree, layout, state, point)?
     {
         state.pressed = None;
@@ -1539,7 +1551,8 @@ pub fn handle_input(
     }
 
     let target = layout.paint_order.iter().rev().copied().find(|id| {
-        layout.interactive.contains(id)
+        in_viewport
+            && layout.interactive.contains(id)
             && layout.bounds(*id).is_some_and(|rect| rect.contains(point))
             && layout.clip(*id).is_none_or(|clip| clip.contains(point))
     });
@@ -1649,6 +1662,9 @@ pub fn handle_scroll_input(
     vertical_delta: i32,
 ) -> Result<UiResponse, UiError> {
     validate_layout(tree.root(), layout)?;
+    if !layout.accepts_pointer(tree, point) {
+        return Ok(UiResponse::default());
+    }
     let target = layout.paint_order.iter().rev().copied().find(|id| {
         scroll_view_by_id(tree.root(), *id).is_some()
             && layout.bounds(*id).is_some_and(|rect| rect.contains(point))

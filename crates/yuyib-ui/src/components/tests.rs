@@ -130,6 +130,49 @@ fn pointer_and_keyboard_map_proposed_values_and_skip_disabled_controls() {
 }
 
 #[test]
+fn measured_controls_outside_a_resized_window_cannot_be_activated() {
+    struct Measure;
+    impl crate::UiMeasurer for Measure {
+        type Error = std::convert::Infallible;
+        fn measure(&mut self, _: &Widget, _: Size) -> Result<Size, Self::Error> {
+            Ok(Size::new(90, 16))
+        }
+    }
+
+    let (tree, actions) = row(ROOT)
+        .child(button(key(0), "First", 0))
+        .child(button(key(1), "Second", 1))
+        .build()
+        .unwrap();
+    let mut state = UiInputState::default();
+    let layout = |width, state: &UiInputState| {
+        crate::layout_with_measurer_and_input_state(
+            &tree,
+            Size::new(width, 48),
+            &mut Measure,
+            state,
+        )
+        .unwrap()
+    };
+    let wide = layout(240, &state);
+    assert!(state.focus(&wide, key(1)));
+    let narrow = layout(96, &state);
+    let enter = press(&tree, &narrow, &mut state, KeyboardInput::Enter);
+    assert_eq!(actions.resolve(&enter), None);
+    assert!(!state.focus(&narrow, key(1)));
+    let tab = press(&tree, &narrow, &mut state, KeyboardInput::Tab);
+    assert_eq!(tab.target(), Some(key(0)));
+    let down = handle_input(
+        &tree,
+        &narrow,
+        &mut state,
+        PointerInput::PrimaryDown(Point::new(110, 4)),
+    )
+    .unwrap();
+    assert_eq!(down.target(), None);
+}
+
+#[test]
 fn nested_custom_control_routes_only_the_actual_activation() {
     let (tree, actions) = custom(ROOT, LayoutKind::Column, 1)
         .child(button(LIST, "Child", 2))
@@ -256,6 +299,29 @@ fn tab_crosses_both_edges_of_the_virtual_viewport() {
         up.actions(),
         &[UiAction::Focused(key(0)), UiAction::Scrolled(LIST)]
     );
+    assert_eq!(state.scroll_offset(LIST), 0);
+}
+
+#[test]
+fn vertical_tab_skips_controls_beyond_the_right_edge_of_a_row() {
+    let rows = list(2, 24);
+    let mut state = UiInputState::default();
+    let controls =
+        rows.rows(&mut state, |i| {
+            let id = key(i);
+            let indent = if i == 0 { 0 } else { 120 };
+            row(id)
+                .child(Widget::spacer(id.child("indent")).with_constraints(
+                    LayoutConstraints::auto().with_width(Dimension::Points(indent)),
+                ))
+                .child(button(id.child("open"), "Open", i))
+        });
+    let (tree, _) = column(ROOT).child(controls).build().unwrap();
+    let layout = layout_with_input_state(&tree, Size::new(96, 24), &state).unwrap();
+    let first = key(0).child("open");
+    assert!(state.focus(&layout, first));
+    let tab = press(&tree, &layout, &mut state, KeyboardInput::Tab);
+    assert_eq!(tab.target(), Some(first));
     assert_eq!(state.scroll_offset(LIST), 0);
 }
 

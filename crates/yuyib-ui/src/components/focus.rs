@@ -4,13 +4,20 @@ use crate::{
 };
 
 fn visible(layout: &UiLayout, id: WidgetId) -> bool {
-    layout.bounds(id).is_some_and(|rect| {
-        rect.size.width > 0
-            && rect.size.height > 0
-            && layout
+    layout
+        .bounds(id)
+        .is_some_and(|bounds| visible_at(layout, id, bounds))
+}
+
+fn visible_at(layout: &UiLayout, id: WidgetId, bounds: Rect) -> bool {
+    layout
+        .viewport()
+        .and_then(|viewport| intersect_rect(bounds, viewport))
+        .is_some_and(|rect| {
+            layout
                 .clip(id)
                 .is_none_or(|clip| intersect_rect(rect, clip).is_some())
-    })
+        })
 }
 
 impl UiInputState {
@@ -58,19 +65,24 @@ pub(crate) fn focus_target(
     else {
         return false;
     };
-    let (Some(clip), Some(bounds)) = (layout.clip(candidate), layout.bounds(candidate)) else {
+    let (Some(clip), Some(mut bounds)) = (layout.clip(candidate), layout.bounds(candidate)) else {
         return false;
     };
-    if layout.clip(current) != Some(clip) || bounds.size.width == 0 || bounds.size.height == 0 {
+    if layout.clip(current) != Some(clip) {
         return false;
     }
-    match input {
-        KeyboardInput::Tab => {
-            bounds.origin.y >= clip.origin.y.saturating_add(to_i32(clip.size.height))
-        }
-        KeyboardInput::ShiftTab => bounds.origin.y < clip.origin.y,
-        KeyboardInput::Enter | KeyboardInput::Space => false,
-    }
+    // Only vertical movement is possible. A control outside the horizontal
+    // viewport stays unreachable even when its row slides into view.
+    let bottom = clip.origin.y.saturating_add(to_i32(clip.size.height));
+    bounds.origin.y = match input {
+        KeyboardInput::Tab if bounds.origin.y >= bottom => clip
+            .origin
+            .y
+            .saturating_add(to_i32(clip.size.height.saturating_sub(bounds.size.height))),
+        KeyboardInput::ShiftTab if bounds.origin.y < clip.origin.y => clip.origin.y,
+        _ => return false,
+    };
+    visible_at(layout, candidate, bounds)
 }
 
 // Return target bounds after each inner scroll, so outer scroll views can
