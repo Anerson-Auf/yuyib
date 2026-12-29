@@ -184,7 +184,7 @@ fn split_offset(offset: &mut f64, tile: u32) -> Result<i32, TiledImportError> {
     Ok(whole as i32)
 }
 
-fn keep_layer(layer: &RawLayer) -> bool {
+pub(super) fn keep_layer(layer: &RawLayer) -> bool {
     layer.visible != Some(false) || layer.name.eq_ignore_ascii_case("collision")
 }
 
@@ -234,17 +234,15 @@ fn validate_layers(
     Ok(())
 }
 
-pub(super) fn project(
+pub(super) fn prepare(
     layers: &mut [RawLayer],
-    window: TiledRegion,
+    output_len: usize,
     tile_size: [u32; 2],
-    tilesets: &[ResolvedTileset],
     limits: &TiledImportLimits,
 ) -> Result<(), TiledImportError> {
-    let output_len = area(window.size) as usize;
     validate_layers(layers, output_len, limits)?;
     for layer in layers {
-        let Some(chunks) = layer.chunks.take() else {
+        let Some(chunks) = layer.chunks.as_mut() else {
             continue;
         };
         let encoding = layer.encoding.as_deref().unwrap_or("csv");
@@ -257,9 +255,22 @@ pub(super) fn project(
             split_offset(&mut layer.offsetx, tile_size[0])?,
             split_offset(&mut layer.offsety, tile_size[1])?,
         ];
-        let mut output = keep_layer(layer).then(|| vec![0; output_len]);
         for chunk in chunks {
-            let count = chunk.cells()?;
+            if !matches!(
+                (encoding, &chunk.data),
+                ("csv", ChunkData::Gids(_)) | ("base64", ChunkData::Base64(_))
+            ) {
+                return Err(Unsupported("chunk data does not match layer encoding"));
+            }
+            if let ChunkData::Gids(gids) = &chunk.data {
+                let expected = chunk.cells()?;
+                if gids.len() != expected {
+                    return Err(TiledImportError::LayerDataCount {
+                        expected,
+                        actual: gids.len(),
+                    });
+                }
+            }
             let origin = [
                 chunk
                     .x
@@ -272,26 +283,57 @@ pub(super) fn project(
             ];
             let size = [chunk.width, chunk.height];
             check_bounds(origin, size)?;
-            let mut data = match (encoding, chunk.data) {
-                ("csv", ChunkData::Gids(gids)) => gids,
-                ("base64", ChunkData::Base64(text)) => {
-                    super::parse_base64_gids(&text, compression, count)?
-                }
-                _ => return Err(Unsupported("chunk data does not match layer encoding")),
+            [chunk.x, chunk.y] = origin;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_gids(
+    data: &mut [u32],
+    count: usize,
+    tilesets: &[ResolvedTileset],
+) -> Result<(), TiledImportError> {
+    if data.len() != count {
+        return Err(TiledImportError::LayerDataCount {
+            expected: count,
+            actual: data.len(),
+        });
+    }
+    for raw in data {
+        // Tiled can retain bit 29 after a map is changed from hexagonal.
+        *raw &= !HEX_ROTATION;
+        if *raw != 0 {
+            resolve_gid(*raw & GID_MASK, tilesets)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn project(
+    layers: &mut [RawLayer],
+    window: TiledRegion,
+    tile_size: [u32; 2],
+    tilesets: &[ResolvedTileset],
+    limits: &TiledImportLimits,
+) -> Result<(), TiledImportError> {
+    let output_len = area(window.size) as usize;
+    prepare(layers, output_len, tile_size, limits)?;
+    for layer in layers {
+        let Some(chunks) = layer.chunks.take() else {
+            continue;
+        };
+        let compression = layer.compression.as_deref().unwrap_or_default();
+        let mut output = keep_layer(layer).then(|| vec![0; output_len]);
+        for chunk in chunks {
+            let count = chunk.cells()?;
+            let origin = [chunk.x, chunk.y];
+            let size = [chunk.width, chunk.height];
+            let mut data = match chunk.data {
+                ChunkData::Gids(gids) => gids,
+                ChunkData::Base64(text) => super::parse_base64_gids(&text, compression, count)?,
             };
-            if data.len() != count {
-                return Err(TiledImportError::LayerDataCount {
-                    expected: count,
-                    actual: data.len(),
-                });
-            }
-            for raw in &mut data {
-                // Tiled can retain bit 29 after a map is changed from hexagonal.
-                *raw &= !HEX_ROTATION;
-                if *raw != 0 {
-                    resolve_gid(*raw & GID_MASK, tilesets)?;
-                }
-            }
+            validate_gids(&mut data, count, tilesets)?;
             if let Some(dst) = &mut output {
                 copy_intersection(window, dst, origin, size, &data);
             }
@@ -303,7 +345,7 @@ pub(super) fn project(
     Ok(())
 }
 
-fn copy_intersection(
+pub(super) fn copy_intersection(
     window: TiledRegion,
     dst: &mut [u32],
     origin: [i32; 2],
@@ -328,4 +370,4 @@ fn copy_intersection(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

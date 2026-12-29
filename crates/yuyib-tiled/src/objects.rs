@@ -330,68 +330,114 @@ pub(super) struct RawPolygonPoint {
     pub(super) y: f32,
 }
 
-pub(super) fn parse_object_layers(
-    layers: &[super::RawLayer],
-    limits: &TiledImportLimits,
-    region: Option<TiledRegion>,
-    tile_size: [u32; 2],
-) -> Result<Vec<ImportedTiledObjectLayer2d>, TiledImportError> {
-    let mut out = Vec::new();
-    let mut visual_layers_before = 0;
-    for layer in layers {
-        if layer.layer_type != "objectgroup" {
-            if layer.visible != Some(false) && !layer.name.eq_ignore_ascii_case("collision") {
-                visual_layers_before += 1;
+pub(super) struct ObjectIndex(Vec<IndexedLayer>);
+
+struct IndexedLayer {
+    metadata: ImportedTiledObjectLayer2d,
+    offset: [f64; 2],
+    entries: Vec<([f64; 2], ImportedTiledObject2d)>,
+}
+
+impl ObjectIndex {
+    pub(super) fn new(
+        layers: &[super::RawLayer],
+        limits: &TiledImportLimits,
+    ) -> Result<Self, TiledImportError> {
+        let mut out = Vec::new();
+        let mut visual_layers_before = 0;
+        for layer in layers {
+            if layer.layer_type != "objectgroup" {
+                if layer.visible != Some(false) && !layer.name.eq_ignore_ascii_case("collision") {
+                    visual_layers_before += 1;
+                }
+                continue;
             }
-            continue;
-        }
-        super::validate_layer_name(&layer.name, limits)?;
-        if out.len() >= limits.max_object_layers {
-            return Err(TiledImportError::ObjectLayerLimit {
-                limit: limits.max_object_layers,
+            super::validate_layer_name(&layer.name, limits)?;
+            if out.len() >= limits.max_object_layers {
+                return Err(TiledImportError::ObjectLayerLimit {
+                    limit: limits.max_object_layers,
+                });
+            }
+            let objects_raw = layer.objects.as_deref().unwrap_or(&[]);
+            if objects_raw.len() > limits.max_objects_per_layer {
+                return Err(TiledImportError::ObjectLimit {
+                    limit: limits.max_objects_per_layer,
+                    actual: objects_raw.len(),
+                });
+            }
+            let mut entries = Vec::with_capacity(objects_raw.len());
+            for raw in objects_raw {
+                let mut object = convert_object(raw, limits)?;
+                object.visible &= layer.visible != Some(false);
+                entries.push(([raw.x, raw.y], object));
+            }
+            out.push(IndexedLayer {
+                metadata: ImportedTiledObjectLayer2d {
+                    visual_layers_before,
+                    visible: layer.visible != Some(false),
+                    parallax: [layer.parallaxx, layer.parallaxy],
+                    name: layer.name.clone(),
+                    objects: Vec::new(),
+                },
+                offset: [layer.offsetx, layer.offsety],
+                entries,
             });
         }
-        let objects_raw = layer.objects.as_deref().unwrap_or(&[]);
-        if objects_raw.len() > limits.max_objects_per_layer {
-            return Err(TiledImportError::ObjectLimit {
-                limit: limits.max_objects_per_layer,
-                actual: objects_raw.len(),
-            });
-        }
-        let mut objects = Vec::new();
-        for raw in objects_raw {
-            let mut object = convert_object(raw, limits)?;
-            object.visible &= layer.visible != Some(false);
-            if let Some(window) = region {
+        Ok(Self(out))
+    }
+
+    pub(super) fn project(
+        &self,
+        window: TiledRegion,
+        tile_size: [u32; 2],
+    ) -> Result<Vec<ImportedTiledObjectLayer2d>, TiledImportError> {
+        let start = [
+            f64::from(window.origin[0]) * f64::from(tile_size[0]),
+            f64::from(window.origin[1]) * f64::from(tile_size[1]),
+        ];
+        let mut out = Vec::with_capacity(self.0.len());
+        for layer in &self.0 {
+            let mut selected = layer.metadata.clone();
+            for (position, object) in &layer.entries {
                 // Rebase before narrowing to f32 so distant adjacent pixels remain distinct.
                 let local = [
-                    raw.x - f64::from(window.origin[0]) * f64::from(tile_size[0]) + layer.offsetx,
-                    raw.y - f64::from(window.origin[1]) * f64::from(tile_size[1]) + layer.offsety,
+                    position[0] - start[0] + layer.offset[0],
+                    position[1] - start[1] + layer.offset[1],
                 ];
-                if !intersects_window(&object, local, window, tile_size)? {
-                    continue;
+                if intersects_window(object, local, window, tile_size)? {
+                    let mut visible = object.clone();
+                    visible.position_px = local.map(|v| v as f32);
+                    check_position(&visible)?;
+                    selected.objects.push(visible);
                 }
-                object.position_px = local.map(|v| v as f32);
-            } else {
-                object.position_px[0] += layer.offsetx as f32;
-                object.position_px[1] += layer.offsety as f32;
             }
-            if !object.position_px.into_iter().all(f32::is_finite) {
-                return Err(TiledImportError::Unsupported(
-                    "object position overflow after layer offset",
-                ));
-            }
-            objects.push(object);
+            out.push(selected);
         }
-        out.push(ImportedTiledObjectLayer2d {
-            visual_layers_before,
-            visible: layer.visible != Some(false),
-            parallax: [layer.parallaxx, layer.parallaxy],
-            name: layer.name.clone(),
-            objects,
-        });
+        Ok(out)
     }
-    Ok(out)
+
+    pub(super) fn into_finite(self) -> Result<Vec<ImportedTiledObjectLayer2d>, TiledImportError> {
+        let mut out = Vec::with_capacity(self.0.len());
+        for mut layer in self.0 {
+            for (_, mut object) in layer.entries {
+                object.position_px[0] += layer.offset[0] as f32;
+                object.position_px[1] += layer.offset[1] as f32;
+                check_position(&object)?;
+                layer.metadata.objects.push(object);
+            }
+            out.push(layer.metadata);
+        }
+        Ok(out)
+    }
+}
+
+fn check_position(object: &ImportedTiledObject2d) -> Result<(), TiledImportError> {
+    if !object.position_px.into_iter().all(f32::is_finite) {
+        return Err(TiledImportError::Unsupported(
+            "object position overflow after layer offset",
+        ));
+    }
+    Ok(())
 }
 
 fn intersects_window(

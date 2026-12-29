@@ -17,13 +17,21 @@ pub(super) fn parse_base64_gids(
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(trimmed)
         .map_err(|_| Unsupported("invalid base64 tile data"))?;
+    decode_gids(&decoded, compression, max)
+}
+
+pub(super) fn decode_gids(
+    decoded: &[u8],
+    compression: &str,
+    max: usize,
+) -> Result<Vec<u32>, TiledImportError> {
     let bytes = match compression {
-        "" => decoded,
+        "" => return words(decoded, max),
         "zlib" => {
             let mut decoder = flate2::Decompress::new(true);
             let mut out = vec![0; max + 1];
             let status = decoder
-                .decompress(&decoded, &mut out, flate2::FlushDecompress::Finish)
+                .decompress(decoded, &mut out, flate2::FlushDecompress::Finish)
                 .map_err(|_| Unsupported("invalid zlib tile data"))?;
             if decoder.total_out() > max as u64 {
                 return Err(Unsupported(TOO_LARGE));
@@ -35,7 +43,7 @@ pub(super) fn parse_base64_gids(
             out
         }
         "gzip" => {
-            let mut input = decoded.as_slice();
+            let mut input = decoded;
             let mut out = Vec::new();
             flate2::bufread::GzDecoder::new(&mut input)
                 .take(max as u64 + 1)
@@ -46,13 +54,17 @@ pub(super) fn parse_base64_gids(
             }
             out
         }
-        "zstd" => decode_zstd(&decoded, max)?,
+        "zstd" => decode_zstd(decoded, max)?,
         _ => {
             return Err(Unsupported(
                 "only zlib/gzip/zstd tile compression is supported",
             ));
         }
     };
+    words(&bytes, max)
+}
+
+fn words(bytes: &[u8], max: usize) -> Result<Vec<u32>, TiledImportError> {
     if bytes.len() > max {
         return Err(Unsupported(TOO_LARGE));
     }
