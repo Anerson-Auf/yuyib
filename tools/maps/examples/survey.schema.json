@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "classes": {
+    "Survey": {
+      "fields": {
+        "label": { "required": true },
+        "code": { "values": ["007", "012"] }
+      }
+    },
+    "Axis": {
+      "fields": { "label": { "required": true } }
+    },
+    "Anchor": {
+      "fields": {
+        "label": { "required": true },
+        "ref_target": { "target_class": "Anchor" }
+      }
+    }
+  }
+}
