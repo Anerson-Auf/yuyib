@@ -573,7 +573,7 @@ impl VectorClipRect2d {
         }
     }
 
-    fn intersect(self, viewport: RenderViewport) -> Option<ResolvedVectorClip> {
+    pub(super) fn intersect(self, viewport: RenderViewport) -> Option<RenderViewport> {
         let left = i64::from(self.x).max(i64::from(viewport.x()));
         let top = i64::from(self.y).max(i64::from(viewport.y()));
         let right = i64::from(self.x)
@@ -582,17 +582,13 @@ impl VectorClipRect2d {
         let bottom = i64::from(self.y)
             .saturating_add(i64::from(self.height))
             .min(i64::from(viewport.y()) + i64::from(viewport.height()));
-        let width = u32::try_from(right - left).ok()?;
-        let height = u32::try_from(bottom - top).ok()?;
-        if width == 0 || height == 0 {
-            return None;
-        }
-        Some(ResolvedVectorClip {
-            x: u32::try_from(left).ok()?,
-            y: u32::try_from(top).ok()?,
-            width,
-            height,
-        })
+        RenderViewport::new(
+            u32::try_from(left).ok()?,
+            u32::try_from(top).ok()?,
+            u32::try_from(right - left).ok()?,
+            u32::try_from(bottom - top).ok()?,
+        )
+        .ok()
     }
 }
 
@@ -816,20 +812,12 @@ impl VectorRenderBudget2d {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ResolvedVectorClip {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-}
-
 struct VectorDrawRange<'mesh> {
     mesh: &'mesh GpuVectorMesh2d,
     start: u32,
     count: u32,
     blend: VectorBlendMode2d,
-    clip: Option<ResolvedVectorClip>,
+    clip: Option<RenderViewport>,
 }
 
 struct VectorPipelines2d {
@@ -1113,16 +1101,8 @@ impl VectorRenderer2d {
             pass.set_vertex_buffer(1, instance_buffer.slice(..));
             for range in &ranges {
                 pass.set_pipeline(self.pipelines.get(range.blend));
-                if let Some(clip) = range.clip {
-                    pass.set_scissor_rect(clip.x, clip.y, clip.width, clip.height);
-                } else {
-                    pass.set_scissor_rect(
-                        viewport.x(),
-                        viewport.y(),
-                        viewport.width(),
-                        viewport.height(),
-                    );
-                }
+                let clip = range.clip.unwrap_or(viewport);
+                pass.set_scissor_rect(clip.x(), clip.y(), clip.width(), clip.height());
                 pass.set_vertex_buffer(0, range.mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(range.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(
@@ -1676,10 +1656,7 @@ mod tests {
         let clip = VectorClipRect2d::new(-5, 60, 60, 80)
             .intersect(viewport)
             .expect("clip overlaps viewport");
-        assert_eq!(clip.x, 20);
-        assert_eq!(clip.y, 60);
-        assert_eq!(clip.width, 35);
-        assert_eq!(clip.height, 30);
+        assert_eq!(clip, RenderViewport::new(20, 60, 35, 30).unwrap());
         assert!(
             VectorClipRect2d::new(200, 200, 5, 5)
                 .intersect(viewport)
