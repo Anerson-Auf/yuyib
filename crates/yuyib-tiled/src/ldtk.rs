@@ -203,8 +203,7 @@ impl LdtkProjectImporter {
 
 impl Default for LdtkProjectImporter {
     fn default() -> Self {
-        Self::new(TiledImportLimits::default())
-            .expect("default tiled import limits are valid")
+        Self::new(TiledImportLimits::default()).expect("default tiled import limits are valid")
     }
 }
 
@@ -260,16 +259,10 @@ pub fn register_ldtk_project_importer(
 
 fn contains_ldtk_marker(prefix: &[u8]) -> bool {
     let prefix = strip_utf8_bom(prefix);
-    const NEEDLES: [&[u8]; 3] = [
-        br#""ldtk""#,
-        br#""jsonVersion""#,
-        br#""layerInstances""#,
-    ];
-    NEEDLES.iter().any(|needle| {
-        prefix
-            .windows(needle.len())
-            .any(|window| window == *needle)
-    })
+    const NEEDLES: [&[u8]; 3] = [br#""ldtk""#, br#""jsonVersion""#, br#""layerInstances""#];
+    NEEDLES
+        .iter()
+        .any(|needle| prefix.windows(needle.len()).any(|window| window == *needle))
 }
 
 #[derive(Debug, Deserialize)]
@@ -443,7 +436,9 @@ fn convert_project(
             .levels
             .iter()
             .find(|level| level.identifier == name)
-            .ok_or(TiledImportError::Unsupported("ldtk level identifier not found"))?
+            .ok_or(TiledImportError::Unsupported(
+                "ldtk level identifier not found",
+            ))?
     } else {
         &project.levels[0]
     };
@@ -456,7 +451,9 @@ fn convert_project(
     let grid = [layers[0].c_wid, layers[0].c_hei];
     let tile_size = layers[0].grid_size;
     if tile_size == 0 {
-        return Err(TiledImportError::Unsupported("ldtk grid size must be positive"));
+        return Err(TiledImportError::Unsupported(
+            "ldtk grid size must be positive",
+        ));
     }
     for layer in &layers {
         if layer.c_wid != grid[0] || layer.c_hei != grid[1] {
@@ -496,8 +493,15 @@ fn convert_project(
                 let uid = layer.tileset_def_uid.ok_or(TiledImportError::Unsupported(
                     "ldtk tile layer requires tilesetDefUid",
                 ))?;
-                let resolved_index =
-                    ensure_tileset(&mut used_tilesets, &mut region_base, project, layer, uid, tile_size, limits)?;
+                let resolved_index = ensure_tileset(
+                    &mut used_tilesets,
+                    &mut region_base,
+                    project,
+                    layer,
+                    uid,
+                    tile_size,
+                    limits,
+                )?;
                 let resolved = &used_tilesets[resolved_index];
                 let tiles = if layer.layer_type == "Tiles" {
                     &layer.grid_tiles
@@ -577,7 +581,8 @@ fn convert_project(
         });
     }
 
-    let region_size = TextureSize::new(tile_size, tile_size).map_err(TiledImportError::TextureSize)?;
+    let region_size =
+        TextureSize::new(tile_size, tile_size).map_err(TiledImportError::TextureSize)?;
     let mut imported_tilesets = Vec::with_capacity(used_tilesets.len());
     for resolved in &used_tilesets {
         let region_origins = build_region_origins(&resolved.def, limits)?;
@@ -642,9 +647,11 @@ fn resolve_level_layers(
         });
     }
     let external: RawLevel = serde_json::from_slice(strip_utf8_bom(bytes))?;
-    let layers = external.layer_instances.ok_or(TiledImportError::Unsupported(
-        "ldtk external level file has null layerInstances",
-    ))?;
+    let layers = external
+        .layer_instances
+        .ok_or(TiledImportError::Unsupported(
+            "ldtk external level file has null layerInstances",
+        ))?;
     Ok((layers, Some(path.to_owned())))
 }
 
@@ -705,19 +712,25 @@ fn ensure_tileset(
 fn estimate_tile_count(def: &RawTilesetDef) -> Result<u32, TiledImportError> {
     let tile = def.tile_grid_size;
     if tile == 0 {
-        return Err(TiledImportError::Unsupported("ldtk tileGridSize must be positive"));
+        return Err(TiledImportError::Unsupported(
+            "ldtk tileGridSize must be positive",
+        ));
     }
     let stride = tile.saturating_add(def.spacing);
     let usable_w = def.px_wid.saturating_sub(def.padding);
     let usable_h = def.px_hei.saturating_sub(def.padding);
     if usable_w < tile || usable_h < tile {
-        return Err(TiledImportError::Unsupported("ldtk tileset has no tile regions"));
+        return Err(TiledImportError::Unsupported(
+            "ldtk tileset has no tile regions",
+        ));
     }
     let columns = (usable_w - tile) / stride + 1;
     let rows = (usable_h - tile) / stride + 1;
     columns
         .checked_mul(rows)
-        .ok_or(TiledImportError::Unsupported("ldtk tileset tile count overflow"))
+        .ok_or(TiledImportError::Unsupported(
+            "ldtk tileset tile count overflow",
+        ))
 }
 
 fn build_region_origins(
@@ -726,7 +739,9 @@ fn build_region_origins(
 ) -> Result<Vec<PixelPoint>, TiledImportError> {
     let tile = def.tile_grid_size;
     if tile == 0 {
-        return Err(TiledImportError::Unsupported("ldtk tileGridSize must be positive"));
+        return Err(TiledImportError::Unsupported(
+            "ldtk tileGridSize must be positive",
+        ));
     }
     let mut origins = Vec::new();
     let mut y = def.padding;
@@ -749,7 +764,9 @@ fn build_region_origins(
             .ok_or(TiledImportError::Unsupported("ldtk tileset grid overflow"))?;
     }
     if origins.is_empty() {
-        return Err(TiledImportError::Unsupported("ldtk tileset has no tile regions"));
+        return Err(TiledImportError::Unsupported(
+            "ldtk tileset has no tile regions",
+        ));
     }
     Ok(origins)
 }
@@ -773,7 +790,7 @@ fn decode_tile_layer(
         }
         let px = [tile.px[0] as u32, tile.px[1] as u32];
         let src = [tile.src[0] as u32, tile.src[1] as u32];
-        if px[0] % tile_size != 0 || px[1] % tile_size != 0 {
+        if !px[0].is_multiple_of(tile_size) || !px[1].is_multiple_of(tile_size) {
             return Err(TiledImportError::Unsupported(
                 "ldtk tile px must align to grid",
             ));
@@ -820,7 +837,7 @@ fn src_to_region_index(
     let local_x = src[0] - def.padding;
     let local_y = src[1] - def.padding;
     let stride = tile_size + def.spacing;
-    if local_x % stride != 0 || local_y % stride != 0 {
+    if !local_x.is_multiple_of(stride) || !local_y.is_multiple_of(stride) {
         return Err(TiledImportError::Unsupported(
             "ldtk tile src does not align to tileset grid",
         ));

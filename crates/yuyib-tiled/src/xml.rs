@@ -12,13 +12,14 @@ use crate::tileset::RawTileset;
 #[must_use]
 pub(crate) fn looks_like_xml(bytes: &[u8]) -> bool {
     let bytes = trim_ascii_start(strip_utf8_bom(bytes));
-    bytes.starts_with(b"<?xml")
-        || bytes.starts_with(b"<map")
-        || bytes.starts_with(b"<tileset")
+    bytes.starts_with(b"<?xml") || bytes.starts_with(b"<map") || bytes.starts_with(b"<tileset")
 }
 
 /// Parses a TMX map document into the shared raw map model.
-pub(crate) fn parse_tmx_map(bytes: &[u8]) -> Result<RawMap, TiledImportError> {
+pub(crate) fn parse_tmx_map(
+    bytes: &[u8],
+    limits: &super::TiledImportLimits,
+) -> Result<RawMap, TiledImportError> {
     let document = parse_document(bytes)?;
     let root = document.root_element();
     if root.tag_name().name() != "map" {
@@ -31,28 +32,35 @@ pub(crate) fn parse_tmx_map(bytes: &[u8]) -> Result<RawMap, TiledImportError> {
     }
 
     let mut tilesets = Vec::new();
-    let mut layers = Vec::new();
+    let width = require_u32(root, "width")?;
+    let height = require_u32(root, "height")?;
+    if width == 0 || height == 0 || width > limits.max_width || height > limits.max_height {
+        return Err(TiledImportError::GridOutOfLimits {
+            grid: [width, height],
+            limit: [limits.max_width, limits.max_height],
+        });
+    }
+    let area = usize::try_from(u64::from(width) * u64::from(height))
+        .map_err(|_| TiledImportError::Unsupported("map area too large"))?;
+    let mut budget = LayerBudget {
+        area,
+        cells: super::layers::MAX_CELLS,
+        layers: super::layers::MAX_LAYERS,
+    };
     for child in root.children().filter(Node::is_element) {
-        match child.tag_name().name() {
-            "tileset" => tilesets.push(parse_tileset_element(child, true)?),
-            "layer" => layers.push(parse_tile_layer(child)?),
-            "objectgroup" => layers.push(parse_object_group(child)?),
-            "imagelayer" | "group" => {
-                return Err(TiledImportError::Unsupported(
-                    "tmx imagelayer/group are not supported in this slice",
-                ));
-            }
-            _ => {}
+        if child.tag_name().name() == "tileset" {
+            tilesets.push(parse_tileset_element(child, true)?);
         }
     }
+    let layers = budget.parse_layers(root, 0)?;
 
     Ok(RawMap {
         map_type: Some("map".into()),
         orientation: attr_string(root, "orientation"),
         renderorder: attr_string(root, "renderorder"),
         infinite: Some(false),
-        width: require_u32(root, "width")?,
-        height: require_u32(root, "height")?,
+        width,
+        height,
         tilewidth: require_u32(root, "tilewidth")?,
         tileheight: require_u32(root, "tileheight")?,
         tilesets,
@@ -79,7 +87,10 @@ fn parse_document(bytes: &[u8]) -> Result<Document<'_>, TiledImportError> {
     Document::parse(text).map_err(TiledImportError::Xml)
 }
 
-fn parse_tileset_element(node: Node<'_, '_>, allow_source: bool) -> Result<RawTileset, TiledImportError> {
+fn parse_tileset_element(
+    node: Node<'_, '_>,
+    allow_source: bool,
+) -> Result<RawTileset, TiledImportError> {
     let source = attr_string(node, "source");
     if let Some(source) = source {
         if !allow_source {
@@ -164,28 +175,118 @@ fn parse_tile(node: Node<'_, '_>) -> Result<RawTile, TiledImportError> {
     })
 }
 
-fn parse_tile_layer(node: Node<'_, '_>) -> Result<RawLayer, TiledImportError> {
-    let data_node = node
-        .children()
-        .find(|child| child.is_element() && child.tag_name().name() == "data")
-        .ok_or(TiledImportError::Unsupported(
-            "tmx layer requires a data element",
-        ))?;
-    let data = parse_layer_data(data_node)?;
-    Ok(RawLayer {
-        layer_type: "tilelayer".into(),
-        name: attr_string(node, "name").unwrap_or_default(),
-        width: attr_u32(node, "width")?,
-        height: attr_u32(node, "height")?,
-        data: Some(data),
-        visible: attr_bool(node, "visible"),
-        parallaxx: attr_f32(node, "parallaxx")?.unwrap_or(1.0),
-        parallaxy: attr_f32(node, "parallaxy")?.unwrap_or(1.0),
-        objects: None,
-    })
+struct LayerBudget {
+    area: usize,
+    cells: usize,
+    layers: usize,
 }
 
-fn parse_layer_data(node: Node<'_, '_>) -> Result<Vec<u32>, TiledImportError> {
+fn visibility(node: Node<'_, '_>) -> Result<Option<bool>, TiledImportError> {
+    node.attribute("visible")
+        .map(|v| {
+            parse_bool_text(v).ok_or(TiledImportError::Unsupported("invalid Tiled visibility"))
+        })
+        .transpose()
+}
+
+impl LayerBudget {
+    fn parse_layers(
+        &mut self,
+        parent: Node<'_, '_>,
+        depth: usize,
+    ) -> Result<Vec<RawLayer>, TiledImportError> {
+        if depth > super::layers::MAX_DEPTH {
+            return Err(TiledImportError::Unsupported(
+                "Tiled group depth exceeds 16",
+            ));
+        }
+        let mut result = Vec::new();
+        for node in parent.children().filter(Node::is_element) {
+            let kind = match node.tag_name().name() {
+                "layer" => "tilelayer",
+                "group" => "group",
+                "objectgroup" => "objectgroup",
+                "imagelayer" => return Err(TiledImportError::Unsupported("tmx image layers")),
+                "data" | "object" => {
+                    return Err(TiledImportError::Unsupported(
+                        "expected a layer around data or objects",
+                    ));
+                }
+                _ => continue,
+            };
+            self.layers = self
+                .layers
+                .checked_sub(1)
+                .ok_or(TiledImportError::Unsupported(
+                    "Tiled layer count exceeds 1024",
+                ))?;
+            let mut layer = RawLayer {
+                layer_type: kind.into(),
+                class: attr_string(node, "class"),
+                properties: if kind == "group" {
+                    parse_properties_child(node)?
+                } else {
+                    None
+                },
+                name: attr_string(node, "name").unwrap_or_default(),
+                width: attr_u32(node, "width")?,
+                height: attr_u32(node, "height")?,
+                visible: visibility(node)?,
+                offsetx: attr_f32(node, "offsetx")?.unwrap_or_default(),
+                offsety: attr_f32(node, "offsety")?.unwrap_or_default(),
+                x: attr_i32(node, "x")?,
+                y: attr_i32(node, "y")?,
+                opacity: attr_f32(node, "opacity")?.unwrap_or(1.0),
+                tintcolor: attr_string(node, "tintcolor"),
+                mode: attr_string(node, "mode"),
+                parallaxx: attr_f32(node, "parallaxx")?.unwrap_or(1.0),
+                parallaxy: attr_f32(node, "parallaxy")?.unwrap_or(1.0),
+                data: None,
+                objects: None,
+                layers: None,
+            };
+            match kind {
+                "group" => layer.layers = Some(self.parse_layers(node, depth + 1)?),
+                "objectgroup" => {
+                    layer.objects = Some(
+                        node.children()
+                            .filter(|n| n.has_tag_name("object"))
+                            .map(parse_object)
+                            .collect::<Result<_, _>>()?,
+                    )
+                }
+                _ => {
+                    let data_node = node
+                        .children()
+                        .find(|child| child.is_element() && child.tag_name().name() == "data")
+                        .ok_or(TiledImportError::Unsupported(
+                            "tmx layer requires a data element",
+                        ))?;
+                    let limit = self.area.min(self.cells);
+                    let data = parse_layer_data(data_node, limit)?;
+                    self.cells =
+                        self.cells
+                            .checked_sub(data.len())
+                            .ok_or(TiledImportError::Unsupported(
+                                "Tiled map exceeds cell budget",
+                            ))?;
+                    layer.data = Some(data);
+                }
+            }
+            result.push(layer);
+        }
+        Ok(result)
+    }
+}
+
+fn attr_i32(node: Node<'_, '_>, key: &str) -> Result<i32, TiledImportError> {
+    node.attribute(key)
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| TiledImportError::Unsupported("invalid layer coordinate"))
+}
+
+fn parse_layer_data(node: Node<'_, '_>, limit: usize) -> Result<Vec<u32>, TiledImportError> {
     let encoding = attr_string(node, "encoding").unwrap_or_default();
     let compression = attr_string(node, "compression").unwrap_or_default();
     if encoding.is_empty() {
@@ -212,7 +313,7 @@ fn parse_layer_data(node: Node<'_, '_>) -> Result<Vec<u32>, TiledImportError> {
         return parse_csv_gids(node.text().unwrap_or(""));
     }
     if encoding == "base64" {
-        return parse_base64_gids(node.text().unwrap_or(""), compression.as_str());
+        return parse_base64_gids(node.text().unwrap_or(""), compression.as_str(), limit);
     }
     Err(TiledImportError::Unsupported(
         "only csv, base64, or XML tile tmx layer data is supported in this slice",
@@ -226,43 +327,51 @@ fn parse_csv_gids(text: &str) -> Result<Vec<u32>, TiledImportError> {
         if part.is_empty() {
             continue;
         }
-        let gid = part.parse::<u32>().map_err(|_| {
-            TiledImportError::Unsupported("invalid csv gid in tmx layer data")
-        })?;
+        let gid = part
+            .parse::<u32>()
+            .map_err(|_| TiledImportError::Unsupported("invalid csv gid in tmx layer data"))?;
         data.push(gid);
     }
     Ok(data)
 }
 
-fn parse_base64_gids(text: &str, compression: &str) -> Result<Vec<u32>, TiledImportError> {
+fn parse_base64_gids(
+    text: &str,
+    compression: &str,
+    limit: usize,
+) -> Result<Vec<u32>, TiledImportError> {
     use std::io::Read;
 
+    let max_bytes = limit * 4;
     let trimmed: String = text.split_whitespace().collect();
     let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, trimmed)
         .map_err(|_| TiledImportError::Unsupported("invalid base64 tmx layer data"))?;
     let bytes = match compression {
         "" => decoded,
         "zlib" => {
-            let mut decoder = flate2::read::ZlibDecoder::new(decoded.as_slice());
+            let decoder = flate2::read::ZlibDecoder::new(decoded.as_slice());
             let mut out = Vec::new();
             decoder
+                .take(max_bytes as u64 + 1)
                 .read_to_end(&mut out)
                 .map_err(|_| TiledImportError::Unsupported("invalid zlib tmx layer data"))?;
             out
         }
         "gzip" => {
-            let mut decoder = flate2::read::GzDecoder::new(decoded.as_slice());
+            let decoder = flate2::read::GzDecoder::new(decoded.as_slice());
             let mut out = Vec::new();
             decoder
+                .take(max_bytes as u64 + 1)
                 .read_to_end(&mut out)
                 .map_err(|_| TiledImportError::Unsupported("invalid gzip tmx layer data"))?;
             out
         }
         "zstd" => {
-            let mut decoder = ruzstd::decoding::StreamingDecoder::new(decoded.as_slice())
+            let decoder = ruzstd::decoding::StreamingDecoder::new(decoded.as_slice())
                 .map_err(|_| TiledImportError::Unsupported("invalid zstd tmx layer header"))?;
             let mut out = Vec::new();
             decoder
+                .take(max_bytes as u64 + 1)
                 .read_to_end(&mut out)
                 .map_err(|_| TiledImportError::Unsupported("invalid zstd tmx layer data"))?;
             out
@@ -273,36 +382,21 @@ fn parse_base64_gids(text: &str, compression: &str) -> Result<Vec<u32>, TiledImp
             ));
         }
     };
+    if bytes.len() > max_bytes {
+        return Err(TiledImportError::Unsupported(
+            "decoded tile data exceeds map area or cell budget",
+        ));
+    }
     if !bytes.len().is_multiple_of(4) {
         return Err(TiledImportError::Unsupported(
             "base64 tmx layer byte length must be a multiple of 4",
         ));
     }
     let mut data = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        data.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in bytes.as_chunks::<4>().0 {
+        data.push(u32::from_le_bytes(*chunk));
     }
     Ok(data)
-}
-
-fn parse_object_group(node: Node<'_, '_>) -> Result<RawLayer, TiledImportError> {
-    let mut objects = Vec::new();
-    for child in node.children().filter(Node::is_element) {
-        if child.tag_name().name() == "object" {
-            objects.push(parse_object(child)?);
-        }
-    }
-    Ok(RawLayer {
-        layer_type: "objectgroup".into(),
-        name: attr_string(node, "name").unwrap_or_default(),
-        width: None,
-        height: None,
-        data: None,
-        visible: attr_bool(node, "visible"),
-        parallaxx: 1.0,
-        parallaxy: 1.0,
-        objects: Some(objects),
-    })
 }
 
 fn parse_object(node: Node<'_, '_>) -> Result<RawObject, TiledImportError> {
@@ -326,6 +420,8 @@ fn parse_object(node: Node<'_, '_>) -> Result<RawObject, TiledImportError> {
         }
     }
     Ok(RawObject {
+        visible: visibility(node)?,
+        rotation: attr_f32(node, "rotation")?.unwrap_or_default(),
         name: attr_string(node, "name").unwrap_or_default(),
         type_name: attr_string(node, "type").unwrap_or_default(),
         class: attr_string(node, "class").unwrap_or_default(),
@@ -344,7 +440,9 @@ fn parse_object(node: Node<'_, '_>) -> Result<RawObject, TiledImportError> {
     })
 }
 
-fn parse_properties_child(node: Node<'_, '_>) -> Result<Option<Vec<RawProperty>>, TiledImportError> {
+fn parse_properties_child(
+    node: Node<'_, '_>,
+) -> Result<Option<Vec<RawProperty>>, TiledImportError> {
     let Some(properties_node) = node
         .children()
         .find(|child| child.is_element() && child.tag_name().name() == "properties")
@@ -381,9 +479,9 @@ fn parse_property(node: Node<'_, '_>) -> Result<RawProperty, TiledImportError> {
             let text = raw_value.as_deref().ok_or(TiledImportError::Unsupported(
                 "tmx numeric property requires value",
             ))?;
-            let number: f64 = text.parse().map_err(|_| {
-                TiledImportError::Unsupported("invalid tmx numeric property")
-            })?;
+            let number: f64 = text
+                .parse()
+                .map_err(|_| TiledImportError::Unsupported("invalid tmx numeric property"))?;
             serde_json::Number::from_f64(number)
                 .map(serde_json::Value::Number)
                 .ok_or(TiledImportError::Unsupported(

@@ -50,6 +50,7 @@ pub enum TiledObjectShape2d {
 /// One imported object from an object layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedTiledObject2d {
+    visible: bool,
     name: String,
     class: String,
     /// Tiled pixel position (top-left for rects/ellipses, origin for polygons/points).
@@ -61,6 +62,12 @@ pub struct ImportedTiledObject2d {
 }
 
 impl ImportedTiledObject2d {
+    /// Effective visibility including all ancestor layers.
+    #[must_use]
+    pub const fn visible(&self) -> bool {
+        self.visible
+    }
+
     /// Builds one imported object (authoring / LDtk bridge).
     ///
     /// Shape is [`TiledObjectShape2d::Point`] when `size_px` is zero, otherwise
@@ -79,6 +86,7 @@ impl ImportedTiledObject2d {
             TiledObjectShape2d::Rect
         };
         Self {
+            visible: true,
             name: name.into(),
             class: class.into(),
             position_px,
@@ -148,7 +156,9 @@ impl ImportedTiledObject2d {
                     && (point_px[1] - self.position_px[1]).abs() < f32::EPSILON
             }
             TiledObjectShape2d::Rect => point_in_aabb(point_px, self.position_px, self.size_px),
-            TiledObjectShape2d::Ellipse => point_in_ellipse(point_px, self.position_px, self.size_px),
+            TiledObjectShape2d::Ellipse => {
+                point_in_ellipse(point_px, self.position_px, self.size_px)
+            }
             TiledObjectShape2d::Polygon { points_px } => {
                 let absolute: Vec<[f32; 2]> = points_px
                     .iter()
@@ -204,15 +214,39 @@ fn point_in_polygon(point: [f32; 2], vertices: &[[f32; 2]]) -> bool {
 /// One imported object layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedTiledObjectLayer2d {
+    visual_layers_before: usize,
+    visible: bool,
+    parallax: [f32; 2],
     name: String,
     objects: Vec<ImportedTiledObject2d>,
 }
 
 impl ImportedTiledObjectLayer2d {
+    /// Number of visible tile layers preceding this object layer in Tiled.
+    #[must_use]
+    pub const fn visual_layers_before(&self) -> usize {
+        self.visual_layers_before
+    }
+
+    /// Effective visibility including all ancestor layers.
+    #[must_use]
+    pub const fn visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Effective parallax including parent groups.
+    #[must_use]
+    pub const fn parallax(&self) -> [f32; 2] {
+        self.parallax
+    }
+
     /// Builds one object layer.
     #[must_use]
     pub fn new(name: impl Into<String>, objects: Vec<ImportedTiledObject2d>) -> Self {
         Self {
+            visible: true,
+            visual_layers_before: 0,
+            parallax: [1.0; 2],
             name: name.into(),
             objects,
         }
@@ -255,6 +289,9 @@ pub fn world_from_tiled_px(
 
 #[derive(Debug, Deserialize)]
 pub(super) struct RawObject {
+    pub(super) visible: Option<bool>,
+    #[serde(default)]
+    pub(super) rotation: f32,
     #[serde(default)]
     pub(super) name: String,
     #[serde(default, rename = "type")]
@@ -298,8 +335,12 @@ pub(super) fn parse_object_layers(
     limits: &TiledImportLimits,
 ) -> Result<Vec<ImportedTiledObjectLayer2d>, TiledImportError> {
     let mut out = Vec::new();
+    let mut visual_layers_before = 0;
     for layer in layers {
         if layer.layer_type != "objectgroup" {
+            if layer.visible != Some(false) && !layer.name.eq_ignore_ascii_case("collision") {
+                visual_layers_before += 1;
+            }
             continue;
         }
         super::validate_layer_name(&layer.name, limits)?;
@@ -317,9 +358,21 @@ pub(super) fn parse_object_layers(
         }
         let mut objects = Vec::with_capacity(objects_raw.len());
         for raw in objects_raw {
-            objects.push(convert_object(raw, limits)?);
+            let mut object = convert_object(raw, limits)?;
+            object.visible &= layer.visible != Some(false);
+            object.position_px[0] += layer.offsetx;
+            object.position_px[1] += layer.offsety;
+            if !object.position_px.into_iter().all(f32::is_finite) {
+                return Err(TiledImportError::Unsupported(
+                    "object position overflow after layer offset",
+                ));
+            }
+            objects.push(object);
         }
         out.push(ImportedTiledObjectLayer2d {
+            visual_layers_before,
+            visible: layer.visible != Some(false),
+            parallax: [layer.parallaxx, layer.parallaxy],
             name: layer.name.clone(),
             objects,
         });
@@ -334,8 +387,12 @@ fn convert_object(
     if raw.name.len() > limits.max_object_name_bytes {
         return Err(TiledImportError::ObjectName);
     }
-    if raw.polyline.is_some() || raw.gid.is_some() || raw.template.is_some() || raw.text.is_some()
-    {
+    if raw.rotation != 0.0 {
+        return Err(TiledImportError::Unsupported(
+            "rotated objects are not supported",
+        ));
+    }
+    if raw.polyline.is_some() || raw.gid.is_some() || raw.template.is_some() || raw.text.is_some() {
         return Err(TiledImportError::Unsupported(
             "polyline/tile-gid/template/text tiled objects are not supported in this slice",
         ));
@@ -407,6 +464,7 @@ fn convert_object(
     }
     let properties = convert_properties(raw.properties.as_deref().unwrap_or(&[]), limits)?;
     Ok(ImportedTiledObject2d {
+        visible: raw.visible != Some(false),
         name: raw.name.clone(),
         class,
         position_px: [raw.x, raw.y],
