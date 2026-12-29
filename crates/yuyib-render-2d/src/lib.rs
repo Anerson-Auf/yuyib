@@ -4,7 +4,8 @@
 //! values are sorted stably by `layer`, then converted to instance data. When
 //! several textures appear in one frame, submit them together through
 //! [`SpriteRenderer::draw_prepared_batches`] so instance uploads cannot race
-//! render passes on the shared buffer.
+//! render passes on the shared buffer. Set [`PreparedSpriteBatch::clip`] to
+//! restrict an individual layer without rebuilding its instances or atlas UVs.
 //!
 //! # Example
 //!
@@ -21,7 +22,8 @@
 //! let mut sprites = SpriteRenderer::new(renderer);
 //! let gpu_texture = sprites.upload_rgba8(renderer, texture_id, image)?;
 //! let draw = SpriteDraw::new(region).with_position([24.0, 16.0]);
-//! let batch = sprites.prepare(texture_id, image.texture().size(), [draw])?;
+//! let mut batch = sprites.prepare(texture_id, image.texture().size(), [draw])?;
+//! batch.clip = Some(yuyib_render_2d::SpriteClipRect2d::new(0, 0, 640, 480));
 //! let _camera = Camera2d::default();
 //! # let _ = (gpu_texture, batch);
 //! # Ok(()) }
@@ -50,7 +52,7 @@ use yuyib_2d::{
     TextureSize,
 };
 use yuyib_image::DecodedImage;
-use yuyib_render::{RenderFrame, Renderer, wgpu};
+use yuyib_render::{RenderFrame, RenderViewport, Renderer, wgpu};
 
 /// Retained, GPU-native vector meshes and an instance-based scene facade.
 ///
@@ -59,6 +61,7 @@ use yuyib_render::{RenderFrame, Renderer, wgpu};
 /// frames update a compact transform/tint instance buffer.
 pub mod vector;
 
+pub use vector::VectorClipRect2d as SpriteClipRect2d;
 pub use vector::{
     GpuVectorMesh2d, RetainedVectorScene2d, VectorAabb2d, VectorBlendMode2d, VectorClipRect2d,
     VectorDraw2d, VectorDrawStats2d, VectorFill2d, VectorGradientStop2d, VectorMesh2d,
@@ -339,6 +342,13 @@ pub struct PreparedSpriteBatch {
     texture: TextureHandle,
     texture_size: TextureSize,
     instances: Vec<GpuSpriteInstance>,
+    /// Optional clip in absolute physical pixels of the active render target.
+    ///
+    /// At draw time, only sprites overlapping the clip and active viewport
+    /// are packed, using conservative bounds for rotated sprites. The GPU
+    /// scissor handles partial overlaps without changing projection or UVs.
+    /// `None` (the default) submits the full batch as prepared.
+    pub clip: Option<SpriteClipRect2d>,
 }
 
 impl PreparedSpriteBatch {
@@ -354,7 +364,7 @@ impl PreparedSpriteBatch {
         self.texture_size
     }
 
-    /// Returns the number of sprites in the batch.
+    /// Returns the number of sprites before draw-time clipping.
     #[must_use]
     pub fn len(&self) -> usize {
         self.instances.len()
@@ -365,14 +375,45 @@ impl PreparedSpriteBatch {
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
+
+    #[allow(clippy::cast_precision_loss)] // Scissor coordinates are bounded by the WGPU target.
+    fn pack_into(
+        &self,
+        packed: &mut Vec<GpuSpriteInstance>,
+        camera: Camera2d,
+        viewport: RenderViewport,
+    ) -> Option<RenderViewport> {
+        let Some(clip) = self.clip else {
+            packed.extend_from_slice(&self.instances);
+            return Some(viewport);
+        };
+        let rect = clip.intersect(viewport)?;
+        // Measure from the viewport centre to avoid adding small edges to a large camera position.
+        let axis = |start: u32, length: u32, span: u32| {
+            let centre = span as f32 * 0.5;
+            [
+                (start as f32 - centre) / camera.pixels_per_unit,
+                ((start + length) as f32 - centre) / camera.pixels_per_unit,
+            ]
+        };
+        let x = axis(rect.x() - viewport.x(), rect.width(), viewport.width());
+        let y = axis(rect.y() - viewport.y(), rect.height(), viewport.height());
+        packed.extend(
+            self.instances
+                .iter()
+                .filter(|sprite| sprite.overlaps(camera.position, x, y))
+                .copied(),
+        );
+        Some(rect)
+    }
 }
 
-/// Counts work encoded by [`SpriteRenderer::draw`].
+/// Counts GPU work after optional per-batch clipping.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SpriteDrawStats {
     /// Number of instances issued to the GPU.
     pub sprites: u32,
-    /// Number of indexed draw calls issued. Currently zero or one.
+    /// Number of indexed draw calls issued, one per surviving batch.
     pub draw_calls: u32,
 }
 
@@ -480,8 +521,8 @@ impl SpriteRenderer {
     /// `queue.write_buffer` the shared instance storage before `queue.submit`
     /// can make every pass observe only the last upload.
     ///
-    /// `batch.texture()` must match `texture.asset()`. An empty batch performs
-    /// no buffer update and emits no render pass.
+    /// `batch.texture()` must match `texture.asset()`. An empty or fully clipped
+    /// batch performs no buffer update and emits no render pass.
     ///
     /// # Errors
     ///
@@ -502,7 +543,10 @@ impl SpriteRenderer {
         self.draw_prepared_batches(frame, camera, &[(texture, batch)])
     }
 
-    /// Draws many prepared texture batches in **one** surface pass.
+    /// Draws prepared texture batches in submission order in one surface pass.
+    ///
+    /// Each [`PreparedSpriteBatch::clip`] is intersected with the current
+    /// viewport. Empty intersections skip the batch, including its upload.
     ///
     /// Instance data is packed into non-overlapping regions of the shared
     /// instance buffer with a single `queue.write_buffer` before the pass.
@@ -520,8 +564,6 @@ impl SpriteRenderer {
         camera: Camera2d,
         batches: &[(&GpuSpriteTexture, &PreparedSpriteBatch)],
     ) -> Result<SpriteDrawStats, SpriteRenderError> {
-        let mut ranges = Vec::with_capacity(batches.len());
-        let mut packed: Vec<GpuSpriteInstance> = Vec::new();
         for &(texture, batch) in batches {
             if batch.texture != texture.asset {
                 return Err(SpriteRenderError::BatchTextureMismatch {
@@ -535,30 +577,32 @@ impl SpriteRenderer {
                     gpu: texture.size,
                 });
             }
-            if batch.instances.is_empty() {
+        }
+        if batches.iter().all(|(_, batch)| batch.is_empty()) {
+            return Ok(SpriteDrawStats::default());
+        }
+        let projection = camera.projection(frame.draw_size())?;
+        let viewport = frame.viewport();
+        let mut ranges = Vec::with_capacity(batches.len());
+        let mut packed = Vec::new();
+        let mut total = 0;
+        for &(texture, batch) in batches {
+            let Some(clip) = batch.pack_into(&mut packed, camera, viewport) else {
                 continue;
+            };
+            let end =
+                u32::try_from(packed.len()).map_err(|_| SpriteRenderError::TooManySprites {
+                    actual: packed.len(),
+                })?;
+            if end > total {
+                ranges.push((texture, clip, total..end));
+                total = end;
             }
-            let start = u32::try_from(packed.len()).map_err(|_| {
-                SpriteRenderError::TooManySprites {
-                    actual: packed.len().saturating_add(batch.instances.len()),
-                }
-            })?;
-            let count = u32::try_from(batch.instances.len()).map_err(|_| {
-                SpriteRenderError::TooManySprites {
-                    actual: batch.instances.len(),
-                }
-            })?;
-            packed.extend_from_slice(&batch.instances);
-            ranges.push((texture, start, count));
         }
         if packed.is_empty() {
             return Ok(SpriteDrawStats::default());
         }
 
-        let total = u32::try_from(packed.len()).map_err(|_| SpriteRenderError::TooManySprites {
-            actual: packed.len(),
-        })?;
-        let projection = camera.projection(frame.draw_size())?;
         frame
             .queue()
             .write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&projection));
@@ -578,9 +622,14 @@ impl SpriteRenderer {
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, instance_buffer.slice(..));
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            for (texture, start, count) in ranges {
+            let mut active_clip = viewport;
+            for (texture, clip, instances) in ranges {
+                if clip != active_clip {
+                    pass.set_scissor_rect(clip.x(), clip.y(), clip.width(), clip.height());
+                    active_clip = clip;
+                }
                 pass.set_bind_group(1, &texture.bind_group, &[]);
-                pass.draw_indexed(0..6, 0, start..start + count);
+                pass.draw_indexed(0..6, 0, instances);
             }
         });
         Ok(SpriteDrawStats {
@@ -857,6 +906,7 @@ pub fn prepare_sprite_batch(
         texture,
         texture_size,
         instances,
+        clip: None,
     })
 }
 
@@ -1059,6 +1109,20 @@ struct GpuSpriteInstance {
 }
 
 impl GpuSpriteInstance {
+    fn overlaps(&self, camera: [f32; 2], x: [f32; 2], y: [f32; 2]) -> bool {
+        let dx = self.position[0] - camera[0];
+        let dy = self.position[1] - camera[1];
+        let w = self.size[0].abs() * 0.5;
+        let h = self.size[1].abs() * 0.5;
+        let (ex, ey) = if self.rotation_radians == 0.0 {
+            (w, h)
+        } else {
+            let (s, c) = self.rotation_radians.sin_cos();
+            (c.abs() * w + s.abs() * h, s.abs() * w + c.abs() * h)
+        };
+        dx + ex > x[0] && dx - ex < x[1] && dy + ey > y[0] && dy - ey < y[1]
+    }
+
     #[allow(clippy::cast_precision_loss)] // Valid texture coordinates are bounded by WGPU's maximum texture dimension.
     fn from_draw(draw: SpriteDraw, texture_size: TextureSize) -> Self {
         let origin: PixelPoint = draw.region.origin();
@@ -1227,6 +1291,234 @@ mod tests {
             error,
             SpriteRenderError::DrawTextureMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn clip_uses_rotated_bounds_and_keeps_stable_order_and_uvs() {
+        let mut textures = Assets::new();
+        let atlas = region(&mut textures);
+        let cell = TextureRegion::new(
+            atlas.texture(),
+            atlas.size(),
+            PixelPoint { x: 8, y: 4 },
+            TextureSize::new(8, 4).unwrap(),
+        )
+        .unwrap();
+        let tile = SpriteDraw::new(cell).with_size([-2.0, 2.0]);
+        let rotated = tile
+            .with_position([112.0, -30.0])
+            .with_size([-2.0, -8.0])
+            .with_rotation(std::f32::consts::FRAC_PI_2);
+        let mut batch = prepare_sprite_batch(
+            atlas.texture(),
+            atlas.size(),
+            [
+                tile.with_position([100.0, -30.0]).with_layer(1),
+                tile.with_position([89.0, -30.0]),
+                rotated,
+                rotated.with_rotation(0.0),
+                tile.with_position([111.0, -30.0]),
+                tile.with_position([100.0, -36.0]),
+                tile.with_position([100.0, -24.0]),
+                tile.with_position([89.25, -30.0]),
+            ],
+        )
+        .unwrap();
+        let viewport = RenderViewport::new(40, 20, 100, 80).unwrap();
+        let camera = Camera2d::new([100.0, -30.0], 2.0);
+        // The clip spans x = 90..110 and y = -35..-25 in world space.
+        batch.clip = Some(SpriteClipRect2d::new(70, 50, 40, 20));
+        let mut packed = Vec::new();
+        batch.pack_into(&mut packed, camera, viewport);
+        assert_eq!(
+            packed.iter().map(|s| s.position).collect::<Vec<_>>(),
+            [[112.0, -30.0], [89.25, -30.0], [100.0, -30.0]]
+        );
+        assert_eq!(packed[0].size, rotated.size);
+        assert_eq!(packed[0].rotation_radians, rotated.rotation_radians);
+        assert_eq!(packed[0].uv_min, [0.25, 0.25]);
+        assert_eq!(packed[0].uv_max, [0.5, 0.5]);
+        assert_eq!(batch.len(), 8);
+    }
+
+    #[test]
+    fn empty_and_extreme_clips_stay_inside_the_viewport() {
+        let mut textures = Assets::new();
+        let region = region(&mut textures);
+        let mut batch = prepare_sprite_batch(
+            region.texture(),
+            region.size(),
+            [
+                SpriteDraw::new(region),
+                SpriteDraw::new(region).with_position([500.0, 0.0]),
+            ],
+        )
+        .unwrap();
+        let viewport = RenderViewport::new(30, 40, 80, 60).unwrap();
+        let mut packed = Vec::new();
+        for clip in [
+            SpriteClipRect2d::new(40, 50, 0, 20),
+            SpriteClipRect2d::new(40, 50, 20, 0),
+            SpriteClipRect2d::new(-10, 40, 40, 30),
+            SpriteClipRect2d::new(i32::MAX, 0, u32::MAX, u32::MAX),
+        ] {
+            batch.clip = Some(clip);
+            assert_eq!(
+                batch.pack_into(&mut packed, Camera2d::default(), viewport),
+                None
+            );
+        }
+        assert!(packed.is_empty());
+        batch.clip = Some(SpriteClipRect2d::new(
+            i32::MIN,
+            i32::MIN,
+            u32::MAX,
+            u32::MAX,
+        ));
+        assert_eq!(
+            batch.pack_into(&mut packed, Camera2d::default(), viewport),
+            Some(viewport)
+        );
+        assert_eq!(packed.len(), 1);
+        batch.clip = None;
+        packed.clear();
+        batch.pack_into(&mut packed, Camera2d::default(), viewport);
+        assert_eq!(packed.len(), 2);
+    }
+
+    #[test]
+    fn large_layered_map_packs_only_the_window_as_the_camera_moves() {
+        let mut textures = Assets::new();
+        let region = region(&mut textures);
+        let tiles = (0..4).rev().flat_map(|layer| {
+            (0..128).flat_map(move |y| {
+                (0..256).map(move |x| {
+                    SpriteDraw::new(region)
+                        .with_position([x as f32 + 0.5, y as f32 + 0.5])
+                        .with_layer(layer)
+                        .with_tint([1.0, 1.0, 1.0, (layer + 1) as f32 * 0.25])
+                })
+            })
+        });
+        let mut batch = prepare_sprite_batch(region.texture(), region.size(), tiles).unwrap();
+        batch.clip = Some(SpriteClipRect2d::new(240, 120, 32, 16));
+        let viewport = RenderViewport::new(0, 0, 512, 256).unwrap();
+        for x in [128.0, 192.0] {
+            let mut packed = Vec::new();
+            batch.pack_into(&mut packed, Camera2d::new([x, 64.0], 2.0), viewport);
+            assert_eq!(packed.len(), 4 * 16 * 8);
+            let (layers, remainder) = packed.as_chunks::<128>();
+            assert!(remainder.is_empty());
+            for (layer, tiles) in layers.iter().enumerate() {
+                assert_eq!(tiles[0].position, [x - 7.5, 60.5]);
+                assert_eq!(tiles[127].position, [x + 7.5, 67.5]);
+                assert!(
+                    tiles
+                        .iter()
+                        .all(|tile| tile.tint[3] == (layer + 1) as f32 * 0.25)
+                );
+            }
+        }
+        assert_eq!(batch.len(), 131_072);
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 or Vulkan adapter"]
+    fn offscreen_sprite_clip_preserves_atlas_sampling_and_restores_scissor() {
+        use yuyib_render::{ClearColor, OffscreenRenderer};
+
+        let mut target = OffscreenRenderer::new(20, 12).unwrap();
+        let viewport = RenderViewport::new(2, 2, 16, 8).unwrap();
+        let camera = Camera2d::new([10.0, -8.0], 2.0);
+        let mut textures = Assets::new();
+        let size = TextureSize::new(4, 1).unwrap();
+        let texture = Texture::new(size);
+        let atlas = textures.insert(texture.clone());
+        let overlay = textures.insert(texture.clone());
+        let draw = |handle| {
+            SpriteDraw::new(TextureRegion::new(handle, size, PixelPoint::default(), size).unwrap())
+        };
+        let hidden = draw(atlas).with_position([6.5, -8.0]);
+        let background = draw(atlas)
+            .with_position(camera.position)
+            .with_size([-8.0, 4.0]);
+        let mut map = prepare_sprite_batch(atlas, size, [hidden, background]).unwrap();
+        map.clip = Some(SpriteClipRect2d::new(5, 0, 9, 12));
+        let mut skipped = prepare_sprite_batch(atlas, size, [hidden]).unwrap();
+        skipped.clip = map.clip;
+        let marker = prepare_sprite_batch(
+            overlay,
+            size,
+            [draw(overlay)
+                .with_position([12.0, -7.0])
+                .with_size([2.0, 2.0])],
+        )
+        .unwrap();
+        let black = [0, 0, 0, 255];
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let yellow = [255, 255, 0, 255];
+        let pixels = [red, green, blue, yellow].concat();
+        let capture = target
+            .render_and_capture_rgba8(ClearColor::linear(0.0, 0.0, 0.0, 1.0), |frame| {
+                frame
+                    .with_viewport(viewport, |frame| {
+                        let mut renderer = SpriteRenderer::new_for_frame(frame);
+                        let upload = |handle, data: &[u8]| {
+                            renderer
+                                .upload_rgba8_with(
+                                    frame.device(),
+                                    frame.queue(),
+                                    handle,
+                                    &texture,
+                                    data,
+                                )
+                                .unwrap()
+                        };
+                        let tiles = upload(atlas, &pixels);
+                        let icon = upload(overlay, &red.repeat(4));
+                        assert!(matches!(
+                            renderer.draw(frame, camera, &icon, &skipped),
+                            Err(SpriteRenderError::BatchTextureMismatch { .. })
+                        ));
+                        assert_eq!(
+                            renderer.draw(frame, camera, &tiles, &skipped).unwrap(),
+                            SpriteDrawStats::default()
+                        );
+                        assert!(renderer.instance_buffer.is_none());
+                        let stats = renderer
+                            .draw_prepared_batches(
+                                frame,
+                                camera,
+                                &[(&tiles, &map), (&tiles, &skipped), (&icon, &marker)],
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            stats,
+                            SpriteDrawStats {
+                                sprites: 2,
+                                draw_calls: 2
+                            }
+                        );
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        let (rgba, remainder) = capture.pixels().as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(rgba.len(), 20 * 12);
+        for (i, &pixel) in rgba.iter().enumerate() {
+            let (x, y) = (i % 20, i / 20);
+            let expected = match (x, y) {
+                (12..16, 6..10) => red,
+                (5, 2..10) => yellow,
+                (6..10, 2..10) => blue,
+                (10..14, 2..10) => green,
+                _ => black,
+            };
+            assert_eq!(pixel, expected, "pixel ({x}, {y})");
+        }
     }
 
     #[test]
