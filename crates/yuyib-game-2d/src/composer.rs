@@ -4,6 +4,11 @@ use yuyib_2d::TextureRegion;
 
 use crate::{TileCollision2d, TileCollisionError, TileMap2d, TileMapError};
 
+pub(super) fn rect_end([x, y, w, h]: [u32; 4], grid: [u32; 2]) -> Option<[u32; 2]> {
+    let end = [x.checked_add(w)?, y.checked_add(h)?];
+    (end[0] <= grid[0] && end[1] <= grid[1]).then_some(end)
+}
+
 /// One cell written by [`TileMapComposer2d::stamp`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TileStamp2d {
@@ -44,16 +49,33 @@ pub struct TileMapComposer2d {
 }
 
 impl TileMapComposer2d {
+    /// Предел обычного конструктора, 4096 × 4096 клеток.
+    pub const DEFAULT_MAX_CELLS: usize = 16_777_216;
+
     /// Creates an empty (all `None`, non-solid) composer for `grid`.
     ///
     /// # Errors
     ///
     /// Returns [`TileMapComposerError2d`] for zero grid, invalid tile size, or
-    /// empty / multi-texture atlases.
+    /// empty / multi-texture atlases, or a grid above [`Self::DEFAULT_MAX_CELLS`].
     pub fn new(
         grid: [u32; 2],
         tile_size: [f32; 2],
         regions: Vec<TextureRegion>,
+    ) -> Result<Self, TileMapComposerError2d> {
+        Self::with_cell_limit(grid, tile_size, regions, Self::DEFAULT_MAX_CELLS)
+    }
+
+    /// Проверяет бюджет клеток до выделения памяти под плитки и маску.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибки [`Self::new`] с указанным вместо стандартного пределом.
+    pub fn with_cell_limit(
+        grid: [u32; 2],
+        tile_size: [f32; 2],
+        regions: Vec<TextureRegion>,
+        max_cells: usize,
     ) -> Result<Self, TileMapComposerError2d> {
         if grid[0] == 0 || grid[1] == 0 {
             return Err(TileMapComposerError2d::ZeroGrid);
@@ -73,12 +95,25 @@ impl TileMapComposer2d {
         }
         let expected = usize::try_from(u64::from(grid[0]) * u64::from(grid[1]))
             .map_err(|_| TileMapComposerError2d::GridTooLarge)?;
+        if expected > max_cells {
+            return Err(TileMapComposerError2d::GridTooLarge);
+        }
+        let mut tiles = Vec::new();
+        let mut solid = Vec::new();
+        tiles
+            .try_reserve_exact(expected)
+            .map_err(|_| TileMapComposerError2d::GridTooLarge)?;
+        solid
+            .try_reserve_exact(expected)
+            .map_err(|_| TileMapComposerError2d::GridTooLarge)?;
+        tiles.resize(expected, None);
+        solid.resize(expected, false);
         Ok(Self {
             grid,
             tile_size,
             regions,
-            tiles: vec![None; expected],
-            solid: vec![false; expected],
+            tiles,
+            solid,
         })
     }
 
@@ -130,14 +165,10 @@ impl TileMapComposer2d {
         F: FnMut(u32, u32) -> Option<TileStamp2d>,
     {
         let [x, y, width, height] = rect;
-        let end_x = x
-            .checked_add(width)
-            .ok_or(TileMapComposerError2d::RectOutOfBounds { rect })?;
-        let end_y = y
-            .checked_add(height)
-            .ok_or(TileMapComposerError2d::RectOutOfBounds { rect })?;
-        if end_x > self.grid[0] || end_y > self.grid[1] {
-            return Err(TileMapComposerError2d::RectOutOfBounds { rect });
+        let [end_x, end_y] =
+            rect_end(rect, self.grid).ok_or(TileMapComposerError2d::RectOutOfBounds { rect })?;
+        if width == 0 || height == 0 {
+            return Ok(self);
         }
         for row in y..end_y {
             for column in x..end_x {
@@ -207,7 +238,7 @@ pub enum TileMapComposerError2d {
     ZeroGrid,
     /// Tile size was non-finite or not positive.
     InvalidTileSize,
-    /// Grid product cannot fit indexing.
+    /// Grid exceeds the cell budget, address space or available allocation.
     GridTooLarge,
     /// No atlas regions supplied.
     NoRegions,

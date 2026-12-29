@@ -2,6 +2,12 @@
 
 use crate::{TileCollision2d, TileMap2d, TileStamp2d};
 
+mod edit;
+pub use edit::{TileCellChange2d, TileChanges2d, TileEdit2d, TileEditError2d, TileEditLimits2d};
+
+#[cfg(test)]
+mod tests;
+
 /// Карта и маска столкновений одной сетки из
 /// [`TileMapComposer2d::build`](crate::TileMapComposer2d::build).
 #[derive(Clone, Debug)]
@@ -30,13 +36,6 @@ pub struct TileLevelHit2d<'a> {
 }
 
 impl TileLevel2d {
-    #[allow(clippy::cast_precision_loss)]
-    fn offset(&self, axis: usize, edge: u32) -> f32 {
-        edge as f32 * self.map.tile_size[axis]
-    }
-
-    // Границы вычисляются так же, как при извлечении коллизий. Деление на
-    // дробный размер плитки может отнести общую границу к предыдущей клетке.
     fn project(
         &self,
         point: [f32; 2],
@@ -46,21 +45,14 @@ impl TileLevel2d {
         let mut cell = [0; 2];
         let mut result = [0.0; 2];
         for i in 0..2 {
-            let mut end = self.map.grid[i];
-            if !(from[i]..from[i] + self.offset(i, end)).contains(&point[i]) {
+            let edge = |n| self.map.edge(i, from[i], n);
+            if !(from[i]..edge(self.map.grid[i])).contains(&point[i]) {
                 return None;
             }
-            while end - cell[i] > 1 {
-                let mid = end.midpoint(cell[i]);
-                if point[i] < from[i] + self.offset(i, mid) {
-                    end = mid;
-                } else {
-                    cell[i] = mid;
-                }
-            }
+            cell[i] = self.map.partition_axis(i, |n| edge(n + 1) <= point[i]);
             // Сложение со смещением может округлить точку до соседней клетки.
-            let min = to[i] + self.offset(i, cell[i]);
-            let max = to[i] + self.offset(i, end);
+            let min = self.map.edge(i, to[i], cell[i]);
+            let max = self.map.edge(i, to[i], cell[i] + 1);
             if !max.is_finite() || min >= max {
                 return None;
             }
@@ -85,6 +77,24 @@ impl TileLevel2d {
             .map(|(world, _)| world)
     }
 
+    fn index_of(&self, [x, y]: [u32; 2]) -> Option<usize> {
+        let [width, height] = self.map.grid;
+        if x >= width || y >= height {
+            return None;
+        }
+        usize::try_from(u64::from(y) * u64::from(width) + u64::from(x)).ok()
+    }
+
+    /// Читает исходную плитку и маску по столбцу и строке даже у скрытой карты.
+    #[must_use]
+    pub fn cell(&self, cell: [u32; 2]) -> Option<TileStamp2d> {
+        let index = self.index_of(cell)?;
+        Some(TileStamp2d {
+            tile: *self.map.tiles.get(index)?,
+            solid: *self.collision.solid().get(index)?,
+        })
+    }
+
     /// Возвращает данные клетки по мировой точке. Скрытый уровень даёт `None`.
     #[must_use]
     pub fn sample(&self, world: [f32; 2]) -> Option<TileLevelHit2d<'_>> {
@@ -92,22 +102,24 @@ impl TileLevel2d {
             return None;
         }
         let (local, cell) = self.project(world, self.map.position, [0.0; 2])?;
-        let width = self.map.grid[0];
-        let index =
-            usize::try_from(u64::from(cell[1]) * u64::from(width) + u64::from(cell[0])).ok()?;
         Some(TileLevelHit2d {
             level: self,
             local,
             cell,
-            stamp: TileStamp2d {
-                tile: *self.map.tiles.get(index)?,
-                solid: *self.collision.solid().get(index)?,
-            },
+            stamp: self.cell(cell)?,
         })
     }
 }
 
-/// Набор загруженных карт. Выбор уровня и создание сущностей ECS выполняются отдельно.
+#[derive(Debug)]
+struct LoadedLevel {
+    level: TileLevel2d,
+    history: edit::History,
+}
+
+/// Набор загруженных карт с независимой историей правок.
+/// В ECS отрисовка и коллизии читают активный уровень прямо из компонента.
+/// Он имеет приоритет над отдельной картой на той же сущности даже без выбора.
 ///
 /// ```
 /// # use yuyib_2d::{PixelPoint, Texture, TextureRegion, TextureSize};
@@ -138,10 +150,11 @@ impl TileLevel2d {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Default, Debug)]
+#[derive(bevy_ecs::prelude::Component, Default, Debug)]
 pub struct TileLevels2d {
-    levels: Vec<TileLevel2d>,
+    levels: Vec<LoadedLevel>,
     active: Option<usize>,
+    limits: TileEditLimits2d,
 }
 
 impl TileLevels2d {
@@ -163,27 +176,34 @@ impl TileLevels2d {
         for (i, origin) in level.map.position.into_iter().enumerate() {
             let mut previous = origin;
             for edge in 1..=level.map.grid[i] {
-                let end = origin + level.offset(i, edge);
+                let end = level.map.edge(i, origin, edge);
                 if !end.is_finite() || end <= previous {
                     return Err(TileLevelError2d::InvalidBounds);
                 }
                 previous = end;
             }
         }
-        self.levels.push(level);
+        self.levels.push(LoadedLevel {
+            level,
+            history: edit::History::default(),
+        });
         Ok(())
     }
 
     /// Находит уровень по ID, даже если он скрыт.
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&TileLevel2d> {
-        self.index(id).ok().map(|index| &self.levels[index])
+        self.index(id).ok().map(|index| &self.levels[index].level)
     }
 
     /// Возвращает выбранный уровень за постоянное время.
     #[must_use]
     pub fn active(&self) -> Option<&TileLevel2d> {
-        self.active.map(|index| &self.levels[index])
+        self.active.map(|index| &self.levels[index].level)
+    }
+
+    pub(super) fn active_map_mut(&mut self) -> Option<&mut TileMap2d> {
+        self.active.map(|index| &mut self.levels[index].level.map)
     }
 
     /// Выбирает видимый уровень. Видимость остальных карт сохраняется.
@@ -203,7 +223,7 @@ impl TileLevels2d {
     /// Для неизвестного или скрытого уровня и точки вне карты выбор сохраняется.
     pub fn activate_at(&mut self, id: &str, local: [f32; 2]) -> Result<[f32; 2], TileLevelError2d> {
         let index = self.index(id)?;
-        let level = &self.levels[index];
+        let level = &self.levels[index].level;
         if !level.map.visible {
             return Err(TileLevelError2d::Hidden);
         }
@@ -221,7 +241,7 @@ impl TileLevels2d {
     /// Для неизвестного ID возвращает [`TileLevelError2d::UnknownId`].
     pub fn set_visible(&mut self, id: &str, visible: bool) -> Result<(), TileLevelError2d> {
         let index = self.index(id)?;
-        self.levels[index].map.visible = visible;
+        self.levels[index].level.map.visible = visible;
         if !visible && self.active == Some(index) {
             self.active = None;
         }
@@ -233,13 +253,13 @@ impl TileLevels2d {
     pub fn visible_at(&self, world: [f32; 2]) -> impl Iterator<Item = TileLevelHit2d<'_>> {
         self.levels
             .iter()
-            .filter_map(move |level| level.sample(world))
+            .filter_map(move |entry| entry.level.sample(world))
     }
 
     fn index(&self, id: &str) -> Result<usize, TileLevelError2d> {
         self.levels
             .iter()
-            .position(|level| level.id == id)
+            .position(|entry| entry.level.id == id)
             .ok_or(TileLevelError2d::UnknownId)
     }
 }
