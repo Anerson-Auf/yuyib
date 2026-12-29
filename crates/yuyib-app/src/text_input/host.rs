@@ -1,0 +1,191 @@
+use std::{cell::RefCell, rc::Rc};
+
+use yuyib_platform::winit::{
+    application::ApplicationHandler,
+    dpi::{PhysicalPosition, PhysicalSize},
+    event::{DeviceEvent, DeviceId, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop},
+    window::WindowId,
+};
+use yuyib_ui::{Rect, Size};
+use yuyib_ui_text::TextEditor;
+
+use super::{NativeTextInput, TextInputResponse};
+use crate::{
+    Application, ApplicationError, ApplicationHost, ApplicationUiError, NativeUiTextError,
+};
+
+impl Application {
+    /// Runs one field in the application's existing event and presentation lifecycle.
+    ///
+    /// `bounds` receives the physical client size at startup and on resize.
+    /// Field paint follows `on_render` and precedes any retained UI. Consumed
+    /// keystrokes and primary clicks stay out of underlying buttons. The host
+    /// enables native IME only while the editor has focus.
+    ///
+    /// # Errors
+    /// Returns the same lifecycle failures as [`Self::run`], plus field
+    /// measurement and drawing errors. Rejected edits go to `on_response`.
+    pub fn run_with_text_input(
+        mut self,
+        input: NativeTextInput,
+        bounds: impl Fn(Size) -> Rect,
+        on_response: impl FnMut(&TextEditor, TextInputResponse),
+    ) -> Result<(), ApplicationError> {
+        let field = Rc::new(RefCell::new(Field {
+            input,
+            failure: None,
+        }));
+        let paint = Rc::clone(&field);
+        let mut previous = self.on_render.take();
+        self.on_render = Some(Box::new(move |frame| {
+            if let Some(callback) = &mut previous {
+                callback(frame);
+            }
+            let mut field = paint.borrow_mut();
+            field.failure = field.input.draw(frame).err();
+        }));
+
+        let event_loop = EventLoop::new().map_err(ApplicationError::EventLoop)?;
+        #[cfg(feature = "webview")]
+        if let Some(webview) = &self.webview {
+            webview.install_event_loop_proxy(event_loop.create_proxy());
+        }
+        let mut host = TextHost {
+            app: ApplicationHost::new(self),
+            field,
+            bounds,
+            on_response,
+            ime_allowed: false,
+        };
+        let result = event_loop.run_app(&mut host);
+        #[cfg(feature = "webview")]
+        host.app.close_webview();
+        result.map_err(ApplicationError::EventLoop)?;
+        host.app.failure.map_or(Ok(()), Err)
+    }
+}
+
+struct Field {
+    input: NativeTextInput,
+    failure: Option<NativeUiTextError>,
+}
+
+// ApplicationHost remains the sole owner of the window, renderer and runtime.
+// The restricted public event callback intentionally has no native window handle.
+struct TextHost<B, F> {
+    app: ApplicationHost,
+    field: Rc<RefCell<Field>>,
+    bounds: B,
+    on_response: F,
+    ime_allowed: bool,
+}
+
+impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextHost<B, F> {
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let bounds = (self.bounds)(Size::new(size.width, size.height));
+        let mut field = self.field.borrow_mut();
+        if let Err(error) = field.input.set_bounds(bounds) {
+            (self.on_response)(
+                field.input.editor(),
+                TextInputResponse::LayoutRejected(error),
+            );
+        }
+    }
+
+    fn sync_ime(&mut self) {
+        let Some(window) = &self.app.window else {
+            return;
+        };
+        let (focused, reset, area) = {
+            let mut field = self.field.borrow_mut();
+            let input = &mut field.input;
+            let area = if input.ime_enabled {
+                input.ime_area()
+            } else {
+                None
+            };
+            (
+                input.editor().is_focused(),
+                std::mem::take(&mut input.reset_ime),
+                area,
+            )
+        };
+        if reset && self.ime_allowed {
+            window.raw().set_ime_allowed(false);
+            self.ime_allowed = false;
+        }
+        if focused != self.ime_allowed {
+            window.raw().set_ime_allowed(focused);
+            self.ime_allowed = focused;
+        }
+        if let Some(area) = area {
+            window.raw().set_ime_cursor_area(
+                PhysicalPosition::new(area.origin.x, area.origin.y),
+                PhysicalSize::new(area.size.width, area.size.height),
+            );
+        }
+    }
+}
+
+impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationHandler
+    for TextHost<B, F>
+{
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        self.app.resumed(events);
+        if let Some(window) = &self.app.window {
+            self.resize(window.physical_size());
+            self.sync_ime();
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let WindowEvent::Resized(size) = &event {
+            self.resize(*size);
+        }
+        let response = self.field.borrow_mut().input.handle_window_event(&event);
+        let updated = !matches!(response, TextInputResponse::Ignored);
+        let consumed = match event {
+            WindowEvent::KeyboardInput { .. } => {
+                updated || self.field.borrow().input.editor().marked_range().is_some()
+            }
+            WindowEvent::MouseInput { .. } => {
+                updated && !matches!(response, TextInputResponse::Blurred)
+            }
+            _ => false,
+        };
+        if updated {
+            (self.on_response)(self.field.borrow().input.editor(), response);
+            if let Some(window) = &self.app.window {
+                window.request_redraw();
+            }
+        }
+        if updated || matches!(event, WindowEvent::Ime(_) | WindowEvent::Resized(_)) {
+            self.sync_ime();
+        }
+        if !consumed {
+            self.app.window_event(events, id, event);
+        }
+        if let Some(error) = self.field.borrow_mut().failure.take() {
+            self.app.fail(
+                events,
+                ApplicationError::Ui(ApplicationUiError::TextRender(error)),
+            );
+        }
+    }
+
+    fn device_event(&mut self, events: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        self.app.device_event(events, id, event);
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        self.app.about_to_wait(events);
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
+        self.app.user_event(events, ());
+    }
+}

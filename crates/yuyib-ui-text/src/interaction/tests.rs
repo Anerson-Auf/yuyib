@@ -176,6 +176,57 @@ fn a_cluster_split_by_narrow_wrapping_has_only_two_caret_stops() {
 }
 
 #[test]
+fn editing_can_select_a_grapheme_inside_a_ligature() {
+    let text = measured(&[&[(0..3, 12.0, false)]]);
+    assert!(text.layout_at(0.0, 0.0).unwrap().caret(1, After).is_none());
+    let field = crate::TextEditor::new("ffi", Default::default()).unwrap();
+    let layout = field.layout_at(&text, 0.0, 0.0).unwrap();
+    assert_eq!(layout.caret(1, After).unwrap().x, 4.0);
+    assert_eq!(layout.hit_test(7.5, 1.0).unwrap().caret.byte_index, 2);
+    assert_eq!(layout.selection_rects(1..2)[0].width, 4.0);
+}
+
+#[test]
+fn arrow_keys_skip_wrapped_zero_width_marks() {
+    use crate::{TextEditor, TextMovement};
+    for own_row in [true, false] {
+        let text = if own_row {
+            measured(&[
+                &[(0..4, 8.0, false)],
+                &[(0..4, 0.0, false)],
+                &[(4..5, 6.0, false)],
+            ])
+        } else {
+            measured(&[
+                &[(0..4, 8.0, false)],
+                &[(0..4, 0.0, false), (4..5, 6.0, false)],
+            ])
+        };
+        let mut editor = TextEditor::new("е\u{301}x", Default::default()).unwrap();
+        editor.set_focused(true);
+        editor
+            .move_cursor(TextMovement::StartOfText, false, &text)
+            .unwrap();
+        for expected in [4, 4, 5] {
+            editor
+                .move_cursor(TextMovement::Right, false, &text)
+                .unwrap();
+            assert_eq!(editor.selection().head, expected);
+        }
+        for expected in [4, 4, 0] {
+            editor
+                .move_cursor(TextMovement::Left, false, &text)
+                .unwrap();
+            assert_eq!(editor.selection().head, expected);
+        }
+        editor
+            .move_cursor(TextMovement::Down, false, &text)
+            .unwrap();
+        assert_eq!(editor.selection().head, 4);
+    }
+}
+
+#[test]
 fn mixed_direction_preserves_disjoint_visual_spans() {
     // "aאבb" in left-to-right visual coordinates.
     let text = measured(&[&[

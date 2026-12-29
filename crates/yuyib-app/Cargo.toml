@@ -23,5 +23,9 @@ yuyib-ui-text = { path = "../yuyib-ui-text", optional = true }
 yuyib-ui-text-render = { path = "../yuyib-ui-text-render", optional = true }
 yuyib-webview = { path = "../yuyib-webview", optional = true }
 
+[[example]]
+name = "native_text_input"
+required-features = ["ui-text"]
+
 [lints]
 workspace = true

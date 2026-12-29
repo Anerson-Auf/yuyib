@@ -6,6 +6,7 @@
 //! depend on a window/GPU backend. Layout outputs positioned glyph IDs and
 //! metrics for a later atlas renderer. [`ShapedText::layout_at`] maps between
 //! UTF-8 cluster boundaries and logical pixels without shaping a second time.
+//! [`TextEditor`] adds bounded Unicode editing and an independent IME preview.
 
 #![forbid(unsafe_code)]
 
@@ -24,7 +25,9 @@ use cosmic_text::{
     fontdb::{Database, ID},
 };
 
+mod editor;
 mod interaction;
+pub use editor::{TextEditError, TextEditLimits, TextEditor, TextMovement, TextSelection};
 pub use interaction::{SelectionRect, TextAffinity, TextCaret, TextHit, TextLayout};
 
 /// Explicit source for one application-controlled font file or byte payload.
