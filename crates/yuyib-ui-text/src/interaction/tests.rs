@@ -187,6 +187,35 @@ fn editing_can_select_a_grapheme_inside_a_ligature() {
 }
 
 #[test]
+fn editing_joins_clusters_inside_one_grapheme_even_across_rows() {
+    use crate::{TextEditor, TextMovement};
+    for text in [
+        measured(&[&[(0..6, 8.0, false), (6..9, 8.0, false)]]),
+        measured(&[&[(0..6, 8.0, false)], &[(6..9, 8.0, false)]]),
+    ] {
+        let mut editor = TextEditor::new("प्र", Default::default()).unwrap();
+        editor.set_focused(true);
+        let layout = editor.layout_at(&text, 0.0, 0.0).unwrap();
+        assert!(layout.caret(6, After).is_none());
+        for line in text.lines() {
+            for x in [0.0, 5.0, 9.0, 16.0] {
+                let hit = layout.hit_test(x, line.top).unwrap().caret;
+                assert!(matches!(hit.byte_index, 0 | 9));
+                assert_eq!(layout.caret(hit.byte_index, hit.affinity), Some(hit));
+            }
+        }
+        editor
+            .move_cursor(TextMovement::Left, false, &text)
+            .unwrap();
+        assert_eq!(editor.selection().head, 0);
+        editor
+            .move_cursor(TextMovement::Right, false, &text)
+            .unwrap();
+        assert_eq!(editor.selection().head, 9);
+    }
+}
+
+#[test]
 fn arrow_keys_skip_wrapped_zero_width_marks() {
     use crate::{TextEditor, TextMovement};
     for own_row in [true, false] {

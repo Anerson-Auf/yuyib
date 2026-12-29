@@ -36,7 +36,8 @@ impl TextEditor {
         x: f32,
         y: f32,
     ) -> Option<TextLayout<'a>> {
-        Some(shaped.layout_at(x, y)?.for_editor(self.display_text()))
+        let stops = self.preedit.as_ref().map_or(&self.stops, |p| &p.stops);
+        Some(shaped.layout_at(x, y)?.for_editor(stops))
     }
 
     /// Starts or extends a selection at a hit in the committed text.
@@ -110,9 +111,9 @@ impl TextEditor {
                     };
                     TextSelection::caret(hit.byte_index, hit.affinity)
                 } else if movement == Left {
-                    TextSelection::caret(previous(text, head), TextAffinity::After)
+                    TextSelection::caret(previous(&self.stops, head), TextAffinity::After)
                 } else {
-                    TextSelection::caret(next(text, head), TextAffinity::Before)
+                    TextSelection::caret(next(&self.stops, head), TextAffinity::Before)
                 }
             }
             Up | Down | Home | End => {

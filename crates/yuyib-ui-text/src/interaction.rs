@@ -1,7 +1,6 @@
 use std::ops::Range;
 
 use cosmic_text::LayoutRun;
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::{PositionedLine, ShapedText, TextAlignment, TextLayoutOptions};
 
@@ -58,7 +57,7 @@ pub struct SelectionRect {
 #[derive(Clone, Copy, Debug)]
 pub struct TextLayout<'a> {
     text: &'a ShapedText,
-    editing: Option<&'a str>,
+    editing: Option<&'a [usize]>,
     x: f32,
     y: f32,
 }
@@ -127,9 +126,10 @@ impl LineMap {
     fn clusters<'a>(
         &'a self,
         line: &'a PositionedLine,
-        editing: Option<&'a str>,
+        editing: Option<&'a [usize]>,
     ) -> impl Iterator<Item = Cluster> {
-        line.glyphs
+        let mut parts = line
+            .glyphs
             .chunk_by(|a, b| a.text_range == b.text_range)
             .enumerate()
             .map(|(index, group)| {
@@ -148,6 +148,18 @@ impl LineMap {
                 }
             })
             .flat_map(move |cluster| cluster.stops(editing))
+            .peekable();
+        std::iter::from_fn(move || {
+            let mut cluster = parts.next()?;
+            // A font can shape one grapheme as several distinct clusters.
+            if editing.is_some() {
+                while let Some(part) = parts.next_if(|item| item.bytes == cluster.bytes) {
+                    cluster.left = cluster.left.min(part.left);
+                    cluster.right = cluster.right.max(part.right);
+                }
+            }
+            Some(cluster)
+        })
     }
 }
 
@@ -162,25 +174,23 @@ struct Cluster {
 impl Cluster {
     // Like cosmic-text, approximate interior ligature stops by dividing its
     // advance among graphemes. A renderer-only layout keeps the original cluster.
-    fn stops(self, editing: Option<&str>) -> impl Iterator<Item = Self> {
-        let text = editing
-            .and_then(|s| s.get(self.bytes.clone()))
-            .unwrap_or_default();
-        let mut parts = text.chars().nth(1).map(|_| text.grapheme_indices(true));
-        let count = parts.clone().map_or(1, Iterator::count);
+    fn stops(self, editing: Option<&[usize]>) -> impl Iterator<Item = Self> {
+        let parts = editing.and_then(|stops| {
+            let first = stops
+                .partition_point(|&i| i <= self.bytes.start)
+                .checked_sub(1)?;
+            let last = stops.partition_point(|&i| i < self.bytes.end);
+            stops.get(first..=last).filter(|slice| slice.len() >= 2)
+        });
+        let count = parts.map_or(1, |slice| slice.len() - 1);
         (0..count).map(move |i| {
-            if count == 1 {
+            let Some(stops) = parts else {
                 return self.clone();
-            }
-            let (offset, grapheme) = parts
-                .as_mut()
-                .and_then(Iterator::next)
-                .expect("counted grapheme");
-            let start = self.bytes.start + offset;
+            };
             let part = if self.rtl { count - i - 1 } else { i };
             let edge = |n: usize| self.left + (self.right - self.left) * (n as f32 / count as f32);
             Self {
-                bytes: start..start + grapheme.len(),
+                bytes: stops[i]..stops[i + 1],
                 left: edge(part),
                 right: edge(part + 1),
                 rtl: self.rtl,
@@ -205,8 +215,8 @@ impl Cluster {
 }
 
 impl<'a> TextLayout<'a> {
-    pub(crate) fn for_editor(mut self, text: &'a str) -> Self {
-        self.editing = Some(text);
+    pub(crate) fn for_editor(mut self, stops: &'a [usize]) -> Self {
+        self.editing = Some(stops);
         self
     }
 
@@ -365,7 +375,9 @@ impl<'a> TextLayout<'a> {
             self.position(index, map.bytes.start, TextAffinity::After, map.empty_x)
         });
         let maps = &self.text.line_maps;
-        if (index > 0 && maps[index - 1].bytes.end > map.bytes.start)
+        if caret.byte_index < map.bytes.start
+            || caret.byte_index > map.bytes.end
+            || (index > 0 && maps[index - 1].bytes.end > map.bytes.start)
             || maps
                 .get(index + 1)
                 .is_some_and(|next| next.bytes.start < map.bytes.end)

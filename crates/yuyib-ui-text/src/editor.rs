@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::VecDeque, error::Error, fmt, mem, ops::Range, sync::Arc};
 
 use cosmic_text::{LineEnding, LineIter};
-use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{ShapedText, TextAffinity, TextCaret, TextLayout};
 
@@ -105,6 +105,7 @@ struct Value {
 #[derive(Clone)]
 struct Preedit {
     display: Arc<str>,
+    stops: Arc<[usize]>,
     marked: Range<usize>,
     cursor: Option<TextSelection>,
 }
@@ -119,6 +120,8 @@ struct Preedit {
 pub struct TextEditor {
     limits: TextEditLimits,
     value: Value,
+    // Keep an index for the active text only, not for each undo snapshot.
+    stops: Arc<[usize]>,
     on_focus: Option<Value>,
     edited_since_focus: bool,
     preedit: Option<Preedit>,
@@ -142,6 +145,7 @@ impl TextEditor {
         let selection = TextSelection::caret(text.len(), TextAffinity::Before);
         Ok(Self {
             limits,
+            stops: grapheme_stops(&text),
             value: Value {
                 text: text.into(),
                 selection,
@@ -227,6 +231,7 @@ impl TextEditor {
                 self.redo.clear();
             }
             self.value = original;
+            self.stops = grapheme_stops(self.text());
         }
         self.preedit = None;
         self.preferred_x = None;
@@ -238,7 +243,9 @@ impl TextEditor {
     /// Rejects unfocused input or endpoints outside grapheme boundaries.
     pub fn select(&mut self, selection: TextSelection) -> Result<(), TextEditError> {
         self.require_focus()?;
-        if !boundary(self.text(), selection.anchor) || !boundary(self.text(), selection.head) {
+        if self.stops.binary_search(&selection.anchor).is_err()
+            || self.stops.binary_search(&selection.head).is_err()
+        {
             return Err(TextEditError::InvalidSelection);
         }
         self.preedit = None;
@@ -277,14 +284,15 @@ impl TextEditor {
         }
         let range = self.selection().range();
         let display = self.replaced(range.clone(), text)?;
+        let stops = grapheme_stops(&display);
         let marked = range.start..range.start + text.len();
         let cursor = if let Some((anchor, head)) = cursor {
             if !text.is_char_boundary(anchor) || !text.is_char_boundary(head) {
                 return Err(TextEditError::InvalidPreeditCursor);
             }
             Some(TextSelection {
-                anchor: ceil_boundary(&display, range.start + anchor),
-                head: ceil_boundary(&display, range.start + head),
+                anchor: ceil_boundary(&stops, range.start + anchor),
+                head: ceil_boundary(&stops, range.start + head),
                 affinity: if head == 0 {
                     TextAffinity::After
                 } else {
@@ -296,6 +304,7 @@ impl TextEditor {
         };
         self.preedit = Some(Preedit {
             display: display.into(),
+            stops,
             marked,
             cursor,
         });
@@ -323,7 +332,7 @@ impl TextEditor {
     pub fn backspace(&mut self) -> Result<(), TextEditError> {
         let mut range = self.selection().range();
         if range.is_empty() {
-            range.start = previous(self.text(), range.start);
+            range.start = previous(&self.stops, range.start);
         }
         self.replace(range, "")
     }
@@ -335,7 +344,7 @@ impl TextEditor {
     pub fn delete_forward(&mut self) -> Result<(), TextEditError> {
         let mut range = self.selection().range();
         if range.is_empty() {
-            range.end = next(self.text(), range.end);
+            range.end = next(&self.stops, range.end);
         }
         self.replace(range, "")
     }
@@ -352,6 +361,7 @@ impl TextEditor {
             return false;
         };
         self.redo.push(mem::replace(&mut self.value, old));
+        self.stops = grapheme_stops(self.text());
         self.preferred_x = None;
         true
     }
@@ -365,6 +375,7 @@ impl TextEditor {
             return false;
         };
         self.undo.push_back(mem::replace(&mut self.value, new));
+        self.stops = grapheme_stops(self.text());
         self.preferred_x = None;
         true
     }
@@ -393,7 +404,8 @@ impl TextEditor {
         let input = normalize(text, self.limits.max_bytes)?;
         let text = self.replaced(range.clone(), &input)?;
         // An insertion or deletion can join the two neighbouring graphemes.
-        let head = ceil_boundary(&text, range.start + input.len());
+        self.stops = grapheme_stops(&text);
+        let head = ceil_boundary(&self.stops, range.start + input.len());
         let selection = TextSelection::caret(head, TextAffinity::Before);
         self.preedit = None;
         self.preferred_x = None;
@@ -450,28 +462,24 @@ fn validate(text: &str, limits: TextEditLimits) -> Result<(), TextEditError> {
     Ok(())
 }
 
-fn boundary(text: &str, index: usize) -> bool {
-    text.is_char_boundary(index)
-        && GraphemeCursor::new(index, text.len(), true).is_boundary(text, 0) == Ok(true)
-}
-
-fn ceil_boundary(text: &str, index: usize) -> usize {
-    if boundary(text, index) {
-        return index;
-    }
+fn grapheme_stops(text: &str) -> Arc<[usize]> {
     text.grapheme_indices(true)
         .map(|(i, _)| i)
-        .find(|&i| i > index)
-        .unwrap_or(text.len())
+        .chain([text.len()])
+        .collect()
 }
 
-fn previous(text: &str, index: usize) -> usize {
-    text[..index]
-        .grapheme_indices(true)
-        .next_back()
-        .map_or(0, |(i, _)| i)
+fn ceil_boundary(stops: &[usize], index: usize) -> usize {
+    stops[stops.partition_point(|&i| i < index)]
 }
 
-fn next(text: &str, index: usize) -> usize {
-    index + text[index..].graphemes(true).next().map_or(0, str::len)
+fn previous(stops: &[usize], index: usize) -> usize {
+    stops[stops.partition_point(|&i| i < index).saturating_sub(1)]
+}
+
+fn next(stops: &[usize], index: usize) -> usize {
+    stops
+        .get(stops.partition_point(|&i| i <= index))
+        .copied()
+        .unwrap_or(index)
 }

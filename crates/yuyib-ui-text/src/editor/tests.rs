@@ -9,7 +9,7 @@ fn focused(text: &str) -> TextEditor {
 
 #[test]
 fn deletion_and_selection_use_extended_graphemes() {
-    for unit in ["ё", "е\u{301}", "👩‍💻", "👍🏽", "🇦🇲", "\n"] {
+    for unit in ["ё", "е\u{301}", "👩‍💻", "👍🏽", "🇦🇲", "प्र", "\n"] {
         let input = format!("я{unit}z");
         let mut field = focused(&input);
         let end = 2 + unit.len();
