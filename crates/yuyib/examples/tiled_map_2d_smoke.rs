@@ -70,10 +70,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(format!("unexpected portal class {}", portal.class()).into());
     }
 
+    let tmx = TiledMapImporter::default().import_map(ImportSource::new(
+        "fixtures/tiled_unit_room.tmx",
+        MAP_TMX.as_bytes(),
+    ))?;
+    if tmx.asset.grid() != [4, 3] || tmx.asset.cells() != map.cells() {
+        return Err("tmx import mismatch vs json room".into());
+    }
+
     let image = decode_bytes(DEMO_ATLAS_PNG, DecodePolicy::default())?;
     let mut textures = Assets::<Texture>::new();
     let texture = textures.insert(image.texture().clone());
-    let bound = imported.asset.bind_texture_with_world_tile_size(texture, [32.0, 32.0])?;
+    let bound = imported
+        .asset
+        .bind_texture_with_world_tile_size(texture, [32.0, 32.0])?;
     let (tile_maps, _collision, objects) = bound.into_parts();
     if tile_maps.len() != 1 || tile_maps[0].grid() != [4, 3] {
         return Err("bound tile map grid mismatch".into());
@@ -110,14 +120,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let tmx = TiledMapImporter::default().import_map(ImportSource::new(
-        "fixtures/tiled_unit_room.tmx",
-        MAP_TMX.as_bytes(),
-    ))?;
-    if tmx.asset.grid() != [4, 3] || tmx.asset.cells() != map.cells() {
-        return Err("tmx import mismatch vs json room".into());
-    }
-
     let external_tsx = TiledMapImporter::default().import_map_with_external_tilesets(
         ImportSource::new(
             "fixtures/tiled_external_tileset_room.tmx",
@@ -128,9 +130,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             EXTERNAL_TILESET_TSX.as_bytes(),
         )],
     )?;
-    if external_tsx.asset.grid() != [4, 3]
-        || external_tsx.dependencies[0].uri != "demo_atlas.tsx"
-    {
+    if external_tsx.asset.grid() != [4, 3] || external_tsx.dependencies[0].uri != "demo_atlas.tsx" {
         return Err("external tsx import mismatch".into());
     }
 
