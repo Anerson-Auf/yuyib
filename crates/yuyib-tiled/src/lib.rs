@@ -2,7 +2,7 @@
 //!
 //! Supports orthogonal right-down maps (JSON `.tmj`/`.json` or XML `.tmx`) with
 //! one or more tilesets (embedded, external JSON `.tsj`, or XML `.tsx`), one or
-//! more visual tile layers, optional `collision`, `objectgroup` layers, and
+//! more visual tile layers, nested groups, optional `collision`, `objectgroup` layers, and
 //! Tiled GID flip flags (H/V/D). Layer tile data: JSON arrays, TMX CSV, or TMX
 //! XML `<tile gid>` lists, or base64 (+ zlib/gzip/zstd).
 //!
@@ -11,17 +11,23 @@
 //! constraint; embedded or host-resolved `.ldtkl`; multi-tileset; layer
 //! pixel offsets) plus a separate [`LdtkWorld2d`] world-layout readout.
 //!
-//! Explicitly out of scope for this slice: hex/iso, infinite maps,
+//! For infinite maps, use [TiledMapImporter::import_region] with an explicit tile window.
+//!
+//! Explicitly out of scope for this slice: hex/iso,
 //! polyline/tile-gid objects. LDtk tiles remain square (format
 //! constraint); use Tiled for non-square atlases.
 
 #![forbid(unsafe_code)]
 
+mod chunks;
+mod encoding;
+mod layers;
 mod ldtk;
 mod objects;
 mod tileset;
 mod xml;
 
+pub use chunks::TiledRegion;
 pub use ldtk::{
     ExternalLdtkLevelBytes, LDTK_PROJECT_MEDIA_TYPE, LdtkLevelNeighbour2d, LdtkLevelPlacement2d,
     LdtkProjectImporter, LdtkWorld2d, LdtkWorldLayoutKind2d, register_ldtk_project_importer,
@@ -44,6 +50,7 @@ use yuyib_assets::{
 };
 use yuyib_game_2d::{TileCollision2d, TileCollisionError, TileFlip2d, TileMap2d, TileMapError};
 
+use encoding::parse_base64_gids;
 use tileset::{RawTileset, ResolvedTileset, resolve_map_tileset};
 
 /// Media type advertised by the Tiled JSON map importer.
@@ -59,10 +66,10 @@ const FLIPPED_VERTICALLY: u32 = 0x4000_0000;
 const FLIPPED_DIAGONALLY: u32 = 0x2000_0000;
 const GID_MASK: u32 = !(FLIPPED_HORIZONTALLY | FLIPPED_VERTICALLY | FLIPPED_DIAGONALLY);
 
-/// Trust boundary for one Tiled JSON document.
+/// Trust boundary for one Tiled document. Grid limits apply to the requested region on infinite maps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TiledImportLimits {
-    /// Maximum JSON document size.
+    /// Maximum manifest size in bytes.
     pub max_manifest_bytes: usize,
     /// Maximum map width in tiles.
     pub max_width: u32,
@@ -188,6 +195,40 @@ impl TiledMapImporter {
         self.import_map_with_external_tilesets(source, &[])
     }
 
+    /// Imports a rectangular tile window from an infinite orthogonal JSON or TMX map.
+    ///
+    /// The output grid, collision and object pixels are local to the same top-left
+    /// corner. [ImportedTiledMap::tile_origin] retains its signed map coordinates.
+    /// Chunk sizes, contents and GIDs are checked even outside the window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [TiledImportError] for finite maps, invalid windows, malformed
+    /// chunks or unsupported data. For external tilesets use
+    /// [Self::import_region_with_external_tilesets].
+    pub fn import_region(
+        &self,
+        source: ImportSource<'_>,
+        region: TiledRegion,
+    ) -> Result<ImporterOutput<ImportedTiledMap>, TiledImportError> {
+        self.import_region_with_external_tilesets(source, region, &[])
+    }
+
+    /// Imports a window with host-supplied external TSJ or TSX documents.
+    ///
+    /// # Errors
+    ///
+    /// As for [Self::import_region], including unresolved tileset URIs.
+    pub fn import_region_with_external_tilesets(
+        &self,
+        source: ImportSource<'_>,
+        region: TiledRegion,
+        external_tilesets: &[ExternalTilesetBytes<'_>],
+    ) -> Result<ImporterOutput<ImportedTiledMap>, TiledImportError> {
+        region.validate(&self.limits)?;
+        self.import_document(source, external_tilesets, Some(region))
+    }
+
     /// Parses a map and resolves external tileset documents supplied by the host.
     ///
     /// Each map tileset `source` URI must match exactly one entry in
@@ -203,15 +244,23 @@ impl TiledMapImporter {
         source: ImportSource<'_>,
         external_tilesets: &[ExternalTilesetBytes<'_>],
     ) -> Result<ImporterOutput<ImportedTiledMap>, TiledImportError> {
+        self.import_document(source, external_tilesets, None)
+    }
+
+    fn import_document(
+        &self,
+        source: ImportSource<'_>,
+        external_tilesets: &[ExternalTilesetBytes<'_>],
+        region: Option<TiledRegion>,
+    ) -> Result<ImporterOutput<ImportedTiledMap>, TiledImportError> {
         if source.bytes().len() > self.limits.max_manifest_bytes {
             return Err(TiledImportError::ManifestTooLarge {
                 bytes: source.bytes().len(),
                 limit: self.limits.max_manifest_bytes,
             });
         }
-        let raw = parse_map_document(source.bytes())?;
-        let (imported, dependencies) =
-            convert_map(raw, &self.limits, external_tilesets)?;
+        let raw = parse_map_document(source.bytes(), &self.limits)?;
+        let (imported, dependencies) = convert_map(raw, &self.limits, external_tilesets, region)?;
         let cpu_bytes = estimate_cpu_bytes(&imported);
         let mut output = ImporterOutput::new(imported);
         output.cpu_bytes = Some(cpu_bytes as u64);
@@ -222,8 +271,7 @@ impl TiledMapImporter {
 
 impl Default for TiledMapImporter {
     fn default() -> Self {
-        Self::new(TiledImportLimits::default())
-            .expect("default tiled import limits are valid")
+        Self::new(TiledImportLimits::default()).expect("default tiled import limits are valid")
     }
 }
 
@@ -246,10 +294,7 @@ impl AssetImporter<ImportedTiledMap> for TiledMapImporter {
             return ImportMatch::Exact;
         }
         let looks_tiled = contains_tiled_map_marker(probe.prefix);
-        let tiled_ext = matches!(
-            probe.extension,
-            Some("tmj" | "json" | "tmx")
-        );
+        let tiled_ext = matches!(probe.extension, Some("tmj" | "json" | "tmx"));
         if tiled_ext && looks_tiled {
             ImportMatch::Preferred
         } else if looks_tiled {
@@ -283,28 +328,27 @@ fn contains_tiled_map_marker(prefix: &[u8]) -> bool {
             br#"orientation="orthogonal""#,
             br#"orientation='orthogonal'"#,
         ];
-        return XML_NEEDLES.iter().any(|needle| {
-            prefix
-                .windows(needle.len())
-                .any(|window| window == *needle)
-        });
+        return XML_NEEDLES
+            .iter()
+            .any(|needle| prefix.windows(needle.len()).any(|window| window == *needle));
     }
     const NEEDLES: [&[u8]; 3] = [
         br#""type":"map""#,
         br#""type": "map""#,
         br#""orientation":"orthogonal""#,
     ];
-    NEEDLES.iter().any(|needle| {
-        prefix
-            .windows(needle.len())
-            .any(|window| window == *needle)
-    })
+    NEEDLES
+        .iter()
+        .any(|needle| prefix.windows(needle.len()).any(|window| window == *needle))
 }
 
-fn parse_map_document(bytes: &[u8]) -> Result<RawMap, TiledImportError> {
+fn parse_map_document(
+    bytes: &[u8],
+    limits: &TiledImportLimits,
+) -> Result<RawMap, TiledImportError> {
     let bytes = strip_utf8_bom(bytes);
     if xml::looks_like_xml(bytes) {
-        xml::parse_tmx_map(bytes)
+        xml::parse_tmx_map(bytes, limits)
     } else {
         Ok(serde_json::from_slice(bytes)?)
     }
@@ -478,6 +522,7 @@ impl ImportedTiledVisualLayer2d {
 /// Neutral imported Tiled map (no texture handle yet).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedTiledMap {
+    tile_origin: [i32; 2],
     grid: [u32; 2],
     tile_pixel_size: [u32; 2],
     tilesets: Vec<ImportedTiledTileset2d>,
@@ -498,6 +543,12 @@ pub struct ImportedTileAnimation2d {
 }
 
 impl ImportedTiledMap {
+    /// Source tile at local cell (0, 0), or zero for a finite map.
+    #[must_use]
+    pub const fn tile_origin(&self) -> [i32; 2] {
+        self.tile_origin
+    }
+
     /// Assembles a map from already-decoded authoring parts (LDtk / tools).
     ///
     /// # Errors
@@ -542,6 +593,7 @@ impl ImportedTiledMap {
             }
         }
         Ok(Self {
+            tile_origin: [0; 2],
             grid,
             tile_pixel_size,
             tilesets,
@@ -677,10 +729,7 @@ impl ImportedTiledMap {
     /// # Errors
     ///
     /// Returns [`TiledBindError::TextureCount`] when the map has ≠ 1 tileset.
-    pub fn bind_texture(
-        self,
-        texture: TextureHandle,
-    ) -> Result<BoundTiledMap2d, TiledBindError> {
+    pub fn bind_texture(self, texture: TextureHandle) -> Result<BoundTiledMap2d, TiledBindError> {
         let world_tile_size = [
             self.tile_pixel_size[0] as f32,
             self.tile_pixel_size[1] as f32,
@@ -752,30 +801,24 @@ impl ImportedTiledMap {
                 world_tile_size[1] / self.tile_pixel_size[1] as f32,
             ];
             let position = [layer.offset_px[0] * scale[0], layer.offset_px[1] * scale[1]];
-            let mut tile_map = TileMap2d::new(
-                self.grid,
-                world_tile_size,
-                regions.clone(),
-                layer.cells,
-            )
-            .map_err(TiledBindError::TileMap)?
-            .with_flips(layer.flips)
-            .map_err(TiledBindError::TileMap)?
-            .with_parallax_factor(layer.parallax)
-            .map_err(TiledBindError::TileMap)?
-            .with_layer(painter_layer)
-            .with_position(position);
+            let mut tile_map =
+                TileMap2d::new(self.grid, world_tile_size, regions.clone(), layer.cells)
+                    .map_err(TiledBindError::TileMap)?
+                    .with_flips(layer.flips)
+                    .map_err(TiledBindError::TileMap)?
+                    .with_parallax_factor(layer.parallax)
+                    .map_err(TiledBindError::TileMap)?
+                    .with_layer(painter_layer)
+                    .with_position(position);
             if !self.tile_animations.is_empty() {
                 let mut runtime = Vec::with_capacity(self.tile_animations.len());
                 for animation in &self.tile_animations {
                     let frames = animation
                         .frames
                         .iter()
-                        .map(|(region, duration_ms)| {
-                            yuyib_game_2d::TileAnimFrame2d {
-                                region_index: *region,
-                                duration: std::time::Duration::from_millis(u64::from(*duration_ms)),
-                            }
+                        .map(|(region, duration_ms)| yuyib_game_2d::TileAnimFrame2d {
+                            region_index: *region,
+                            duration: std::time::Duration::from_millis(u64::from(*duration_ms)),
                         })
                         .collect();
                     runtime.push(
@@ -798,6 +841,7 @@ impl ImportedTiledMap {
             .map(|tileset| tileset.image_uri.clone())
             .unwrap_or_default();
         Ok(BoundTiledMap2d {
+            tile_origin: self.tile_origin,
             tile_maps,
             collision,
             image_uri,
@@ -812,6 +856,7 @@ impl ImportedTiledMap {
 /// Runtime map components ready to spawn (one [`TileMap2d`] per visual layer).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundTiledMap2d {
+    tile_origin: [i32; 2],
     tile_maps: Vec<TileMap2d>,
     collision: TileCollision2d,
     image_uri: String,
@@ -822,6 +867,12 @@ pub struct BoundTiledMap2d {
 }
 
 impl BoundTiledMap2d {
+    /// Source tile at local cell (0, 0), or zero for a finite map.
+    #[must_use]
+    pub const fn tile_origin(&self) -> [i32; 2] {
+        self.tile_origin
+    }
+
     /// First visual [`TileMap2d`] (lowest painter layer).
     ///
     /// # Panics
@@ -910,7 +961,7 @@ impl BoundTiledMap2d {
     }
 }
 
-/// Failure while importing a Tiled JSON map.
+/// Failure while importing a Tiled map.
 #[derive(Debug)]
 pub enum TiledImportError {
     /// JSON did not parse.
@@ -1024,7 +1075,10 @@ impl fmt::Display for TiledImportError {
             Self::Xml(error) => write!(formatter, "tiled xml: {error}"),
             Self::Utf8(error) => write!(formatter, "tiled utf-8: {error}"),
             Self::ManifestTooLarge { bytes, limit } => {
-                write!(formatter, "tiled manifest {bytes} bytes exceeds limit {limit}")
+                write!(
+                    formatter,
+                    "tiled manifest {bytes} bytes exceeds limit {limit}"
+                )
             }
             Self::Unsupported(reason) => write!(formatter, "unsupported tiled map: {reason}"),
             Self::GridOutOfLimits { grid, limit } => write!(
@@ -1258,7 +1312,9 @@ pub(crate) struct RawMap {
     pub(crate) renderorder: Option<String>,
     #[serde(default)]
     pub(crate) infinite: Option<bool>,
+    #[serde(default)]
     pub(crate) width: u32,
+    #[serde(default)]
     pub(crate) height: u32,
     pub(crate) tilewidth: u32,
     pub(crate) tileheight: u32,
@@ -1291,10 +1347,30 @@ pub(crate) struct RawProperty {
 pub(crate) struct RawLayer {
     #[serde(rename = "type")]
     pub(crate) layer_type: String,
+    #[serde(default)]
     pub(crate) name: String,
+    layers: Option<Vec<RawLayer>>,
+    class: Option<String>,
+    properties: Option<Vec<RawProperty>>,
+    #[serde(default)]
+    offsetx: f64,
+    #[serde(default)]
+    offsety: f64,
+    #[serde(default)]
+    x: i32,
+    #[serde(default)]
+    y: i32,
+    #[serde(default = "default_parallax_axis")]
+    opacity: f32,
+    tintcolor: Option<String>,
+    mode: Option<String>,
     pub(crate) width: Option<u32>,
     pub(crate) height: Option<u32>,
     pub(crate) data: Option<Vec<u32>>,
+    #[serde(default, deserialize_with = "chunks::deserialize_chunks")]
+    chunks: Option<Vec<chunks::RawChunk>>,
+    encoding: Option<String>,
+    compression: Option<String>,
     pub(crate) visible: Option<bool>,
     #[serde(default = "default_parallax_axis")]
     pub(crate) parallaxx: f32,
@@ -1313,9 +1389,10 @@ pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
 }
 
 fn convert_map(
-    raw: RawMap,
+    mut raw: RawMap,
     limits: &TiledImportLimits,
     external_tilesets: &[ExternalTilesetBytes<'_>],
+    region: Option<TiledRegion>,
 ) -> Result<(ImportedTiledMap, Vec<ImportDependency>), TiledImportError> {
     if raw.map_type.as_deref() != Some("map") {
         return Err(TiledImportError::Unsupported("type must be \"map\""));
@@ -1323,15 +1400,24 @@ fn convert_map(
     if raw.orientation.as_deref() != Some("orthogonal") {
         return Err(TiledImportError::Unsupported("only orthogonal maps"));
     }
-    if raw.infinite == Some(true) {
-        return Err(TiledImportError::Unsupported("infinite maps"));
-    }
-    if let Some(order) = raw.renderorder.as_deref() {
-        if order != "right-down" {
+    match (raw.infinite == Some(true), region) {
+        (true, Some(window)) => [raw.width, raw.height] = window.size,
+        (true, None) => {
             return Err(TiledImportError::Unsupported(
-                "only renderorder right-down",
+                "infinite maps require import_region",
             ));
         }
+        (false, Some(_)) => {
+            return Err(TiledImportError::Unsupported(
+                "import_region requires an infinite map",
+            ));
+        }
+        (false, None) => {}
+    }
+    if let Some(order) = raw.renderorder.as_deref()
+        && order != "right-down"
+    {
+        return Err(TiledImportError::Unsupported("only renderorder right-down"));
     }
     if raw.width == 0
         || raw.height == 0
@@ -1385,23 +1471,45 @@ fn convert_map(
         region_base = region_base.saturating_add(tileset.tilecount);
     }
 
+    let mut layers = layers::flatten(raw.layers, limits)?;
+    let tile_size = [raw.tilewidth, raw.tileheight];
+    if let Some(window) = region {
+        chunks::project(&mut layers, window, tile_size, &resolved, limits)?;
+    } else if layers.iter().any(|layer| layer.chunks.is_some()) {
+        return Err(TiledImportError::Unsupported(
+            "finite maps cannot contain chunks",
+        ));
+    }
+    let mut remaining_cells = layers::MAX_CELLS;
     let mut visual_raw: Vec<&RawLayer> = Vec::new();
     let mut collision_layer: Option<&RawLayer> = None;
-    for layer in &raw.layers {
+    for layer in &layers {
         if layer.layer_type == "objectgroup" {
             continue;
         }
-        if layer.layer_type != "tilelayer" {
-            return Err(TiledImportError::Unsupported(
-                "only tilelayer and objectgroup layers are supported",
-            ));
-        }
+        remaining_cells = remaining_cells
+            .checked_sub(layer.data.as_ref().map_or(0, Vec::len))
+            .ok_or(TiledImportError::Unsupported(
+                "Tiled map exceeds cell budget",
+            ))?;
         validate_layer_name(&layer.name, limits)?;
         if layer.name.eq_ignore_ascii_case("collision") {
-            collision_layer = Some(layer);
+            if collision_layer.replace(layer).is_some() {
+                return Err(TiledImportError::Unsupported("multiple collision layers"));
+            }
+            if [layer.offsetx, layer.offsety] != [0.0; 2]
+                || [layer.parallaxx, layer.parallaxy] != [1.0; 2]
+            {
+                return Err(TiledImportError::Unsupported(
+                    "collision layer requires zero offset and unit parallax",
+                ));
+            }
             continue;
         }
         if layer.visible == Some(false) {
+            if region.is_none() {
+                layer_data(layer, raw.width, raw.height)?;
+            }
             continue;
         }
         visual_raw.push(layer);
@@ -1419,35 +1527,39 @@ fn convert_map(
     }
 
     let mut visual_layers = Vec::with_capacity(visual_raw.len());
-    let mut solid = vec![false; usize::try_from(u64::from(raw.width) * u64::from(raw.height))
-        .map_err(|_| TiledImportError::Unsupported("map area too large"))?];
+    let area = usize::try_from(u64::from(raw.width) * u64::from(raw.height))
+        .map_err(|_| TiledImportError::Unsupported("map area too large"))?;
+    if area > layers::MAX_CELLS {
+        return Err(TiledImportError::Unsupported(
+            "map area exceeds cell budget",
+        ));
+    }
+    let mut solid = vec![false; area];
     for layer in visual_raw {
         let (cells, flips) = decode_layer_cells(layer, raw.width, raw.height, &resolved)?;
         for (dst, cell) in solid.iter_mut().zip(cells.iter()) {
-            if let Some(index) = cell {
-                if global_region_is_solid(&resolved, *index) {
-                    *dst = true;
+            if let Some(index) = cell
+                && global_region_is_solid(&resolved, *index)
+            {
+                if [layer.offsetx, layer.offsety] != [0.0; 2] {
+                    return Err(TiledImportError::Unsupported(
+                        "offset solid tiles cannot share the map collision grid",
+                    ));
                 }
+                *dst = true;
             }
-        }
-        let parallax = [layer.parallaxx, layer.parallaxy];
-        if !parallax.iter().all(|value| value.is_finite()) {
-            return Err(TiledImportError::Unsupported(
-                "layer parallax must be finite",
-            ));
         }
         visual_layers.push(ImportedTiledVisualLayer2d {
             name: layer.name.clone(),
             cells,
             flips,
-            offset_px: [0.0, 0.0],
-            parallax,
+            offset_px: [layer.offsetx as f32, layer.offsety as f32],
+            parallax: [layer.parallaxx, layer.parallaxy],
         });
     }
 
     if let Some(collision) = collision_layer {
-        let (collision_cells, _) =
-            decode_layer_cells(collision, raw.width, raw.height, &resolved)?;
+        let (collision_cells, _) = decode_layer_cells(collision, raw.width, raw.height, &resolved)?;
         for (dst, src) in solid.iter_mut().zip(collision_cells.iter()) {
             if src.is_some() {
                 *dst = true;
@@ -1455,7 +1567,7 @@ fn convert_map(
         }
     }
 
-    let object_layers = objects::parse_object_layers(&raw.layers, limits)?;
+    let object_layers = objects::parse_object_layers(&layers, limits, region, tile_size)?;
 
     let mut tile_animations = Vec::new();
     for tileset in &resolved {
@@ -1465,10 +1577,7 @@ fn convert_map(
                 frames: frames
                     .iter()
                     .map(|(tileid, duration)| {
-                        (
-                            tileset.region_base.saturating_add(*tileid),
-                            *duration,
-                        )
+                        (tileset.region_base.saturating_add(*tileid), *duration)
                     })
                     .collect(),
             });
@@ -1477,6 +1586,7 @@ fn convert_map(
 
     Ok((
         ImportedTiledMap {
+            tile_origin: region.map_or([0; 2], |window| window.origin),
             grid: [raw.width, raw.height],
             tile_pixel_size: [raw.tilewidth, raw.tileheight],
             tilesets: imported_tilesets,
@@ -1496,9 +1606,7 @@ fn validate_tileset_gid_ranges(tilesets: &[ResolvedTileset]) -> Result<(), Tiled
         let left = window[0];
         let right = window[1];
         if left.firstgid == right.firstgid {
-            return Err(TiledImportError::Unsupported(
-                "duplicate tileset firstgid",
-            ));
+            return Err(TiledImportError::Unsupported("duplicate tileset firstgid"));
         }
         let left_end = left
             .firstgid
@@ -1532,12 +1640,11 @@ fn validate_layer_name(name: &str, limits: &TiledImportLimits) -> Result<(), Til
     }
 }
 
-fn decode_layer_cells(
+fn layer_data(
     layer: &RawLayer,
     map_width: u32,
     map_height: u32,
-    tilesets: &[ResolvedTileset],
-) -> Result<(Vec<Option<u32>>, Vec<TileFlip2d>), TiledImportError> {
+) -> Result<&[u32], TiledImportError> {
     let width = layer.width.unwrap_or(map_width);
     let height = layer.height.unwrap_or(map_height);
     if width != map_width || height != map_height {
@@ -1545,12 +1652,9 @@ fn decode_layer_cells(
             "layer size must match map size in this slice",
         ));
     }
-    let data = layer
-        .data
-        .as_ref()
-        .ok_or(TiledImportError::Unsupported(
-            "only uncompressed CSV/JSON tile layer data arrays are supported",
-        ))?;
+    let data = layer.data.as_ref().ok_or(TiledImportError::Unsupported(
+        "only uncompressed CSV/JSON tile layer data arrays are supported",
+    ))?;
     let expected = usize::try_from(u64::from(map_width) * u64::from(map_height))
         .map_err(|_| TiledImportError::Unsupported("map area too large"))?;
     if data.len() != expected {
@@ -1559,6 +1663,17 @@ fn decode_layer_cells(
             actual: data.len(),
         });
     }
+    Ok(data)
+}
+
+fn decode_layer_cells(
+    layer: &RawLayer,
+    map_width: u32,
+    map_height: u32,
+    tilesets: &[ResolvedTileset],
+) -> Result<(Vec<Option<u32>>, Vec<TileFlip2d>), TiledImportError> {
+    let data = layer_data(layer, map_width, map_height)?;
+    let expected = data.len();
     let mut cells = Vec::with_capacity(expected);
     let mut flips = Vec::with_capacity(expected);
     for &raw_gid in data {
@@ -1569,34 +1684,44 @@ fn decode_layer_cells(
         }
         let flip = TileFlip2d::from_tiled_gid_flags(raw_gid);
         let gid = raw_gid & GID_MASK;
-        let tileset = tilesets
-            .iter()
-            .filter(|candidate| candidate.firstgid <= gid)
-            .max_by_key(|candidate| candidate.firstgid)
-            .ok_or(TiledImportError::GidOutOfRange {
-                gid,
-                first_gid: tilesets.first().map(|tileset| tileset.firstgid).unwrap_or(0),
-                tile_count: 0,
-            })?;
-        let local = gid - tileset.firstgid;
-        if local >= tileset.tilecount {
-            return Err(TiledImportError::GidOutOfRange {
-                gid,
-                first_gid: tileset.firstgid,
-                tile_count: tileset.tilecount,
-            });
-        }
-        cells.push(Some(tileset.region_base + local));
+        cells.push(Some(resolve_gid(gid, tilesets)?));
         flips.push(flip);
     }
     Ok((cells, flips))
 }
 
+fn resolve_gid(gid: u32, tilesets: &[ResolvedTileset]) -> Result<u32, TiledImportError> {
+    let tileset = tilesets
+        .iter()
+        .filter(|candidate| candidate.firstgid <= gid)
+        .max_by_key(|candidate| candidate.firstgid)
+        .ok_or(TiledImportError::GidOutOfRange {
+            gid,
+            first_gid: tilesets
+                .first()
+                .map(|tileset| tileset.firstgid)
+                .unwrap_or(0),
+            tile_count: 0,
+        })?;
+    let local = gid - tileset.firstgid;
+    if local >= tileset.tilecount {
+        return Err(TiledImportError::GidOutOfRange {
+            gid,
+            first_gid: tileset.firstgid,
+            tile_count: tileset.tilecount,
+        });
+    }
+    tileset
+        .region_base
+        .checked_add(local)
+        .ok_or(TiledImportError::Unsupported("global tile index overflow"))
+}
+
 pub(crate) fn estimate_cpu_bytes(map: &ImportedTiledMap) -> usize {
     let mut bytes = mem::size_of_val(map) + map.solid.len();
     for tileset in &map.tilesets {
-        bytes += tileset.image_uri.len()
-            + tileset.region_origins.len() * mem::size_of::<PixelPoint>();
+        bytes +=
+            tileset.image_uri.len() + tileset.region_origins.len() * mem::size_of::<PixelPoint>();
     }
     for layer in &map.visual_layers {
         bytes += layer.name.len()
@@ -1951,11 +2076,16 @@ mod tests {
         let (maps, collision) = bound.into_components();
         assert_eq!(maps.len(), 1);
         assert_eq!(maps[0].grid(), [4, 3]);
-        assert_eq!(collision, TileCollision2d::new([4, 3], vec![
-            true, true, true, true,
-            true, false, false, true,
-            true, true, true, true,
-        ]).expect("solid"));
+        assert_eq!(
+            collision,
+            TileCollision2d::new(
+                [4, 3],
+                vec![
+                    true, true, true, true, true, false, false, true, true, true, true, true,
+                ]
+            )
+            .expect("solid")
+        );
     }
 
     #[test]
@@ -1992,10 +2122,7 @@ mod tests {
 
     #[test]
     fn imports_diagonal_flip_flag() {
-        let map = DEMO_MAP.replace(
-            "3,1,1,3",
-            &format!("{},1,1,3", 1_u32 | FLIPPED_DIAGONALLY),
-        );
+        let map = DEMO_MAP.replace("3,1,1,3", &format!("{},1,1,3", 1_u32 | FLIPPED_DIAGONALLY));
         let imported = TiledMapImporter::default()
             .import_map(ImportSource::new("diag.json", map.as_bytes()))
             .expect("diagonal flip")
@@ -2080,7 +2207,10 @@ mod tests {
     #[test]
     fn rejects_unresolved_external_tileset() {
         let error = TiledMapImporter::default()
-            .import_map(ImportSource::new("external_map.json", EXTERNAL_MAP.as_bytes()))
+            .import_map(ImportSource::new(
+                "external_map.json",
+                EXTERNAL_MAP.as_bytes(),
+            ))
             .expect_err("missing host tileset");
         assert!(matches!(
             error,
@@ -2163,14 +2293,8 @@ mod tests {
         assert_eq!(tmx.solid(), json.solid());
         assert_eq!(tmx.image_uri(), json.image_uri());
         assert_eq!(tmx.object_layers().len(), json.object_layers().len());
-        assert_eq!(
-            tmx.object_layers()[0].objects()[0].class(),
-            "player_spawn"
-        );
-        assert_eq!(
-            tmx.object_layers()[0].objects()[1].class(),
-            "portal"
-        );
+        assert_eq!(tmx.object_layers()[0].objects()[0].class(), "player_spawn");
+        assert_eq!(tmx.object_layers()[0].objects()[1].class(), "portal");
     }
 
     #[test]
@@ -2345,7 +2469,10 @@ mod tests {
     #[test]
     fn imports_and_binds_multiple_tilesets() {
         let imported = TiledMapImporter::default()
-            .import_map(ImportSource::new("multi_ts.json", MULTI_TILESET_MAP.as_bytes()))
+            .import_map(ImportSource::new(
+                "multi_ts.json",
+                MULTI_TILESET_MAP.as_bytes(),
+            ))
             .expect("multi tileset")
             .asset;
         assert_eq!(imported.tilesets().len(), 2);
@@ -2386,13 +2513,18 @@ mod tests {
     #[test]
     fn bind_texture_rejects_multi_tileset_maps() {
         let imported = TiledMapImporter::default()
-            .import_map(ImportSource::new("multi_ts.json", MULTI_TILESET_MAP.as_bytes()))
+            .import_map(ImportSource::new(
+                "multi_ts.json",
+                MULTI_TILESET_MAP.as_bytes(),
+            ))
             .expect("multi tileset")
             .asset;
         let mut textures = Assets::<Texture>::new();
         let size = TextureSize::new(16, 16).expect("size");
         let handle = textures.insert(Texture::new(size));
-        let error = imported.bind_texture(handle).expect_err("need bind_textures");
+        let error = imported
+            .bind_texture(handle)
+            .expect_err("need bind_textures");
         assert!(matches!(
             error,
             TiledBindError::TextureCount {
@@ -2500,10 +2632,7 @@ mod tests {
         assert!(!map.solid()[5]);
         assert_eq!(map.object_layers().len(), 1);
         assert_eq!(map.object_layers()[0].objects()[0].class(), "player_spawn");
-        assert_eq!(
-            output.dependencies[0].uri.as_str(),
-            "demo_atlas_8.png"
-        );
+        assert_eq!(output.dependencies[0].uri.as_str(), "demo_atlas_8.png");
         let mut textures = Assets::<Texture>::new();
         let size = TextureSize::new(32, 8).expect("size");
         let handle = textures.insert(Texture::new(size));

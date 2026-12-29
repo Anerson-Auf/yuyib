@@ -42,9 +42,7 @@ pub(super) struct ResolvedTileset {
 }
 
 impl ResolvedTileset {
-    pub(super) fn import_dependencies(
-        &self,
-    ) -> Vec<yuyib_assets::ImportDependency> {
+    pub(super) fn import_dependencies(&self) -> Vec<yuyib_assets::ImportDependency> {
         let mut deps = Vec::with_capacity(2);
         if let Some(uri) = &self.external_source_uri {
             deps.push(yuyib_assets::ImportDependency {
@@ -90,7 +88,9 @@ pub(super) fn resolve_map_tileset(
         .firstgid
         .ok_or(TiledImportError::Unsupported("tileset firstgid required"))?;
     if firstgid == 0 {
-        return Err(TiledImportError::Unsupported("tileset firstgid must be >= 1"));
+        return Err(TiledImportError::Unsupported(
+            "tileset firstgid must be >= 1",
+        ));
     }
 
     let (body, external_source_uri) = if let Some(source) = entry.source.as_deref() {
@@ -120,12 +120,12 @@ pub(super) fn resolve_map_tileset(
             });
         }
         let file = super::parse_tileset_document(bytes)?;
-        if let Some(kind) = file.tileset_type.as_deref() {
-            if kind != "tileset" {
-                return Err(TiledImportError::Unsupported(
-                    "external tileset type must be \"tileset\"",
-                ));
-            }
+        if let Some(kind) = file.tileset_type.as_deref()
+            && kind != "tileset"
+        {
+            return Err(TiledImportError::Unsupported(
+                "external tileset type must be \"tileset\"",
+            ));
         }
         if file.source.is_some() {
             return Err(TiledImportError::Unsupported(
@@ -182,7 +182,9 @@ fn build_resolved(
         .tileheight
         .ok_or(TiledImportError::Unsupported("tileset tileheight required"))?;
     if tilewidth == 0 || tileheight == 0 {
-        return Err(TiledImportError::Unsupported("tileset tile size must be positive"));
+        return Err(TiledImportError::Unsupported(
+            "tileset tile size must be positive",
+        ));
     }
     if tilewidth != map_tile_size[0] || tileheight != map_tile_size[1] {
         return Err(TiledImportError::Unsupported(
@@ -198,20 +200,27 @@ fn build_resolved(
     let image_w = body
         .imagewidth
         .ok_or(TiledImportError::Unsupported("tileset imagewidth required"))?;
-    let image_h = body
-        .imageheight
-        .ok_or(TiledImportError::Unsupported("tileset imageheight required"))?;
+    let image_h = body.imageheight.ok_or(TiledImportError::Unsupported(
+        "tileset imageheight required",
+    ))?;
     if image_w == 0 || image_h == 0 {
-        return Err(TiledImportError::Unsupported("tileset image size must be positive"));
+        return Err(TiledImportError::Unsupported(
+            "tileset image size must be positive",
+        ));
     }
 
     let margin = body.margin.unwrap_or(0);
     let spacing = body.spacing.unwrap_or(0);
-    let columns = body.columns.unwrap_or_else(|| {
-        (image_w.saturating_sub(margin)) / (tilewidth + spacing).max(1)
-    });
+    let overflow = || TiledImportError::Unsupported("tileset grid arithmetic overflow");
+    let stride_x = tilewidth.checked_add(spacing).ok_or_else(overflow)?;
+    let stride_y = tileheight.checked_add(spacing).ok_or_else(overflow)?;
+    let columns = body
+        .columns
+        .unwrap_or_else(|| image_w.saturating_sub(margin) / stride_x);
     if columns == 0 {
-        return Err(TiledImportError::Unsupported("tileset columns resolved to zero"));
+        return Err(TiledImportError::Unsupported(
+            "tileset columns resolved to zero",
+        ));
     }
 
     let region_size =
@@ -220,9 +229,17 @@ fn build_resolved(
     for local_id in 0..tilecount {
         let column = local_id % columns;
         let row = local_id / columns;
-        let x = margin + column * (tilewidth + spacing);
-        let y = margin + row * (tileheight + spacing);
-        if x + tilewidth > image_w || y + tileheight > image_h {
+        let x = column
+            .checked_mul(stride_x)
+            .and_then(|v| margin.checked_add(v))
+            .ok_or_else(overflow)?;
+        let y = row
+            .checked_mul(stride_y)
+            .and_then(|v| margin.checked_add(v))
+            .ok_or_else(overflow)?;
+        if x.checked_add(tilewidth).ok_or_else(overflow)? > image_w
+            || y.checked_add(tileheight).ok_or_else(overflow)? > image_h
+        {
             return Err(TiledImportError::Unsupported(
                 "tileset tile grid exceeds image bounds",
             ));
