@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
-use super::{RawProperty, TiledImportError, TiledImportLimits};
+use super::{RawProperty, TiledImportError, TiledImportLimits, TiledRegion};
 
 /// Hard cap on polygon vertices per object (trust budget).
 pub const MAX_POLYGON_POINTS: usize = 64;
@@ -299,9 +299,9 @@ pub(super) struct RawObject {
     #[serde(default)]
     pub(super) class: String,
     #[serde(default)]
-    pub(super) x: f32,
+    pub(super) x: f64,
     #[serde(default)]
-    pub(super) y: f32,
+    pub(super) y: f64,
     #[serde(default)]
     pub(super) width: f32,
     #[serde(default)]
@@ -333,6 +333,8 @@ pub(super) struct RawPolygonPoint {
 pub(super) fn parse_object_layers(
     layers: &[super::RawLayer],
     limits: &TiledImportLimits,
+    region: Option<TiledRegion>,
+    tile_size: [u32; 2],
 ) -> Result<Vec<ImportedTiledObjectLayer2d>, TiledImportError> {
     let mut out = Vec::new();
     let mut visual_layers_before = 0;
@@ -356,12 +358,24 @@ pub(super) fn parse_object_layers(
                 actual: objects_raw.len(),
             });
         }
-        let mut objects = Vec::with_capacity(objects_raw.len());
+        let mut objects = Vec::new();
         for raw in objects_raw {
             let mut object = convert_object(raw, limits)?;
             object.visible &= layer.visible != Some(false);
-            object.position_px[0] += layer.offsetx;
-            object.position_px[1] += layer.offsety;
+            if let Some(window) = region {
+                // Rebase before narrowing to f32 so distant adjacent pixels remain distinct.
+                let local = [
+                    raw.x - f64::from(window.origin[0]) * f64::from(tile_size[0]) + layer.offsetx,
+                    raw.y - f64::from(window.origin[1]) * f64::from(tile_size[1]) + layer.offsety,
+                ];
+                if !intersects_window(&object, local, window, tile_size)? {
+                    continue;
+                }
+                object.position_px = local.map(|v| v as f32);
+            } else {
+                object.position_px[0] += layer.offsetx as f32;
+                object.position_px[1] += layer.offsety as f32;
+            }
             if !object.position_px.into_iter().all(f32::is_finite) {
                 return Err(TiledImportError::Unsupported(
                     "object position overflow after layer offset",
@@ -378,6 +392,32 @@ pub(super) fn parse_object_layers(
         });
     }
     Ok(out)
+}
+
+fn intersects_window(
+    object: &ImportedTiledObject2d,
+    local: [f64; 2],
+    window: TiledRegion,
+    tile_size: [u32; 2],
+) -> Result<bool, TiledImportError> {
+    if !local.into_iter().all(f64::is_finite) || !object.size_px.into_iter().all(f32::is_finite) {
+        return Err(TiledImportError::Unsupported("object bounds overflow"));
+    }
+    let (min, max) = match &object.shape {
+        TiledObjectShape2d::Polygon { points_px } => polygon_bounds(points_px),
+        _ => ([0.0; 2], object.size_px),
+    };
+    Ok((0..2).all(|axis| {
+        let start = local[axis] + f64::from(min[axis]);
+        let end = local[axis] + f64::from(max[axis]);
+        let limit = f64::from(window.size[axis]) * f64::from(tile_size[axis]);
+        start < limit
+            && if min[axis] == max[axis] {
+                start >= 0.0
+            } else {
+                end > 0.0
+            }
+    }))
 }
 
 fn convert_object(
@@ -451,7 +491,10 @@ fn convert_object(
     let size_px = match &shape {
         TiledObjectShape2d::Point => [0.0, 0.0],
         TiledObjectShape2d::Rect | TiledObjectShape2d::Ellipse => [raw.width, raw.height],
-        TiledObjectShape2d::Polygon { points_px } => polygon_aabb_size(points_px),
+        TiledObjectShape2d::Polygon { points_px } => {
+            let (min, max) = polygon_bounds(points_px);
+            [max[0] - min[0], max[1] - min[1]]
+        }
     };
 
     let class = if !raw.class.is_empty() {
@@ -467,14 +510,14 @@ fn convert_object(
         visible: raw.visible != Some(false),
         name: raw.name.clone(),
         class,
-        position_px: [raw.x, raw.y],
+        position_px: [raw.x as f32, raw.y as f32],
         size_px,
         shape,
         properties,
     })
 }
 
-fn polygon_aabb_size(points_px: &[[f32; 2]]) -> [f32; 2] {
+fn polygon_bounds(points_px: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -485,7 +528,7 @@ fn polygon_aabb_size(points_px: &[[f32; 2]]) -> [f32; 2] {
         max_x = max_x.max(point[0]);
         max_y = max_y.max(point[1]);
     }
-    [(max_x - min_x).max(0.0), (max_y - min_y).max(0.0)]
+    ([min_x, min_y], [max_x, max_y])
 }
 
 fn convert_properties(

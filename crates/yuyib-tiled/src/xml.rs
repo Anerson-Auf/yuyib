@@ -2,6 +2,7 @@
 
 use roxmltree::{Document, Node};
 
+use super::chunks::{ChunkData, MAX_CHUNKS, RawChunk};
 use super::{
     RawLayer, RawMap, RawProperty, RawTile, TiledImportError, objects, objects::RawObject,
     strip_utf8_bom,
@@ -27,22 +28,32 @@ pub(crate) fn parse_tmx_map(
             "tmx root element must be map",
         ));
     }
-    if attr_bool(root, "infinite").unwrap_or(false) {
-        return Err(TiledImportError::Unsupported("infinite tmx maps"));
-    }
+    let infinite = root
+        .attribute("infinite")
+        .map(|v| parse_bool_text(v).ok_or(TiledImportError::Unsupported("invalid infinite flag")))
+        .transpose()?
+        .unwrap_or(false);
 
     let mut tilesets = Vec::new();
-    let width = require_u32(root, "width")?;
-    let height = require_u32(root, "height")?;
-    if width == 0 || height == 0 || width > limits.max_width || height > limits.max_height {
+    let width = attr_u32(root, "width")?.unwrap_or_default();
+    let height = attr_u32(root, "height")?.unwrap_or_default();
+    if !infinite
+        && (width == 0 || height == 0 || width > limits.max_width || height > limits.max_height)
+    {
         return Err(TiledImportError::GridOutOfLimits {
             grid: [width, height],
             limit: [limits.max_width, limits.max_height],
         });
     }
-    let area = usize::try_from(u64::from(width) * u64::from(height))
-        .map_err(|_| TiledImportError::Unsupported("map area too large"))?;
+    let area = if infinite {
+        0
+    } else {
+        usize::try_from(u64::from(width) * u64::from(height))
+            .map_err(|_| TiledImportError::Unsupported("map area too large"))?
+    };
     let mut budget = LayerBudget {
+        infinite,
+        chunks: MAX_CHUNKS,
         area,
         cells: super::layers::MAX_CELLS,
         layers: super::layers::MAX_LAYERS,
@@ -58,7 +69,7 @@ pub(crate) fn parse_tmx_map(
         map_type: Some("map".into()),
         orientation: attr_string(root, "orientation"),
         renderorder: attr_string(root, "renderorder"),
-        infinite: Some(false),
+        infinite: Some(infinite),
         width,
         height,
         tilewidth: require_u32(root, "tilewidth")?,
@@ -176,6 +187,8 @@ fn parse_tile(node: Node<'_, '_>) -> Result<RawTile, TiledImportError> {
 }
 
 struct LayerBudget {
+    infinite: bool,
+    chunks: usize,
     area: usize,
     cells: usize,
     layers: usize,
@@ -207,13 +220,18 @@ impl LayerBudget {
                 "group" => "group",
                 "objectgroup" => "objectgroup",
                 "imagelayer" => return Err(TiledImportError::Unsupported("tmx image layers")),
-                "data" | "object" => {
+                "data" | "object" | "chunk" => {
                     return Err(TiledImportError::Unsupported(
                         "expected a layer around data or objects",
                     ));
                 }
                 _ => continue,
             };
+            if node.children().any(|child| child.has_tag_name("chunk")) {
+                return Err(TiledImportError::Unsupported(
+                    "TMX chunk requires a layer data element",
+                ));
+            }
             self.layers = self
                 .layers
                 .checked_sub(1)
@@ -232,8 +250,8 @@ impl LayerBudget {
                 width: attr_u32(node, "width")?,
                 height: attr_u32(node, "height")?,
                 visible: visibility(node)?,
-                offsetx: attr_f32(node, "offsetx")?.unwrap_or_default(),
-                offsety: attr_f32(node, "offsety")?.unwrap_or_default(),
+                offsetx: coordinate(node, "offsetx")?,
+                offsety: coordinate(node, "offsety")?,
                 x: attr_i32(node, "x")?,
                 y: attr_i32(node, "y")?,
                 opacity: attr_f32(node, "opacity")?.unwrap_or(1.0),
@@ -242,6 +260,9 @@ impl LayerBudget {
                 parallaxx: attr_f32(node, "parallaxx")?.unwrap_or(1.0),
                 parallaxy: attr_f32(node, "parallaxy")?.unwrap_or(1.0),
                 data: None,
+                chunks: None,
+                encoding: None,
+                compression: None,
                 objects: None,
                 layers: None,
             };
@@ -256,27 +277,154 @@ impl LayerBudget {
                     )
                 }
                 _ => {
-                    let data_node = node
-                        .children()
-                        .find(|child| child.is_element() && child.tag_name().name() == "data")
-                        .ok_or(TiledImportError::Unsupported(
-                            "tmx layer requires a data element",
-                        ))?;
-                    let limit = self.area.min(self.cells);
-                    let data = parse_layer_data(data_node, limit)?;
-                    self.cells =
-                        self.cells
-                            .checked_sub(data.len())
-                            .ok_or(TiledImportError::Unsupported(
-                                "Tiled map exceeds cell budget",
-                            ))?;
-                    layer.data = Some(data);
+                    let mut nodes = node.children().filter(|n| n.has_tag_name("data"));
+                    let data_node = nodes.next().ok_or(TiledImportError::Unsupported(
+                        "tmx layer requires a data element",
+                    ))?;
+                    if nodes.next().is_some() {
+                        return Err(TiledImportError::Unsupported(
+                            "multiple data elements in TMX layer",
+                        ));
+                    }
+                    if self.infinite {
+                        self.parse_chunks(data_node, &mut layer)?;
+                    } else {
+                        if data_node.children().any(|n| n.has_tag_name("chunk")) {
+                            return Err(TiledImportError::Unsupported(
+                                "finite maps cannot contain chunks",
+                            ));
+                        }
+                        let limit = self.area.min(self.cells);
+                        let data = parse_layer_data(data_node, limit)?;
+                        self.cells = self.cells.checked_sub(data.len()).ok_or(
+                            TiledImportError::Unsupported("Tiled map exceeds cell budget"),
+                        )?;
+                        layer.data = Some(data);
+                    }
                 }
             }
             result.push(layer);
         }
         Ok(result)
     }
+
+    fn parse_chunks(
+        &mut self,
+        data: Node<'_, '_>,
+        layer: &mut RawLayer,
+    ) -> Result<(), TiledImportError> {
+        let encoding = data.attribute("encoding").unwrap_or("");
+        let compression = data.attribute("compression").unwrap_or("");
+        if !matches!(encoding, "" | "csv" | "base64")
+            || (encoding != "base64" && !compression.is_empty())
+        {
+            return Err(TiledImportError::Unsupported(
+                "unsupported TMX chunk encoding or compression",
+            ));
+        }
+        let mut chunks = Vec::new();
+        for node in data.children() {
+            if node.is_text() && !node.text().unwrap_or_default().trim().is_empty() {
+                return Err(TiledImportError::Unsupported(
+                    "mixed flat and chunked TMX data",
+                ));
+            }
+            if !node.is_element() {
+                continue;
+            }
+            if !node.has_tag_name("chunk")
+                || node.has_attribute("encoding")
+                || node.has_attribute("compression")
+            {
+                return Err(TiledImportError::Unsupported(
+                    "expected TMX chunks inheriting data encoding",
+                ));
+            }
+            self.chunks = self
+                .chunks
+                .checked_sub(1)
+                .ok_or(TiledImportError::Unsupported(
+                    "Tiled map exceeds 16384 chunks",
+                ))?;
+            if !node.has_attribute("x") || !node.has_attribute("y") {
+                return Err(TiledImportError::Unsupported(
+                    "missing TMX chunk coordinates",
+                ));
+            }
+            let mut chunk = RawChunk {
+                x: attr_i32(node, "x")?,
+                y: attr_i32(node, "y")?,
+                width: require_u32(node, "width")?,
+                height: require_u32(node, "height")?,
+                data: ChunkData::Gids(Vec::new()),
+            };
+            let cells = chunk.cells()?;
+            self.cells = self
+                .cells
+                .checked_sub(cells)
+                .ok_or(TiledImportError::Unsupported(
+                    "Tiled chunks exceed input cell budget",
+                ))?;
+            chunk.data = chunk_payload(node, encoding, cells)?;
+            chunks.push(chunk);
+        }
+        layer.chunks = Some(chunks);
+        layer.encoding = Some(if encoding.is_empty() { "csv" } else { encoding }.into());
+        layer.compression = Some(compression.into());
+        Ok(())
+    }
+}
+
+fn chunk_payload(
+    node: Node<'_, '_>,
+    encoding: &str,
+    cells: usize,
+) -> Result<ChunkData, TiledImportError> {
+    if encoding.is_empty() {
+        let mut gids = Vec::new();
+        for child in node.children() {
+            if child.is_element() {
+                if !child.has_tag_name("tile") || gids.len() >= cells {
+                    return Err(TiledImportError::Unsupported(
+                        "invalid or excessive XML tiles in chunk",
+                    ));
+                }
+                gids.push(attr_u32(child, "gid")?.unwrap_or(0));
+            } else if child.is_text() && !child.text().unwrap_or_default().trim().is_empty() {
+                return Err(TiledImportError::Unsupported(
+                    "text in XML tile chunk requires encoding",
+                ));
+            }
+        }
+        return Ok(ChunkData::Gids(gids));
+    }
+    if node.children().any(|n| n.is_element()) {
+        return Err(TiledImportError::Unsupported(
+            "unexpected XML elements in encoded chunk",
+        ));
+    }
+    let text: String = node
+        .children()
+        .filter(|n| n.is_text())
+        .filter_map(|n| n.text())
+        .collect();
+    if encoding == "base64" {
+        return Ok(ChunkData::Base64(text));
+    }
+    let trimmed = text.trim();
+    let mut gids = Vec::new();
+    for field in trimmed.strip_suffix(',').unwrap_or(trimmed).split(',') {
+        if gids.len() >= cells {
+            return Err(TiledImportError::Unsupported("too many CSV cells in chunk"));
+        }
+        gids.push(
+            field
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| TiledImportError::Unsupported("invalid CSV chunk gid"))?,
+        );
+    }
+    Ok(ChunkData::Gids(gids))
 }
 
 fn attr_i32(node: Node<'_, '_>, key: &str) -> Result<i32, TiledImportError> {
@@ -313,7 +461,7 @@ fn parse_layer_data(node: Node<'_, '_>, limit: usize) -> Result<Vec<u32>, TiledI
         return parse_csv_gids(node.text().unwrap_or(""));
     }
     if encoding == "base64" {
-        return parse_base64_gids(node.text().unwrap_or(""), compression.as_str(), limit);
+        return super::parse_base64_gids(node.text().unwrap_or(""), compression.as_str(), limit);
     }
     Err(TiledImportError::Unsupported(
         "only csv, base64, or XML tile tmx layer data is supported in this slice",
@@ -335,68 +483,11 @@ fn parse_csv_gids(text: &str) -> Result<Vec<u32>, TiledImportError> {
     Ok(data)
 }
 
-fn parse_base64_gids(
-    text: &str,
-    compression: &str,
-    limit: usize,
-) -> Result<Vec<u32>, TiledImportError> {
-    use std::io::Read;
-
-    let max_bytes = limit * 4;
-    let trimmed: String = text.split_whitespace().collect();
-    let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, trimmed)
-        .map_err(|_| TiledImportError::Unsupported("invalid base64 tmx layer data"))?;
-    let bytes = match compression {
-        "" => decoded,
-        "zlib" => {
-            let decoder = flate2::read::ZlibDecoder::new(decoded.as_slice());
-            let mut out = Vec::new();
-            decoder
-                .take(max_bytes as u64 + 1)
-                .read_to_end(&mut out)
-                .map_err(|_| TiledImportError::Unsupported("invalid zlib tmx layer data"))?;
-            out
-        }
-        "gzip" => {
-            let decoder = flate2::read::GzDecoder::new(decoded.as_slice());
-            let mut out = Vec::new();
-            decoder
-                .take(max_bytes as u64 + 1)
-                .read_to_end(&mut out)
-                .map_err(|_| TiledImportError::Unsupported("invalid gzip tmx layer data"))?;
-            out
-        }
-        "zstd" => {
-            let decoder = ruzstd::decoding::StreamingDecoder::new(decoded.as_slice())
-                .map_err(|_| TiledImportError::Unsupported("invalid zstd tmx layer header"))?;
-            let mut out = Vec::new();
-            decoder
-                .take(max_bytes as u64 + 1)
-                .read_to_end(&mut out)
-                .map_err(|_| TiledImportError::Unsupported("invalid zstd tmx layer data"))?;
-            out
-        }
-        _ => {
-            return Err(TiledImportError::Unsupported(
-                "only zlib/gzip/zstd tmx compression is supported in this slice",
-            ));
-        }
-    };
-    if bytes.len() > max_bytes {
-        return Err(TiledImportError::Unsupported(
-            "decoded tile data exceeds map area or cell budget",
-        ));
-    }
-    if !bytes.len().is_multiple_of(4) {
-        return Err(TiledImportError::Unsupported(
-            "base64 tmx layer byte length must be a multiple of 4",
-        ));
-    }
-    let mut data = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.as_chunks::<4>().0 {
-        data.push(u32::from_le_bytes(*chunk));
-    }
-    Ok(data)
+fn coordinate(node: Node<'_, '_>, name: &str) -> Result<f64, TiledImportError> {
+    node.attribute(name)
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| TiledImportError::Unsupported("invalid TMX pixel coordinate"))
 }
 
 fn parse_object(node: Node<'_, '_>) -> Result<RawObject, TiledImportError> {
@@ -425,8 +516,8 @@ fn parse_object(node: Node<'_, '_>) -> Result<RawObject, TiledImportError> {
         name: attr_string(node, "name").unwrap_or_default(),
         type_name: attr_string(node, "type").unwrap_or_default(),
         class: attr_string(node, "class").unwrap_or_default(),
-        x: attr_f32(node, "x")?.unwrap_or(0.0),
-        y: attr_f32(node, "y")?.unwrap_or(0.0),
+        x: coordinate(node, "x")?,
+        y: coordinate(node, "y")?,
         width: attr_f32(node, "width")?.unwrap_or(0.0),
         height: attr_f32(node, "height")?.unwrap_or(0.0),
         point,
@@ -524,10 +615,6 @@ fn attr_f32(node: Node<'_, '_>, name: &str) -> Result<Option<f32>, TiledImportEr
     text.parse::<f32>()
         .map(Some)
         .map_err(|_| TiledImportError::Unsupported("invalid tmx f32 attribute"))
-}
-
-fn attr_bool(node: Node<'_, '_>, name: &str) -> Option<bool> {
-    node.attribute(name).and_then(parse_bool_text)
 }
 
 fn parse_bool_text(text: &str) -> Option<bool> {

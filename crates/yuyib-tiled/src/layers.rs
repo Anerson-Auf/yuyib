@@ -56,8 +56,8 @@ fn visit(
             }
         }
         if ![
-            layer.offsetx,
-            layer.offsety,
+            layer.offsetx as f32,
+            layer.offsety as f32,
             layer.parallaxx,
             layer.parallaxy,
         ]
@@ -65,6 +65,9 @@ fn visit(
         .all(f32::is_finite)
         {
             return Err(Unsupported("layer offset and parallax must remain finite"));
+        }
+        if layer.chunks.is_some() && layer.layer_type != "tilelayer" {
+            return Err(Unsupported("only tile layers may contain chunks"));
         }
         match layer.layer_type.as_str() {
             "group" => {
