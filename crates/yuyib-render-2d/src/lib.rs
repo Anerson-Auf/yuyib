@@ -344,9 +344,9 @@ pub struct PreparedSpriteBatch {
     instances: Vec<GpuSpriteInstance>,
     /// Optional clip in absolute physical pixels of the active render target.
     ///
-    /// At draw time, only sprites overlapping the clip and active viewport
-    /// are packed, using conservative bounds for rotated sprites. The GPU
-    /// scissor handles partial overlaps without changing projection or UVs.
+    /// Packing skips sprites outside the clip and active viewport, allowing
+    /// for rotation and floating-point rounding. The GPU scissor handles
+    /// partial overlaps without changing projection or UVs.
     /// `None` (the default) submits the full batch as prepared.
     pub clip: Option<SpriteClipRect2d>,
 }
@@ -389,15 +389,30 @@ impl PreparedSpriteBatch {
         };
         let rect = clip.intersect(viewport)?;
         // Measure from the viewport centre to avoid adding small edges to a large camera position.
-        let axis = |start: u32, length: u32, span: u32| {
+        let axis = |start: u32, length: u32, span: u32, position: f32| {
             let centre = span as f32 * 0.5;
+            // WGSL rounds the world-space sum and the projection products before
+            // cancelling the camera offset. Allow for that error once it can
+            // reach the first pixel centre inside this single-sample scissor.
+            let roundoff = 2.0 * f32::EPSILON * position.abs();
+            let margin = (roundoff - 0.5 / camera.pixels_per_unit).max(0.0);
             [
-                (start as f32 - centre) / camera.pixels_per_unit,
-                ((start + length) as f32 - centre) / camera.pixels_per_unit,
+                (start as f32 - centre) / camera.pixels_per_unit - margin,
+                ((start + length) as f32 - centre) / camera.pixels_per_unit + margin,
             ]
         };
-        let x = axis(rect.x() - viewport.x(), rect.width(), viewport.width());
-        let y = axis(rect.y() - viewport.y(), rect.height(), viewport.height());
+        let x = axis(
+            rect.x() - viewport.x(),
+            rect.width(),
+            viewport.width(),
+            camera.position[0],
+        );
+        let y = axis(
+            rect.y() - viewport.y(),
+            rect.height(),
+            viewport.height(),
+            camera.position[1],
+        );
         packed.extend(
             self.instances
                 .iter()
@@ -1339,6 +1354,32 @@ mod tests {
         assert_eq!(packed[0].uv_min, [0.25, 0.25]);
         assert_eq!(packed[0].uv_max, [0.5, 0.5]);
         assert_eq!(batch.len(), 8);
+    }
+
+    #[test]
+    fn clip_keeps_a_rotated_edge_rounded_into_view_by_the_vertex_shader() {
+        let mut textures = Assets::new();
+        let region = region(&mut textures);
+        let camera = Camera2d::new([5_000_120.0, 5_000_054.0], 13.3);
+        let viewport = RenderViewport::new(5, 4, 113, 91).unwrap();
+        let tile = SpriteDraw::new(region)
+            .with_position([5_000_120.5, 5_000_053.5])
+            .with_size([-1.5, -0.72])
+            .with_rotation(1.467);
+        // The left corner rounds to the camera's x coordinate in WGSL world space.
+        let (s, c) = tile.rotation_radians.sin_cos();
+        assert_eq!(tile.position[0] - (0.75 * c + 0.36 * s), camera.position[0]);
+        let mut batch = prepare_sprite_batch(
+            region.texture(),
+            region.size(),
+            [tile, tile.with_position([5_000_200.0, 5_000_053.5])],
+        )
+        .unwrap();
+        batch.clip = Some(SpriteClipRect2d::new(19, 7, 43, 41));
+        let mut packed = Vec::new();
+        batch.pack_into(&mut packed, camera, viewport);
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].position, tile.position);
     }
 
     #[test]
