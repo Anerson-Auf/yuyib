@@ -3,8 +3,12 @@
 //! This crate owns no window, GPU renderer, Winit integration, text shaping,
 //! accessibility bridge, HTML, CSS, or `WebView`. It instead provides a stable
 //! tree that such future layers can consume.
+//!
+//! See [`components`] for typed actions, reusable subtrees and virtual lists.
 
 #![forbid(unsafe_code)]
+
+pub mod components;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -26,7 +30,21 @@ impl WidgetId {
     /// Deterministically creates an FNV-1a identifier from a stable key.
     #[must_use]
     pub fn from_key(key: &str) -> Self {
-        let mut value = 14_695_981_039_346_656_037_u64;
+        Self(14_695_981_039_346_656_037_u64).extend_key(key)
+    }
+
+    /// Derives a stable local ID under this parent, independent of child order.
+    ///
+    /// Use a record key, not its index or translated label. Each segment has a
+    /// boundary even if the key includes punctuation or is empty.
+    #[must_use]
+    pub fn child(self, key: &str) -> Self {
+        // 0xff cannot occur in a UTF-8 key, so paths cannot alias by concatenation.
+        Self((self.0 ^ 0xff).wrapping_mul(1_099_511_628_211)).extend_key(key)
+    }
+
+    fn extend_key(self, key: &str) -> Self {
+        let mut value = self.0;
         for byte in key.as_bytes() {
             value ^= u64::from(*byte);
             value = value.wrapping_mul(1_099_511_628_211);
@@ -770,6 +788,7 @@ impl Default for UiLimits {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiTree {
     root: Widget,
+    component_focus: bool,
 }
 
 impl UiTree {
@@ -845,7 +864,10 @@ impl UiBuilder {
         let mut ids = HashSet::new();
         let mut count = 0;
         validate_widget(&self.root, 1, self.limits, &mut ids, &mut count)?;
-        Ok(UiTree { root: self.root })
+        Ok(UiTree {
+            root: self.root,
+            component_focus: false,
+        })
     }
 }
 
@@ -953,7 +975,10 @@ pub fn layout(tree: &UiTree, viewport: Size) -> Result<UiLayout, UiError> {
 }
 
 /// Calculates layout using retained scroll offsets from `state`.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns layout errors from [`layout`] or a missing widget during clipping.
 pub fn layout_with_input_state(
     tree: &UiTree,
     viewport: Size,
@@ -1410,7 +1435,7 @@ pub enum UiAction {
     Clicked(WidgetId),
     /// Checkbox/Toggle was activated and its checked value was toggled.
     Toggled(WidgetId, bool),
-    /// Keyboard focus moved to an enabled interactive widget.
+    /// Focus moved to an enabled interactive widget by keyboard or component press.
     Focused(WidgetId),
     /// Focused interactive widget was activated with Enter or Space.
     Activated(WidgetId),
@@ -1449,6 +1474,9 @@ impl UiResponse {
 /// PrimaryDown on
 /// the thumb starts a drag; PrimaryDown on the track jumps the thumb under the
 /// pointer and starts a drag. Wheel scrolling remains [`handle_scroll_input`].
+///
+/// In [`components`] trees, primary down also focuses the hit control, or
+/// clears focus on empty space. Plain [`UiBuilder`] trees retain keyboard focus.
 ///
 /// # Errors
 ///
@@ -1557,6 +1585,12 @@ pub fn handle_input(
         }
         PointerInput::PrimaryDown(_) => {
             state.pressed = target;
+            if tree.component_focus && target != state.focused {
+                state.focused = target;
+                if let Some(id) = target {
+                    actions.push(UiAction::Focused(id));
+                }
+            }
             if let Some(id) = target {
                 actions.push(UiAction::Pressed(id));
                 push_custom_pointer_action(
@@ -1994,8 +2028,9 @@ fn push_custom_pointer_action(
 /// Space activate a currently focused interactive widget; checkbox/toggle
 /// controls additionally emit [`UiAction::Toggled`].
 ///
-/// Pointer input remains independent: [`handle_input`] does not change
-/// keyboard focus or emit keyboard actions, preserving its existing semantics.
+/// Trees built with [`UiBuilder`] keep pointer and keyboard focus independent.
+/// [`components::Element::build`] also focuses on primary press and scrolls
+/// newly focused controls into view. Relayout after [`UiAction::Scrolled`].
 ///
 /// # Errors
 ///
@@ -2007,7 +2042,12 @@ pub fn handle_keyboard_input(
     input: KeyboardInput,
 ) -> Result<UiResponse, UiError> {
     validate_layout(tree.root(), layout)?;
-    let focus_order: Vec<_> = layout.focus_order().collect();
+    let focus_order: Vec<_> = layout
+        .focus_order()
+        .filter(|id| {
+            !tree.component_focus || components::focus_target(layout, state.focused, *id, input)
+        })
+        .collect();
     let current_index = state
         .focused
         .and_then(|focused| focus_order.iter().position(|id| *id == focused));
@@ -2035,6 +2075,9 @@ pub fn handle_keyboard_input(
             state.focused = target;
             if let Some(id) = target {
                 actions.push(UiAction::Focused(id));
+                if tree.component_focus && layout.clip(id).is_some() {
+                    components::reveal_focus(tree.root(), layout, id, state, &mut actions);
+                }
             }
         }
         KeyboardInput::Enter | KeyboardInput::Space => {
