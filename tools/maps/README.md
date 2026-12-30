@@ -36,6 +36,15 @@ cargo build --workspace --locked
 
 Слои `floor` и `walls` визуальные. Слой `walls` сам по себе не заполняет `solid()`. Точки из `logic` доступны через `object_layers()` по имени, классу и координатам центра в пикселях. Ссылки `ref_*` остаются строками. Числовые ID для сравнения храните в исходном TMX. Импортёр по умолчанию принимает до 4 МиБ на карту. Локальный редактор допускает до 16 МиБ. Сохраните исходники для дальнейших правок.
 
+## Просмотр без исходников
+
+В редакторе нажмите Ctrl+E и выберите YPACK. Для сохранённого плана используйте
+`mapcheck export examples/survey.tmx hall.ypack`. Пакет хранит подготовленные
+слои и точки вместе с PNG. Перетащите его на `scene_views.exe` или выполните
+`scene_views.exe hall.ypack --route "3,14" "22,14"`. В приложении пакет читает
+[`decode_atlas_pack`](../../crates/yuyib-tiled/src/cook/atlas.rs).
+Исходники для редактирования можно передать через `mapcheck pack`.
+
 ## Маршруты
 
 В редакторе нажмите P и укажите две клетки. Для проверки без окна выполните
@@ -80,6 +89,7 @@ mapcheck route --json examples/survey.tmx "3,14" "22,14"
 | `mapcheck export a.tmx plan.png` | Полный вид карты с отметками |
 | `mapcheck export a.tmx plan.json` | Слои и объекты для интеграции с другим ПО |
 | `mapcheck export a.tmx plan.glb` | [Объёмная сцена](studio/README.md#перенести-карту-в-3d) с текстурами и именованными точками |
+| `mapcheck export a.tmx plan.ypack` | Карта и атлас в одном файле для движка |
 | `mapcheck pack a.tmx plan.zip` | Пакет с TMX, набором, JSON и предпросмотром |
 | `mapcheck inspect plan.zip --json` | Готовность пакета к передаче, без распаковки на диск |
 

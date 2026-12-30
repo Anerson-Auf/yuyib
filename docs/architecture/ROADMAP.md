@@ -53,12 +53,17 @@
    [load_blockout](../../tools/maps/studio/examples/load_blockout.rs)
    проверяет импорт через `Game3dProfile`, высоту статических коллайдеров
    по клеткам и освещение прохода двумя каскадами теней в 1920 × 1080.
-   Для M2 по-прежнему нужны согласованный бюджет времени кадра и набор
-   эталонных сцен на целевом GPU.
+   Набор сцен и таймеры для M2 проверяются в [PR №18](https://github.com/Anerson-Auf/yuyib/pull/18).
+   Бюджет времени кадра на целевой видеокарте требует согласования.
 3. [Собрать панель и клип](../../tools/maps/studio/docs/DESIGN.md).
    Пример `load_design` меняет ширину панели, проверяет фокус и выбирает
    кадр анимации через API движка. Привязка событий к действиям остаётся
    в приложении. Границы форматов собраны в [матрице](../site/src/reference/subsystems.md).
+
+4. Для передачи без исходников собрать `mapcheck export plan.tmx plan.ypack`.
+   [Просмотрщик](../site/src/guides/scene-views.md#передать-карту-одним-файлом)
+   открывает пакет без соседних файлов. F5 использует тот же формат.
+   Путь задаётся заново по двум клеткам и виден в обеих камерах.
 
 В [Windows CI](../../.github/workflows/map-tools.yml) отдельно проверяется
 workspace `tools/maps`. Проверки окна просмотра, рендера интерфейса и теней
@@ -195,6 +200,17 @@ Definition of Done: outdoor, indoor PBR и transparent/emissive reference scenes
 visual regression, resize/resource lifecycle tests и согласованный 1080p budget
 на reference Windows GPU.
 
+#### Проверки рендера в отдельных ветках
+
+| Направление | Проверка | Граница |
+| --- | --- | --- |
+| [2D и текстуры](https://github.com/Anerson-Auf/yuyib/pull/16) | `visual_regression_2d`, `tile_array_2d` | Свет после изменения размера, выбор слоя и уровня детализации |
+| [Сцены и таймеры](https://github.com/Anerson-Auf/yuyib/pull/18) | `render_reference_3d`, `gpu_timings` | Улица, интерьер, стекло и свечение на DX12 и Vulkan |
+| [Повторяющиеся меши](https://github.com/Anerson-Auf/yuyib/pull/19) | `mesh_instancing`, `pbr_instancing` | Сравнение пикселей с одиночными вызовами, две камеры, два каскада теней |
+
+Эти проверки дополняют M2. Для приёмки нужны повторяемые замеры на выбранной
+конфигурации и согласованные пороги.
+
 ### M3 — Cooked asset pipeline
 
 **Status: M3.1 + M3.2 usable MVP.** Next critical path: **M4** physics facade.
@@ -210,6 +226,10 @@ Evidence:
 - `GltfSceneLoadConfig::with_cook_cache`; street-city / playable —
   `for_tests/.yuyib_cook`;
 - `asset_cook_cache_smoke`, `yuyib-gltf` cook tests (incl. external buffer miss).
+- [Подготовленные карты](../../crates/yuyib-tiled/src/cook/README.md).
+  `cooked_map` и `ldtk_world` разделяют сборку и загрузку на два процесса.
+  Для карты Tiled с одним атласом `cook_atlas_pack` и `decode_atlas_pack`
+  связывают YMAP и PNG в одном YPACK. Декодирование пикселей выполняет приложение.
 
 **Deferred to v2.0 / post-core (не блокирует M4–M5):**
 
@@ -353,9 +373,12 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
 | [Ввод текста](../site/src/guides/native-text-layout.md) | `native_text_input --headless`, выделение, графемы, композиция IME и пиксели | Системная IME, [доступность поля](https://github.com/Anerson-Auf/yuyib/pull/17) и экранный диктор |
 | Прокрутка и изображения | Вложенные области `ScrollView`, отсечение текста и прямоугольников, перенос ползунка, `ApplicationUi::extract_image_draw_list` | [Текстуры на GPU и инерция](https://github.com/Anerson-Auf/yuyib/pull/18) на разных DPI |
 
-Для ввода нужны сохраняемые профили клавиатуры, мыши и геймпада. Для аудио
-нужны слушатель, позиционные источники, шины и общий микшер. У WebView
-остаются передача фокуса, ввод, доступность и выбор публичного API.
+В [PR №17](https://github.com/Anerson-Auf/yuyib/pull/17) примеры
+`input_profile` и `keyboard_routing` проверяют сохранение раскладки и приоритеты
+ввода. Остаются проверка физического геймпада и работа системной IME.
+В [PR №18](https://github.com/Anerson-Auf/yuyib/pull/18) пример `spatial_mixer`
+проверяет слушателя, источники и шины в памяти. Для приёмки остаётся вывод на
+устройство. У WebView открыты передача фокуса, ввод, доступность и выбор API.
 
 ### M7 — Content formats
 
