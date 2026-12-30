@@ -6,6 +6,8 @@ use yuyib_assets::Assets;
 use super::*;
 use crate::{TileFlip2d, TileLevel2d, TileStamp2d};
 
+mod circle;
+
 const WALL: TileStamp2d = TileStamp2d {
     tile: None,
     solid: true,

@@ -1,16 +1,16 @@
-//! A* по четырём сторонам. Поиск хранит только обнаруженную часть сетки.
+//! A* хранит только обнаруженную часть сетки. Допустимость шага задаёт запрос.
 
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, hash_map::Entry},
 };
 
 use super::{TileNavError2d, TileNavGrid2d};
 
-/// Итог одного запуска [`TileNavGrid2d::find_path_bounded`].
+/// Итог поиска по сетке.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TileNavOutcome2d {
-    /// Кратчайший путь с начальной и конечной клетками.
+    /// Путь с обоими концами. Для круга содержит точки поворота после сокращения.
     Found(Vec<[u32; 2]>),
     /// Вход или цель закрыты либо очередь исчерпана без пути.
     Unreachable,
@@ -21,8 +21,8 @@ pub enum TileNavOutcome2d {
 /// Диагностика одного поиска. Все счётчики относятся только к этому вызову.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TileNavStats2d {
-    /// Извлечения из очереди, включая цель и устаревшие записи. Совпадающие
-    /// начало и цель обрабатываются за один узел без выделения очереди.
+    /// Извлечения из очереди, включая цель и устаревшие записи. Для точки
+    /// старт на цели стоит один узел. Прямой проход круга не запускает A*.
     pub processed: usize,
     /// Сколько из извлечённых записей устарело из-за более короткого пути.
     pub stale: usize,
@@ -70,8 +70,14 @@ struct Route {
     parent: usize,
 }
 
-fn distance([x, y]: [u32; 2], goal: [u32; 2]) -> u64 {
-    u64::from(x.abs_diff(goal[0])) + u64::from(y.abs_diff(goal[1]))
+fn distance<const DIAGONALS: bool>([x, y]: [u32; 2], goal: [u32; 2]) -> u64 {
+    let dx = u64::from(x.abs_diff(goal[0]));
+    let dy = u64::from(y.abs_diff(goal[1]));
+    if DIAGONALS {
+        10 * dx.max(dy) + 4 * dx.min(dy)
+    } else {
+        dx + dy
+    }
 }
 
 fn reconstruct(routes: &HashMap<usize, Route>, mut index: usize, width: usize) -> Vec<[u32; 2]> {
@@ -117,23 +123,39 @@ impl TileNavGrid2d {
         goal: [u32; 2],
         max_nodes: usize,
     ) -> Result<TileNavSearch2d, TileNavError2d> {
-        use TileNavOutcome2d::{BudgetExhausted, Found, Unreachable};
-
-        let mut stats = TileNavStats2d::default();
         let first = self.index(start).ok_or(TileNavError2d::OutOfBounds)?;
         let last = self.index(goal).ok_or(TileNavError2d::OutOfBounds)?;
         if !self.open(first) || !self.open(last) {
             return Ok(TileNavSearch2d {
-                outcome: Unreachable,
-                stats,
+                outcome: TileNavOutcome2d::Unreachable,
+                stats: TileNavStats2d::default(),
             });
         }
+        self.search::<false, _>(first, last, max_nodes, |_, _, index| Ok(self.open(index)))
+    }
+
+    // Оба конца уже проверены вызывающим кодом. Для обычного поиска сохраняем
+    // четыре шага единичной стоимости и прежний порядок разбора ничьих.
+    pub(super) fn search<const DIAGONALS: bool, E>(
+        &self,
+        first: usize,
+        last: usize,
+        max_nodes: usize,
+        mut can_step: impl FnMut([u32; 2], [u32; 2], usize) -> Result<bool, E>,
+    ) -> Result<TileNavSearch2d, E> {
+        use TileNavOutcome2d::{BudgetExhausted, Found, Unreachable};
+
+        let mut stats = TileNavStats2d::default();
         if max_nodes == 0 {
             return Ok(TileNavSearch2d {
                 outcome: BudgetExhausted,
                 stats,
             });
         }
+        let width = self.grid[0] as usize;
+        let cell = |i: usize| [(i % width) as u32, (i / width) as u32];
+        let start = cell(first);
+        let goal = cell(last);
         if first == last {
             return Ok(TileNavSearch2d {
                 outcome: Found(vec![start]),
@@ -145,10 +167,9 @@ impl TileNavGrid2d {
                 },
             });
         }
-        let width = self.grid[0] as usize;
         let mut queue = BinaryHeap::from([Node {
             cost: 0,
-            heuristic: distance(start, goal),
+            heuristic: distance::<DIAGONALS>(start, goal),
             index: first,
         }]);
         let mut routes = HashMap::from([(
@@ -175,37 +196,38 @@ impl TileNavGrid2d {
             if node.index == last {
                 break Found(reconstruct(&routes, last, width));
             }
-            let x = (node.index % width) as u32;
-            let y = (node.index / width) as u32;
+            let [x, y] = cell(node.index);
             // При нуле wrapping_sub даёт u32::MAX за границей любой сетки.
-            for next in [
+            let neighbors = [
                 [x.wrapping_sub(1), y],
                 [x + 1, y],
                 [x, y.wrapping_sub(1)],
                 [x, y + 1],
-            ] {
+                [x.wrapping_sub(1), y.wrapping_sub(1)],
+                [x + 1, y.wrapping_sub(1)],
+                [x.wrapping_sub(1), y + 1],
+                [x + 1, y + 1],
+            ];
+            for &next in &neighbors[..if DIAGONALS { 8 } else { 4 }] {
                 let Some(index) = self.index(next) else {
                     continue;
                 };
-                if !self.open(index) {
+                let cost = node.cost + distance::<DIAGONALS>([x, y], next);
+                let route = routes.entry(index);
+                if matches!(&route, Entry::Occupied(old) if old.get().cost <= cost)
+                    || !can_step([x, y], next, index)?
+                {
                     continue;
                 }
-                let cost = node.cost + 1;
-                let route = routes.entry(index).or_insert(Route {
-                    cost: u64::MAX,
+                route.insert_entry(Route {
+                    cost,
                     parent: node.index,
                 });
-                if cost < route.cost {
-                    *route = Route {
-                        cost,
-                        parent: node.index,
-                    };
-                    queue.push(Node {
-                        cost,
-                        heuristic: distance(next, goal),
-                        index,
-                    });
-                }
+                queue.push(Node {
+                    cost,
+                    heuristic: distance::<DIAGONALS>(next, goal),
+                    index,
+                });
             }
             stats.peak_frontier = stats.peak_frontier.max(queue.len());
         };

@@ -4,6 +4,7 @@ use std::{collections::HashMap, error::Error, fmt, sync::Arc};
 
 use crate::{TileChanges2d, TileCollision2d, TileCollisionError, TileLevels2d, TileMapComposer2d};
 
+mod circle;
 mod search;
 pub use search::{TileNavOutcome2d, TileNavSearch2d, TileNavStats2d};
 
@@ -35,8 +36,8 @@ pub struct TileNavGrid2d {
     counts: HashMap<usize, usize>,
 }
 
-/// Ограничения на один снимок. Работу поиска ограничивает аргумент
-/// [`TileNavGrid2d::find_path_bounded`].
+/// Ограничения на один снимок. Бюджет поиска задаётся отдельно при вызове
+/// [`TileNavGrid2d::find_path_bounded`] или [`TileNavGrid2d::find_path_for_circle`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TileNavLimits2d {
     /// Максимальная площадь карты при построении или смене этажа.
@@ -75,7 +76,7 @@ pub enum TileNavSync2d {
     },
 }
 
-/// Причина отказа без изменения снимка.
+/// Ошибка синхронизации, управления препятствиями или запроса на снимке.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TileNavUpdateError2d {
     /// В наборе нет активного уровня.
@@ -100,6 +101,13 @@ pub enum TileNavUpdateError2d {
     Allocation,
     /// Неверные координаты препятствия, начала или цели.
     OutOfBounds,
+    /// Радиус круга отрицателен или не является конечным числом.
+    InvalidRadius,
+    /// Исчерпан бюджет проверок клеток. Безопасность маршрута неизвестна.
+    CheckLimit {
+        /// Число проверок, доступных в начале вызова с учётом верхней границы.
+        maximum: usize,
+    },
 }
 
 impl fmt::Display for TileNavUpdateError2d {
@@ -115,6 +123,8 @@ impl fmt::Display for TileNavUpdateError2d {
             Self::ObstacleLimit { maximum } => write!(f, "navigation obstacle limit is {maximum}"),
             Self::Allocation => f.write_str("navigation allocation failed"),
             Self::OutOfBounds => f.write_str("navigation cell outside grid"),
+            Self::InvalidRadius => f.write_str("navigation radius must be finite and nonnegative"),
+            Self::CheckLimit { maximum } => write!(f, "navigation cell check limit is {maximum}"),
         }
     }
 }
