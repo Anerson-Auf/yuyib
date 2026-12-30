@@ -5,7 +5,7 @@
 mod reference;
 
 #[cfg(feature = "three-d")]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
     reference::run()
 }
 

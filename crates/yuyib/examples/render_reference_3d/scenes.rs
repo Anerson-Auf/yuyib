@@ -22,7 +22,7 @@ use super::{Result, geometry};
 type V3 = [f32; 3];
 pub(super) const MODEL_LIMIT: usize = 64;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
 pub(super) enum Shot {
     Courtyard,
     NoShadow,

@@ -5,8 +5,8 @@ use std::{
 
 use yuyib::{
     render::{
-        CapturedFrameRgba8, ClearColor, GPU_TIMING_SLOTS, GpuTimingMode, GpuTimingStatus,
-        OffscreenRenderer, RenderDeviceId,
+        CapturedFrameRgba8, ClearColor, FrameTimePercentiles, GPU_TIMING_SLOTS, GpuTimingMode,
+        GpuTimingStatus, OffscreenRenderer, RenderDeviceId, wgpu,
     },
     render_3d::{Game3dSceneStats, Game3dShading, SceneDrawStats},
 };
@@ -17,9 +17,9 @@ use super::{
 };
 
 pub(super) const WARMUP: usize = 24;
-const FRAMES: usize = 120;
-const READBACKS: usize = 20;
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const FRAMES: usize = 120;
+pub(super) const READBACKS: usize = 20;
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn check_work(shot: Shot, size: [u32; 2], stats: &Game3dSceneStats, cold: bool) -> Result<()> {
     let (visible, triangles, models) = match shot {
@@ -88,6 +88,15 @@ struct Batch {
     draw: SceneDrawStats,
 }
 
+pub(super) struct Measurements {
+    pub first_frame: u64,
+    pub last_frame: u64,
+    pub draw: SceneDrawStats,
+    pub cpu: FrameTimePercentiles,
+    pub gpu: Option<FrameTimePercentiles>,
+    pub readback: FrameTimePercentiles,
+}
+
 impl Recorder {
     pub(super) fn new(status: GpuTimingStatus, required: bool) -> Result<Self> {
         match status {
@@ -138,10 +147,21 @@ impl Recorder {
                 let mut output = None;
                 let begin = Instant::now();
                 gpu.render_frame(ClearColor::default(), |frame| {
-                    output = Some(((frame.device_id(), frame.frame_serial()), scene.draw(frame)));
+                    output = Some((
+                        (frame.device_id(), frame.frame_serial()),
+                        frame.surface_size(),
+                        frame.draw_size(),
+                        scene.draw(frame),
+                    ));
                 });
                 let elapsed = begin.elapsed();
-                let (key, result) = output.ok_or("Кадр пропущен")?;
+                let (key, target, region, result) = output.ok_or("Кадр пропущен")?;
+                if target != size || region != size {
+                    return Err(format!(
+                        "Размер цели {target:?} или области {region:?} отличается от {size:?}"
+                    )
+                    .into());
+                }
                 if self
                     .last
                     .is_some_and(|(device, serial)| key != (device, serial + 1))
@@ -193,18 +213,30 @@ impl Recorder {
         gpu: &mut OffscreenRenderer,
         scene: &mut Scene,
         shot: Shot,
-    ) -> Result<CapturedFrameRgba8> {
+    ) -> Result<(CapturedFrameRgba8, Measurements)> {
+        if gpu.size() != FULL {
+            return Err(format!(
+                "Ожидался размер {FULL:?} перед прогревом, получен {:?}",
+                gpu.size()
+            )
+            .into());
+        }
         self.batch(gpu, scene, shot, WARMUP, true)?;
+        // Without queries there was no readback barrier at the end of warmup.
+        if matches!(self.status, GpuTimingStatus::Unavailable(_)) {
+            gpu.with_raw_gpu(|device, _| {
+                device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(TIMEOUT),
+                })
+            })?;
+        }
+        let (_, warmup_end) = self.last.ok_or("Нет кадра прогрева")?;
         let mut batch = self.batch(gpu, scene, shot, FRAMES, false)?;
-        println!(
-            "  моделей {}  треугольников {}  вызовов {}  проходов {}",
-            batch.draw.model_instances,
-            batch.draw.triangles,
-            batch.draw.draw_calls,
-            batch.draw.render_passes
-        );
-        report("GPU timestamps", &mut batch.gpu);
-        report("CPU render_frame", &mut batch.cpu);
+        let (_, last_frame) = self.last.ok_or("Нет измеренных кадров")?;
+        if last_frame.checked_sub(warmup_end) != Some(FRAMES as u64) {
+            return Err("Неполная последовательность кадров после прогрева".into());
+        }
 
         // Drain even on devices without queries. Only the subsequent copies are timed.
         let reference = gpu.capture_rgba8()?;
@@ -216,12 +248,22 @@ impl Recorder {
             let begin = Instant::now();
             let image = gpu.capture_rgba8()?;
             times.push(begin.elapsed());
-            if image.pixels() != reference.pixels() {
+            if [image.width(), image.height()] != FULL || image.pixels() != reference.pixels() {
                 return Err("Повторное чтение одного кадра вернуло другие данные".into());
             }
         }
-        report("CPU capture_rgba8", &mut times);
-        Ok(reference)
+        Ok((
+            reference,
+            Measurements {
+                first_frame: warmup_end + 1,
+                last_frame,
+                draw: batch.draw,
+                cpu: FrameTimePercentiles::from_samples(&mut batch.cpu).ok_or("Нет замеров CPU")?,
+                gpu: FrameTimePercentiles::from_samples(&mut batch.gpu),
+                readback: FrameTimePercentiles::from_samples(&mut times)
+                    .ok_or("Нет замеров чтения RGBA8")?,
+            },
+        ))
     }
 
     pub(super) fn capture(
@@ -242,30 +284,6 @@ impl Recorder {
     }
 }
 
-fn percentiles(data: &mut [Duration]) -> Option<(f64, f64)> {
-    let n = data.len();
-    if n == 0 {
-        return None;
-    }
-    data.sort_unstable();
-    let ms = |i: usize| data[i].as_secs_f64() * 1000.0;
-    Some((
-        f64::midpoint(ms((n - 1) / 2), ms(n / 2)),
-        ms((n * 95).div_ceil(100) - 1),
-    ))
-}
-
-fn report(label: &str, data: &mut [Duration]) {
-    if let Some((median, p95)) = percentiles(data) {
-        println!(
-            "  {label:<18} n={:<3}  median {median:.4} ms  p95 {p95:.4} ms",
-            data.len()
-        );
-    } else {
-        println!("  {label:<18} n=0  аппаратные метки недоступны");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,17 +300,20 @@ mod tests {
             period_ns: f32::NAN,
         };
         assert!(Recorder::new(invalid, true).is_err());
-        assert_eq!(percentiles(&mut []), None);
+        assert_eq!(FrameTimePercentiles::from_samples(&mut []), None);
     }
 
     #[test]
-    fn even_median_and_nearest_rank_p95_exclude_the_largest_six_of_120() {
-        let mut frames: Vec<_> = (1..=120).rev().map(Duration::from_millis).collect();
-        assert_eq!(percentiles(&mut frames), Some((60.5, 114.0)));
-        assert_eq!(
-            percentiles(&mut [Duration::from_micros(250)]),
-            Some((0.25, 0.25))
-        );
+    fn ranks_for_the_default_frame_count() {
+        let mut frames: Vec<_> = (1..=FRAMES as u64)
+            .rev()
+            .map(Duration::from_millis)
+            .collect();
+        let stats = FrameTimePercentiles::from_samples(&mut frames).unwrap();
+        assert_eq!(stats.samples, FRAMES);
+        assert_eq!(stats.p50, Duration::from_micros(60_500));
+        assert_eq!(stats.p95, Duration::from_millis(114));
+        assert_eq!(stats.p99, Duration::from_millis(119));
     }
 
     #[test]

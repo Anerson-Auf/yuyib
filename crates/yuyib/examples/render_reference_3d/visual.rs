@@ -150,18 +150,32 @@ fn errors(a: Rgb, b: Rgb) -> Rgb {
     std::array::from_fn(|i| a[i].abs_diff(b[i]))
 }
 
-pub(super) fn verify(shot: Shot, frame: &CapturedFrameRgba8) -> Result<()> {
-    let (mean, maximum) =
-        View::new(frame.pixels(), [frame.width(), frame.height()])?.compare(shot)?;
-    println!(
-        "  {} × {}  ошибка RGB по сетке, средняя {mean:.3}, максимум {maximum}",
-        frame.width(),
-        frame.height()
-    );
-    Ok(())
+#[derive(serde::Serialize)]
+pub(super) struct Grid {
+    pub size: [u32; 2],
+    pub mean_rgb_error: f64,
+    pub max_rgb_error: u8,
 }
 
-pub(super) fn negative(shot: Shot, frame: &CapturedFrameRgba8) -> Result<()> {
+pub(super) fn verify(shot: Shot, frame: &CapturedFrameRgba8) -> Result<Grid> {
+    let size = [frame.width(), frame.height()];
+    let (mean_rgb_error, max_rgb_error) = View::new(frame.pixels(), size)?.compare(shot)?;
+    Ok(Grid {
+        size,
+        mean_rgb_error,
+        max_rgb_error,
+    })
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Control {
+    pub shot: Shot,
+    pub region: &'static str,
+    pub reference: Rgb,
+    pub observed: Rgb,
+}
+
+pub(super) fn negative(shot: Shot, frame: &CapturedFrameRgba8) -> Result<Control> {
     let (parent, probe, changed, anchor) = match shot {
         Shot::NoShadow => (Shot::Courtyard, SHADOW, [141, 61, 34], SKY),
         Shot::NoReflection => (
@@ -185,13 +199,12 @@ pub(super) fn negative(shot: Shot, frame: &CapturedFrameRgba8) -> Result<()> {
     if view.check(probe).is_ok() || view.compare(parent).is_ok() {
         return Err(format!("{shot:?} прошёл проверку {parent:?}").into());
     }
-    println!(
-        "  {shot:?} отклонён, {}  эталон {:?}, получено {:?}",
-        probe.0,
-        probe.2,
-        view.mean(probe.1)?
-    );
-    Ok(())
+    Ok(Control {
+        shot,
+        region: probe.0,
+        reference: probe.2,
+        observed: view.mean(probe.1)?,
+    })
 }
 
 pub(super) fn restored(before: &[u8], after: &[u8]) -> Result<()> {
@@ -202,7 +215,7 @@ pub(super) fn restored(before: &[u8], after: &[u8]) -> Result<()> {
         let x = i / 4 % FULL[0] as usize;
         let y = i / 4 / FULL[0] as usize;
         return Err(format!(
-            "После resize изменился пиксель ({x}, {y}), канал {}, было {}, стало {}",
+            "Изменился пиксель ({x}, {y}), канал {}, было {}, стало {}",
             i % 4,
             before[i],
             after[i]

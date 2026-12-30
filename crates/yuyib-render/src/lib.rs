@@ -8,12 +8,14 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
+mod frame_time;
 mod graph;
 mod offscreen;
 mod post_process;
 mod readback;
 mod timing;
 
+pub use frame_time::FrameTimePercentiles;
 pub use timing::{
     GPU_TIMING_SLOTS, GpuFrameTiming, GpuPassTiming, GpuTimestampError, GpuTimingError,
     GpuTimingMode, GpuTimingStats, GpuTimingStatus, GpuTimingUnavailable, MAX_GPU_TIMED_PASSES,
