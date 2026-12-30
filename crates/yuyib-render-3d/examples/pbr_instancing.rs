@@ -254,20 +254,24 @@ fn shadow_uses_geometric_winding_and_only_authored_base_alpha() -> Result<()> {
     );
     assert_eq!(differences(&render(255, -1.0, false, Some(far))?), 0);
 
-    // Вложенные карты используют минимум видимости. Каждый каскад должен
-    // дать свой вклад в итоговый кадр даже при одинаковом центре.
+    // У карт одинаковый диапазон глубины. Между ними допустим плавный
+    // переход, но грубый контур дальнего слоя не должен утолщать ближний.
     let near = DirectionalShadowPolicy::new(512, [0.85, 0.85, 3.0], 0.0001, 0.0)?;
     let detail = render(255, 1.0, true, Some(near))?;
     let both = render(255, 1.0, true, Some(near.with_far_cascade([3.0; 3])?))?;
     let mut near_pixels = 0;
     let mut far_pixels = 0;
+    let mut finer_edge = 0;
     for ((a, b), c) in detail.iter().zip(&reference).zip(&both).step_by(4) {
-        assert_eq!(a.min(b), c);
-        near_pixels += usize::from(a < b);
-        far_pixels += usize::from(b < a);
+        assert!((a.min(b).saturating_sub(1)..=a.max(b).saturating_add(1)).contains(c));
+        if a.abs_diff(*b) > 2 {
+            near_pixels += usize::from(c == a);
+            far_pixels += usize::from(c == b);
+            finer_edge += usize::from(c == a && a > b);
+        }
     }
-    assert!(near_pixels > 50 && far_pixels > 50);
-    println!("near={near_pixels} far={far_pixels} combined=57600");
+    println!("near={near_pixels} far={far_pixels} finer_edge={finer_edge} combined=57600");
+    assert!(near_pixels > 50 && far_pixels > 50 && finer_edge > 10);
     Ok(())
 }
 

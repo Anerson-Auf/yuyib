@@ -88,11 +88,11 @@ fn fs_main(input: VertexOutput) {
 /// Failure while validating a directional shadow configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DirectionalShadowError {
-    /// Map edge must be a positive power of two.
+    /// Недопустимый размер карты, смена размеров при обновлении или превышение лимита GPU.
     InvalidResolution,
-    /// Focus half-extent must be finite and positive on every axis.
+    /// Недопустимый полуразмер или непредставимый масштаб проекции.
     InvalidFocusExtent,
-    /// Focus centre contained a non-finite value.
+    /// Центр или его проекция не представимы конечными координатами.
     InvalidFocusCenter,
     /// Light direction was non-finite or too small to normalize.
     InvalidLightDirection,
@@ -104,13 +104,15 @@ impl fmt::Display for DirectionalShadowError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidResolution => {
-                formatter.write_str("shadow map resolution must be a positive power of two")
+                formatter.write_str(
+                    "shadow map size must be a supported power of two and updates must preserve size and layers",
+                )
             }
             Self::InvalidFocusExtent => {
-                formatter.write_str("shadow focus extent must be finite and positive")
+                formatter.write_str("shadow extent must have finite positive size and inverse scale")
             }
             Self::InvalidFocusCenter => {
-                formatter.write_str("shadow focus centre must be finite")
+                formatter.write_str("shadow focus centre and projection must be finite")
             }
             Self::InvalidLightDirection => {
                 formatter.write_str("shadow light direction must be finite and non-zero")
@@ -123,6 +125,19 @@ impl fmt::Display for DirectionalShadowError {
 }
 
 impl Error for DirectionalShadowError {}
+
+fn validate_extent(half: [f32; 3]) -> Result<(), DirectionalShadowError> {
+    // В проекции нужны полная глубина и обратные размеры. Проверяем
+    // обе операции до создания текстуры или обновления активной карты.
+    if half
+        .into_iter()
+        .all(|v| v > 0.0 && (2.0 * v).is_finite() && v.recip().is_finite())
+    {
+        Ok(())
+    } else {
+        Err(DirectionalShadowError::InvalidFocusExtent)
+    }
+}
 
 /// Orthographic focus volume and map settings for one directional light.
 ///
@@ -161,11 +176,7 @@ impl DirectionalShadowConfig {
         if !all_finite(&focus_center) {
             return Err(DirectionalShadowError::InvalidFocusCenter);
         }
-        if !all_finite(&focus_half_extent)
-            || focus_half_extent.iter().any(|axis| *axis <= 0.0)
-        {
-            return Err(DirectionalShadowError::InvalidFocusExtent);
-        }
+        validate_extent(focus_half_extent)?;
         if !depth_bias.is_finite() || depth_bias < 0.0 {
             return Err(DirectionalShadowError::InvalidDepthBias);
         }
@@ -182,15 +193,13 @@ impl DirectionalShadowConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`DirectionalShadowError::InvalidFocusExtent`] when any axis is
-    /// non-finite or non-positive.
+    /// Возвращает [`DirectionalShadowError::InvalidFocusExtent`] для неположительных
+    /// размеров, бесконечных координат или переполнения масштаба проекции.
     pub fn with_far_cascade(
         mut self,
         far_half_extent: [f32; 3],
     ) -> Result<Self, DirectionalShadowError> {
-        if !all_finite(&far_half_extent) || far_half_extent.iter().any(|axis| *axis <= 0.0) {
-            return Err(DirectionalShadowError::InvalidFocusExtent);
-        }
+        validate_extent(far_half_extent)?;
         self.far_half_extent = Some(far_half_extent);
         Ok(self)
     }
@@ -235,6 +244,18 @@ impl DirectionalShadowConfig {
         }
     }
 
+    /// Размер всех слоёв `Depth32Float` в байтах без выравнивания драйвера.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`DirectionalShadowError::InvalidResolution`] при переполнении.
+    pub fn depth_texture_bytes(self) -> Result<u64, DirectionalShadowError> {
+        u64::from(self.resolution)
+            .pow(2)
+            .checked_mul(4 * u64::from(self.cascade_count()))
+            .ok_or(DirectionalShadowError::InvalidResolution)
+    }
+
     /// Half-extents used for CPU caster coverage (union of cascades).
     #[must_use]
     pub fn coverage_half_extent(self) -> [f32; 3] {
@@ -268,12 +289,8 @@ impl DirectionalShadowConfig {
     }
 }
 
-/// Camera-follow directional shadow policy for [`crate::Game3dScene`].
-///
-/// Each frame rebuilds the light VP around a **target-locked** focus (follow
-/// pivot / character). Camera orbit must not move the slab — otherwise casters
-/// and receivers churn every frame and shadows appear to "randomly" pop.
-/// Focus XZ snaps to the near-cascade texel size by default (stable CSM practice).
+/// Каскады направленного света для [`crate::Game3dScene`]. Центр привязан к цели камеры.
+#[doc = include_str!("shadow/guide.md")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionalShadowPolicy {
     resolution: u32,
@@ -320,21 +337,15 @@ impl DirectionalShadowPolicy {
         mut self,
         far_half_extent: [f32; 3],
     ) -> Result<Self, DirectionalShadowError> {
-        let _ = DirectionalShadowConfig::new(
-            self.resolution,
-            [0.0; 3],
-            far_half_extent,
-            self.depth_bias,
-        )?;
+        validate_extent(far_half_extent)?;
         self.far_half_extent = Some(far_half_extent);
         Ok(self)
     }
 
-    /// Street-city default: single 1024² slab (~80 m) locked to the follow target.
+    /// Одна карта 1024² с охватом 80 м вокруг цели камеры.
     ///
-    /// Multi-cascade remains available via [`Self::with_far_cascade`], but street
-    /// playable stays on one map until CSM is validated in-engine — nested ortho
-    /// cascades previously produced empty near maps and invisible shadows.
+    /// Для проверенной сцены второй слой включается через [`Self::with_far_cascade`].
+    /// Встроенный профиль сохраняет одну карту до проверки на исходных моделях.
     #[must_use]
     pub fn street_city() -> Self {
         Self::new(1024, [40.0, 40.0, 70.0], 0.002, 0.0).expect("street-city shadow policy")
@@ -393,10 +404,11 @@ pub fn shadow_texel_world_size(resolution: u32, focus_half_extent: [f32; 3]) -> 
     }
 }
 
-/// Conservative world-space coverage test for caster selection helpers.
+/// Грубый отбор источников тени в мировых координатах.
 ///
-/// Uses the union of near/far cascade extents so casters that only matter for
-/// the far map are still submitted.
+/// Для двух карт сфера описывает оба объёма при любом наклоне света.
+/// Для одной карты сохранён прежний прямоугольник XZ с ограничением по высоте.
+/// В `padding` можно передать радиус объекта.
 #[must_use]
 pub fn shadow_coverage_contains(
     point: [f32; 3],
@@ -405,6 +417,14 @@ pub fn shadow_coverage_contains(
 ) -> bool {
     let focus = config.focus_center();
     let half = config.coverage_half_extent();
+    if config.far_half_extent().is_some() {
+        // Направление здесь неизвестно. Включаем диагональ каждого объёма
+        // с запасом в половину текселя на смещение его центра по двум осям.
+        let snap = 1.0 + 1.0 / config.resolution() as f32;
+        let radius = (half[0].hypot(half[1]) * snap).hypot(half[2]) + padding;
+        let horizontal = (point[0] - focus[0]).hypot(point[2] - focus[2]);
+        return horizontal.hypot(point[1] - focus[1]) <= radius;
+    }
     let horizontal = half[0].max(half[1]) + padding;
     let vertical = half[2] + padding;
     (point[0] - focus[0]).abs() <= horizontal
@@ -449,7 +469,7 @@ impl GpuDirectionalShadow {
     ///
     /// # Errors
     ///
-    /// Returns [`DirectionalShadowError`] when the light direction is invalid.
+    /// Отклоняет неверное направление, непредставимую проекцию и размеры сверх лимитов GPU.
     pub fn create(
         renderer: &Renderer,
         config: DirectionalShadowConfig,
@@ -464,7 +484,7 @@ impl GpuDirectionalShadow {
     ///
     /// # Errors
     ///
-    /// Returns [`DirectionalShadowError`] when the light direction is invalid.
+    /// Отклоняет неверное направление, непредставимую проекцию и размеры сверх лимитов GPU.
     pub fn create_for_frame(
         frame: &RenderFrame<'_>,
         config: DirectionalShadowConfig,
@@ -684,6 +704,12 @@ impl GpuDirectionalShadow {
         config: DirectionalShadowConfig,
         light_direction_toward_scene: [f32; 3],
     ) -> Result<Self, DirectionalShadowError> {
+        let limits = device.limits();
+        if config.resolution() > limits.max_texture_dimension_2d
+            || config.cascade_count() > limits.max_texture_array_layers
+        {
+            return Err(DirectionalShadowError::InvalidResolution);
+        }
         let (light_view_projs, cascade_count) =
             cascade_light_matrices(light_direction_toward_scene, config)?;
         let layers = cascade_count.max(1);
@@ -864,6 +890,17 @@ fn cascade_light_matrices(
             config.depth_bias(),
         )?;
         matrices[1] = light_orthographic_view_projection(light_direction_toward_scene, far_config)?;
+        // Шаг по XZ не совпадает с осями наклонного света. На каждой карте
+        // закрепляем проекцию начала мира на её собственной сетке текселей.
+        let step = 2.0 / config.resolution() as f32;
+        for matrix in &mut matrices {
+            for offset in &mut matrix[12..14] {
+                *offset = snap_axis(*offset, step);
+                if !offset.is_finite() {
+                    return Err(DirectionalShadowError::InvalidFocusCenter);
+                }
+            }
+        }
         count = 2;
     }
     Ok((matrices, count))
@@ -1086,7 +1123,7 @@ fn light_orthographic_view_projection(
     ];
     let matrix = multiply_matrix4(projection, view);
     if !all_finite(&matrix) {
-        return Err(DirectionalShadowError::InvalidLightDirection);
+        return Err(DirectionalShadowError::InvalidFocusCenter);
     }
     Ok(matrix)
 }
@@ -1166,6 +1203,120 @@ mod tests {
                 assert_eq!(first.get_or_insert_with(|| buffers[0].clone()), &buffers[0]);
             });
         }
+    }
+
+    #[test]
+    fn cascade_budget_and_invalid_inputs() {
+        use DirectionalShadowError::{
+            InvalidDepthBias, InvalidFocusCenter, InvalidFocusExtent, InvalidResolution,
+        };
+        let half = [40.0, 40.0, 70.0];
+        let config = DirectionalShadowConfig::new(1024, [0.0; 3], half, 0.002).unwrap();
+        let dual = config.with_far_cascade([120.0, 120.0, 160.0]).unwrap();
+        assert_eq!(config.depth_texture_bytes(), Ok(4 << 20));
+        assert_eq!(dual.depth_texture_bytes(), Ok(8 << 20));
+        let huge = DirectionalShadowConfig::new(1 << 31, [0.0; 3], half, 0.0).unwrap();
+        assert_eq!(huge.depth_texture_bytes(), Err(InvalidResolution));
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let extent = [120.0, bad, 160.0];
+            assert_eq!(config.with_far_cascade(extent), Err(InvalidFocusExtent));
+            assert_eq!(
+                DirectionalShadowPolicy::street_city().with_far_cascade(extent),
+                Err(InvalidFocusExtent)
+            );
+        }
+        assert_eq!(
+            dual.with_focus_center([f32::NAN; 3]),
+            Err(InvalidFocusCenter)
+        );
+        assert_eq!(
+            DirectionalShadowConfig::new(1024, [0.0; 3], half, -0.1),
+            Err(InvalidDepthBias)
+        );
+    }
+
+    #[test]
+    fn invalid_projection_scales_are_rejected_before_upload() {
+        let config = DirectionalShadowConfig::smoke();
+        for extent in [[1.0, 1.0, f32::MAX], [f32::from_bits(1), 5.0, 1.0]] {
+            assert_eq!(
+                config.with_far_cascade(extent),
+                Err(DirectionalShadowError::InvalidFocusExtent)
+            );
+            assert_eq!(
+                DirectionalShadowConfig::new(1024, [0.0; 3], extent, 0.002),
+                Err(DirectionalShadowError::InvalidFocusExtent)
+            );
+        }
+    }
+
+    #[test]
+    fn light_grid_is_stable_on_both_axes_without_quantizing_depth() {
+        let half = [37.0, 19.0, 70.0];
+        let far = [113.0, 89.0, 160.0];
+        for direction in [[-0.58, -1.0, -0.77], [0.0, -1.0, 0.0]] {
+            for step in -128..=128 {
+                let t = step as f32 * 0.047;
+                let center = [t * 0.47, 1.15 - t * 0.7, t];
+                let single = DirectionalShadowConfig::new(1024, center, half, 0.002).unwrap();
+                let reference = light_orthographic_view_projection(direction, single).unwrap();
+                let one = super::cascade_light_matrices(direction, single).unwrap();
+                assert_eq!(one, ([reference; 2], 1));
+                let config = single.with_far_cascade(far).unwrap();
+                let (both, count) = super::cascade_light_matrices(direction, config).unwrap();
+                assert_eq!(count, 2);
+                for matrix in both {
+                    let focus = transform_point(matrix, center);
+                    for axis in 0..2 {
+                        assert_eq!((matrix[12 + axis] * 512.0).fract(), 0.0);
+                        assert!(focus[axis].abs() * 512.0 <= 0.5001);
+                    }
+                    assert!((focus[2] - 0.5).abs() < 0.00001);
+                }
+                assert_eq!(both[0][14], reference[14]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or DX12 adapter"]
+    fn cascade_limits_and_rejected_updates_preserve_the_active_map() {
+        use super::{DirectionalShadowError::InvalidResolution, GpuDirectionalShadow};
+        use yuyib_render::{ClearColor, OffscreenRenderer};
+
+        let mut target = OffscreenRenderer::new(32, 32).unwrap();
+        target.render_frame(ClearColor::linear(0.0, 0.0, 0.0, 1.0), |frame| {
+            let size = frame.device().limits().max_texture_dimension_2d;
+            let single = |n| DirectionalShadowConfig::new(n, [0.0; 3], [3.0; 3], 0.002).unwrap();
+            let light = [0.75, -1.0, -0.3];
+            let huge = single((size + 1).next_power_of_two());
+            assert_eq!(
+                GpuDirectionalShadow::create_for_frame(frame, huge, light).err(),
+                Some(InvalidResolution)
+            );
+            let dual = |n| single(n).with_far_cascade([11.0; 3]).unwrap();
+            let mut map = GpuDirectionalShadow::create_for_frame(frame, dual(32), light).unwrap();
+            let before = map.light_view_projs;
+            let binding = map.params_buffer().clone();
+            for config in [single(32), dual(64)] {
+                assert_eq!(
+                    map.update_light_for_frame(frame, config, light),
+                    Err(InvalidResolution)
+                );
+            }
+            assert_eq!(
+                map.update_light_for_frame(frame, dual(32), [f32::NAN; 3]),
+                Err(DirectionalShadowError::InvalidLightDirection)
+            );
+            let extreme = dual(32).with_focus_center([f32::MAX; 3]).unwrap();
+            assert_eq!(
+                map.update_light_for_frame(frame, extreme, light),
+                Err(DirectionalShadowError::InvalidFocusCenter)
+            );
+            assert_eq!(map.light_view_projs, before);
+            assert_eq!(map.params_buffer(), &binding);
+            assert_eq!(map.bindings.len(), 1);
+        });
     }
 
     #[test]
@@ -1259,6 +1410,25 @@ mod tests {
         assert!(super::SHADOW_CASTER_FACTOR_WGSL.contains("alpha_cutoff"));
         assert!(super::SHADOW_CASTER_TEXTURED_WGSL.contains("discard"));
         assert!(super::SHADOW_CASTER_TEXTURED_WGSL.contains("base_color_texture"));
+    }
+
+    #[test]
+    fn dual_coverage_keeps_oblique_casters_outside_the_world_xz_square() {
+        let config = DirectionalShadowConfig::new(1024, [0.0; 3], [40.0, 40.0, 70.0], 0.002)
+            .unwrap()
+            .with_far_cascade([120.0, 120.0, 160.0])
+            .unwrap();
+        let direction = [-0.9, -0.4, 0.0];
+        let (matrices, _) = super::cascade_light_matrices(direction, config).unwrap();
+        let caster = [139.5, 62.0, 0.0];
+        let [x, y, z, _] = transform_point(matrices[1], caster);
+        assert!(x.abs() < 0.001 && y.abs() < 0.001 && (0.0..1.0).contains(&z));
+        assert!(super::shadow_coverage_contains(caster, config, 0.0));
+        assert!(!super::shadow_coverage_contains(
+            [300.0, 0.0, 0.0],
+            config,
+            0.0
+        ));
     }
 
     #[test]

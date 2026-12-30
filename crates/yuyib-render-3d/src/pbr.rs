@@ -2043,44 +2043,11 @@ fn diffuse_irradiance(normal: vec3<f32>) -> vec3<f32> {
         vec3<f32>(0.0)
     );
 }
-fn sample_cascade_pcf(world_position: vec3<f32>, cascade: i32, light_vp: mat4x4<f32>) -> f32 {
-    let light_clip = light_vp * vec4<f32>(world_position, 1.0);
-    let ndc = light_clip.xyz / light_clip.w;
-    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    let depth = ndc.z;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth < 0.0 || depth > 1.0) {
-        return -1.0;
-    }
-    let bias = shadow.params.y;
-    let texel = max(shadow.params.z, 0.000001);
-    var visibility = 0.0;
-    for (var x = -1; x <= 1; x = x + 1) {
-        for (var y = -1; y <= 1; y = y + 1) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            visibility = visibility + textureSampleCompare(
-                shadow_map, shadow_sampler, uv + offset, cascade, depth - bias
-            );
-        }
-    }
-    return visibility / 9.0;
-}
+",
+    include_str!("shadow/receiver.wgsl"),
+    r"
 fn sample_directional_shadow(world_position: vec3<f32>) -> f32 {
-    // Nested orthos: a receiver inside the near slab is also inside the far
-    // slab. Occluders outside the near XY only land in the far map, so we must
-    // combine both (min = most shadowed). Preferring near alone left feet fully
-    // lit whenever nearby buildings sat just outside the tight cascade.
-    var visibility = 1.0;
-    let near = sample_cascade_pcf(world_position, 0, shadow.light_view_proj_0);
-    if (near >= 0.0) {
-        visibility = min(visibility, near);
-    }
-    if (shadow.params.w > 1.5) {
-        let far = sample_cascade_pcf(world_position, 1, shadow.light_view_proj_1);
-        if (far >= 0.0) {
-            visibility = min(visibility, far);
-        }
-    }
-    return visibility;
+    return filtered_shadow(world_position, true);
 }
 @fragment fn fs_main(
     input: VertexOutput, @builtin(front_facing) front_facing: bool,
@@ -2236,44 +2203,11 @@ fn diffuse_irradiance(normal: vec3<f32>) -> vec3<f32> {
         vec3<f32>(0.0)
     );
 }
-fn sample_cascade_pcf(world_position: vec3<f32>, cascade: i32, light_vp: mat4x4<f32>) -> f32 {
-    let light_clip = light_vp * vec4<f32>(world_position, 1.0);
-    let ndc = light_clip.xyz / light_clip.w;
-    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    let depth = ndc.z;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth < 0.0 || depth > 1.0) {
-        return -1.0;
-    }
-    let bias = shadow.params.y;
-    let texel = max(shadow.params.z, 0.000001);
-    var visibility = 0.0;
-    for (var x = -1; x <= 1; x = x + 1) {
-        for (var y = -1; y <= 1; y = y + 1) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            visibility = visibility + textureSampleCompare(
-                shadow_map, shadow_sampler, uv + offset, cascade, depth - bias
-            );
-        }
-    }
-    return visibility / 9.0;
-}
+",
+    include_str!("shadow/receiver.wgsl"),
+    r"
 fn sample_directional_shadow(world_position: vec3<f32>) -> f32 {
-    // Nested orthos: a receiver inside the near slab is also inside the far
-    // slab. Occluders outside the near XY only land in the far map, so we must
-    // combine both (min = most shadowed). Preferring near alone left feet fully
-    // lit whenever nearby buildings sat just outside the tight cascade.
-    var visibility = 1.0;
-    let near = sample_cascade_pcf(world_position, 0, shadow.light_view_proj_0);
-    if (near >= 0.0) {
-        visibility = min(visibility, near);
-    }
-    if (shadow.params.w > 1.5) {
-        let far = sample_cascade_pcf(world_position, 1, shadow.light_view_proj_1);
-        if (far >= 0.0) {
-            visibility = min(visibility, far);
-        }
-    }
-    return visibility;
+    return filtered_shadow(world_position, true);
 }
 @fragment fn fs_main(
     input: VertexOutput, @builtin(front_facing) front_facing: bool,

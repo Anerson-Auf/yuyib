@@ -6350,7 +6350,8 @@ fn fs_main() -> @location(0) vec4<f32> {
 }
 ";
 
-const TEXTURED_SKINNED_MESH_WGSL: &str = r"
+const TEXTURED_SKINNED_MESH_WGSL: &str = concat!(
+    r"
 struct Camera { view_projection: mat4x4<f32>, };
 struct Instance {
     model: mat4x4<f32>,
@@ -6406,24 +6407,11 @@ fn skin_matrix(joints: vec4<u32>, weights: vec4<f32>) -> mat4x4<f32> {
     output.world_position = world_position.xyz;
     return output;
 }
-fn sample_cascade(world_position: vec3<f32>, layer: i32, matrix: mat4x4<f32>) -> f32 {
-    let clip = matrix * vec4<f32>(world_position, 1.0);
-    let ndc = clip.xyz / clip.w;
-    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
-        return -1.0;
-    }
-    return textureSampleCompare(shadow_map, shadow_sampler, uv, layer, ndc.z - shadow.params.y);
-}
+",
+    include_str!("shadow/receiver.wgsl"),
+    r"
 fn sample_shadow(world_position: vec3<f32>) -> f32 {
-    var visibility = 1.0;
-    let near = sample_cascade(world_position, 0, shadow.light_view_proj_0);
-    if (near >= 0.0) { visibility = min(visibility, near); }
-    if (shadow.params.w > 1.5) {
-        let far = sample_cascade(world_position, 1, shadow.light_view_proj_1);
-        if (far >= 0.0) { visibility = min(visibility, far); }
-    }
-    return visibility;
+    return filtered_shadow(world_position, false);
 }
 fn skin_base(uv: vec2<f32>) -> vec4<f32> {
     let base = textureSample(base_color_texture, base_color_sampler, uv) * instance.color;
@@ -6452,7 +6440,8 @@ fn skin_base(uv: vec2<f32>) -> vec4<f32> {
 @fragment fn fs_shadow(input: VertexOutput) {
     _ = skin_base(input.tex_coord);
 }
-";
+"
+);
 
 /// A mesh with positions, indices and mandatory primary UV coordinates on the GPU.
 ///

@@ -16,6 +16,54 @@ use yuyib_render_3d::{
 
 const MASK: AlphaMode = AlphaMode::Mask { cutoff: 0.5 };
 
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn textured_skin_receives_a_soft_outer_cascade_edge() -> Result<()> {
+    use yuyib_assets::Assets;
+    use yuyib_ecs::prelude::World;
+    use yuyib_game_3d::{DirectionalLight3d, Model3d, Transform3d};
+    use yuyib_render_3d::{Camera3d, DirectionalShadowPolicy, MeshTransform3d};
+
+    // Вне кадра крыша. Красная секция пересекает край её тени,
+    // синяя секция и фон в измерение не входят.
+    let mut f = Fixture::new(AlphaMode::Opaque)?;
+    let mut world = World::new();
+    let mut models = Assets::new();
+    world.spawn((DirectionalLight3d::new([0., -1., 0.], [1.; 3], 0.72)?,));
+    world.spawn((
+        Model3d::new(models.insert(yuyib_model::Model::cube(0.5)?)),
+        Transform3d::from_translation([0., 4., 0.]).with_scale([8., 0.2, 8.]),
+    ));
+    let policy = DirectionalShadowPolicy::new(256, [0.4, 0.4, 5.], 0.001, 0.0)?
+        .with_far_cascade([1.2, 1.2, 6.])?;
+    let cfg = Game3dSceneConfig::new(4)?.with_shading(Game3dShading::Pbr);
+    let mut scene =
+        Game3dScene::new(env!("CARGO_MANIFEST_DIR"), cfg)?.with_directional_shadow(policy);
+    *scene.camera_mut() = Camera3d::new([0., 1.3, 4.], [0., 1.3, 0.], [0., 1., 0.], 0.82, 0.1, 25.);
+    let snapshot = scene.extract_snapshot(&mut world, &models, [super::W, super::H])?;
+    let mut stage = Stage {
+        scene,
+        models,
+        views: vec![snapshot],
+    };
+    let model = MeshTransform3d::new([0.55, 0., 0.], [0.; 3], [1.; 3]).matrix()?;
+    let skin = f.gpu.skin_draw(&f.poses[0], model)?;
+    let image = stage.capture(&mut f.target, &[skin], &[0])?;
+    let mut dark = 0;
+    let mut band = 0;
+    let mut lit = 0;
+    for &[r, g, b, _] in image.pixels.as_chunks::<4>().0 {
+        if r > g && r > b {
+            dark += usize::from(r < 25);
+            band += usize::from((40..=160).contains(&r));
+            lit += usize::from(r > 165);
+        }
+    }
+    println!("red_dark={dark} red_lit={lit} edge_pixels={band}");
+    assert!(dark > 500 && lit > 500 && band > 25);
+    Ok(())
+}
+
 fn rejected(
     stage: &mut Stage,
     target: &mut OffscreenRenderer,
