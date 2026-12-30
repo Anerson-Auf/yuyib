@@ -91,7 +91,9 @@ impl UniformList {
         let bottom = top + self.row;
         let offset = state.scroll_offset(self.id);
         let next = offset.max(bottom.saturating_sub(self.height)).min(top);
-        state.scroll_offsets.insert(self.id, next);
+        if offset != next {
+            state.scroll_offsets.insert(self.id, next);
+        }
         true
     }
 

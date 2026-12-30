@@ -25,11 +25,17 @@
 
 mod focus;
 mod list;
+mod navigation;
 #[cfg(test)]
 mod tests;
+mod view;
+#[cfg(test)]
+mod view_tests;
 
 pub(super) use focus::{focus_target, reveal_focus};
 pub use list::UniformList;
+pub use navigation::{Choice, Navigation, menu_button, tabs};
+pub use view::{View, ViewLayer, ViewState};
 
 use super::{
     Dimension, LayoutConstraints, LayoutKind, UiAction, UiBuilder, UiError, UiLimits, UiResponse,
@@ -64,6 +70,8 @@ impl<A> Component<A> for Element<A> {
 enum Binding<A> {
     Activate(A),
     Change(Box<dyn Fn(bool) -> A>),
+    Tab(WidgetId, A),
+    Menu(Vec<Choice<A>>),
 }
 
 /// Per-tree bindings for events from the native pointer and keyboard paths.
@@ -82,12 +90,12 @@ impl<A: Clone> ActionMap<A> {
     pub fn resolve(&self, response: &UiResponse) -> Option<A> {
         response.actions().iter().find_map(|event| match *event {
             UiAction::Clicked(id) | UiAction::Activated(id) => match self.0.get(&id)? {
-                Binding::Activate(action) => Some(action.clone()),
-                Binding::Change(_) => None,
+                Binding::Activate(action) | Binding::Tab(_, action) => Some(action.clone()),
+                Binding::Change(_) | Binding::Menu(_) => None,
             },
             UiAction::Toggled(id, value) => match self.0.get(&id)? {
                 Binding::Change(change) => Some(change(value)),
-                Binding::Activate(_) => None,
+                _ => None,
             },
             _ => None,
         })
@@ -159,6 +167,10 @@ impl<A> Element<A> {
             .map(|(id, binding)| {
                 let mapped = match binding {
                     Binding::Activate(action) => Binding::Activate(wrap(action)),
+                    Binding::Tab(group, action) => Binding::Tab(group, wrap(action)),
+                    Binding::Menu(items) => {
+                        Binding::Menu(items.into_iter().map(|item| item.map(&wrap)).collect())
+                    }
                     Binding::Change(change) => {
                         let wrap = wrap.clone();
                         Binding::Change(Box::new(move |value| wrap(change(value))))
@@ -194,6 +206,11 @@ impl<A> Element<A> {
             limits,
         }
         .build()?;
+        for (trigger, binding) in &self.bindings {
+            if let Binding::Menu(items) = binding {
+                navigation::validate_choices(*trigger, items)?;
+            }
+        }
         tree.component_focus = true;
         Ok((tree, ActionMap(self.bindings.into_iter().collect())))
     }
