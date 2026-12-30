@@ -22,6 +22,8 @@ pub enum TopDownPlayableError2d {
     InvalidCamera,
     /// Компонента внешней оси неконечна.
     InvalidAxis,
+    /// Нарушен формат снимка или параметры актёра отличаются от сохранённых.
+    InvalidCheckpoint(&'static str),
     /// Лимит вне допустимого диапазона.
     InvalidBudget {
         /// Поле параметров движения.
@@ -63,6 +65,7 @@ impl fmt::Display for TopDownPlayableError2d {
             Self::InvalidSpeed => f.write_str("speed must be finite and nonnegative"),
             Self::InvalidCamera => f.write_str("invalid top-down camera settings"),
             Self::InvalidAxis => f.write_str("move axis must be finite"),
+            Self::InvalidCheckpoint(field) => write!(f, "invalid top-down checkpoint ({field})"),
             Self::InvalidBudget {
                 setting,
                 value,

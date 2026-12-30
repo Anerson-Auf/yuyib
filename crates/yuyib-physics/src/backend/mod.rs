@@ -323,6 +323,12 @@ pub struct DynamicsFixedStepper2d {
 }
 
 impl DynamicsFixedStepper2d {
+    /// Остаток времени до накопления следующего полного шага, в единицах входа.
+    #[must_use]
+    pub const fn accumulated_time(&self) -> f32 {
+        self.accumulator
+    }
+
     /// Creates a stepper with a positive fixed dt and step budget.
     ///
     /// # Errors

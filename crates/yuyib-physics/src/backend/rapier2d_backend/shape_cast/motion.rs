@@ -369,6 +369,21 @@ impl RapierDynamicsWorld2d {
         Ok((actor, *handle, shape))
     }
 
+    /// Возвращает текущий центр, форму и группы без запроса движения и шага мира.
+    ///
+    /// # Errors
+    ///
+    /// Неизвестное тело или неподдерживаемая форма кинематического актёра.
+    pub fn top_down_state(
+        &self,
+        body: BodyId2d,
+    ) -> Result<([f32; 2], CastShape2d, CollisionGroups2d), TopDownMoveError2d> {
+        let (actor, handle, shape) = self.top_down_actor(body)?;
+        let layers = self.colliders[handle].collision_groups();
+        let groups = CollisionGroups2d::new(layers.memberships.bits(), layers.filter.bits());
+        Ok((actor.translation().to_array(), shape, groups))
+    }
+
     /// Проверяет и сразу применяет движение сверху. Берёт форму, центр и группы
     /// самого тела. Не вызывает шаг мира и не меняет скорости других тел.
     ///
@@ -384,20 +399,9 @@ impl RapierDynamicsWorld2d {
         translation: [f32; 2],
         options: TopDownMoveOptions2d,
     ) -> Result<TopDownMove2d, TopDownMoveError2d> {
-        let (actor, handle, shape) = self.top_down_actor(body)?;
-        let layers = self.colliders[handle].collision_groups();
-        let groups = CollisionGroups2d {
-            memberships: layers.memberships.bits(),
-            filter: layers.filter.bits(),
-        };
-        let motion = self.resolve_top_down_motion(
-            actor.translation().to_array(),
-            shape,
-            translation,
-            groups,
-            Some(body),
-            options,
-        )?;
+        let (center, shape, groups) = self.top_down_state(body)?;
+        let motion =
+            self.resolve_top_down_motion(center, shape, translation, groups, Some(body), options)?;
         if Vector::from_array(motion.translation) != Vector::ZERO {
             self.set_translation(body, motion.position)?;
         }

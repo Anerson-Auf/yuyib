@@ -1,5 +1,6 @@
 //! Профиль движения сверху на фиксированных тактах Rapier.
 
+mod checkpoint;
 mod error;
 #[cfg(test)]
 mod tests;
@@ -418,12 +419,7 @@ impl TopDownPlayable2d {
     }
 
     fn sync_view(&mut self, profile: &mut Game2dProfile, pose: TopDownPose2d, dt: f32) {
-        if let Some(mut sprite) = profile.world_mut().get_mut::<Sprite2d>(self.actor()) {
-            sprite.position = pose.position;
-            if self.rotate_sprite {
-                sprite.rotation_radians = pose.rotation_radians;
-            }
-        }
+        self.sync_sprite(profile, pose);
         let camera = self.controls.camera_follow_mut();
         let _ = camera.tick(dt);
         camera.apply_cinematic(
@@ -434,6 +430,15 @@ impl TopDownPlayable2d {
             dt,
             None,
         );
+    }
+
+    fn sync_sprite(&self, profile: &mut Game2dProfile, pose: TopDownPose2d) {
+        if let Some(mut sprite) = profile.world_mut().get_mut::<Sprite2d>(self.actor()) {
+            sprite.position = pose.position;
+            if self.rotate_sprite {
+                sprite.rotation_radians = pose.rotation_radians;
+            }
+        }
     }
 
     /// Отрисовывает снимок. Ограничение по размеру цели действует только на этот

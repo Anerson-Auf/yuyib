@@ -278,6 +278,12 @@ impl Game2dScene {
         self.mask = mask;
     }
 
+    /// Камера следующего кадра без извлечения сцены.
+    #[must_use]
+    pub const fn camera(&self) -> Camera2d {
+        self.config.camera
+    }
+
     /// Returns the mutable camera used by the next extraction and render.
     #[must_use]
     pub const fn camera_mut(&mut self) -> &mut Camera2d {
