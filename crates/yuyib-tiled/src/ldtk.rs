@@ -28,6 +28,7 @@ use super::{
 pub const LDTK_PROJECT_MEDIA_TYPE: &str = "application/vnd.yuyib.ldtk-project+json";
 
 const FORMAT_NAME: &str = "ldtk.project";
+const FORMAT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+grid.1");
 
 /// Host-supplied external LDtk level document (`uri` = level `externalRelPath`).
 #[derive(Clone, Copy, Debug)]
@@ -211,7 +212,7 @@ impl AssetImporter<ImportedTiledMap> for LdtkProjectImporter {
     type Error = TiledImportError;
 
     fn descriptor(&self) -> ImporterDescriptor {
-        ImporterDescriptor::new(FORMAT_NAME, env!("CARGO_PKG_VERSION"))
+        ImporterDescriptor::new(FORMAT_NAME, FORMAT_VERSION)
             .with_extension("ldtk")
             .with_media_type(LDTK_PROJECT_MEDIA_TYPE)
     }
@@ -394,6 +395,9 @@ struct RawFieldInstance {
 struct ResolvedTileset {
     uid: i64,
     def: RawTilesetDef,
+    stride: u32,
+    columns: u32,
+    rows: u32,
     image_uri: String,
     region_base: u32,
 }
@@ -449,6 +453,12 @@ fn convert_project(
     }
 
     let grid = [layers[0].c_wid, layers[0].c_hei];
+    if grid.contains(&0) || grid[0] > limits.max_width || grid[1] > limits.max_height {
+        return Err(TiledImportError::GridOutOfLimits {
+            grid,
+            limit: [limits.max_width, limits.max_height],
+        });
+    }
     let tile_size = layers[0].grid_size;
     if tile_size == 0 {
         return Err(TiledImportError::Unsupported(
@@ -468,9 +478,22 @@ fn convert_project(
         }
     }
 
-    let cell_count = usize::try_from(u64::from(grid[0]) * u64::from(grid[1]))
-        .map_err(|_| TiledImportError::Unsupported("ldtk map area too large"))?;
+    let cell_count = u64::from(grid[0]) * u64::from(grid[1]);
 
+    // A sparse LDtk layer can declare a huge grid with just one tile.
+    let visual_count = layers
+        .iter()
+        .filter(|layer| {
+            layer.visible != Some(false)
+                && matches!(layer.layer_type.as_str(), "Tiles" | "AutoLayer")
+        })
+        .count();
+    if cell_count > (super::layers::MAX_CELLS / visual_count.max(1)) as u64 {
+        return Err(TiledImportError::Unsupported(
+            "ldtk map exceeds cell budget",
+        ));
+    }
+    let cell_count = cell_count as usize;
     let mut visual_layers = Vec::new();
     let mut solid = vec![false; cell_count];
     let mut object_layers = Vec::new();
@@ -482,6 +505,7 @@ fn convert_project(
         if layer.visible == Some(false) {
             continue;
         }
+        super::validate_layer_name(&layer.identifier, limits)?;
         match layer.layer_type.as_str() {
             "Tiles" | "AutoLayer" => {
                 if visual_layers.len() >= limits.max_visual_tile_layers {
@@ -508,8 +532,7 @@ fn convert_project(
                 } else {
                     &layer.auto_layer_tiles
                 };
-                let (cells, flips) =
-                    decode_tile_layer(tiles, grid, tile_size, &resolved.def, resolved.region_base)?;
+                let (cells, flips) = decode_tile_layer(tiles, grid, tile_size, resolved)?;
                 let offset_px = [layer.px_total_offset_x, layer.px_total_offset_y];
                 if !offset_px.iter().all(|value| value.is_finite()) {
                     return Err(TiledImportError::Unsupported(
@@ -585,7 +608,7 @@ fn convert_project(
         TextureSize::new(tile_size, tile_size).map_err(TiledImportError::TextureSize)?;
     let mut imported_tilesets = Vec::with_capacity(used_tilesets.len());
     for resolved in &used_tilesets {
-        let region_origins = build_region_origins(&resolved.def, limits)?;
+        let region_origins = resolved.region_origins();
         imported_tilesets.push(ImportedTiledTileset2d::new(
             resolved.image_uri.clone(),
             [resolved.def.px_wid, resolved.def.px_hei],
@@ -696,87 +719,89 @@ fn ensure_tileset(
         return Err(TiledImportError::ImageUri);
     }
     let base = *region_base;
-    let tile_count = estimate_tile_count(&def)?;
+    let stride = tile_size
+        .checked_add(def.spacing)
+        .ok_or(TiledImportError::Unsupported(
+            "ldtk tileset stride overflow",
+        ))?;
+    let usable_w = def.px_wid.saturating_sub(def.padding);
+    let usable_h = def.px_hei.saturating_sub(def.padding);
+    if usable_w < tile_size || usable_h < tile_size {
+        return Err(TiledImportError::Unsupported(
+            "ldtk tileset has no tile regions",
+        ));
+    }
+    let columns = (usable_w - tile_size) / stride + 1;
+    let rows = (usable_h - tile_size) / stride + 1;
+    let tile_count = columns
+        .checked_mul(rows)
+        .ok_or(TiledImportError::Unsupported(
+            "ldtk tileset tile count overflow",
+        ))?;
+    if tile_count > limits.max_tileset_tiles {
+        return Err(TiledImportError::TilesetTooLarge {
+            tiles: tile_count,
+            limit: limits.max_tileset_tiles,
+        });
+    }
     *region_base = region_base
         .checked_add(tile_count)
         .ok_or(TiledImportError::Unsupported("ldtk region base overflow"))?;
     used.push(ResolvedTileset {
         uid,
         def,
+        stride,
+        columns,
+        rows,
         image_uri,
         region_base: base,
     });
     Ok(used.len() - 1)
 }
 
-fn estimate_tile_count(def: &RawTilesetDef) -> Result<u32, TiledImportError> {
-    let tile = def.tile_grid_size;
-    if tile == 0 {
-        return Err(TiledImportError::Unsupported(
-            "ldtk tileGridSize must be positive",
-        ));
-    }
-    let stride = tile.saturating_add(def.spacing);
-    let usable_w = def.px_wid.saturating_sub(def.padding);
-    let usable_h = def.px_hei.saturating_sub(def.padding);
-    if usable_w < tile || usable_h < tile {
-        return Err(TiledImportError::Unsupported(
-            "ldtk tileset has no tile regions",
-        ));
-    }
-    let columns = (usable_w - tile) / stride + 1;
-    let rows = (usable_h - tile) / stride + 1;
-    columns
-        .checked_mul(rows)
-        .ok_or(TiledImportError::Unsupported(
-            "ldtk tileset tile count overflow",
-        ))
-}
-
-fn build_region_origins(
-    def: &RawTilesetDef,
-    limits: &TiledImportLimits,
-) -> Result<Vec<PixelPoint>, TiledImportError> {
-    let tile = def.tile_grid_size;
-    if tile == 0 {
-        return Err(TiledImportError::Unsupported(
-            "ldtk tileGridSize must be positive",
-        ));
-    }
-    let mut origins = Vec::new();
-    let mut y = def.padding;
-    while y + tile <= def.px_hei {
-        let mut x = def.padding;
-        while x + tile <= def.px_wid {
-            if origins.len() as u32 >= limits.max_tileset_tiles {
-                return Err(TiledImportError::TilesetTooLarge {
-                    tiles: limits.max_tileset_tiles.saturating_add(1),
-                    limit: limits.max_tileset_tiles,
+impl ResolvedTileset {
+    fn region_origins(&self) -> Vec<PixelPoint> {
+        // Count and extent were checked once, before decoding any tile.
+        let mut origins = Vec::with_capacity((self.columns * self.rows) as usize);
+        for row in 0..self.rows {
+            for column in 0..self.columns {
+                origins.push(PixelPoint {
+                    x: self.def.padding + column * self.stride,
+                    y: self.def.padding + row * self.stride,
                 });
             }
-            origins.push(PixelPoint { x, y });
-            x = x
-                .checked_add(tile + def.spacing)
-                .ok_or(TiledImportError::Unsupported("ldtk tileset grid overflow"))?;
         }
-        y = y
-            .checked_add(tile + def.spacing)
-            .ok_or(TiledImportError::Unsupported("ldtk tileset grid overflow"))?;
+        origins
     }
-    if origins.is_empty() {
-        return Err(TiledImportError::Unsupported(
-            "ldtk tileset has no tile regions",
-        ));
+
+    fn region_index(&self, src: [u32; 2]) -> Result<u32, TiledImportError> {
+        if src[0] < self.def.padding || src[1] < self.def.padding {
+            return Err(TiledImportError::Unsupported(
+                "ldtk tile src inside padding",
+            ));
+        }
+        let [x, y] = src.map(|value| value - self.def.padding);
+        if !x.is_multiple_of(self.stride) || !y.is_multiple_of(self.stride) {
+            return Err(TiledImportError::Unsupported(
+                "ldtk tile src does not align to tileset grid",
+            ));
+        }
+        let col = x / self.stride;
+        let row = y / self.stride;
+        if col >= self.columns || row >= self.rows {
+            return Err(TiledImportError::Unsupported(
+                "ldtk tile src outside tileset",
+            ));
+        }
+        Ok(self.region_base + row * self.columns + col)
     }
-    Ok(origins)
 }
 
 fn decode_tile_layer(
     tiles: &[RawTileInstance],
     grid: [u32; 2],
     tile_size: u32,
-    def: &RawTilesetDef,
-    region_base: u32,
+    atlas: &ResolvedTileset,
 ) -> Result<(Vec<Option<u32>>, Vec<TileFlip2d>), TiledImportError> {
     let expected = usize::try_from(u64::from(grid[0]) * u64::from(grid[1]))
         .map_err(|_| TiledImportError::Unsupported("ldtk map area too large"))?;
@@ -804,12 +829,7 @@ fn decode_tile_layer(
         }
         let index = usize::try_from(u64::from(row) * u64::from(grid[0]) + u64::from(column))
             .map_err(|_| TiledImportError::Unsupported("ldtk map area too large"))?;
-        let local = src_to_region_index(src, tile_size, def)?;
-        cells[index] = Some(
-            region_base
-                .checked_add(local)
-                .ok_or(TiledImportError::Unsupported("ldtk global region overflow"))?,
-        );
+        cells[index] = Some(atlas.region_index(src)?);
         flips[index] = TileFlip2d {
             horizontal: tile.f & 1 != 0,
             vertical: tile.f & 2 != 0,
@@ -817,46 +837,6 @@ fn decode_tile_layer(
         };
     }
     Ok((cells, flips))
-}
-
-fn src_to_region_index(
-    src: [u32; 2],
-    tile_size: u32,
-    def: &RawTilesetDef,
-) -> Result<u32, TiledImportError> {
-    if def.tile_grid_size != tile_size {
-        return Err(TiledImportError::Unsupported(
-            "ldtk tile src tileset grid mismatch",
-        ));
-    }
-    if src[0] < def.padding || src[1] < def.padding {
-        return Err(TiledImportError::Unsupported(
-            "ldtk tile src inside padding",
-        ));
-    }
-    let local_x = src[0] - def.padding;
-    let local_y = src[1] - def.padding;
-    let stride = tile_size + def.spacing;
-    if !local_x.is_multiple_of(stride) || !local_y.is_multiple_of(stride) {
-        return Err(TiledImportError::Unsupported(
-            "ldtk tile src does not align to tileset grid",
-        ));
-    }
-    let usable = def.px_wid.saturating_sub(def.padding);
-    if usable < tile_size {
-        return Err(TiledImportError::Unsupported("ldtk tileset too small"));
-    }
-    let columns = (usable - tile_size) / stride + 1;
-    let col = local_x / stride;
-    let row = local_y / stride;
-    if col >= columns {
-        return Err(TiledImportError::Unsupported(
-            "ldtk tile src column out of range",
-        ));
-    }
-    row.checked_mul(columns)
-        .and_then(|value| value.checked_add(col))
-        .ok_or(TiledImportError::Unsupported("ldtk tile index overflow"))
 }
 
 fn convert_entity(

@@ -15,6 +15,8 @@
 //! For infinite maps, use [TiledMapImporter::import_region] for a single window
 //! or [TiledMapImporter::stream] to follow a camera on a background worker.
 //!
+//! Готовые карты, кэш и загрузка из ypack описаны в модуле [cook].
+//!
 //! Explicitly out of scope for this slice: hex/iso,
 //! object templates and text. LDtk tiles remain square (format
 //! constraint); use Tiled for non-square atlases.
@@ -23,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 mod chunks;
+pub mod cook;
 mod encoding;
 mod layers;
 mod ldtk;

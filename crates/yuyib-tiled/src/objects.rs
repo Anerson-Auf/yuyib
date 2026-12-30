@@ -88,7 +88,7 @@ pub enum TiledObjectShape2d {
 /// One imported object from an object layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedTiledObject2d {
-    visible: bool,
+    pub(super) visible: bool,
     name: String,
     class: String,
     position_px: [f32; 2],
@@ -333,9 +333,9 @@ fn point_in_polygon(point: [f32; 2], vertices: &[[f32; 2]]) -> bool {
 /// One imported object layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedTiledObjectLayer2d {
-    visual_layers_before: usize,
-    visible: bool,
-    parallax: [f32; 2],
+    pub(super) visual_layers_before: usize,
+    pub(super) visible: bool,
+    pub(super) parallax: [f32; 2],
     name: String,
     objects: Vec<ImportedTiledObject2d>,
 }
