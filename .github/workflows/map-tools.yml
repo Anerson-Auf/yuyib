@@ -9,6 +9,9 @@ on:
       - "crates/yuyib-assets/src/**"
       - "crates/yuyib-profile-2d/src/camera_*.rs"
       - "crates/yuyib-profile-2d/src/map_camera.rs"
+      - "crates/yuyib-profile-2d/src/level_nav*"
+      - "crates/yuyib-profile-2d/src/level_nav/**"
+      - "crates/yuyib-app/src/lib.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
       - "crates/yuyib-render-3d/src/picking.rs"
       - "crates/yuyib/examples/scene_views.rs"
@@ -22,6 +25,9 @@ on:
       - "crates/yuyib-assets/src/**"
       - "crates/yuyib-profile-2d/src/camera_*.rs"
       - "crates/yuyib-profile-2d/src/map_camera.rs"
+      - "crates/yuyib-profile-2d/src/level_nav*"
+      - "crates/yuyib-profile-2d/src/level_nav/**"
+      - "crates/yuyib-app/src/lib.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
       - "crates/yuyib-render-3d/src/picking.rs"
       - "crates/yuyib/examples/scene_views.rs"
@@ -61,14 +67,19 @@ jobs:
         run: cargo test --workspace --locked
       - name: Lint the tools and examples
         run: cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
-      - name: Check the sample map
-        run: cargo run --locked -p yuyib-map-tools --bin mapcheck -- check --strict --schema examples/survey.schema.json examples/survey.tmx
+      - name: Validate both floors
+        shell: pwsh
+        run: |
+          foreach ($map in 'survey.tmx', 'upper.tmx') {
+            cargo run --locked -p yuyib-map-tools --bin mapcheck -- check --strict --schema examples/survey.schema.json (Join-Path examples $map)
+            if ($LASTEXITCODE) { throw "Invalid floor $map" }
+          }
       - name: Load the layout and advance the sprite animation
         run: cargo run --locked -p yuyib-map-studio --example load_design -- examples/panel.yui examples/rotor.ysprite
       - name: Check the paired 2D and 3D views without a GPU
         working-directory: .
         run: cargo test --locked -p yuyib --no-default-features --features game,two-d,three-d --example scene_views --target-dir tools/maps/target
-      - name: Check map and follow cameras
+      - name: Check cameras and inter-floor paths
         working-directory: .
         run: cargo test --locked -p yuyib-profile-2d --lib --target-dir tools/maps/target
       - name: Check transformed normals and 3D picking

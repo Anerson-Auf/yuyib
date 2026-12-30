@@ -30,7 +30,7 @@
 | 3D rendering | usable MVP | validated CSM, TAA/GTAO, GPU instancing, timestamps |
 | Shader API | not as planned | high-level effects/material templates |
 | Physics | Rapier 2D и 3D, контроллер платформера | Настройка физики в редакторе, [проверка кэша тайлов](https://github.com/Anerson-Auf/yuyib/pull/16) |
-| Navigation | early partial | agent navmesh, smoothing, dynamic obstacles |
+| Navigation | A* в сетке, маршруты между этажами через `LevelNav2d` | Навигационные сетки для агентов, сглаживание пути, проверка [подвижных препятствий](https://github.com/Anerson-Auf/yuyib/pull/16) |
 | Gameplay | partial | persistence, UI composition, authority/replication |
 | Native UI | Компоненты, виртуальные списки, текстовое поле и ввод IME | Системная доступность окна, интеграция с приложением |
 | WebView | partial | facade decision, focus/accessibility/composition |
@@ -64,6 +64,11 @@
    [Просмотрщик](../site/src/guides/scene-views.md#передать-карту-одним-файлом)
    открывает пакет без соседних файлов. F5 использует тот же формат.
    Путь задаётся заново по двум клеткам и виден в обеих камерах.
+5. [Открыть два этажа](../site/src/guides/scene-views.md#маршрут-между-этажами)
+   из `tools/maps/examples/levels.yworld`. Короткий путь между комнатами
+   проходит через тоннель за 35 шагов. В обеих камерах маршрут обрывается
+   у стены. Нажатие Enter следует выбранной связи. Поиск по сеткам без
+   окна показан в [level_route](../../crates/yuyib-profile-2d/examples/level_route.rs).
 
 В [Windows CI](../../.github/workflows/map-tools.yml) отдельно проверяется
 workspace `tools/maps`. Проверки окна просмотра, рендера интерфейса и теней
