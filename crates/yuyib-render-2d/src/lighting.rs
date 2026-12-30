@@ -5,7 +5,7 @@ use std::{error::Error, fmt, mem::size_of};
 use bytemuck::{Pod, Zeroable};
 use yuyib_render::{RenderFrame, RenderViewport, wgpu};
 
-use crate::{Camera2d, SpriteClipRect2d, SpriteRenderError};
+use crate::{Camera2d, FrameDevice2d, SpriteClipRect2d, SpriteRenderError};
 
 #[cfg(test)]
 mod tests;
@@ -523,7 +523,7 @@ impl Buffers {
 /// ambient and unoccluded point contributions. Destination alpha is untouched.
 /// Submit unlit UI after this pass. Disjoint viewports can share a renderer.
 pub struct LightRenderer2d {
-    device: wgpu::Device,
+    owner: FrameDevice2d,
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -535,6 +535,8 @@ pub struct LightRenderer2d {
 
 impl LightRenderer2d {
     /// Compiles the pipeline for this frame's device and colour format. Retain across frames.
+    /// При перемещении владельца устройства пересоздайте рендерер или заранее
+    /// поместите хост в `Box`, чтобы его адрес оставался стабильным.
     #[must_use]
     pub fn new_for_frame(frame: &RenderFrame<'_>) -> Self {
         let device = frame.device();
@@ -577,7 +579,7 @@ impl LightRenderer2d {
         });
         let layout = pipeline.get_bind_group_layout(0);
         Self {
-            device: device.clone(),
+            owner: FrameDevice2d::new(frame),
             format,
             pipeline,
             layout,
@@ -605,7 +607,7 @@ impl LightRenderer2d {
         camera: Camera2d,
         lighting: Lighting2d<'_>,
     ) -> Result<LightingStats2d, LightingError2d> {
-        if frame.device() != &self.device || frame.surface_format() != self.format {
+        if !self.owner.accepts(frame) || frame.surface_format() != self.format {
             return Err(LightingError2d::IncompatibleFrame);
         }
         let Some((clip, mut stats)) = self.data.prepare(camera, frame.viewport(), lighting)? else {
@@ -620,12 +622,12 @@ impl LightRenderer2d {
         let walls = size_of_val(self.data.walls.as_slice()) as u64;
         if self.next == self.buffers.len() {
             self.buffers
-                .push(Buffers::new(&self.device, &self.layout, cells, walls));
+                .push(Buffers::new(frame.device(), &self.layout, cells, walls));
         }
         let buffers = &mut self.buffers[self.next];
         if cells > buffers.cells.size() || walls > buffers.walls.size() {
             *buffers = Buffers::new(
-                &self.device,
+                frame.device(),
                 &self.layout,
                 cells.max(buffers.cells.size()),
                 walls.max(buffers.walls.size()),

@@ -8,6 +8,8 @@
 //! its instances or atlas UVs.
 //! Apply [`LightRenderer2d`] after the world batches and before the HUD to add
 //! ambient light, coloured point lights and shadows from opaque tile walls.
+//! [`SpriteTarget2d`] позволяет менять размер внеэкранной цели на одном устройстве.
+//! Пример `visual_regression_2d` проверяет весь кадр при смене камеры и размера.
 //!
 //! # Example
 //!
@@ -59,6 +61,31 @@ pub use lighting::{
     LightRenderer2d, Lighting2d, LightingBudget2d, LightingError2d, LightingStats2d, PointLight2d,
     ShadowRect2d,
 };
+
+mod target;
+pub use target::{SpriteTarget2d, SpriteTargetError2d};
+
+// В WGPU 30 идентификаторы Device могут совпадать у разных Instance.
+// Вложенные кадры заимствуют один Device у хоста. Адрес сравниваем только
+// как метку владельца, без разыменования или передачи на GPU.
+#[derive(Clone)]
+struct FrameDevice2d {
+    device: wgpu::Device,
+    owner: usize,
+}
+
+impl FrameDevice2d {
+    fn new(frame: &RenderFrame<'_>) -> Self {
+        Self {
+            device: frame.device().clone(),
+            owner: std::ptr::from_ref(frame.device()).addr(),
+        }
+    }
+
+    fn accepts(&self, frame: &RenderFrame<'_>) -> bool {
+        self.owner == std::ptr::from_ref(frame.device()).addr() && &self.device == frame.device()
+    }
+}
 
 /// Retained, GPU-native vector meshes and an instance-based scene facade.
 ///

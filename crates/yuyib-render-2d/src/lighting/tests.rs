@@ -500,3 +500,44 @@ fn offscreen_closed_tile_edges_stop_parallel_and_corner_rays() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a DX12 or Vulkan adapter"]
+fn offscreen_independent_devices_reject_foreign_lighting_before_uploads() {
+    let mut first = Box::new(OffscreenRenderer::new(4, 4).unwrap());
+    let mut second = OffscreenRenderer::new(4, 4).unwrap();
+    let clear = ClearColor::linear(1.0, 1.0, 1.0, 1.0);
+    let mut state = None;
+    first.render_frame(clear, |frame| {
+        state = Some(LightRenderer2d::new_for_frame(frame));
+    });
+    let mut renderer = state.unwrap();
+    let unchanged = second
+        .render_and_capture_rgba8(clear, |frame| {
+            for ambient in [[1.0; 3], [0.25; 3]] {
+                assert_eq!(
+                    renderer.draw(
+                        frame,
+                        Camera2d::default(),
+                        Lighting2d::new(ambient, &[], &[])
+                    ),
+                    Err(LightingError2d::IncompatibleFrame)
+                );
+            }
+        })
+        .unwrap();
+    assert_eq!(unchanged.pixels(), &[255; 4 * 4 * 4]);
+    let mut moved = first;
+    let capture = moved
+        .render_and_capture_rgba8(clear, |frame| {
+            renderer
+                .draw(
+                    frame,
+                    Camera2d::default(),
+                    Lighting2d::new([0.5; 3], &[], &[]),
+                )
+                .unwrap();
+        })
+        .unwrap();
+    expect_pixel(&capture, 2, 2, [128, 128, 128, 255]);
+}
