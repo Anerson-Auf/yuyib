@@ -69,6 +69,7 @@ mapcheck world examples/levels.yworld
 mapcheck world --json examples/levels.yworld
 mapcheck bundle examples/levels.yworld two-floors.zip
 mapcheck world --json two-floors.zip
+mapcheck reach --json two-floors.zip Верх "13,5"
 yuyib-map-studio.exe --world two-floors.zip
 ```
 
@@ -76,6 +77,16 @@ yuyib-map-studio.exe --world two-floors.zip
 `ready` или `found`, 1 для `blocked_portal` или `unreachable`, 2 для
 ошибки чтения или проверки данных. В массиве `visits` каждое посещение
 этажа записано отдельно. Для `bundle` выберите новое имя файла.
+
+Команда `reach` проверяет доступность одной цели из всех проходимых клеток
+за один поиск. Введите ID этажа цели и координаты без пробелов. Код 0 и
+`complete` означают, что к цели есть путь отовсюду. Код 1 соответствует
+`partial`, `blocked_goal` или `blocked_portal`. Ошибки чтения, неизвестное имя
+этажа и выход за пределы карты дают код 2 и `invalid`. Поле `first_unreachable`
+показывает первую клетку без пути при обходе по строкам. Для каждого этажа
+`max_steps` и `farthest` относятся только к достижимым клеткам. Если их нет,
+значения равны `null`. Команда проверяет переданную цель независимо от маршрута
+в YWORLD.
 
 ## Просмотр без исходников
 
@@ -117,6 +128,7 @@ mapcheck route --json examples/survey.tmx "3,14" "22,14"
 | `mapcheck demo sample.tmx` | План 26 × 18 с восемью точками и ссылкой |
 | `mapcheck route sample.tmx origin target` | Кратчайший путь по четырём направлениям |
 | `mapcheck world --json levels.yworld` | Переходы, путь и последовательность этажей |
+| `mapcheck reach --json levels.yworld Верх "13,5"` | Из каких клеток можно попасть в цель |
 | `mapcheck bundle levels.yworld delivery.zip` | Переносимый проект с картами YPACK |
 | `mapcheck new plan.tmx 8 6` | План с заполненным полом |
 | `mapcheck check a.tmx b.tmx` | Проверка нескольких файлов за один запуск |

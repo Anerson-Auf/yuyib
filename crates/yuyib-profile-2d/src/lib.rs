@@ -30,7 +30,7 @@ pub use camera_director::{CameraCut2d, CameraDirector2d};
 pub use camera_follow::{
     CameraFollow2d, CameraFollowRuntime2d, CameraShake2d, WorldBounds2d, WorldBoundsError2d,
 };
-pub use level_nav::{LevelCell2d, LevelNav2d, LevelNavError2d};
+pub use level_nav::{LevelCell2d, LevelFlow2d, LevelNav2d, LevelNavError2d};
 pub use location_stack::{
     LocationFrame2d, LocationPortal2d, LocationPortalAction2d, LocationStack2d,
     LocationStackError2d,

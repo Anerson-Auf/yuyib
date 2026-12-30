@@ -7,6 +7,8 @@ use std::{
 };
 use yuyib_game_2d::TileNavGrid2d;
 
+mod flow;
+pub use flow::LevelFlow2d;
 #[cfg(test)]
 mod tests;
 
@@ -223,7 +225,7 @@ impl<'a> LevelNav2d<'a> {
         Ok(())
     }
 
-    fn neighbors(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
+    fn adjacent(node: Node) -> impl Iterator<Item = Node> {
         let [x, y] = node.cell;
         // A valid index is strictly below the u32 grid size on both axes.
         let local = [
@@ -236,6 +238,10 @@ impl<'a> LevelNav2d<'a> {
             .into_iter()
             .flatten()
             .map(move |cell| Node { cell, ..node })
+    }
+
+    fn neighbors(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
+        Self::adjacent(node)
             .chain(self.edges.get(&node).into_iter().flatten().copied())
             .filter(|&next| self.open(next))
     }

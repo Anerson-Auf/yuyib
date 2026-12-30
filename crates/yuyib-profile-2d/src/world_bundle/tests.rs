@@ -53,6 +53,21 @@ fn builds_a_routed_world_in_manifest_order_without_a_filesystem() {
     assert_eq!(world.levels[0].map.grid(), [26, 18]);
     assert_eq!(world.levels[1].map.grid(), [17, 11]);
     assert_eq!(world.plan.steps(), Some(35));
+    let nav = world.navigation().unwrap();
+    let trip = world.manifest.route.as_ref().unwrap();
+    let flow = nav.flow_to(trip.goal.point(), 655).unwrap();
+    assert_eq!(flow.distance(trip.start.point()).unwrap(), Some(35));
+    assert_eq!(
+        flow.next_cell(world.manifest.portals[1].from.point())
+            .unwrap(),
+        Some(world.manifest.portals[1].to.point())
+    );
+    let step = flow.path_from(trip.start.point()).unwrap().unwrap();
+    let cells = step
+        .iter()
+        .map(|at| (world.manifest.index(at.level).unwrap(), at.cell))
+        .collect::<Vec<_>>();
+    assert_eq!(world.plan.route.as_ref(), Some(&cells));
     assert_eq!(
         world.plan.segments().map(|s| s[0].0).collect::<Vec<_>>(),
         [1, 0, 1]

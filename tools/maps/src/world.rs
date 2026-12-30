@@ -1,6 +1,8 @@
 //! Source-preserving editing of a .yworld project. The TMX and YPACK inputs stay read-only.
 mod level;
 mod output;
+mod reach;
+pub use reach::{FloorReach, WorldReach};
 
 use crate::{Result, read_limited, storage::directory};
 pub use level::{Sheet, Tile};

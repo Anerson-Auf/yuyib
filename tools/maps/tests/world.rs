@@ -278,6 +278,85 @@ fn malformed_zip_fails_instead_of_reading_the_adjacent_world() {
     assert_eq!(fs::read(&bundle).unwrap(), b"bad zip");
 }
 
+fn reach(input: &Path, id: &str, cell: &str, code: i32) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_mapcheck"))
+        .args(["reach", "--json"])
+        .arg(input)
+        .args([id, cell])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn reverse_links_identify_cells_that_cannot_reach_the_goal_on_either_input() {
+    let (dir, path) = fixture();
+    let mut doc = WorldDocument::open(&path).unwrap();
+    let file = dir.path().join("Этажи.zip");
+    doc.export_zip(&file).unwrap();
+    let goal = doc.manifest().route.as_ref().unwrap().goal.clone();
+    let coverage = doc.reach(&goal).unwrap();
+    assert_eq!(coverage.levels[1].distance([3, 5]), Some(35));
+    assert_eq!(coverage.levels[1].distance(goal.cell), Some(0));
+    assert_eq!(coverage.levels[1].distance([8, 5]), None);
+    assert_eq!(coverage.levels[0].distance([u32::MAX, 0]), None);
+    assert_eq!(coverage.levels[0].distance([21, 14]), Some(4));
+    let inside = WorldDocument::open(&file).unwrap().reach(&goal).unwrap();
+    assert_eq!(coverage, inside);
+    let mut stale = inside.levels[0].clone();
+    stale.grid = [u32::MAX; 2];
+    assert_eq!(stale.distance([0, u32::MAX - 1]), None);
+    let forward = reach(&path, "Верх", "13,5", 0);
+    assert_eq!(forward, reach(&file, "Верх", "13,5", 0));
+    assert_eq!(forward["status"], "complete");
+    assert_eq!(forward["walkable"], forward["reachable"]);
+    assert_eq!(forward["goal"]["level"], "Верх");
+    assert!(forward["levels"][1].get("distances").is_none());
+    let reverse = reach(&file, "Верх", "3,5", 1);
+    assert_eq!(reverse["status"], "partial");
+    assert_eq!(
+        reverse["levels"][1]["first_unreachable"],
+        serde_json::json!([9, 1])
+    );
+    assert_eq!(reverse["levels"][0]["first_unreachable"], Value::Null);
+    let mut changed = doc.manifest().clone();
+    changed.portals[1].two_way = true;
+    doc.replace(changed).unwrap();
+    let other = dir.path().join("Обратно.yworld");
+    doc.save_as(&other).unwrap();
+    assert_eq!(reach(&other, "Верх", "3,5", 0)["status"], "complete");
+}
+
+#[test]
+fn reach_distinguishes_invalid_input_walls_and_missing_portals() {
+    let (_dir, path) = fixture();
+    let wall = reach(&path, "Верх", "8,5", 1);
+    assert_eq!(wall["status"], "blocked_goal");
+    assert_eq!(wall["reachable"], 0);
+    for (name, point) in [
+        ("Верх", "-1,0"),
+        ("Верх", "0,,0"),
+        ("Верх", "0,0,1"),
+        ("Верх", "4294967296,1"),
+        ("Верх", "17,0"),
+        ("другой", "0,1"),
+    ] {
+        assert_eq!(reach(&path, name, point, 2)["status"], "invalid");
+    }
+    let mut m = Manifest::parse(&fs::read(&path).unwrap()).unwrap();
+    m.portals.pop();
+    fs::write(&path, m.encode().unwrap()).unwrap();
+    assert_eq!(cli(&path, 1)["status"], "unreachable");
+    let report = reach(&path, "Верх", "13,5", 1);
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["levels"][0]["reachable"], 0);
+    assert!(report["levels"][0]["max_steps"].is_null());
+    m.portals[0].from.cell = [8, 5];
+    fs::write(&path, m.encode().unwrap()).unwrap();
+    assert_eq!(reach(&path, "Верх", "13,5", 1)["status"], "blocked_portal");
+}
+
 #[test]
 fn a_new_invalid_exit_does_not_replace_the_active_project() {
     let (dir, path) = fixture();

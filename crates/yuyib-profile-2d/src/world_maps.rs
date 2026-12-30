@@ -243,6 +243,24 @@ pub struct LoadedWorld {
 }
 
 impl LoadedWorld {
+    /// Borrow the loaded grids for path queries beyond the optional trip.
+    ///
+    /// # Errors
+    /// Rejects inconsistent level counts, invalid links and blocked portals.
+    pub fn navigation(&self) -> Result<crate::LevelNav2d<'_>> {
+        if self.manifest.levels.len() != self.levels.len() {
+            return Err(WorldError::Invalid("expected one grid per level"));
+        }
+        let grids = self
+            .manifest
+            .levels
+            .iter()
+            .zip(&self.levels)
+            .map(|(level, data)| (level.id.as_str(), &data.nav))
+            .collect::<Vec<_>>();
+        self.manifest.navigation(&grids)
+    }
+
     /// Resolve file names through the host, then decode images and plan once.
     /// No filesystem calls or graphics device are required.
     ///

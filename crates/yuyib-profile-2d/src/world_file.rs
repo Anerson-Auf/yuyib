@@ -339,6 +339,36 @@ impl Manifest {
     /// Rejects missing or extra grids, excessive total area, blocked portals,
     /// invalid endpoints and unreachable routes.
     pub fn plan(&self, grids: &[(&str, &TileNavGrid2d)]) -> Result<Plan> {
+        let (nav, floors) = self.bind(grids)?;
+        let route = if let Some(trip) = &self.route {
+            let path = nav
+                .find_path(trip.start.point(), trip.goal.point(), MAX_CELLS)?
+                .ok_or(WorldError::NoPath)?;
+            Some(
+                path.into_iter()
+                    .map(|p| self.index(p.level).map(|id| (id, p.cell)))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        } else {
+            None
+        };
+        Ok(Plan { floors, route })
+    }
+
+    /// Reuse the checked directed links and borrowed grids for new queries.
+    /// The optional trip is not searched. For many starts at one destination,
+    /// call [`LevelNav2d::flow_to`] on the returned network.
+    ///
+    /// # Errors
+    /// Rejects invalid manifests, grid sets, budgets and blocked portals.
+    pub fn navigation<'a>(&'a self, grids: &[(&str, &'a TileNavGrid2d)]) -> Result<LevelNav2d<'a>> {
+        Ok(self.bind(grids)?.0)
+    }
+
+    fn bind<'a>(
+        &'a self,
+        grids: &[(&str, &'a TileNavGrid2d)],
+    ) -> Result<(LevelNav2d<'a>, Vec<FloorPlan>)> {
         self.validate()?;
         if grids.len() != self.levels.len() {
             return Err(WorldError::Invalid("expected one grid per level"));
@@ -376,18 +406,6 @@ impl Manifest {
             floors[a].pins.insert(from.cell);
             floors[b].pins.insert(to.cell);
         }
-        let route = if let Some(trip) = &self.route {
-            let path = nav
-                .find_path(trip.start.point(), trip.goal.point(), MAX_CELLS)?
-                .ok_or(WorldError::NoPath)?;
-            Some(
-                path.into_iter()
-                    .map(|p| self.index(p.level).map(|id| (id, p.cell)))
-                    .collect::<Result<Vec<_>>>()?,
-            )
-        } else {
-            None
-        };
-        Ok(Plan { floors, route })
+        Ok((nav, floors))
     }
 }

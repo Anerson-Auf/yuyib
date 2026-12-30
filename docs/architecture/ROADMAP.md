@@ -30,7 +30,7 @@
 | 3D rendering | usable MVP | validated CSM, TAA/GTAO, GPU instancing, timestamps |
 | Shader API | not as planned | high-level effects/material templates |
 | Physics | Rapier 2D и 3D, контроллер платформера | Настройка физики в редакторе, [проверка кэша тайлов](https://github.com/Anerson-Auf/yuyib/pull/16) |
-| Navigation | A* в сетке, маршруты между этажами через `LevelNav2d` | Навигационные сетки, проверка [зазора для круга и подвижных препятствий](https://github.com/Anerson-Auf/yuyib/pull/16) |
+| Navigation | A* в сетке, `LevelNav2d` и [расстояния до общей цели](../site/src/guides/levels-2d.md#один-выход-для-многих-объектов) | Навигационные сетки, проверка [зазора для круга и подвижных препятствий](https://github.com/Anerson-Auf/yuyib/pull/16) |
 | Gameplay | Интерактивные объекты, задания, [ветвление из JSON](../site/src/guides/dialogue-assets.md) | Сохранение активного сеанса, проверка действий на сервере |
 | Native UI | Компоненты, виртуальные списки, текстовое поле и ввод IME | Системная доступность окна, интеграция с приложением |
 | WebView | partial | facade decision, focus/accessibility/composition |
@@ -76,6 +76,10 @@
    вернуть 35 шагов и те же три участка пути. С возможностью `world-bundle`
    [обе камеры](../site/src/guides/scene-views.md#открыть-zip-без-распаковки)
    принимают ZIP напрямую.
+7. Проверить направление перехода через [mapcheck reach](../site/src/guides/map-studio.md#проверить-доступность-цели).
+   При цели слева на верхнем этаже правая комната изолирована.
+   Пример `level_flow` запрашивает следующий шаг для 1 024 объектов
+   на четырёх этажах и сверяет выбранные пути с `find_path`.
 
 В [Windows CI](../../.github/workflows/map-tools.yml) отдельно проверяется
 workspace `tools/maps`. Проверки окна просмотра, рендера интерфейса и теней
