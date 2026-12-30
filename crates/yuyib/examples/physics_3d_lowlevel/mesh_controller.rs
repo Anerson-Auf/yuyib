@@ -208,12 +208,89 @@ pub(super) fn contact_sample(lanes: u16) -> Result<(std::time::Duration, u8), Bo
     Ok((start.elapsed(), peak))
 }
 
+fn dynamic_platform() -> Check {
+    let mut scene = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d {
+        gravity: [0.; 3],
+        ..DynamicsWorldConfig3d::earth_60hz()
+    })?;
+    let deck = scene.insert_dynamic_cuboid([0., -0.1, 0.], [2., 0.1, 2.])?;
+    let mut rider = character(Vec3::new(1., 0.301, 0.), 0.5)?;
+    let idle = CharacterInput3d::idle();
+    let options = RapierContactConfig3d::default();
+    let mut frame = scene.step_with_motion(None, Limits::default())?;
+    rider.step_continuous(idle, &mut frame, options)?;
+    assert_eq!(rider.support(), Some(deck));
+    scene.apply_impulse_at_point(deck, Vec3::new(0., 2., 6.), Vec3::new(1.5, -0.1, 0.))?;
+    let mut frame = scene.step_with_motion(None, Limits::default())?;
+    let result = rider.step_continuous(idle, &mut frame, options)?;
+    let delta = result.result.motion.carried;
+    assert!(delta.y > 0. && delta.z > 0.);
+    assert_eq!(rider.support(), Some(deck));
+    assert!(result.impacts.is_empty(), "{result:?}");
+    println!("dynamic support after off-center impulse, carry {delta:?} m");
+    Ok(())
+}
+
+pub(super) fn ccd_sample(lanes: u16) -> Result<(std::time::Duration, u8), Box<dyn Error>> {
+    let mut scene = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d {
+        gravity: [0.; 3],
+        ..DynamicsWorldConfig3d::earth_60hz()
+    })?;
+    let floor = scene.insert_fixed_cuboid([0., -0.1, 0.], [8., 0.1, f32::from(lanes) + 2.])?;
+    let mut pairs = Vec::new();
+    let idle = CharacterInput3d::idle();
+    for i in 0..lanes {
+        let z = 2. * f32::from(i) + 1. - f32::from(lanes);
+        let actor = character(Vec3::new(0., 0.301, z), 0.5)?;
+        let ball = scene.insert_dynamic_sphere([-2., 0.801, z], 0.2)?;
+        pairs.push((actor, ball));
+    }
+    scene.step(None)?;
+    for (actor, ball) in &mut pairs {
+        assert_eq!(actor.step(idle, &scene)?.support, Some(floor));
+        scene.set_linear_velocity(*ball, [240., 0., 0.])?;
+    }
+    let options = RapierContactConfig3d {
+        impulse: RapierImpulseConfig3d {
+            mass: 1.,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut peak = 0;
+    let start = std::time::Instant::now();
+    let mut frame = scene.step_with_motion(None, Limits::default())?;
+    for (actor, ball) in &mut pairs {
+        let report = actor.step_continuous(idle, &mut frame, options)?;
+        peak = peak.max(report.result.motion.casts);
+        assert_eq!(report.result.motion.support, Some(floor));
+        assert_eq!(report.impacts.len(), 1);
+        let hit = report.impacts[0];
+        assert_eq!(hit.hit.body, *ball);
+        assert!((hit.fraction - 0.37475).abs() < 0.0001);
+        assert_eq!(report.result.exchanges.len(), 1);
+        let end = actor.controller().position().x;
+        assert!((end - 2.501).abs() < 0.0001);
+        let speed = frame.world().dynamic_motion(*ball)?.linear_velocity.x;
+        assert!((0.0..10.).contains(&speed));
+        if lanes == 1 {
+            println!(
+                "CCD, ball 240 m/s, hit at {:.5} of tick, capsule x {end:.3} m, ball {speed:.3} m/s",
+                hit.fraction
+            );
+        }
+    }
+    Ok((start.elapsed(), peak))
+}
+
 pub(super) fn demo() -> Check {
     passage()?;
     platform(0.)?;
     platform(std::f32::consts::FRAC_PI_2)?;
     exchange()?;
     contact_sample(1)?;
+    dynamic_platform()?;
+    ccd_sample(1)?;
     println!(
         "RapierCharacter3d OK, shared world, ball and capsule, slope, step, wall, moving and rotating lift"
     );
@@ -223,6 +300,15 @@ pub(super) fn demo() -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dynamic_support_carries_the_capsule() -> Check {
+        dynamic_platform()
+    }
+    #[test]
+    fn moving_spheres_hit_stationary_capsules() -> Check {
+        ccd_sample(8)?;
+        Ok(())
+    }
     #[test]
     fn two_shapes_share_the_level() -> Check {
         passage()

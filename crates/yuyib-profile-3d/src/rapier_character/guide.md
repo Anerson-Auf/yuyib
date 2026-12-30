@@ -207,7 +207,62 @@ assert!((report.total_impulse() - 4.5).abs() < 0.001);
 До шага мира капсула останавливается у текущей границы тела. Динамические
 тела не служат опорой. Пересечение при переносе платформой блокирует перенос.
 Быстрое тело, целиком прошедшее сквозь персонажа между снимками, этот метод
-не обнаружит. Подбирайте фиксированный шаг по скорости и размеру тел.
+не обнаружит. Для этого есть непрерывная проверка движения.
+
+## Динамические опоры и CCD
+
+Вызовите `step_with_motion` один раз за фиксированный тик и передайте один
+кадр всем персонажам в постоянном порядке. В этом режиме `step_continuous`
+заменяет остальные способы движения. Второй шаг мира не нужен.
+
+```rust
+# #[cfg(feature = "rapier")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use yuyib_character_3d::{CharacterController3d, CharacterControllerConfig3d, CharacterInput3d};
+use yuyib_physics::{DynamicsWorldConfig3d, RapierDynamicsWorld3d, Vec3, queries3d::Limits};
+use yuyib_profile_3d::{RapierCharacter3d, RapierCharacterConfig3d, RapierContactConfig3d};
+
+let mut world = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d {
+    gravity: [0.; 3], ..DynamicsWorldConfig3d::earth_60hz()
+})?;
+let deck = world.insert_dynamic_cuboid([0., -0.1, 0.], [2., 0.1, 2.])?;
+let motor = CharacterController3d::new(CharacterControllerConfig3d {
+    radius: 0.3, ..Default::default()
+}, Vec3::new(0., 0.301, 0.))?;
+let mut actor = RapierCharacter3d::new(motor, RapierCharacterConfig3d {
+    half_height: 0.5, ..Default::default()
+})?;
+let options = RapierContactConfig3d::default();
+let mut frame = world.step_with_motion(None, Limits::default())?;
+actor.step_continuous(CharacterInput3d::idle(), &mut frame, options)?;
+assert_eq!(actor.support(), Some(deck));
+world.set_linear_velocity(deck, [3., 1., 0.])?;
+let mut frame = world.step_with_motion(None, Limits::default())?;
+let tick = actor.step_continuous(CharacterInput3d::idle(), &mut frame, options)?;
+assert!((tick.result.motion.carried.x - 0.05).abs() < 0.0001);
+# Ok(())
+# }
+# #[cfg(not(feature = "rapier"))]
+# fn main() {}
+```
+
+Для динамической опоры берётся фактический перенос точки, включая наклон
+и вращение. После прыжка, смены фильтра или телепортации привязка
+сбрасывается. Пассажир остаётся кинематическим. При приземлении возможен
+импульс, постоянная весовая нагрузка на опору не моделируется.
+
+`impacts` содержит долю тика и нормаль в момент встречи. Сразу после шага
+мира скорости меняются через `result.exchanges` в конечных позах тел.
+Порядок персонажей важен для общих тел. Ошибка оставляет неизменными
+персонажа и скорости на начало его вызова. Повторите только этот вызов
+на том же кадре. Уже успешные вызовы повторять нельзя.
+
+Движение тела между двумя позами описывает отрезок и кратчайшая дуга
+поворота. За тик поворачивайте тело меньше чем на пол-оборота. Разделяйте
+тик при смене направления внутри шага или повторном ударе о то же тело.
+Проверка не восстанавливает промежуточные отскоки симуляции. До четырёх
+разных подвижных тел за тик, включая кинематические препятствия.
+Проверки CCD и перенос входят в общий лимит запросов.
 
 ## Бюджет и ошибки
 
@@ -252,5 +307,7 @@ assert!((report.total_impulse() - 4.5).abs() < 0.001);
 охватывает 256 пар из капсулы и куба за 60 тиков. Строка `contacts` даёт
 медиану семи отдельных тиков для 128 капсул и 512 скользящих кубов.
 Время включает один шаг мира и проверку импульсов, скоростей и вращения.
+Строка `CCD` охватывает 256 капсул и 256 шаров со скоростью 240 м/с.
+Время включает шаг, построение индекса движения и проверку каждого удара.
 Вывод кадра не нужен.
 Статус `CodeOnly`. Приложение владеет миром и политикой шага, привязки в редакторе нет.

@@ -1,4 +1,5 @@
 use super::*;
+mod continuous;
 mod fixed_tick;
 mod impulses;
 mod limits;

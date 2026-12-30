@@ -285,6 +285,17 @@ fn contact_groups() -> Result<(), Box<dyn Error>> {
         "contacts, 128 capsules x 4 sliding cubes, {:.3} ms/tick including world step, 512 transfers, max {peak} casts",
         times[times.len() / 2].as_secs_f64() * 1000.
     );
+    peak = 0;
+    for t in &mut times {
+        let (elapsed, casts) = super::mesh_controller::ccd_sample(256)?;
+        *t = elapsed;
+        peak = peak.max(casts);
+    }
+    times.sort_unstable();
+    println!(
+        "CCD, 256 capsules x 1 moving sphere, {:.3} ms/tick including world step and motion index, 256 transfers, max {peak} casts",
+        times[times.len() / 2].as_secs_f64() * 1000.
+    );
     Ok(())
 }
 

@@ -3,14 +3,14 @@ use super::{
 };
 use yuyib_physics::{BodyId3d, queries3d::MAX_CONTACT_BODIES};
 
-pub(super) fn spent(contacts: &[ContactImpulse]) -> f32 {
+pub(in super::super) fn spent(contacts: &[ContactImpulse]) -> f32 {
     contacts
         .iter()
         .map(|c| c.body_impulse.length_squared().sqrt())
         .sum()
 }
 
-pub(super) struct Travel {
+pub(in super::super) struct Travel {
     pub at: Vec3,
     pub velocity: Vec3,
     pub left: f32,
@@ -23,17 +23,27 @@ struct Boundary {
 }
 
 #[derive(Default)]
-struct Plan {
-    excluded: Vec<BodyId3d>,
+pub(in super::super) struct Plan {
+    pub(in super::super) excluded: Vec<BodyId3d>,
     boundaries: Vec<Boundary>,
-    exchanges: Vec<ContactImpulse>,
+    pub(in super::super) exchanges: Vec<ContactImpulse>,
 }
 
 impl Plan {
     fn include(
         &mut self,
-        mut hit: Hit,
+        hit: Hit,
         at: Vec3,
+        skin: f32,
+        options: RapierContactConfig3d,
+    ) -> Result<Hit, Fault> {
+        self.include_at(hit, at + hit.normal * hit.penetration, skin, options)
+    }
+
+    pub(in super::super) fn include_at(
+        &mut self,
+        mut hit: Hit,
+        point: Vec3,
         skin: f32,
         options: RapierContactConfig3d,
     ) -> Result<Hit, Fault> {
@@ -43,7 +53,6 @@ impl Plan {
                 next: hit,
             });
         }
-        let point = at + hit.normal * hit.penetration;
         hit.penetration = (hit.penetration - skin).max(0.);
         if hit.penetration > options.impulse.max_penetration {
             return Err(Fault::InitialPenetration(hit));
@@ -66,7 +75,7 @@ impl Plan {
         )
     }
 
-    fn constrain(
+    pub(in super::super) fn constrain(
         &self,
         travel: &Travel,
         mut delta: Vec3,

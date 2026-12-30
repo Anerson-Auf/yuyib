@@ -5,12 +5,17 @@ use yuyib_character_3d::{
 };
 use yuyib_physics::{
     BodyId3d, RapierDynamicsWorld3d, Ray3d, Vec3,
-    queries3d::{Bodies, Filter, Hit, InitialContact, Limits, QueryResult, SceneQueries, Stats},
+    queries3d::{
+        Bodies, Filter, Hit, InitialContact, KinematicPointMotion, Limits, MotionFrame3d,
+        MotionHit3d, QueryResult, SceneQueries, Stats,
+    },
 };
 
 const UP: Vec3 = Vec3::new(0., 1., 0.);
 
+mod continuous;
 mod impulses;
+pub use continuous::RapierContinuousStep3d;
 pub use impulses::{
     RapierContactConfig3d, RapierContactStep3d, RapierImpulseConfig3d, RapierImpulseStep3d,
 };
@@ -62,7 +67,7 @@ impl RapierCharacter3d {
         input: CharacterInput3d,
         queries: &SceneQueries<'_>,
     ) -> Result<RapierCharacterStep3d, Fault> {
-        Ok(self.simulate(input, queries, None)?.motion)
+        Ok(self.simulate(input, queries, None, None)?.result.motion)
     }
 
     fn simulate(
@@ -70,7 +75,8 @@ impl RapierCharacter3d {
         input: CharacterInput3d,
         queries: &SceneQueries<'_>,
         impulses: Option<RapierContactConfig3d>,
-    ) -> Result<RapierContactStep3d, Fault> {
+        frame: Option<&MotionFrame3d<'_>>,
+    ) -> Result<RapierContinuousStep3d, Fault> {
         let mut next = self.controller;
         let motor = next.config();
         let grounded = next.is_grounded();
@@ -80,7 +86,7 @@ impl RapierCharacter3d {
             filter: Filter {
                 groups: self.config.groups,
                 exclude: self.config.exclude,
-                bodies: if self.config.include_kinematics {
+                bodies: if frame.is_none() && self.config.include_kinematics {
                     Bodies::FixedAndKinematic
                 } else {
                     Bodies::Fixed
@@ -92,6 +98,10 @@ impl RapierCharacter3d {
             min_up: motor.max_walkable_slope_radians.cos().max(f32::EPSILON),
             report: RapierCharacterStep3d::default(),
             path: impulses.map(|_| impulses::Path::default()),
+            frame,
+            ride: None,
+            landing: None,
+            impacts: Vec::new(),
         };
         let carried = probe.carry(next.position(), self.support)?;
         let base = next.position() + carried;
@@ -125,25 +135,39 @@ impl RapierCharacter3d {
             .map_err(|error| fault.unwrap_or_else(|| error.into()))?;
 
         if let Some(contact) = exchanges.last() {
-            next.set_contact_velocity(contact.velocity_after)?;
+            let mut velocity = contact.velocity_after;
+            if frame.is_some() && probe.report.support.is_some() {
+                // Высота пассажира уже учитывает перенос платформой.
+                velocity.y = 0.;
+            }
+            next.set_contact_velocity(velocity)?;
         }
         let support = if let Some(body) = probe.report.support {
             Some(Support {
                 body,
-                pose: queries.kinematic_transform(body, probe.filter)?,
+                pose: if let Some(frame) = frame {
+                    frame
+                        .poses(body, probe.moving_filter())?
+                        .map(|(_, now)| now)
+                } else {
+                    queries.kinematic_transform(body, probe.filter)?
+                },
             })
         } else {
             None
         };
         self.controller = next;
         self.support = support;
-        Ok(RapierContactStep3d {
-            motion: RapierCharacterStep3d {
-                step,
-                carried,
-                ..probe.report
+        Ok(RapierContinuousStep3d {
+            result: RapierContactStep3d {
+                motion: RapierCharacterStep3d {
+                    step,
+                    carried,
+                    ..probe.report
+                },
+                exchanges,
             },
-            exchanges,
+            impacts: probe.impacts,
         })
     }
 }
@@ -156,6 +180,10 @@ struct Probe<'a, 'world> {
     min_up: f32,
     report: RapierCharacterStep3d,
     path: Option<impulses::Path>,
+    frame: Option<&'a MotionFrame3d<'world>>,
+    ride: Option<(BodyId3d, KinematicPointMotion, u8)>,
+    landing: Option<Hit>,
+    impacts: Vec<MotionHit3d>,
 }
 
 impl Probe<'_, '_> {
@@ -167,7 +195,19 @@ impl Probe<'_, '_> {
         else {
             return Ok(Vec3::ZERO);
         };
-        let Some(now) = self.queries.kinematic_transform(body, self.filter)? else {
+        let now = if let Some(frame) = self.frame {
+            let Some((start, end)) = frame.poses(body, self.moving_filter())? else {
+                return Ok(Vec3::ZERO);
+            };
+            // Телепортация до шага не является переносом пассажира.
+            if start != before {
+                return Ok(Vec3::ZERO);
+            }
+            self.filter.bodies = Bodies::FixedAndSupport(body);
+            end
+        } else if let Some(current) = self.queries.kinematic_transform(body, self.filter)? {
+            current
+        } else {
             return Ok(Vec3::ZERO);
         };
         // На опоре закреплён центр нижней полусферы. Ось капсулы остаётся
@@ -177,10 +217,13 @@ impl Probe<'_, '_> {
             .map_err(|_| Fault::InvalidMotion)?;
         let error = motion.chord_error_bound();
         let mut filter = self.filter;
-        if self.path.is_some() {
+        if self.path.is_some() && self.frame.is_none() {
             filter.bodies = Bodies::All;
         }
         if error == 0. {
+            if self.frame.is_some() {
+                self.ride = Some((body, motion, 1));
+            }
             let travel = motion.displacement_at(1.);
             if travel != Vec3::ZERO
                 && let Some(hit) = self.sweep(Some(body), at, travel, self.radius, filter)?
@@ -197,6 +240,9 @@ impl Probe<'_, '_> {
             .find(|&n| error <= tolerance * f32::from(n).powi(2))
             .ok_or(Fault::CastLimit(self.config.max_casts))?;
         let radius = self.radius + error / f32::from(parts).powi(2);
+        if self.frame.is_some() {
+            self.ride = Some((body, motion, parts));
+        }
         filter.initial = InitialContact::Report;
         let mut carried = Vec3::ZERO;
         for i in 1..=parts {
@@ -511,6 +557,7 @@ impl Probe<'_, '_> {
             && self.walkable(hit)?
         {
             let end = at - UP * (hit.distance - self.config.skin).max(0.);
+            self.landing = Some(hit);
             return Ok(self.finish(end, Some(hit.body), contacts + 1));
         }
         Ok(self.finish(at, None, contacts))

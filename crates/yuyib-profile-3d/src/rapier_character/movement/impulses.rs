@@ -4,7 +4,7 @@ use super::{
 };
 use yuyib_physics::queries3d::{ContactImpulse, MAX_CONTACT_BODIES};
 
-mod contacts;
+pub(super) mod contacts;
 
 /// Параметры нескольких контактов за фиксированный тик.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,6 +24,19 @@ impl Default for RapierContactConfig3d {
             friction: 0.5,
             max_contacts: MAX_CONTACT_BODIES,
         }
+    }
+}
+
+impl RapierContactConfig3d {
+    pub(super) fn validate(self) -> Result<(), Fault> {
+        self.impulse.validate()?;
+        if !self.friction.is_finite() || self.friction < 0. {
+            return Err(Fault::InvalidConfig("friction"));
+        }
+        if !(1..=MAX_CONTACT_BODIES).contains(&self.max_contacts) {
+            return Err(Fault::InvalidConfig("max_contacts"));
+        }
+        Ok(())
     }
 }
 
@@ -146,19 +159,16 @@ impl RapierCharacter3d {
         world: &mut RapierDynamicsWorld3d,
         options: RapierContactConfig3d,
     ) -> Result<RapierContactStep3d, Fault> {
-        options.impulse.validate()?;
-        if !options.friction.is_finite() || options.friction < 0. {
-            return Err(Fault::InvalidConfig("friction"));
-        }
-        if !(1..=MAX_CONTACT_BODIES).contains(&options.max_contacts) {
-            return Err(Fault::InvalidConfig("max_contacts"));
-        }
+        options.validate()?;
         let mut next = self.clone();
-        let result = next.simulate(
-            input,
-            &world.queries(options.impulse.limits)?,
-            Some(options),
-        )?;
+        let result = next
+            .simulate(
+                input,
+                &world.queries(options.impulse.limits)?,
+                Some(options),
+                None,
+            )?
+            .result;
         world
             .apply_contact_impulses(&result.exchanges)
             .map_err(Fault::Impulse)?;
@@ -171,11 +181,11 @@ impl RapierCharacter3d {
 // Три контакта в полёте, до двух поворотов на земле и конечная точка.
 #[derive(Default)]
 pub(super) struct Path {
-    points: [Vec3; 6],
-    len: usize,
+    pub(super) points: [Vec3; 6],
+    pub(super) len: usize,
 }
 
-fn dot(a: Vec3, b: Vec3) -> f32 {
+pub(super) fn dot(a: Vec3, b: Vec3) -> f32 {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
 
@@ -198,6 +208,9 @@ impl Probe<'_, '_> {
         options: RapierContactConfig3d,
     ) -> Result<(Resolution, Vec<ContactImpulse>), Fault> {
         self.waypoint(resolved.position)?;
+        if self.frame.is_some() {
+            return self.continuous(base, wanted, resolved, options);
+        }
         let path = self.path.take().ok_or(Fault::InvalidMotion)?;
         let dynamic = Filter {
             bodies: Bodies::Dynamic,
