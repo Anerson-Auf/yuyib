@@ -1,6 +1,6 @@
 use mapkit::{
     Result,
-    world::{Address, MAX_PORTALS, Manifest, Portal, Sheet, Trip, WorldDocument},
+    world::{Address, MAX_PORTALS, Manifest, Portal, Sheet, Trip, WorldDocument, WorldReach},
 };
 use std::path::Path;
 
@@ -13,6 +13,7 @@ pub enum Tool {
     Both,
     Forward,
     Route,
+    Reach,
     Erase,
 }
 
@@ -32,6 +33,7 @@ pub struct Session {
     pub cursor: Option<[u32; 2]>,
     pub reveal: bool,
     pub revision: u64,
+    pub coverage: Option<WorldReach>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
 }
@@ -47,6 +49,7 @@ impl Session {
             cursor: None,
             reveal: false,
             revision: 0,
+            coverage: None,
             undo: vec![],
             redo: vec![],
         }
@@ -83,7 +86,14 @@ impl Session {
         }
         self.undo.push(before);
         self.redo.clear();
+        self.refresh();
+    }
+
+    fn refresh(&mut self) {
         self.revision += 1;
+        if let Some(field) = self.coverage.take() {
+            self.coverage = self.doc.reach(&field.goal).ok().filter(|r| r.goal_open);
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -109,9 +119,13 @@ impl Session {
         }
         self.floor = next.floor;
         self.selected = next.selected;
-        self.revision += 1;
+        self.refresh();
         self.reveal = true;
-        self.change_tool(Tool::Select);
+        if self.tool == Tool::Reach {
+            self.cursor = None;
+        } else {
+            self.change_tool(Tool::Select);
+        }
         Ok(())
     }
 
@@ -119,6 +133,9 @@ impl Session {
         self.start = None;
         self.cursor = None;
         self.tool = tool;
+        if tool != Tool::Reach && self.coverage.take().is_some() {
+            self.revision += 1;
+        }
     }
 
     pub fn switch(&mut self, floor: usize) {
@@ -180,7 +197,7 @@ impl Session {
 
     pub fn reload(&mut self) -> Result<()> {
         self.doc.reload_maps()?;
-        self.revision += 1;
+        self.refresh();
         self.start = None;
         self.cursor = None;
         Ok(())
@@ -240,7 +257,9 @@ impl Session {
             return;
         };
         let cell = dest.cell;
-        self.change_tool(Tool::Select);
+        if self.tool != Tool::Reach {
+            self.change_tool(Tool::Select);
+        }
         self.switch(level);
         self.cursor = Some(cell);
         self.selected = Some(i);
@@ -281,6 +300,18 @@ impl Session {
             Tool::Select => {
                 self.selected = self.at(&at)?;
                 self.reveal = true;
+            }
+            Tool::Reach => {
+                if !self.active().walkable(cell) {
+                    return Err("Для проверки выберите цель на свободной клетке".into());
+                }
+                if self.coverage.as_ref().is_some_and(|field| field.goal == at) {
+                    return Ok(());
+                }
+                let field = self.doc.reach(&at).map_err(|e| e.to_string())?;
+                self.revision += 1;
+                self.selected = None;
+                self.coverage = Some(field);
             }
             Tool::Erase => {
                 if let Some(index) = self.at(&at)? {

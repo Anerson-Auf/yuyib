@@ -105,7 +105,14 @@ fn list(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) {
 
 fn details(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) -> Result<()> {
     let Some(i) = s.selected else {
-        small(ui, "Выберите переход в списке или на плане.");
+        if s.tool == Tool::Reach {
+            small(
+                ui,
+                "Выберите переход в списке. При смене направления план обновится сразу.",
+            );
+        } else {
+            small(ui, "Выберите переход в списке или на плане.");
+        }
         return Ok(());
     };
     let Some(link) = s.world().portals.get(i) else {
@@ -181,6 +188,10 @@ pub(super) fn links(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) -> Result
 }
 
 pub(super) fn trip(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) -> Result<()> {
+    if s.tool == Tool::Reach {
+        super::reach::panel(ui, s, canvas);
+        return Ok(());
+    }
     ui.horizontal(|ui| {
         caption(ui, "МАРШРУТ");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

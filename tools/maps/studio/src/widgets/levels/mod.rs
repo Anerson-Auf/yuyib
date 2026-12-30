@@ -1,5 +1,6 @@
 mod canvas;
 mod links;
+mod reach;
 
 use self::canvas::Canvas;
 use crate::{
@@ -50,6 +51,7 @@ impl Workspace {
                 at.cell[1]
             ),
             (_, Tool::Select) => "Выберите переход на плане. PgUp и PgDn меняют этаж".into(),
+            (_, Tool::Reach) => reach::status(s, self.canvas.hovered),
             (_, Tool::Route) => "Укажите начало маршрута на свободной клетке".into(),
             (_, Tool::Both) => "Выберите первую клетку двустороннего перехода".into(),
             (_, Tool::Forward) => {
@@ -61,7 +63,8 @@ impl Workspace {
     }
 
     fn tools(&mut self, ui: &mut Ui, s: &mut Session) {
-        let wide = ui.available_width() > 710.;
+        let wide = ui.available_width() >= 802.;
+        let room = ui.available_width() >= 588.;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             let modes = [
@@ -94,6 +97,13 @@ impl Workspace {
                     104.,
                 ),
                 (
+                    Tool::Reach,
+                    Icon::Target,
+                    "К цели",
+                    "Проверить путь к цели со всех этажей   R",
+                    91.,
+                ),
+                (
                     Tool::Erase,
                     Icon::Erase,
                     "Ластик",
@@ -102,7 +112,9 @@ impl Workspace {
                 ),
             ];
             for (tool, icon, name, help, width) in modes {
-                let show = wide || matches!(tool, Tool::Both | Tool::Route);
+                let show = wide
+                    || matches!(tool, Tool::Both | Tool::Route)
+                    || (room && tool == Tool::Reach);
                 let enabled =
                     s.world().levels.len() > 1 || !matches!(tool, Tool::Both | Tool::Forward);
                 let r = button(

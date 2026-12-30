@@ -227,6 +227,7 @@ impl Desk {
                     (Key::D, Tool::Forward),
                     (Key::V, Tool::Select),
                     (Key::P, Tool::Route),
+                    (Key::R, Tool::Reach),
                     (Key::E, Tool::Erase),
                 ] {
                     if take(none, key) {

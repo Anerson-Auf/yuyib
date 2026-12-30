@@ -318,15 +318,23 @@ fn map_layout_and_sprite_editors_draw_meaningful_frames_offscreen() {
             (None, "map"),
             (None, "route"),
             (None, "world"),
+            (None, "reach"),
+            (None, "reachable"),
         ] {
             let ctx = Context::default();
             let mut studio = Studio::new(&ctx, None);
             if let Some(page) = page {
                 studio.open_design(&ctx, None);
                 studio.designer.as_mut().unwrap().select(page);
-            } else if name == "world" {
+            } else if matches!(name, "world" | "reach" | "reachable") {
                 studio.open_levels(&ctx, Some(PathBuf::from("../examples/levels.yworld")));
-                assert!(studio.levels.as_ref().unwrap().error.is_none());
+                let desk = studio.levels.as_mut().unwrap();
+                assert!(desk.error.is_none());
+                match name {
+                    "reach" => desk.inspect_upper_floor([3, 5]),
+                    "reachable" => desk.inspect_upper_floor([13, 5]),
+                    _ => {}
+                }
             } else if name == "route" {
                 studio.ed.set_tool(crate::features::edits::Tool::Route);
                 for x in [3, 22] {
@@ -352,6 +360,32 @@ fn map_layout_and_sprite_editors_draw_meaningful_frames_offscreen() {
                 gpu.with_raw_gpu(|device, queue| capture(&ctx, size, output, device, queue));
             assert_eq!(pixels.len(), w as usize * h as usize * 4);
             let colors = pixels.as_chunks::<4>().0;
+            if matches!(name, "reach" | "reachable") {
+                let mut island = 0;
+                let mut hatches = 0;
+                let mut near = 0;
+                for (offset, &[r, g, b, _]) in colors.iter().enumerate() {
+                    let x = offset as u32 % w;
+                    let y = offset as u32 / w;
+                    if x <= 245 || x >= w - 285 || y <= 115 || y >= h - 45 {
+                        continue;
+                    }
+                    island += usize::from(
+                        r.abs_diff(124) <= 2 && g.abs_diff(54) <= 2 && b.abs_diff(59) <= 2,
+                    );
+                    hatches += usize::from(r > 210 && g > 125 && b > 110 && b < 155 && g < 180);
+                    near += usize::from(r < 45 && g > 110 && g <= 133 && b.abs_diff(109) <= 4);
+                }
+                assert!(near > 1000, "missing distance tint at {w} {name} {near}");
+                if name == "reach" {
+                    assert!(
+                        island > 8000 && hatches > 100,
+                        "missing isolation at {w} {island} {hatches}"
+                    );
+                } else {
+                    assert_eq!((island, hatches), (0, 0), "unexpected isolation at {w}");
+                }
+            }
             assert!(
                 colors
                     .iter()

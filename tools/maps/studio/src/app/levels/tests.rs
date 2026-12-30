@@ -6,6 +6,15 @@ use mapkit::{
     world::{Address, MAX_PORTALS, Portal, WorldError},
 };
 
+impl Desk {
+    pub(in crate::app) fn inspect_upper_floor(&mut self, goal: [u32; 2]) {
+        let session = self.session.as_mut().unwrap();
+        session.switch(1);
+        session.change_tool(Tool::Reach);
+        session.click(goal).unwrap();
+    }
+}
+
 impl Harness {
     fn open_world(&mut self, size: Vec2, path: &Path) {
         self.size = size;
@@ -94,6 +103,66 @@ fn edit_links_by_clicks_and_leave_without_losing_the_map() {
         h.choose_label("Не сохранять");
         assert!(h.studio.levels.is_none());
         assert_eq!(h.studio.ed.map(), &original);
+    }
+}
+
+#[test]
+fn reach_inspection_uses_unsaved_links_and_preserves_the_trip() {
+    for size in [vec2(1000., 650.), vec2(1360., 864.)] {
+        let mut h = Harness::new();
+        h.open_world(size, Path::new("../examples/levels.yworld"));
+        h.tap(Key::PageDown);
+        if size.x > 1200. {
+            h.choose_label("К цели");
+        } else {
+            h.tap(Key::R);
+        }
+        h.choose_cell(3, 5);
+        assert_eq!(h.session().coverage.as_ref().unwrap().reachable, 377);
+        h.tap(Key::PageUp);
+        assert_eq!(h.session().floor, 0);
+        h.choose_label("Без пути    53");
+        assert_eq!(h.session().id(), "Верх");
+        assert_eq!(h.session().cursor, Some([9, 1]));
+        h.tap(Key::ArrowDown);
+        h.tap(Key::ArrowDown);
+        assert_eq!(h.session().selected, Some(1));
+        h.choose_label("В обе стороны");
+        assert!(h.session().coverage.as_ref().unwrap().complete());
+        assert!(h.desk().dirty());
+        h.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(h.session().coverage.as_ref().unwrap().reachable, 377);
+        assert!(!h.desk().dirty());
+        assert_eq!(h.session().floor, 0);
+        h.tap(Key::PageDown);
+        h.choose_cell(13, 5);
+        assert!(h.session().coverage.as_ref().unwrap().complete());
+        h.tap(Key::PageUp);
+        h.choose_label("Макс. шагов    37");
+        assert_eq!(h.session().cursor, Some([1, 1]));
+        assert_eq!(
+            h.session().cursor,
+            h.session().coverage.as_ref().unwrap().levels[0].farthest
+        );
+        h.choose_label("Верх    13,5");
+        assert_eq!(h.session().id(), "Верх");
+        assert_eq!(h.session().cursor, Some([13, 5]));
+        h.tap(Key::Escape);
+        assert_eq!(h.session().tool, Tool::Select);
+        assert!(h.session().coverage.is_none());
+        assert_eq!(h.session().doc.plan().unwrap().steps(), Some(35));
+        assert!(!h.desk().dirty() && !h.session().can_undo());
+        h.tap(Key::PageUp);
+        h.tap(Key::E);
+        h.choose_cell(21, 14);
+        h.tap(Key::PageDown);
+        h.tap(Key::R);
+        h.choose_cell(13, 5);
+        assert!(h.desk().dirty());
+        assert_eq!(h.session().coverage.as_ref().unwrap().reachable, 53);
+        h.key(Key::Z, Modifiers::COMMAND);
+        assert!(h.session().coverage.as_ref().unwrap().complete());
+        assert!(!h.desk().dirty());
     }
 }
 

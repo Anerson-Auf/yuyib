@@ -30,7 +30,15 @@ impl Plate {
         let [w, h] = map.grid();
         let index = |[x, y]: [u32; 2]| (y * w + x) as usize;
         let mut edges = vec![0; (w * h) as usize];
-        if let Ok(plan) = s.doc.plan() {
+        let field = s.coverage.as_ref().map(|r| &r.levels[i]);
+        let max = s
+            .coverage
+            .as_ref()
+            .and_then(|r| r.levels.iter().filter_map(|l| l.max_steps).max())
+            .unwrap_or_default();
+        if field.is_none()
+            && let Ok(plan) = s.doc.plan()
+        {
             for visit in plan.segments().filter(|v| v[0].0 == i) {
                 edges[index(visit[0].1)] |= 16;
                 for pair in visit.windows(2) {
@@ -56,8 +64,11 @@ impl Plate {
                 let cell = [x, y];
                 colors.push(match map.tile(cell) {
                     Some(Tile::Wall) => WALL,
-                    Some(Tile::Floor) if edges[index(cell)] != 0 => Color32::from_rgb(33, 101, 85),
-                    Some(Tile::Floor) => FLOOR,
+                    Some(Tile::Floor) => match field {
+                        Some(r) => super::reach::floor_color(r, max, cell),
+                        None if edges[index(cell)] != 0 => Color32::from_rgb(33, 101, 85),
+                        None => FLOOR,
+                    },
                     _ => Color32::TRANSPARENT,
                 });
             }
@@ -230,7 +241,9 @@ impl Canvas {
         let field = Field { p: &p, rect, unit };
         field.detail(s, &self.plates[s.floor]);
         field.markers(s);
-        if let Some(cell) = self.hovered {
+        if let Some(cell) = self.hovered
+            && !is_goal(s, cell)
+        {
             field.select(cell, if s.active().walkable(cell) { GOLD } else { BAD });
         }
         if ui.is_enabled()
@@ -242,6 +255,12 @@ impl Canvas {
         }
         Ok(())
     }
+}
+
+fn is_goal(s: &Session, cell: [u32; 2]) -> bool {
+    s.coverage
+        .as_ref()
+        .is_some_and(|r| r.goal.level == s.id() && r.goal.cell == cell)
 }
 
 fn backdrop(p: &Painter, rect: Rect) {
@@ -313,6 +332,16 @@ impl Field<'_> {
                         Stroke::new(thick, Color32::from_rgb(73, 95, 111)),
                     );
                 }
+                if let Some(report) = &s.coverage {
+                    if !wall && report.levels[s.floor].distance([x, y]).is_none() {
+                        let box_rect = cell.shrink(u * 0.23);
+                        p.line_segment(
+                            [box_rect.left_bottom(), box_rect.right_top()],
+                            Stroke::new((u * 0.06).clamp(1., 3.), Color32::from_rgb(248, 156, 135)),
+                        );
+                    }
+                    continue;
+                }
                 let bits = layer.edges[(y * w + x) as usize];
                 if bits != 0 {
                     let r = (u * 0.09).clamp(1., 4.);
@@ -358,7 +387,9 @@ impl Field<'_> {
 
     fn markers(&self, s: &Session) {
         let on_floor = |a: &Address| a.level == s.id();
-        if let Some(trip) = &s.world().route {
+        if s.coverage.is_none()
+            && let Some(trip) = &s.world().route
+        {
             for (at, label) in [(&trip.start, "А"), (&trip.goal, "Б")] {
                 if on_floor(at) && s.active().tile(at.cell).is_some() {
                     self.pin(
@@ -394,7 +425,13 @@ impl Field<'_> {
                 }
             }
         }
+        if let Some(r) = &s.coverage
+            && on_floor(&r.goal)
+        {
+            self.pin(r.goal.cell, "Ц", GOLD, true);
+        }
         if let Some(cell) = s.cursor
+            && !is_goal(s, cell)
             && s.active().tile(cell).is_some()
         {
             self.select(cell, GOLD);
