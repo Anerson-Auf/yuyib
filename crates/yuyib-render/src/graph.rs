@@ -230,7 +230,8 @@ impl RenderGraph {
         })
     }
 
-    /// Executes every pass and records CPU submission time per pass.
+    /// Records CPU time in each callback. Optional hardware intervals are
+    /// delivered separately by the renderer after frame submission.
     ///
     /// Execution stops at the first pass failure; the renderer still owns frame
     /// submission/presentation and decides whether that frame is discarded.
@@ -243,9 +244,14 @@ impl RenderGraph {
         frame: &mut RenderFrame<'_>,
     ) -> Result<RenderGraphExecution, RenderGraphExecutionError> {
         let mut timings = Vec::with_capacity(self.passes.len());
+        let gpu_graph = frame.begin_gpu_graph();
         for pass in &mut self.passes {
+            let gpu_pass = frame.begin_gpu_pass(gpu_graph, pass.id, pass.descriptor.phase);
             let started = Instant::now();
-            if let Err(source) = (pass.callback)(frame) {
+            let result = (pass.callback)(frame);
+            let cpu_duration = started.elapsed();
+            frame.end_gpu_pass(gpu_pass, result.is_ok());
+            if let Err(source) = result {
                 return Err(RenderGraphExecutionError {
                     pass: pass.id,
                     label: pass.descriptor.label.clone(),
@@ -257,7 +263,7 @@ impl RenderGraph {
                 pass: pass.id,
                 label: pass.descriptor.label.clone(),
                 phase: pass.descriptor.phase,
-                cpu_duration: started.elapsed(),
+                cpu_duration,
             });
         }
         Ok(RenderGraphExecution { timings })

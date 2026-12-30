@@ -11,16 +11,15 @@
 use std::{collections::HashMap, error::Error, fmt, sync::Arc};
 
 use wgpu::{
-    Backends, CommandEncoderDescriptor, Device, DeviceDescriptor, DownlevelFlags, Extent3d,
-    Features, Instance, InstanceDescriptor, LoadOp, PowerPreference, Queue, RequestAdapterOptions,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
-    TextureViewDescriptor,
+    Backends, CommandEncoderDescriptor, Device, DownlevelFlags, Extent3d, Instance,
+    InstanceDescriptor, LoadOp, Queue, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureView, TextureViewDescriptor,
 };
 
 use crate::{
-    ClearColor, DepthAttachment, MAX_CACHED_VIEWPORT_DEPTH_ATTACHMENTS, RenderDeviceId,
-    RenderFrame, RenderViewport, TextureReadbackError, TextureReadbackFormat, read_texture_rgba8,
-    required_device_limits,
+    ClearColor, DepthAttachment, GpuFrameTiming, GpuTimingError, GpuTimingMode, GpuTimingStats,
+    MAX_CACHED_VIEWPORT_DEPTH_ATTACHMENTS, RenderDeviceId, RenderFrame, RenderViewport,
+    TextureReadbackError, TextureReadbackFormat, read_texture_rgba8, timing,
 };
 
 /// Default offscreen colour format for smoke / golden captures.
@@ -28,6 +27,18 @@ pub const OFFSCREEN_COLOR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 /// Hard ceiling keeps accidental huge captures from allocating multi-GB textures.
 pub const MAX_OFFSCREEN_DIMENSION: u32 = 8192;
+
+/// Restricts offscreen adapter selection for reproducible measurements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OffscreenBackend {
+    /// Keep the renderer's default high-performance adapter selection.
+    #[default]
+    Automatic,
+    /// Require DirectX 12.
+    Dx12,
+    /// Require Vulkan.
+    Vulkan,
+}
 
 /// Headless device + offscreen colour/depth attachments.
 pub struct OffscreenRenderer {
@@ -41,6 +52,7 @@ pub struct OffscreenRenderer {
     depth: DepthAttachment,
     viewport_depths: HashMap<RenderViewport, Arc<DepthAttachment>>,
     anisotropic_filtering_supported: bool,
+    gpu_timings: timing::GpuTimer,
     frame_serial: u64,
 }
 
@@ -95,32 +107,69 @@ impl OffscreenRenderer {
     ///
     /// Same failures as [`Self::new`].
     pub async fn new_async(width: u32, height: u32) -> Result<Self, OffscreenRendererInitError> {
+        Self::new_async_with_gpu_timings(width, height, GpuTimingMode::Disabled).await
+    }
+
+    /// Creates an offscreen target with optional timestamp queries on the same
+    /// device. Check [`Self::gpu_timing_stats`] for the actual support status.
+    ///
+    /// # Errors
+    ///
+    /// Same baseline target and device failures as [`Self::new`].
+    pub fn new_with_gpu_timings(
+        width: u32,
+        height: u32,
+        mode: GpuTimingMode,
+    ) -> Result<Self, OffscreenRendererInitError> {
+        pollster::block_on(Self::new_async_with_gpu_timings(width, height, mode))
+    }
+
+    /// Async counterpart of [`Self::new_with_gpu_timings`].
+    ///
+    /// # Errors
+    ///
+    /// Same failures as [`Self::new_with_gpu_timings`].
+    pub async fn new_async_with_gpu_timings(
+        width: u32,
+        height: u32,
+        mode: GpuTimingMode,
+    ) -> Result<Self, OffscreenRendererInitError> {
+        Self::new_async_with_backend(width, height, mode, OffscreenBackend::Automatic).await
+    }
+
+    /// Pins the backend for comparisons while using the same frame and readback path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OffscreenRendererInitError`] for invalid dimensions or an
+    /// unavailable device. A pinned backend never falls back to another backend.
+    pub async fn new_async_with_backend(
+        width: u32,
+        height: u32,
+        mode: GpuTimingMode,
+        backend: OffscreenBackend,
+    ) -> Result<Self, OffscreenRendererInitError> {
         validate_dimensions(width, height)?;
         let mut instance_descriptor = InstanceDescriptor::new_without_display_handle();
-        instance_descriptor.backends = Backends::DX12 | Backends::VULKAN;
+        instance_descriptor.backends = match backend {
+            OffscreenBackend::Automatic => Backends::DX12 | Backends::VULKAN,
+            OffscreenBackend::Dx12 => Backends::DX12,
+            OffscreenBackend::Vulkan => Backends::VULKAN,
+        };
         let instance = Instance::new(instance_descriptor);
-        let adapter = instance
-            .request_adapter(&RequestAdapterOptions {
-                power_preference: PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                ..Default::default()
-            })
-            .await
-            .map_err(OffscreenRendererInitError::RequestAdapter)?;
+        let (adapter, device, queue, gpu_timings) = timing::request_device(
+            &instance,
+            None,
+            "yuyib offscreen device",
+            mode,
+            OffscreenRendererInitError::RequestAdapter,
+            OffscreenRendererInitError::RequestDevice,
+        )
+        .await?;
         let anisotropic_filtering_supported = adapter
             .get_downlevel_capabilities()
             .flags
             .contains(DownlevelFlags::ANISOTROPIC_FILTERING);
-        let (device, queue) = adapter
-            .request_device(&DeviceDescriptor {
-                label: Some("yuyib offscreen device"),
-                required_features: Features::empty(),
-                required_limits: required_device_limits(),
-                ..Default::default()
-            })
-            .await
-            .map_err(OffscreenRendererInitError::RequestDevice)?;
         let (color, color_view) = create_color_target(&device, width, height);
         let depth = DepthAttachment::new(&device, width, height);
         Ok(Self {
@@ -134,8 +183,57 @@ impl OffscreenRenderer {
             depth,
             viewport_depths: HashMap::new(),
             anisotropic_filtering_supported,
+            gpu_timings,
             frame_serial: 0,
         })
+    }
+
+    /// Timing support, occupied slots and dropped samples. Existing constructors
+    /// return [`crate::GpuTimingStatus::Disabled`].
+    #[must_use]
+    pub fn gpu_timing_stats(&self) -> GpuTimingStats {
+        self.gpu_timings.stats()
+    }
+
+    /// Consumes the oldest completed sample without waiting for the GPU.
+    /// Call regularly even after a reset to retire outstanding readbacks.
+    /// `None` means nothing is ready or timing is inactive.
+    ///
+    /// # Errors
+    ///
+    /// An invalid counter pair drops only that sample. Poll or mapping failures
+    /// disable further queries and leave the renderer's ordinary path available.
+    pub fn poll_gpu_timing(&mut self) -> Result<Option<GpuFrameTiming>, GpuTimingError> {
+        self.gpu_timings.poll(&self.device, self.device_id)
+    }
+
+    /// Clears counters and discards all pending results without blocking.
+    /// Pending slots remain occupied until the mapping callbacks complete.
+    pub fn reset_gpu_timings(&mut self) {
+        self.gpu_timings.reset();
+    }
+
+    /// Replaces the targets on the existing device, retaining frame serials.
+    /// A size change discards results for the old dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Invalid dimensions leave the current targets and samples unchanged.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), OffscreenRendererInitError> {
+        validate_dimensions(width, height)?;
+        if self.size() == [width, height] {
+            return Ok(());
+        }
+        let (color, color_view) = create_color_target(&self.device, width, height);
+        let depth = DepthAttachment::new(&self.device, width, height);
+        self.width = width;
+        self.height = height;
+        self.color = color;
+        self.color_view = color_view;
+        self.depth = depth;
+        self.viewport_depths.clear();
+        self.gpu_timings.reset();
+        Ok(())
     }
 
     /// Physical capture size in pixels.
@@ -178,12 +276,16 @@ impl OffscreenRenderer {
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("yuyib offscreen frame"),
             });
+        let mut timing =
+            self.gpu_timings
+                .begin(&mut encoder, self.frame_serial, [self.width, self.height]);
         {
             let mut frame = RenderFrame {
                 device: &self.device,
                 device_id: self.device_id,
                 queue: &self.queue,
                 encoder: &mut encoder,
+                timing: timing.slot.as_deref_mut(),
                 surface_view: &self.color_view,
                 width: self.width,
                 height: self.height,
@@ -200,7 +302,7 @@ impl OffscreenRenderer {
         if self.viewport_depths.len() > MAX_CACHED_VIEWPORT_DEPTH_ATTACHMENTS {
             self.viewport_depths.clear();
         }
-        self.queue.submit([encoder.finish()]);
+        timing.submit(encoder, &self.queue);
     }
 
     /// Copies the current offscreen colour target into tightly packed RGBA8.
