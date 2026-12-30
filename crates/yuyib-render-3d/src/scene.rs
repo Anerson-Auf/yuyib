@@ -912,8 +912,10 @@ impl Game3dScene {
                     camera,
                     lighting,
                     models,
-                    scene_extracted,
-                    snapshot.casters.as_ref().map(|(_, geometry)| geometry),
+                    PbrLayer::World {
+                        scene: scene_extracted,
+                        casters: snapshot.casters.as_ref().map(|(_, geometry)| geometry),
+                    },
                 )?;
                 shadow = shadow_stats;
                 if !overlay_extracted.is_empty() {
@@ -922,8 +924,7 @@ impl Game3dScene {
                         camera,
                         lighting,
                         models,
-                        overlay_extracted,
-                        None,
+                        PbrLayer::Overlay(overlay_extracted),
                     )?;
                     accumulate_scene_draw_stats(&mut draw, overlay);
                 }
@@ -1255,6 +1256,14 @@ impl From<PbrSceneRenderError> for Game3dSceneError {
     }
 }
 
+enum PbrLayer<'a> {
+    World {
+        scene: &'a yuyib_game_3d::ExtractedModels,
+        casters: Option<&'a yuyib_game_3d::ExtractedModels>,
+    },
+    Overlay(&'a yuyib_game_3d::ExtractedModels),
+}
+
 struct PbrSceneRenderer {
     instancing: bool,
     factor_renderer: PbrMeshRenderer3d,
@@ -1364,6 +1373,7 @@ enum PbrGpuPrimitive {
         mesh: crate::GpuPbrMesh,
         material: PbrMaterial3d,
         double_sided: bool,
+        blend_center: Option<[f32; 3]>,
         promoted_from_blend: bool,
     },
     Textured {
@@ -1372,14 +1382,13 @@ enum PbrGpuPrimitive {
         material: PbrMaterial3d,
         normal_scale: f32,
         double_sided: bool,
-        transparent: bool,
-        local_center: [f32; 3],
+        blend_center: Option<[f32; 3]>,
         promoted_from_blend: bool,
     },
 }
 
 #[derive(Clone, Copy)]
-struct FactorPbrRequest {
+struct PbrRequest {
     render_order: i32,
     model: ModelHandle,
     mesh_index: usize,
@@ -1388,12 +1397,9 @@ struct FactorPbrRequest {
 }
 
 #[derive(Clone, Copy)]
-struct TexturedPbrRequest {
-    render_order: i32,
-    model: ModelHandle,
-    mesh_index: usize,
-    primitive_index: usize,
-    model_matrix: [f32; 16],
+struct BlendRequest {
+    draw: PbrRequest,
+    textured: bool,
     camera_distance_squared: f32,
 }
 
@@ -1612,9 +1618,13 @@ impl PbrSceneRenderer {
         camera: Camera3d,
         lighting: PbrLighting3d,
         models: &Assets<Model>,
-        scene: &yuyib_game_3d::ExtractedModels,
-        shadow_casters: Option<&yuyib_game_3d::ExtractedModels>,
+        layer: PbrLayer<'_>,
     ) -> Result<(SceneDrawStats, SceneDrawStats), PbrSceneRenderError> {
+        // Наложение очищает глубину, но сохраняет цвет уже нарисованного мира.
+        let (scene, shadow_casters, overlay) = match layer {
+            PbrLayer::World { scene, casters } => (scene, casters, false),
+            PbrLayer::Overlay(scene) => (scene, None, true),
+        };
         let mut stats = SceneDrawStats::default();
         self.ensure_models_uploaded(frame, models, scene, &mut stats)?;
         if let Some(casters) = shadow_casters {
@@ -1660,7 +1670,7 @@ impl PbrSceneRenderer {
                 &textured_casters,
             )?;
         }
-        let shadow = self.directional_shadow.as_ref();
+        let shadow = self.directional_shadow.as_ref().filter(|_| !overlay);
 
         let mut pass = crate::pbr::OpaquePass {
             camera,
@@ -1675,7 +1685,7 @@ impl PbrSceneRenderer {
                 .iter()
                 .map(|request| {
                     self.resolve_factor_draw(request).map(|resolved| {
-                        crate::pbr::OpaqueItem::factor(
+                        crate::pbr::PbrItem::factor(
                             resolved,
                             request.model_matrix,
                             request.render_order,
@@ -1701,7 +1711,7 @@ impl PbrSceneRenderer {
             pass.depth = crate::DepthLoad::Load;
         }
         let mut depth_started = stats.render_passes != 0;
-        if let Some(skybox) = self.skybox.as_ref() {
+        if let Some(skybox) = self.skybox.as_ref().filter(|_| !overlay) {
             let depth_load = if depth_started {
                 crate::DepthLoad::Load
             } else {
@@ -1718,22 +1728,34 @@ impl PbrSceneRenderer {
                 .camera_distance_squared
                 .total_cmp(&left.camera_distance_squared)
         });
-        let transparent_draws = transparent_requests
-            .iter()
-            .map(|request| self.resolve_textured_draw(request))
-            .collect::<Result<Vec<_>, _>>()?;
-        for chunk in transparent_draws.chunks(crate::pbr::PBR_BATCH_CAPACITY) {
-            let draw_stats = self.textured_renderer.draw_batch_with_specular_ibl(
+        for chunk in transparent_requests.chunks(crate::pbr::PBR_BATCH_CAPACITY) {
+            let mut draws = Vec::with_capacity(chunk.len());
+            for request in chunk {
+                let draw = &request.draw;
+                draws.push(if request.textured {
+                    crate::pbr::PbrItem::textured(
+                        &self.resolve_textured_draw(draw)?,
+                        draw.render_order,
+                    )
+                } else {
+                    crate::pbr::PbrItem::factor(
+                        self.resolve_factor_draw(draw)?,
+                        draw.model_matrix,
+                        draw.render_order,
+                    )
+                });
+            }
+            let draw_stats = self.textured_renderer.draw_blend_page(
                 frame,
                 camera,
-                chunk,
+                &self.factor_renderer,
+                &draws,
                 lighting,
                 if depth_started {
                     crate::DepthLoad::Load
                 } else {
                     crate::DepthLoad::Clear
                 },
-                true,
                 self.specular_ibl.as_ref(),
                 shadow,
             )?;
@@ -1781,9 +1803,9 @@ impl PbrSceneRenderer {
         &self,
         camera: Camera3d,
         scene: &yuyib_game_3d::ExtractedModels,
-        factor_opaque_requests: &mut Vec<FactorPbrRequest>,
-        opaque_requests: &mut Vec<TexturedPbrRequest>,
-        transparent_requests: &mut Vec<TexturedPbrRequest>,
+        factor_opaque_requests: &mut Vec<PbrRequest>,
+        opaque_requests: &mut Vec<PbrRequest>,
+        transparent_requests: &mut Vec<BlendRequest>,
         stats: &mut SceneDrawStats,
     ) -> Result<(), PbrSceneRenderError> {
         for batch in scene.batches() {
@@ -1804,46 +1826,40 @@ impl PbrSceneRenderer {
                         continue;
                     }
                     for (primitive_index, primitive) in primitives.iter().enumerate() {
-                        match primitive {
+                        let (textured, center, promoted) = match primitive {
                             PbrGpuPrimitive::Textured {
-                                transparent,
-                                local_center,
+                                blend_center,
                                 promoted_from_blend,
                                 ..
-                            } => {
-                                stats.promoted_blend_draws += u64::from(*promoted_from_blend);
-                                let world_center =
-                                    crate::transform_point(draw.model_matrix, *local_center);
-                                let request = TexturedPbrRequest {
-                                    render_order: draw.render_order,
-                                    model: batch.model(),
-                                    mesh_index,
-                                    primitive_index,
-                                    model_matrix: draw.model_matrix,
-                                    camera_distance_squared: crate::squared_distance(
-                                        world_center,
-                                        camera.position,
-                                    ),
-                                };
-                                if *transparent {
-                                    transparent_requests.push(request);
-                                } else {
-                                    opaque_requests.push(request);
-                                }
-                            }
+                            } => (true, blend_center, promoted_from_blend),
                             PbrGpuPrimitive::Factor {
+                                blend_center,
                                 promoted_from_blend,
                                 ..
-                            } => {
-                                stats.promoted_blend_draws += u64::from(*promoted_from_blend);
-                                factor_opaque_requests.push(FactorPbrRequest {
-                                    render_order: draw.render_order,
-                                    model: batch.model(),
-                                    mesh_index,
-                                    primitive_index,
-                                    model_matrix: draw.model_matrix,
-                                });
-                            }
+                            } => (false, blend_center, promoted_from_blend),
+                        };
+                        stats.promoted_blend_draws += u64::from(*promoted);
+                        let request = PbrRequest {
+                            render_order: draw.render_order,
+                            model: batch.model(),
+                            mesh_index,
+                            primitive_index,
+                            model_matrix: draw.model_matrix,
+                        };
+                        if let Some(center) = center {
+                            let world = crate::transform_point(draw.model_matrix, *center);
+                            transparent_requests.push(BlendRequest {
+                                draw: request,
+                                textured,
+                                camera_distance_squared: crate::squared_distance(
+                                    world,
+                                    camera.position,
+                                ),
+                            });
+                        } else if textured {
+                            opaque_requests.push(request);
+                        } else {
+                            factor_opaque_requests.push(request);
                         }
                     }
                 }
@@ -1857,8 +1873,8 @@ impl PbrSceneRenderer {
         frame: &mut RenderFrame<'_>,
         camera: Camera3d,
         lighting: PbrLighting3d,
-        factor_opaque: &[FactorPbrRequest],
-        textured_opaque: &[TexturedPbrRequest],
+        factor_opaque: &[PbrRequest],
+        textured_opaque: &[PbrRequest],
     ) -> Result<SceneDrawStats, PbrSceneRenderError> {
         let Some(policy) = self.shadow_policy else {
             self.directional_shadow = None;
@@ -1925,7 +1941,7 @@ impl PbrSceneRenderer {
 
     fn resolve_factor_draw(
         &self,
-        request: &FactorPbrRequest,
+        request: &PbrRequest,
     ) -> Result<(&crate::GpuPbrMesh, PbrMaterial3d, bool), PbrSceneRenderError> {
         let cached = self
             .models
@@ -1955,7 +1971,7 @@ impl PbrSceneRenderer {
 
     fn resolve_textured_draw<'a>(
         &'a self,
-        request: &TexturedPbrRequest,
+        request: &PbrRequest,
     ) -> Result<TexturedPbrBatchDraw<'a>, PbrSceneRenderError> {
         let cached = self
             .models
@@ -2125,13 +2141,6 @@ impl PbrSceneRenderer {
                 && self
                     .blend_policy
                     .promotes_factor(source.base_color_factor()[3]);
-            if source.alpha_mode() == AlphaMode::Blend && !promoted_from_blend {
-                return Err(PbrSceneRenderError::AlphaUnsupported {
-                    model: handle,
-                    mesh: mesh_index,
-                    primitive: primitive_index,
-                });
-            }
             let material = if promoted_from_blend {
                 material.with_alpha_mode(PbrAlphaMode3d::Opaque)
             } else {
@@ -2144,6 +2153,8 @@ impl PbrSceneRenderer {
                         .upload_mesh_for_frame(frame, primitive)?,
                     material,
                     double_sided: source.double_sided(),
+                    blend_center: (material.alpha_mode() == PbrAlphaMode3d::Blend)
+                        .then(|| crate::primitive_local_center(primitive)),
                     promoted_from_blend,
                 },
                 0,
@@ -2247,8 +2258,8 @@ impl PbrSceneRenderer {
                 material,
                 normal_scale: normal.map_or(1.0, yuyib_model::NormalTextureBinding::scale),
                 double_sided: source.double_sided(),
-                transparent: source.alpha_mode() == AlphaMode::Blend && !promoted_from_blend,
-                local_center: crate::primitive_local_center(primitive),
+                blend_center: (material.alpha_mode() == PbrAlphaMode3d::Blend)
+                    .then(|| crate::primitive_local_center(primitive)),
                 promoted_from_blend,
             },
             1,
@@ -2356,7 +2367,8 @@ pub enum PbrSceneRenderError {
         /// Requested texture slot.
         texture: usize,
     },
-    /// A non-promoted factor-only blend has no supported transparent path.
+    /// Сохранён для совместимости с обработчиками ошибок ранних версий PBR.
+    /// Оба встроенных варианта материала поддерживают фазу `BLEND`.
     AlphaUnsupported {
         /// Source model.
         model: ModelHandle,

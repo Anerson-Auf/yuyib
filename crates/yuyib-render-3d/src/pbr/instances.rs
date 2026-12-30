@@ -110,7 +110,7 @@ impl PipelineSpec {
 pub(super) struct Pipelines {
     spec: PipelineSpec,
     opaque: [wgpu::RenderPipeline; 4],
-    blend: Option<[wgpu::RenderPipeline; 4]>,
+    blend: [OnceCell<wgpu::RenderPipeline>; 4],
     instanced: [OnceCell<wgpu::RenderPipeline>; 4],
     pages: RefCell<InstancePages<Transform>>,
 }
@@ -138,7 +138,7 @@ impl Pipelines {
         let make = |phase| std::array::from_fn(|i| spec.create(device, phase, i));
         Self {
             opaque: make(Phase::Opaque),
-            blend: textured.then(|| make(Phase::Blend)),
+            blend: std::array::from_fn(|_| OnceCell::new()),
             instanced: std::array::from_fn(|_| OnceCell::new()),
             pages: RefCell::default(),
             spec,
@@ -147,18 +147,17 @@ impl Pipelines {
 
     pub(super) fn single(
         &self,
+        device: &wgpu::Device,
         transparent: bool,
         double_sided: bool,
         mirrored: bool,
     ) -> &wgpu::RenderPipeline {
-        let pipelines = if transparent {
-            self.blend
-                .as_ref()
-                .expect("only textured draws support blend")
+        let key = variant(double_sided, mirrored);
+        if transparent {
+            self.blend[key].get_or_init(|| self.spec.create(device, Phase::Blend, key))
         } else {
-            &self.opaque
-        };
-        &pipelines[variant(double_sided, mirrored)]
+            &self.opaque[key]
+        }
     }
 }
 
@@ -174,20 +173,20 @@ pub(crate) struct OpaquePass<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Geometry<'a> {
+pub(super) enum Geometry<'a> {
     Factor(&'a GpuPbrMesh),
     Textured(&'a GpuTexturedPbrMesh, &'a GpuTexturedPbrMaterial),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Item<'a> {
-    geometry: Geometry<'a>,
+    pub(super) geometry: Geometry<'a>,
     order: i32,
     matrix: [f32; 16],
     material: PbrMaterial3d,
     normal_scale: f32,
-    double_sided: bool,
-    mirrored: bool,
+    pub(super) double_sided: bool,
+    pub(super) mirrored: bool,
 }
 
 impl<'a> Item<'a> {
@@ -207,7 +206,7 @@ impl<'a> Item<'a> {
         }
     }
 
-    fn textured(draw: &TexturedPbrBatchDraw<'a>, order: i32) -> Self {
+    pub(crate) fn textured(draw: &TexturedPbrBatchDraw<'a>, order: i32) -> Self {
         Self {
             geometry: Geometry::Textured(draw.mesh, draw.binding),
             order,
@@ -234,8 +233,12 @@ impl<'a> Item<'a> {
             }
     }
 
-    fn uniform(self, lighting: PbrLighting3d) -> Result<PbrDrawUniform, PbrMeshRenderError> {
-        validate_alpha_phase(self.material.alpha_mode(), false)?;
+    pub(super) fn uniform(
+        self,
+        lighting: PbrLighting3d,
+        transparent: bool,
+    ) -> Result<PbrDrawUniform, PbrMeshRenderError> {
+        validate_alpha_phase(self.material.alpha_mode(), transparent)?;
         let uniform = PbrDrawUniform::new(self.matrix, self.material, lighting)?;
         if let Geometry::Textured(_, binding) = self.geometry {
             if !self.normal_scale.is_finite() {
@@ -281,7 +284,7 @@ impl OpaquePass<'_> {
         for group in items.chunk_by(Item::compatible) {
             let item = group[0];
             let first = transforms.len() as u32;
-            let uniform = item.uniform(self.lighting)?;
+            let uniform = item.uniform(self.lighting, false)?;
             uniforms.push(uniform);
             transforms.push(Transform {
                 model: uniform.model,

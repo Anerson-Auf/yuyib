@@ -11,7 +11,7 @@ use wgpu::util::DeviceExt;
 
 mod instances;
 use instances::Pipelines;
-pub(crate) use instances::{Item as OpaqueItem, OpaquePass};
+pub(crate) use instances::{Item as PbrItem, OpaquePass};
 
 use crate::{
     Camera3d, CameraUniformRing, DepthLoad, GpuLitMesh, LambertLighting3d, LitMeshRenderer3d,
@@ -540,7 +540,73 @@ impl PbrMeshRenderer3d {
         specular_ibl: Option<&crate::GpuSpecularIbl3d>,
         shadow: Option<&crate::GpuDirectionalShadow>,
     ) -> Result<MeshDrawStats, PbrMeshRenderError> {
-        validate_alpha_phase(material.alpha_mode(), false)?;
+        self.draw_phase(
+            frame,
+            camera,
+            mesh,
+            model_matrix,
+            material,
+            lighting,
+            depth_load,
+            double_sided,
+            false,
+            specular_ibl,
+            shadow,
+        )
+    }
+
+    /// Рисует один материал без текстур в фазе `BLEND`.
+    /// Передайте объекты от дальних к ближним после непрозрачных.
+    /// Проверка глубины включена, запись глубины отключена.
+    ///
+    /// # Errors
+    ///
+    /// Отклоняет непрозрачный материал, маску, неверную камеру, свет или матрицу.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_blended(
+        &self,
+        frame: &mut RenderFrame<'_>,
+        camera: Camera3d,
+        mesh: &GpuPbrMesh,
+        model_matrix: [f32; 16],
+        material: PbrMaterial3d,
+        lighting: PbrLighting3d,
+        depth_load: DepthLoad,
+        double_sided: bool,
+        specular_ibl: Option<&crate::GpuSpecularIbl3d>,
+        shadow: Option<&crate::GpuDirectionalShadow>,
+    ) -> Result<MeshDrawStats, PbrMeshRenderError> {
+        self.draw_phase(
+            frame,
+            camera,
+            mesh,
+            model_matrix,
+            material,
+            lighting,
+            depth_load,
+            double_sided,
+            true,
+            specular_ibl,
+            shadow,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_phase(
+        &self,
+        frame: &mut RenderFrame<'_>,
+        camera: Camera3d,
+        mesh: &GpuPbrMesh,
+        model_matrix: [f32; 16],
+        material: PbrMaterial3d,
+        lighting: PbrLighting3d,
+        depth_load: DepthLoad,
+        double_sided: bool,
+        transparent: bool,
+        specular_ibl: Option<&crate::GpuSpecularIbl3d>,
+        shadow: Option<&crate::GpuDirectionalShadow>,
+    ) -> Result<MeshDrawStats, PbrMeshRenderError> {
+        validate_alpha_phase(material.alpha_mode(), transparent)?;
         let camera_uniform = PbrCameraUniform::for_frame(frame, camera, lighting)?;
         let draw_uniform = PbrDrawUniform::new(model_matrix, material, lighting)?;
         let mirrored = crate::model_matrix_reverses_winding(model_matrix);
@@ -557,8 +623,11 @@ impl PbrMeshRenderer3d {
             .write(frame, &[draw_uniform])
             .map_err(PbrMeshRenderError::Mesh)?;
         let (draw_group, draw_offset) = draws.binding(0);
+        let pipeline = self
+            .pipelines
+            .single(frame.device(), transparent, double_sided, mirrored);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(self.pipelines.single(false, double_sided, mirrored));
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             pass.set_bind_group(1, draw_group, &[draw_offset]);
             pass.set_bind_group(2, ibl_bind_group, &[]);
@@ -976,8 +1045,11 @@ impl TexturedPbrMeshRenderer3d {
             .write(frame, &[draw_uniform])
             .map_err(PbrMeshRenderError::Mesh)?;
         let (draw_group, draw_offset) = draws.binding(0);
+        let pipeline = self
+            .pipelines
+            .single(frame.device(), transparent, double_sided, mirrored);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(self.pipelines.single(transparent, double_sided, mirrored));
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             pass.set_bind_group(1, draw_group, &[draw_offset]);
             pass.set_bind_group(2, material_binding.bind_group.as_ref(), &[]);
@@ -1055,31 +1127,86 @@ impl TexturedPbrMeshRenderer3d {
         specular_ibl: Option<&crate::GpuSpecularIbl3d>,
         shadow: Option<&crate::GpuDirectionalShadow>,
     ) -> Result<MeshDrawStats, PbrMeshRenderError> {
+        let items = draws
+            .iter()
+            .map(|draw| (PbrItem::textured(draw, 0), &self.pipelines));
+        self.draw_page(
+            frame,
+            camera,
+            items,
+            lighting,
+            depth_load,
+            transparent,
+            specular_ibl,
+            shadow,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_blend_page(
+        &self,
+        frame: &mut RenderFrame<'_>,
+        camera: Camera3d,
+        factors: &PbrMeshRenderer3d,
+        draws: &[PbrItem<'_>],
+        lighting: PbrLighting3d,
+        depth_load: DepthLoad,
+        specular_ibl: Option<&crate::GpuSpecularIbl3d>,
+        shadow: Option<&crate::GpuDirectionalShadow>,
+    ) -> Result<MeshDrawStats, PbrMeshRenderError> {
+        let items = draws.iter().map(|draw| {
+            let pipelines = match draw.geometry {
+                instances::Geometry::Factor(_) => &factors.pipelines,
+                instances::Geometry::Textured(..) => &self.pipelines,
+            };
+            (*draw, pipelines)
+        });
+        self.draw_page(
+            frame,
+            camera,
+            items,
+            lighting,
+            depth_load,
+            true,
+            specular_ibl,
+            shadow,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_page<'a>(
+        &self,
+        frame: &mut RenderFrame<'_>,
+        camera: Camera3d,
+        draws: impl ExactSizeIterator<Item = (PbrItem<'a>, &'a Pipelines)>,
+        lighting: PbrLighting3d,
+        depth_load: DepthLoad,
+        transparent: bool,
+        specular_ibl: Option<&crate::GpuSpecularIbl3d>,
+        shadow: Option<&crate::GpuDirectionalShadow>,
+    ) -> Result<MeshDrawStats, PbrMeshRenderError> {
         if draws.len() > PBR_BATCH_CAPACITY {
             return Err(PbrMeshRenderError::BatchTooLarge {
                 actual: draws.len(),
                 maximum: PBR_BATCH_CAPACITY,
             });
         }
-        if draws.is_empty() {
+        if draws.len() == 0 {
             return Ok(MeshDrawStats::default());
         }
         let camera_uniform = PbrCameraUniform::for_frame(frame, camera, lighting)?;
-        let uniforms = draws
-            .iter()
-            .map(|draw| {
-                validate_alpha_phase(draw.material.alpha_mode(), transparent)?;
-                if !draw.normal_scale.is_finite() {
-                    return Err(PbrMeshRenderError::InvalidNormalScale);
-                }
-                let uniform = PbrDrawUniform::new(draw.model_matrix, draw.material, lighting)?;
-                Ok(uniform.with_textures(
-                    draw.binding,
-                    draw.normal_scale,
-                    crate::model_matrix_reverses_winding(draw.model_matrix),
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut uniforms = Vec::with_capacity(draws.len());
+        let mut commands = Vec::with_capacity(draws.len());
+        for (draw, pipelines) in draws {
+            uniforms.push(draw.uniform(lighting, transparent)?);
+            let pipeline = pipelines.single(
+                frame.device(),
+                transparent,
+                draw.double_sided,
+                draw.mirrored,
+            );
+            commands.push((pipeline, draw.geometry));
+        }
         let camera_offset = self
             .camera_uniforms
             .write_for_frame(frame, camera_uniform)
@@ -1130,30 +1257,62 @@ impl TexturedPbrMeshRenderer3d {
                 );
                 (&overflow_bind_group, 1_u32)
             };
-        let environment_bind_group = self.environment(frame.device(), specular_ibl, shadow);
+        let textured = commands
+            .iter()
+            .any(|(_, geometry)| matches!(geometry, instances::Geometry::Textured(..)));
+        let environment = textured.then(|| self.environment(frame.device(), specular_ibl, shadow));
+        let ibl = specular_ibl
+            .unwrap_or(&self.neutral_specular_ibl)
+            .bind_group();
+        let shadow = shadow.unwrap_or(&self.neutral_shadow).bind_group();
+        let mut triangles = 0;
+        // Камера и динамические параметры имеют одинаковые схемы в обоих
+        // конвейерах. Переключаем привязки 2 и 3 внутри общего прохода.
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
-            pass.set_bind_group(3, &environment_bind_group, &[]);
-            for (index, draw) in draws.iter().enumerate() {
-                let mirrored = crate::model_matrix_reverses_winding(draw.model_matrix);
-                pass.set_pipeline(
-                    self.pipelines
-                        .single(transparent, draw.double_sided, mirrored),
-                );
+            let mut last_textured = None;
+            for (index, (pipeline, geometry)) in commands.into_iter().enumerate() {
+                pass.set_pipeline(pipeline);
                 let offset = u64::try_from(index)
                     .expect("batch capacity fits u64")
                     .saturating_mul(self.draw_uniform_stride);
                 let offset = u32::try_from(offset).expect("PBR dynamic offset fits u32");
                 pass.set_bind_group(1, draw_bind_group, &[offset]);
-                pass.set_bind_group(2, draw.binding.bind_group.as_ref(), &[]);
-                pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+                let (vertices, indices, count) = match geometry {
+                    instances::Geometry::Factor(mesh) => {
+                        if last_textured != Some(false) {
+                            pass.set_bind_group(2, ibl, &[]);
+                            pass.set_bind_group(3, shadow, &[]);
+                        }
+                        last_textured = Some(false);
+                        (
+                            &mesh.0.vertex_buffer,
+                            &mesh.0.index_buffer,
+                            mesh.index_count(),
+                        )
+                    }
+                    instances::Geometry::Textured(mesh, binding) => {
+                        pass.set_bind_group(2, binding.bind_group(), &[]);
+                        if last_textured != Some(true) {
+                            pass.set_bind_group(
+                                3,
+                                environment.as_ref().expect("textured page"),
+                                &[],
+                            );
+                        }
+                        last_textured = Some(true);
+                        (&mesh.vertex_buffer, &mesh.index_buffer, mesh.index_count())
+                    }
+                };
+                pass.set_vertex_buffer(0, vertices.slice(..));
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..count, 0, 0..1);
+                triangles += count / 3;
             }
         });
         Ok(MeshDrawStats {
-            triangles: draws.iter().map(|draw| draw.mesh.index_count / 3).sum(),
-            draw_calls: u32::try_from(draws.len()).expect("batch capacity fits u32"),
+            triangles,
+            draw_calls: u32::try_from(uniforms.len()).expect("batch capacity fits u32"),
             transient_uniform_buffer_allocations,
         })
     }
