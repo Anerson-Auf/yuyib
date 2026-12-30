@@ -26,6 +26,43 @@ fn load(bytes: &[u8], textures: &[(&str, TextureHandle)])
 }
 ```
 
+## Однопроходная сборка
+
+[`cook_map`] принимает исходник и зависимости в памяти. Результат содержит
+нейтральную карту для привязки и тот же артефакт с манифестом, что и при
+сборке через [`cook_map_cached`]. Файлы и кэш не открываются, `cache_hit`
+равен `false`. Зависимости передаются по точным URI. Отпечаток изображения
+в манифесте позволяет хосту сверить атлас перед привязкой.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use yuyib_assets::{ImportSource, YPackDecodeLimits, YPackEntry, decode_ypack_with_limits, encode_ypack};
+use yuyib_tiled::{TiledImportLimits, TiledRegion, cook::{MapSelection, cook_map, decode_artifact}};
+# let json = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cook/window.tmj"));
+# let pixels = [255; 16 * 8 * 4];
+
+let cooked = cook_map(
+    ImportSource::new("window.tmj", json),
+    MapSelection::Region(TiledRegion::new([-2, -1], [3, 2])),
+    &[ImportSource::new("atlas.png", &pixels)],
+    TiledImportLimits::default(),
+)?;
+let bytes = encode_ypack(&[YPackEntry {
+    relative_path: cooked.artifact.manifest.key.relative_path(),
+    artifact: cooked.artifact,
+}])?;
+let entries = decode_ypack_with_limits(&bytes, YPackDecodeLimits {
+    max_index_bytes: 4096,
+    max_entries: 1,
+    max_artifact_bytes: 8192,
+})?;
+let restored = decode_artifact(&entries.first().ok_or("missing map")?.artifact)?;
+assert_eq!(restored, cooked.map);
+assert!(!cooked.cache_hit);
+# Ok(())
+# }
+```
+
 ## Кэш и поставка
 
 Передайте в `cook_map_cached` штатный `CookCache`, исходный `ImportSource`,
@@ -48,11 +85,20 @@ fn load(bytes: &[u8], textures: &[(&str, TextureHandle)])
 Каталог кэша и контейнер `ypack` контролирует хост. Читайте их вне потока
 отрисовки. Контрольная сумма выявляет повреждение, подлинность пакета проверяет хост.
 
-Из корня проекта выполните `build` дважды, затем `load` в отдельном процессе.
-Пример использует тестовые буферы RGBA и привязывает четыре карты без окна.
+До чтения ограничьте объём всего пакета. Для разбора используйте
+`yuyib_assets::decode_ypack_with_limits`. Бюджет индекса проверяется до
+разбора JSON, число записей после разбора, суммарный объём данных при
+копировании записей. Заголовок занимает ещё 12 байт. Пример `cooked_map`
+принимает до 65 536 байт целиком, до 16 384 байт индекса, четыре записи
+и до 49 152 байт их данных.
+
+Из корня проекта запустите `memory` для сборки и привязки без записи на диск.
+Чтобы проверить кэш, выполните `build` дважды, затем `load` в отдельном процессе.
+Пример читает тестовые документы и использует буферы RGBA без окна.
 Для `load` в указанном каталоге нужен только `maps.ypack`.
 
 ```sh
+cargo run --locked -p yuyib-tiled --example cooked_map -- memory
 cargo run --locked -p yuyib-tiled --example cooked_map -- build target/maps
 cargo run --locked -p yuyib-tiled --example cooked_map -- build target/maps
 cargo run --locked -p yuyib-tiled --example cooked_map -- load target/maps

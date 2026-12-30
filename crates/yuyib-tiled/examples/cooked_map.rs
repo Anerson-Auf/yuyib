@@ -1,5 +1,6 @@
 //! Запустите из корня проекта с аргументом build, затем отдельно с load.
 //! Второй процесс получает только maps.ypack и дескрипторы текстур от хоста.
+//! Режим memory читает те же входные файлы и собирает пакет без записи на диск.
 
 use std::{
     env,
@@ -10,13 +11,23 @@ use std::{
 };
 
 use yuyib_2d::{Texture, TextureSize};
-use yuyib_assets::{Assets, CookCache, ImportSource, YPackEntry, decode_ypack, write_ypack};
+use yuyib_assets::{
+    Assets, CookCache, ImportSource, YPackDecodeLimits, YPackEntry, decode_ypack_with_limits,
+    encode_ypack, write_ypack,
+};
 use yuyib_tiled::{
     TiledImportLimits, TiledRegion,
-    cook::{MapSelection, cook_map_cached, decode_artifact},
+    cook::{MapSelection, cook_map, cook_map_cached, decode_artifact},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const MAX_PACK: usize = 64 * 1024;
+const PACK_LIMITS: YPackDecodeLimits = YPackDecodeLimits {
+    max_index_bytes: 16 * 1024,
+    max_entries: 4,
+    max_artifact_bytes: 48 * 1024,
+};
 
 // В этом примере хост предоставляет тестовые буферы RGBA и размеры без окна и GPU.
 const IMAGES: [(&str, u32, u32); 5] = [
@@ -27,11 +38,24 @@ const IMAGES: [(&str, u32, u32); 5] = [
     ("b.png", 8, 16),
 ];
 
-fn build(dir: &Path) -> Result<()> {
+fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take((max + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(format!("{} exceeds {max} bytes", path.display()).into());
+    }
+    Ok(bytes)
+}
+
+fn prepare(cache: Option<&CookCache>) -> Result<Vec<YPackEntry>> {
     let fixtures = Path::new("crates/yuyib-tiled/tests/fixtures");
-    let tsx = fs::read(fixtures.join("objects/signs.tsx"))?;
-    let tsj = fs::read(fixtures.join("objects/signs.tsj"))?;
-    let level = fs::read(fixtures.join("cook/Lab.ldtkl"))?;
+    let limits = TiledImportLimits::default();
+    let document = |name| read(&fixtures.join(name), limits.max_manifest_bytes);
+    let tsx = document("objects/signs.tsx")?;
+    let tsj = document("objects/signs.tsj")?;
+    let level = document("cook/Lab.ldtkl")?;
     let pixels = IMAGES.map(|(_, w, h)| vec![255; (w * h * 4) as usize]);
     let mut inputs = vec![
         ImportSource::new("signs.tsx", &tsx),
@@ -42,7 +66,6 @@ fn build(dir: &Path) -> Result<()> {
         inputs.push(ImportSource::new(uri, image));
     }
 
-    let cache = CookCache::new(dir.join("cache"));
     let mut entries = Vec::new();
     for (name, selection) in [
         ("objects/trail.tmx", MapSelection::Tiled),
@@ -53,14 +76,12 @@ fn build(dir: &Path) -> Result<()> {
             MapSelection::Region(TiledRegion::new([-2, -1], [3, 2])),
         ),
     ] {
-        let bytes = fs::read(fixtures.join(name))?;
-        let cooked = cook_map_cached(
-            &cache,
-            ImportSource::new(name, &bytes),
-            selection,
-            &inputs,
-            TiledImportLimits::default(),
-        )?;
+        let bytes = document(name)?;
+        let source = ImportSource::new(name, &bytes);
+        let cooked = match cache {
+            Some(cache) => cook_map_cached(cache, source, selection, &inputs, limits)?,
+            None => cook_map(source, selection, &inputs, limits)?,
+        };
         let artifact = cooked.artifact;
         println!(
             "{name} hit={} bytes={}",
@@ -72,21 +93,25 @@ fn build(dir: &Path) -> Result<()> {
             artifact,
         });
     }
+    Ok(entries)
+}
+
+fn build(dir: &Path) -> Result<()> {
+    let cache = CookCache::new(dir.join("cache"));
+    let entries = prepare(Some(&cache))?;
     write_ypack(dir.join("maps.ypack"), &entries)?;
     Ok(())
 }
 
 fn load(dir: &Path) -> Result<()> {
-    // Лимит всего пакета с четырьмя небольшими картами задаёт хост.
-    const MAX_PACK: usize = 64 * 1024;
-    let mut bytes = Vec::new();
-    fs::File::open(dir.join("maps.ypack"))?
-        .take((MAX_PACK + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    bind_pack(&read(&dir.join("maps.ypack"), MAX_PACK)?)
+}
+
+fn bind_pack(bytes: &[u8]) -> Result<()> {
     if bytes.len() > MAX_PACK {
         return Err("example pack exceeds 64 KiB".into());
     }
-    let entries = decode_ypack(&bytes)?;
+    let entries = decode_ypack_with_limits(bytes, PACK_LIMITS)?;
     if entries.len() != 4 {
         return Err("expected four maps".into());
     }
@@ -160,17 +185,24 @@ fn load(dir: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
-    let dir = args
-        .next()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target/tiled-map-example"));
+    let output = args.next().map(PathBuf::from);
+    if args.next().is_some() {
+        return Err("unexpected extra arguments".into());
+    }
+    let dir = output
+        .as_deref()
+        .unwrap_or(Path::new("target/tiled-map-example"));
     match command.as_deref().and_then(|v| v.to_str()) {
-        Some("build") => build(&dir),
-        Some("load") => load(&dir),
-        None if command.is_none() => {
-            build(&dir)?;
-            load(&dir)
+        Some("build") => build(dir),
+        Some("load") => load(dir),
+        Some("memory") if output.is_none() => {
+            let bytes = encode_ypack(&prepare(None)?)?;
+            bind_pack(&bytes)
         }
-        _ => Err("expected build or load and an optional output directory".into()),
+        None if command.is_none() => {
+            build(dir)?;
+            load(dir)
+        }
+        _ => Err("expected memory, build [output] or load [output]".into()),
     }
 }

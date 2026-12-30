@@ -1,5 +1,6 @@
 use std::{hint::black_box, time::Instant};
 
+use yuyib_assets::YPackDecodeLimits;
 use yuyib_tiled::cook::world::{
     MAX_LOADED_CELLS, MAX_LOADED_LEVELS, MAX_LOADED_MAP_BYTES, MAX_WORLD_DOCUMENT_BYTES,
     MAX_WORLD_LEVELS, MAX_WORLD_PACK_BYTES,
@@ -42,6 +43,63 @@ fn limited<T: std::fmt::Debug>(result: Result<T, WorldError>, expected: &str, ma
         }
         other => panic!("expected {expected}, got {other}"),
     }
+}
+
+#[test]
+fn world_read_limits_include_the_layout_and_never_relax_format_caps() {
+    let data = bytes();
+    let index = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let payload = data.len() - 12 - index;
+    let exact = YPackDecodeLimits {
+        max_index_bytes: index,
+        max_entries: 3,
+        max_artifact_bytes: payload,
+    };
+    let loaded = LdtkWorldPack::open_with_limits(&data, exact).unwrap();
+    let standard = LdtkWorldPack::open(&data).unwrap();
+    for iid in [LOWER, UPPER] {
+        assert_eq!(loaded.map(iid).unwrap(), standard.map(iid).unwrap());
+    }
+    for (limits, field, cap) in [
+        (
+            YPackDecodeLimits {
+                max_index_bytes: index - 1,
+                ..exact
+            },
+            "world index bytes",
+            index - 1,
+        ),
+        (
+            YPackDecodeLimits {
+                max_entries: 2,
+                ..exact
+            },
+            "world pack entries",
+            2,
+        ),
+        (
+            YPackDecodeLimits {
+                max_artifact_bytes: payload - 1,
+                ..exact
+            },
+            "world payload bytes",
+            payload - 1,
+        ),
+    ] {
+        limited(LdtkWorldPack::open_with_limits(&data, limits), field, cap);
+    }
+    let unbounded = YPackDecodeLimits {
+        max_index_bytes: usize::MAX,
+        max_entries: usize::MAX,
+        max_artifact_bytes: usize::MAX,
+    };
+    let mut oversized = data[..12].to_vec();
+    oversized[8..].copy_from_slice(&u32::MAX.to_le_bytes());
+    limited(
+        LdtkWorldPack::open_with_limits(&oversized, unbounded),
+        "world index bytes",
+        512 * 1024,
+    );
 }
 
 #[test]

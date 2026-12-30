@@ -10,10 +10,13 @@ use std::{
 };
 
 use yuyib_2d::{Texture, TextureSize};
-use yuyib_assets::{Assets, ImportSource};
+use yuyib_assets::{Assets, ImportSource, YPackDecodeLimits};
 use yuyib_tiled::{
     TiledImportLimits,
-    cook::world::{LdtkWorldPack, MAX_WORLD_DOCUMENT_BYTES, MAX_WORLD_PACK_BYTES, cook_ldtk_world},
+    cook::world::{
+        LdtkWorldPack, MAX_WORLD_DOCUMENT_BYTES, MAX_WORLD_LEVELS, MAX_WORLD_PACK_BYTES,
+        cook_ldtk_world,
+    },
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -61,7 +64,16 @@ fn build(dir: &Path, source: &Path) -> Result<()> {
 }
 
 fn load(dir: &Path) -> Result<()> {
-    let pack = LdtkWorldPack::open(&read(&dir.join("floors.ypack"), MAX_WORLD_PACK_BYTES)?)?;
+    // Одна запись раскладки и по одной записи на этаж. Для привязки выбираем два.
+    let limits = YPackDecodeLimits {
+        max_index_bytes: 512 * 1024,
+        max_entries: MAX_WORLD_LEVELS + 1,
+        max_artifact_bytes: MAX_WORLD_PACK_BYTES,
+    };
+    let pack = LdtkWorldPack::open_with_limits(
+        &read(&dir.join("floors.ypack"), MAX_WORLD_PACK_BYTES)?,
+        limits,
+    )?;
     let mut textures = Assets::new();
     let lower = textures.insert(Texture::new(TextureSize::new(16, 8)?));
     let upper = textures.insert(Texture::new(TextureSize::new(8, 16)?));

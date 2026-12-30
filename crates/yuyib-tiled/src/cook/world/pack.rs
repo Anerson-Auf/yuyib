@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use yuyib_assets::{
     AssetImporter, CookKey, CookManifest, CookedArtifact, ImportSource, YPACK_FORMAT_VERSION,
-    YPACK_MAGIC, YPackEntry, YPackError, content_hash_blake3, decode_ypack, encode_ypack,
+    YPACK_MAGIC, YPackDecodeLimits, YPackEntry, YPackError, content_hash_blake3,
+    decode_ypack_with_limits, encode_ypack,
 };
 
 use super::{
@@ -22,6 +23,11 @@ use crate::{
 
 const DIRECTORY_ID: &str = "yuyib.ldtk.world";
 const MAX_INDEX_BYTES: usize = 512 * 1024;
+const WORLD_PACK_LIMITS: YPackDecodeLimits = YPackDecodeLimits {
+    max_index_bytes: MAX_INDEX_BYTES,
+    max_entries: MAX_WORLD_LEVELS + 1,
+    max_artifact_bytes: MAX_WORLD_PACK_BYTES,
+};
 
 /// Собирает стандартный ypack с раскладкой и отдельными записями YMAP.
 /// Исходный проект разбирается один раз. Файлы и кэш не изменяются.
@@ -116,7 +122,7 @@ pub fn cook_ldtk_world(
         artifact: CookedArtifact { bytes, manifest },
     });
     let bytes = encode_ypack(&entries).map_err(WorldError::Pack)?;
-    preflight(&bytes)?;
+    preflight(&bytes, WORLD_PACK_LIMITS)?;
     Ok(bytes)
 }
 
@@ -165,10 +171,20 @@ impl LdtkWorldPack {
     /// # Errors
     /// Повтор, пропуск, лишняя запись или подмена карты отклоняет пакет целиком.
     pub fn open(bytes: &[u8]) -> Result<Self> {
-        preflight(bytes)?;
+        Self::open_with_limits(bytes, WORLD_PACK_LIMITS)
+    }
+
+    /// Открывает мир с дополнительными ограничениями хоста на индекс, число
+    /// записей и суммарный размер их данных. Раскладка тоже занимает одну запись.
+    /// Лимиты хоста могут только уменьшать пределы [`Self::open`].
+    ///
+    /// # Errors
+    /// Возвращает [`WorldError`] при превышении бюджета или нарушении структуры мира.
+    pub fn open_with_limits(bytes: &[u8], limits: YPackDecodeLimits) -> Result<Self> {
+        preflight(bytes, limits)?;
         let mut world = None;
         let mut maps = BTreeMap::new();
-        for entry in decode_ypack(bytes).map_err(WorldError::Pack)? {
+        for entry in decode_ypack_with_limits(bytes, limits).map_err(WorldError::Pack)? {
             let key = &entry.artifact.manifest.key;
             if entry.relative_path != key.relative_path() {
                 return Err(WorldError::Invalid("ypack path does not match key"));
@@ -227,8 +243,8 @@ impl LdtkWorldPack {
     }
 }
 
-// decode_ypack copies each indexed range. Check the outer budget and reject
-// aliases before that call, even if a small input declares many overlapping blobs.
+// World records must partition the payload. Check their individual limits
+// and reject aliases before the shared decoder copies any artifact bytes.
 #[derive(Deserialize)]
 struct Index {
     #[serde(deserialize_with = "entry_ranges")]
@@ -249,7 +265,7 @@ fn entry_ranges<'de, D: serde::Deserializer<'de>>(
         .map(Option::unwrap_or_default)
 }
 
-fn preflight(bytes: &[u8]) -> Result<()> {
+fn preflight(bytes: &[u8], limits: YPackDecodeLimits) -> Result<()> {
     limit("world pack bytes", bytes.len(), MAX_WORLD_PACK_BYTES)?;
     let Some((header, body)) = bytes.split_first_chunk::<12>() else {
         return Err(WorldError::Invalid("truncated ypack header"));
@@ -258,12 +274,26 @@ fn preflight(bytes: &[u8]) -> Result<()> {
         return Err(WorldError::Invalid("incompatible ypack header"));
     }
     let size = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    limit("world index bytes", size, MAX_INDEX_BYTES)?;
+    limit(
+        "world index bytes",
+        size,
+        limits.max_index_bytes.min(MAX_INDEX_BYTES),
+    )?;
     let (index, blobs) = body
         .split_at_checked(size)
         .ok_or(WorldError::Invalid("truncated ypack index"))?;
+    limit(
+        "world payload bytes",
+        blobs.len(),
+        limits.max_artifact_bytes,
+    )?;
     let mut index: Index = serde_json::from_slice(index)
         .map_err(|e| WorldError::Pack(YPackError::Format(e.to_string())))?;
+    limit(
+        "world pack entries",
+        index.entries.len(),
+        limits.max_entries,
+    )?;
     index.entries.sort_unstable_by_key(|span| span.byte_offset);
     let mut end = 0;
     for span in index.entries {

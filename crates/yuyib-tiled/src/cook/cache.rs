@@ -42,6 +42,24 @@ pub struct CookedMap {
     pub cache_hit: bool,
 }
 
+/// Собирает карту и её манифест в памяти за один проход импорта.
+///
+/// Хост передаёт исходник и зависимости как логические URI и байты.
+/// Функция не открывает файлы. При тех же входных данных артефакт совпадает
+/// с результатом [`cook_map_cached`], а [`CookedMap::cache_hit`] всегда равен `false`.
+///
+/// # Errors
+/// Ошибка импорта, пропущенная или неоднозначная зависимость и превышение лимита
+/// прерывают сборку до выдачи артефакта.
+pub fn cook_map(
+    source: ImportSource<'_>,
+    selection: MapSelection<'_>,
+    inputs: &[ImportSource<'_>],
+    limits: TiledImportLimits,
+) -> Result<CookedMap> {
+    cook_with_optional_cache(None, source, selection, inputs, limits)
+}
+
 /// Загружает свежую запись или заново импортирует и сохраняет карту.
 ///
 /// Хост передаёт логические URI и байты внешних TSX, TSJ, уровней LDtk и
@@ -51,6 +69,16 @@ pub struct CookedMap {
 /// Ошибка импорта, пропущенная или неоднозначная зависимость, повреждение, лимиты или ошибка кэша.
 pub fn cook_map_cached(
     cache: &CookCache,
+    source: ImportSource<'_>,
+    selection: MapSelection<'_>,
+    inputs: &[ImportSource<'_>],
+    limits: TiledImportLimits,
+) -> Result<CookedMap> {
+    cook_with_optional_cache(Some(cache), source, selection, inputs, limits)
+}
+
+fn cook_with_optional_cache(
+    cache: Option<&CookCache>,
     source: ImportSource<'_>,
     selection: MapSelection<'_>,
     inputs: &[ImportSource<'_>],
@@ -68,7 +96,9 @@ pub fn cook_map_cached(
 
     // CookCache::get_or_insert_with compares keys only. Recheck the recorded
     // dependency set before accepting a hit, without parsing the source.
-    if let Some(artifact) = lookup(cache, &key)? {
+    if let Some(cache) = cache
+        && let Some(artifact) = lookup(cache, &key)?
+    {
         let hash = manifest_hash(&artifact.manifest)?;
         if artifact
             .manifest
@@ -92,7 +122,9 @@ pub fn cook_map_cached(
 
     let output = selection.import(source, &inputs, limits)?;
     let artifact = build_artifact(key, source.uri(), &output, &inputs)?;
-    cache.put(&artifact).map_err(MapCookError::Cache)?;
+    if let Some(cache) = cache {
+        cache.put(&artifact).map_err(MapCookError::Cache)?;
+    }
     Ok(CookedMap {
         map: output.asset,
         artifact,

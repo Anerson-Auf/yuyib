@@ -6,7 +6,7 @@ mod encode;
 mod validate;
 pub mod world;
 
-pub use cache::{CookedMap, MapSelection, cook_map_cached, decode_artifact};
+pub use cache::{CookedMap, MapSelection, cook_map, cook_map_cached, decode_artifact};
 
 use std::{error::Error, fmt};
 use yuyib_assets::{AssetCooker, CookCacheError, CookContext, CookerIdentity};
