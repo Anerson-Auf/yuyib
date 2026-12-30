@@ -9,21 +9,20 @@
 ```rust
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # use yuyib_2d::{Texture, TextureSize};
-# use yuyib_assets::{Assets, ImportSource};
-# use yuyib_tiled::TiledMapImporter;
-# let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/collision/layers.tmx"));
-# let mut map = TiledMapImporter::default().import_map(ImportSource::new("layers.tmx", bytes))?.asset;
+# use yuyib_assets::Assets;
+# use yuyib_tiled::cook::atlas::decode_atlas_pack;
+# let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cooked-v1/plan.ypack"));
+# let mut map = decode_atlas_pack(bytes)?.map;
 # let mut assets = Assets::new();
-# let base = assets.insert(Texture::new(TextureSize::new(16, 16)?));
-# let walls = assets.insert(Texture::new(TextureSize::new(8, 32)?));
-# let textures = [("base.png", base), ("walls.png", walls)];
+# let handle = assets.insert(Texture::new(TextureSize::new(1, 1)?));
+# let textures = [("tiles.png", handle)];
 use yuyib_game_2d::TileNavGrid2d;
 
 let stats = map.apply_collision_layers("walls", Some("floor"))?;
 let bound = map.bind_textures_with_world_tile_size(&textures, [1., 1.])?;
 let nav = TileNavGrid2d::from_collision(bound.tile_map().grid(), bound.collision())?;
-# assert_eq!(stats.added_solid_cells, 3);
-# assert_eq!(nav.find_path([0, 0], [5, 0]).unwrap().len(), 10);
+# assert_eq!(stats.added_solid_cells, 1);
+# assert!(nav.find_path([0, 0], [1, 0]).is_none());
 # Ok(())
 # }
 ```

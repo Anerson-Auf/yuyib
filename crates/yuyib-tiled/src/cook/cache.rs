@@ -12,9 +12,9 @@ use crate::{
 
 use super::{
     MAP_COOK_SCHEMA, MAX_COOKED_MAP_BYTES, MAX_LAYERS, MAX_OBJECT_PROPERTIES, MAX_STRING,
-    MAX_TILESETS, MAX_URI, MapCookError, MapCooker, Result, decode, limit, valid_hash,
+    MAX_TILESETS, MAX_URI, MapCookError, MapCooker, Result, decode, limit,
+    manifest::{check_uri, manifest_hash},
 };
-use MapCookError::Invalid;
 
 const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 512 * 1024 * 1024;
@@ -162,23 +162,6 @@ pub(super) fn build_artifact(
     };
     let bytes = cooker.cook(&output.asset, &context)?;
     Ok(CookedArtifact { bytes, manifest })
-}
-
-/// Читает запись кэша или ypack без исходников и проверяет привязку манифеста.
-///
-/// # Errors
-/// Возвращает [MapCookError] при подмене манифеста, несовместимости или повреждении.
-pub fn decode_artifact(artifact: &CookedArtifact) -> Result<ImportedTiledMap> {
-    let hash = manifest_hash(&artifact.manifest)?;
-    decode::map(&artifact.bytes, Some(&hash))
-}
-
-pub(super) fn check_uri(uri: &str) -> Result<()> {
-    limit("URI bytes", uri.len(), MAX_URI)?;
-    if uri.is_empty() {
-        return Err(Invalid("empty URI"));
-    }
-    Ok(())
 }
 
 pub(super) struct Input<'a> {
@@ -341,52 +324,6 @@ impl MapSelection<'_> {
             schema_version: MAP_COOK_SCHEMA,
         })
     }
-}
-
-// CookCache verifies the blob checksum. This stamp also binds the blob to the
-// exact dependency list and key when sidecars are swapped or edited.
-pub(super) fn manifest_hash(manifest: &CookManifest) -> Result<String> {
-    let key = &manifest.key;
-    if key.schema_version != MAP_COOK_SCHEMA {
-        return Err(MapCookError::Schema(key.schema_version));
-    }
-    let cooker = MapCooker::default().identity();
-    if key.cooker_id != cooker.id
-        || key.cooker_version != cooker.version
-        || ![MapSelection::Tiled, MapSelection::Ldtk(None)]
-            .iter()
-            .any(|kind| {
-                let importer = kind.descriptor();
-                key.importer_id == importer.id() && key.importer_version == importer.version()
-            })
-    {
-        return Err(Invalid("incompatible importer or cooker"));
-    }
-    if !valid_hash(key.content_hash.as_bytes()) || !valid_hash(key.options_hash.as_bytes()) {
-        return Err(Invalid("cache key fingerprint"));
-    }
-    let dependencies = &manifest.dependencies;
-    limit(
-        "manifest dependencies",
-        dependencies.len(),
-        MAX_TILESETS * 2,
-    )?;
-    if dependencies.len() != manifest.dependency_fingerprints.len()
-        || dependencies.windows(2).any(|pair| pair[0] >= pair[1])
-    {
-        return Err(Invalid("dependency order or count"));
-    }
-    let mut stamp = key.relative_path().into_bytes();
-    for (uri, hash) in dependencies.iter().zip(&manifest.dependency_fingerprints) {
-        check_uri(uri)?;
-        if !valid_hash(hash.as_bytes()) {
-            return Err(Invalid("dependency fingerprint"));
-        }
-        stamp.extend((uri.len() as u32).to_le_bytes());
-        stamp.extend(uri.as_bytes());
-        stamp.extend(hash.as_bytes());
-    }
-    Ok(content_hash_blake3(&stamp))
 }
 
 fn lookup(cache: &CookCache, key: &CookKey) -> Result<Option<CookedArtifact>> {

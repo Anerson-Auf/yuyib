@@ -149,7 +149,7 @@ impl LdtkWorldPack {
         limit("texture handles", handles.len(), 256)?;
         let mut by_uri = BTreeMap::new();
         for &(uri, handle) in handles {
-            crate::cook::cache::check_uri(uri)?;
+            crate::cook::manifest::check_uri(uri)?;
             if by_uri.insert(uri, handle).is_some() {
                 return Err(WorldError::Texture(uri.to_owned(), "ambiguous URI"));
             }

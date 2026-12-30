@@ -1,9 +1,16 @@
 //! Resolve Tiled's authored anchor separately from the rendered tile rectangle.
 
-use super::{ImportedTiledObject2d, RawObject, TiledObjectShape2d};
-use crate::{BoundTiledMap2d, GID_MASK, ResolvedTileset, TiledImportError, resolve_tile};
+#[cfg(feature = "source-import")]
+use super::RawObject;
+use super::{ImportedTiledObject2d, TiledObjectShape2d};
+use crate::BoundTiledMap2d;
+#[cfg(feature = "source-import")]
+use crate::{GID_MASK, ResolvedTileset, TiledImportError, resolve_tile};
+#[cfg(feature = "source-import")]
 use TiledImportError::Unsupported;
-use yuyib_game_2d::{Sprite2d, TileFlip2d};
+use yuyib_game_2d::Sprite2d;
+#[cfg(feature = "source-import")]
+use yuyib_game_2d::TileFlip2d;
 
 /// Effective tileset alignment of an orthogonal tile object.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +37,7 @@ pub enum TiledObjectAlignment2d {
 }
 
 impl TiledObjectAlignment2d {
+    #[cfg(feature = "source-import")]
     pub(crate) fn parse(text: Option<&str>) -> Result<Self, TiledImportError> {
         Ok(match text {
             None | Some("unspecified" | "bottomleft") => Self::BottomLeft,
@@ -62,6 +70,7 @@ impl TiledObjectAlignment2d {
     }
 }
 
+#[cfg(feature = "source-import")]
 pub(super) fn convert(
     object: &RawObject,
     raw_gid: u32,

@@ -22,15 +22,15 @@ use yuyib_game_2d::TileFlip2d;
 
 use super::{
     ImportedTiledMap, ImportedTiledObject2d, ImportedTiledObjectLayer2d, ImportedTiledTileset2d,
-    ImportedTiledVisualLayer2d, TiledAssembleError, TiledImportError, TiledImportLimits,
-    TiledImportLimitsError, TiledPropertyValue, strip_utf8_bom,
+    ImportedTiledVisualLayer2d, LdtkLevelNeighbour2d, LdtkLevelPlacement2d, LdtkWorld2d,
+    LdtkWorldLayoutKind2d, TiledAssembleError, TiledImportError, TiledImportLimits,
+    TiledImportLimitsError, TiledPropertyValue,
+    layout::{self, WORLD_LEVEL_CELLS, WORLD_LEVELS},
+    strip_utf8_bom,
 };
 
 /// Media type for LDtk project JSON.
 pub const LDTK_PROJECT_MEDIA_TYPE: &str = "application/vnd.yuyib.ldtk-project+json";
-
-const FORMAT_NAME: &str = "ldtk.project";
-const FORMAT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+grid.1");
 
 /// Host-supplied external LDtk level document (`uri` = level `externalRelPath`).
 #[derive(Clone, Copy, Debug)]
@@ -49,22 +49,6 @@ impl<'a> ExternalLdtkLevelBytes<'a> {
     }
 }
 
-/// LDtk project `worldLayout` value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum LdtkWorldLayoutKind2d {
-    /// Free placement (`Free`).
-    Free,
-    /// GridVania / metroidvania grid (`GridVania`).
-    GridVania,
-    /// Horizontal linear strip (`LinearHorizontal`).
-    LinearHorizontal,
-    /// Vertical linear strip (`LinearVertical`).
-    LinearVertical,
-    /// Unknown / future LDtk value — still imported for diagnostics.
-    Unknown,
-}
-
 impl LdtkWorldLayoutKind2d {
     fn parse(raw: Option<&str>) -> Self {
         match raw {
@@ -75,42 +59,6 @@ impl LdtkWorldLayoutKind2d {
             Some(_) => Self::Unknown,
         }
     }
-}
-
-/// One `__neighbours` entry on an LDtk level.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LdtkLevelNeighbour2d {
-    /// Target level instance id (`levelIid`).
-    pub level_iid: String,
-    /// Cardinal / corner direction string from LDtk (`n`, `s`, `e`, `w`, …).
-    pub dir: String,
-}
-
-/// World-space placement of one LDtk level (no tile payload).
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LdtkLevelPlacement2d {
-    /// Level `identifier`.
-    pub identifier: String,
-    /// Level instance id (`iid`).
-    pub iid: String,
-    /// World origin in pixels (`worldX`, `worldY`).
-    pub world_px: [i32; 2],
-    /// Level size in pixels (`pxWid`, `pxHei`).
-    pub size_px: [u32; 2],
-    /// Neighbour links (`__neighbours`).
-    pub neighbours: Vec<LdtkLevelNeighbour2d>,
-}
-
-/// Project-wide world layout readout (separate from map tile import).
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LdtkWorld2d {
-    /// Project `worldLayout`.
-    pub layout: LdtkWorldLayoutKind2d,
-    /// Every level's placement metadata (order matches the project file).
-    pub levels: Vec<LdtkLevelPlacement2d>,
 }
 
 /// Built-in importer for LDtk project JSON.
@@ -235,7 +183,7 @@ impl AssetImporter<ImportedTiledMap> for LdtkProjectImporter {
     type Error = TiledImportError;
 
     fn descriptor(&self) -> ImporterDescriptor {
-        ImporterDescriptor::new(FORMAT_NAME, FORMAT_VERSION)
+        ImporterDescriptor::new(layout::NAME, layout::VERSION)
             .with_extension("ldtk")
             .with_media_type(LDTK_PROJECT_MEDIA_TYPE)
     }
@@ -456,9 +404,6 @@ fn convert_world_layout(project: &RawProject) -> LdtkWorld2d {
     }
 }
 
-// Keep the one-level importer compatible with projects larger than a world pack.
-pub(super) const WORLD_LEVELS: usize = 64;
-pub(super) const WORLD_LEVEL_CELLS: usize = 1_048_576;
 pub(super) struct WorldProject(RawProject);
 
 impl WorldProject {
@@ -470,7 +415,7 @@ impl WorldProject {
         fn bounded_levels<'de, D: serde::Deserializer<'de>>(
             d: D,
         ) -> Result<Vec<RawLevel>, D::Error> {
-            super::encoding::bounded_list(d, WORLD_LEVELS, "too many LDtk world levels")
+            super::bounds::bounded_list(d, WORLD_LEVELS, "too many LDtk world levels")
                 .map(Option::unwrap_or_default)
         }
 
@@ -594,7 +539,7 @@ fn convert_level(
     let max_cells = if world {
         WORLD_LEVEL_CELLS
     } else {
-        super::layers::MAX_CELLS
+        super::bounds::MAX_CELLS
     };
     if cell_count > (max_cells / visual_count.max(1)) as u64 {
         return Err(TiledImportError::Unsupported(

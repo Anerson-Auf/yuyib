@@ -5,8 +5,8 @@ use yuyib_game_2d::TileFlip2d;
 use crate::{
     GID_MASK, HEX_ROTATION, ImportedTileAnimation2d, ImportedTiledMap, ImportedTiledObject2d,
     ImportedTiledObjectLayer2d, ImportedTiledTileset2d, ImportedTiledVisualLayer2d,
-    MAX_POLYGON_POINTS, MAX_POLYLINE_POINTS, TiledObjectShape2d as Shape,
-    TiledPropertyValue as Property, tileset::MAX_TILE_ANIM_FRAMES,
+    MAX_POLYGON_POINTS, MAX_POLYLINE_POINTS, MAX_TILE_ANIM_FRAMES, TiledObjectShape2d as Shape,
+    TiledPropertyValue as Property,
 };
 
 use super::{

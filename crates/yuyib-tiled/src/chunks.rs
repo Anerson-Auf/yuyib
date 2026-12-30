@@ -9,7 +9,7 @@ use serde::{
 
 use super::{
     GID_MASK, HEX_ROTATION, RawLayer, ResolvedTileset, TiledImportError, TiledImportLimits,
-    layers::MAX_CELLS, resolve_gid,
+    bounds::MAX_CELLS, resolve_gid,
 };
 use TiledImportError::Unsupported;
 
@@ -82,7 +82,7 @@ pub(super) enum ChunkData {
 pub(super) fn deserialize_chunks<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<RawChunk>>, D::Error> {
-    super::encoding::bounded_list(deserializer, MAX_CHUNKS, "Tiled map exceeds 16384 chunks")
+    super::bounds::bounded_list(deserializer, MAX_CHUNKS, "Tiled map exceeds 16384 chunks")
 }
 
 impl<'de> Deserialize<'de> for ChunkData {
@@ -97,7 +97,7 @@ impl<'de> Deserialize<'de> for ChunkData {
                 Ok(ChunkData::Base64(text.to_owned()))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-                super::encoding::bounded_sequence(
+                super::bounds::bounded_sequence(
                     seq,
                     MAX_CHUNK_CELLS,
                     "Tiled chunk exceeds 1048576 cells",

@@ -50,6 +50,23 @@ fn ldtk() -> ImportedTiledMap {
         .asset
 }
 
+#[test]
+fn shipped_v1_maps_match_the_original_documents() {
+    let source = [
+        tiled(TMX, "signs.tsx", TSX),
+        tiled(TMJ, "signs.tsj", TSJ),
+        ldtk(),
+        window(),
+    ];
+    let entries =
+        yuyib_assets::decode_ypack(include_bytes!("../fixtures/cooked-v1/maps.ypack")).unwrap();
+    assert_eq!(entries.len(), source.len());
+    for (entry, expected) in entries.iter().zip(source) {
+        let map = yuyib_tiled::cook::decode_artifact(&entry.artifact).unwrap();
+        assert_eq!(map, expected);
+    }
+}
+
 fn roundtrip(map: &ImportedTiledMap) -> BoundTiledMap2d {
     let bytes = encode_map(map).unwrap();
     let cooker = MapCooker::default();
