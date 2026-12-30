@@ -497,19 +497,23 @@ impl<S: TextSurface> ApplicationHandler for TextHost<S> {
         if updated {
             self.redraw();
         }
-        if updated
-            || matches!(
-                event,
-                WindowEvent::Ime(_)
-                    | WindowEvent::Focused(_)
-                    | WindowEvent::Resized(_)
-                    | WindowEvent::ScaleFactorChanged { .. }
-            )
+        let scale_changed = matches!(event, WindowEvent::ScaleFactorChanged { .. });
+        if !scale_changed
+            && (updated
+                || matches!(
+                    event,
+                    WindowEvent::Ime(_) | WindowEvent::Focused(_) | WindowEvent::Resized(_)
+                ))
         {
             self.sync_field(events);
         }
         if !consumed && !events.exiting() {
             self.app.window_event(events, id, event);
+        }
+        // ApplicationUi first applies the Winit DPI policy. Publish editors
+        // and retained controls together using that same scale.
+        if scale_changed && !events.exiting() {
+            self.sync_field(events);
         }
         #[cfg(all(windows, feature = "windows-accessibility"))]
         self.refresh_controls(events);

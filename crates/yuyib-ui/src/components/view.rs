@@ -1,6 +1,6 @@
 use super::{ActionMap, Binding, Choice, Element, Navigation, focus::visible, navigation::Popup};
 use crate::{
-    Size, UiAction, UiError, UiInputState, UiLayout, UiResponse, UiTree, WidgetId,
+    Size, UiAction, UiError, UiInputState, UiLayout, UiResponse, UiScrollInertia, UiTree, WidgetId,
     layout_with_input_state,
 };
 
@@ -147,6 +147,30 @@ impl<V: View> ViewState<V> {
     pub fn active(&self) -> &ViewLayer<V::Action> {
         self.popup.as_ref().map_or(&self.base, |popup| &popup.layer)
     }
+
+    /// Enables or disables wheel deceleration for this view and its menus.
+    pub fn set_scroll_inertia(&mut self, policy: Option<UiScrollInertia>) {
+        self.base.input.set_scroll_inertia(policy);
+        if let Some(popup) = &mut self.popup {
+            popup.layer.input.set_scroll_inertia(policy);
+        }
+    }
+
+    /// Advances the active layer and remounts virtual rows only when the
+    /// integer offset changes. Returns whether to request another frame.
+    ///
+    /// # Errors
+    ///
+    /// Propagates layout and view errors without committing a partial update.
+    pub fn advance_scroll(&mut self, elapsed: std::time::Duration) -> Result<bool, UiError> {
+        if self.active().input.scroll_inertia_target().is_none() {
+            return Ok(false);
+        }
+        self.route::<UiError>(|tree, layout, input| {
+            Ok(vec![crate::advance_scroll(tree, layout, input, elapsed)?])
+        })?;
+        Ok(self.active().input.scroll_inertia_target().is_some())
+    }
     /// Layers in paint order. Paint the full base, including text, before the popup.
     pub fn layers(&self) -> impl Iterator<Item = &ViewLayer<V::Action>> {
         std::iter::once(&self.base).chain(self.popup.as_ref().map(|popup| &popup.layer))
@@ -209,6 +233,9 @@ impl<V: View> ViewState<V> {
         mut input: UiInputState,
         scrolling: bool,
     ) -> Result<(), UiError> {
+        if !scrolling {
+            input.stop_scroll();
+        }
         let element = model.render(size, &mut input)?;
         let mut next = ViewLayer::build(element, size, input)?;
         // A tab can temporarily unmount its list. Keep offsets keyed to the
@@ -322,7 +349,9 @@ impl<V: View> ViewState<V> {
         let Some(index) = index else {
             return Ok(false);
         };
-        self.mount(trigger, UiInputState::default(), Some(index))?;
+        let mut input = UiInputState::default();
+        input.set_scroll_inertia(self.base.input.scroll_inertia());
+        self.mount(trigger, input, Some(index))?;
         Ok(true)
     }
 

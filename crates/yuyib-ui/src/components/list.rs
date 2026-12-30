@@ -87,6 +87,7 @@ impl UniformList {
         if self.height == 0 || index >= (self.content / self.row) as usize {
             return false;
         }
+        state.stop_scroll();
         let top = index as u32 * self.row;
         let bottom = top + self.row;
         let offset = state.scroll_offset(self.id);

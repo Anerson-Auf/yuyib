@@ -113,7 +113,10 @@ fn properties(name: NativeTextInput, note: NativeTextInput) -> Result<(), Box<dy
 В окне с редакторами передайте `WindowsTextAccess::new("Слои").with_ui_controls()`
 в метод запуска поля или группы. Оба варианта используют один провайдер
 на HWND. Он берёт подписи и значения из `UiTree`, а границы из того же
-`UiLayout`, что и отрисовка. Укажите `UiDpiPolicy::PhysicalPixels`.
+`UiLayout`, что и отрисовка. При `UiDpiPolicy::PhysicalPixels` масштаб
+равен единице. При `LogicalPixels` провайдер использует `ApplicationUi::scale`
+и округляет края так же, как рендерер. Границы текстовых полей и клиентской
+области уже заданы в физических пикселях.
 
 `Invoke` кнопки и `Toggle` флажка или переключателя попадают в обычный
 обработчик `UiResponse`. В `with_rebuilding_input` обновите модель и верните
@@ -153,7 +156,10 @@ fn panel(font: NativeUiTextConfig) -> Result<(), Box<dyn std::error::Error>> {
 полное отсечение и отключение панели выводят старый узел из дерева.
 Частично видимые границы обрезаются по окну и области прокрутки.
 Для `UniformList` передавайте в `rows` состояние ввода из обработчика.
-Строки за границами области просмотра остаются вне UI Automation.
+Размер в `with_rebuilding_input` задан в единицах раскладки. При `Scrolled`
+возвращайте дерево с текущими строками, включая кадры инерции. Вне области
+просмотра строка недоступна для UI Automation. При возврате фокус клавиатуры
+восстанавливается по ключу, а объект UI Automation получает новый `RuntimeId`.
 
 Провайдер публикует плоский список полей, кнопок, флажков и переключателей.
 В Windows роль `Switch` представлена кнопкой с `TogglePattern`. Подписи,
@@ -189,8 +195,9 @@ fn panel(font: NativeUiTextConfig) -> Result<(), Box<dyn std::error::Error>> {
 - Панель ограничена 4096 смонтированными виджетами, в том числе контейнерами,
   и 256 видимыми элементами управления. Непустая подпись без NUL занимает
   до 256 байт UTF-8. `WindowsTextError::Control` содержит `UiAccessError`
-  с причиной отказа. `MissingUi`, `MissingInput` и `LogicalCoordinates`
-  указывают на настройку приложения. `TreeLimit`, `ControlLimit`,
+  с причиной отказа. `MissingUi` и `MissingInput` указывают на настройку
+  приложения. `LogicalCoordinates` означает выход за пределы координат
+  при текущем масштабе. `TreeLimit`, `ControlLimit`,
   `InvalidLabel(id)` и `IdentityExhausted` прерывают построение снимка.
   `InputPending` означает, что сначала нужно обработать ввод Winit.
   `InactiveWindow` сообщает об отсутствии системного фокуса в обычном

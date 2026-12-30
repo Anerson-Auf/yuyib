@@ -1,23 +1,29 @@
-//! First WGPU bridge for retained Yuyib native UI.
+//! WGPU bridge for retained Yuyib native UI.
 //!
 //! This backend converts yuyib-ui layout and semantic styles into ordered
 //! coloured rectangle fills, optional rectangular borders, a keyboard-focus
 //! outline, and an optional vertical `ScrollView` thumb indicator, then records
 //! a colour-only pass through yuyib-render. An optional rectangular clip
 //! performs CPU geometry intersection and a bounded WGPU scissor pass. It
-//! deliberately does not provide text glyphs, fonts, scrollbar drag/inertia,
-//! rounded corners, GPU textured image sampling, accessibility, windows,
-//! Winit integration, HTML, CSS, `WebView`, or a UI application loop.
-//! Hosts may still extract opaque [`UiImageQuad`] lists via
-//! [`extract_image_draw_list`] and bind textures themselves.
+//! also draws bounded RGBA8 images from [`UiImages`]. [`UiPaintList`] keeps
+//! fills, icons, custom paint, text slots and scroll thumbs in tree order.
+//! Hosts may extract [`UiImageDrawList`] independently for custom passes.
 
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod image_tests;
+mod images;
+mod paint;
+
+pub use images::{UiImageError, UiImageLimits, UiImageOptions, UiImages};
+pub use paint::{UiPaintList, UiPaintStats, UiScale};
 
 use std::{collections::BTreeMap, error::Error, fmt, mem::size_of};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
-use yuyib_render::{RenderFrame, Renderer, wgpu};
+use yuyib_render::{RenderDeviceId, RenderFrame, Renderer, wgpu};
 use yuyib_ui::{
     Color, SCROLL_THUMB_THICKNESS, UiImageId, UiInputState, UiLayout, UiTokens, Widget, WidgetId,
     WidgetKind, vertical_scroll_thumb_bounds,
@@ -46,6 +52,12 @@ impl UiClipRect {
     #[must_use]
     pub const fn bounds(self) -> yuyib_ui::Rect {
         self.bounds
+    }
+
+    /// Returns only the visible area, or `None` for disjoint or empty bounds.
+    #[must_use]
+    pub fn intersection(self, bounds: yuyib_ui::Rect) -> Option<yuyib_ui::Rect> {
+        intersect_rectangles(self.bounds, bounds)
     }
 }
 
@@ -546,9 +558,8 @@ impl Default for UiRenderLimits {
 
 /// One renderer-neutral image/icon quad in paint order.
 ///
-/// Bounds are layout logical pixels, optionally CPU-cropped to `clip`. The
-/// host resolves [`UiImageId`] to a GPU texture or CPU bitmap; this crate does
-/// not sample textures.
+/// Bounds are layout logical pixels, optionally CPU-cropped to `clip`.
+/// [`UiImageDrawList::original_bounds`] retains the pre-clip rectangle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UiImageQuad {
     /// Retained widget that produced this quad.
@@ -565,6 +576,7 @@ pub struct UiImageQuad {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UiImageDrawList {
     quads: Vec<UiImageQuad>,
+    original: Vec<yuyib_ui::Rect>,
 }
 
 impl UiImageDrawList {
@@ -572,6 +584,13 @@ impl UiImageDrawList {
     #[must_use]
     pub fn quads(&self) -> &[UiImageQuad] {
         &self.quads
+    }
+
+    /// Full destination before clipping. Use it to map the visible portion
+    /// to the corresponding subrectangle of the source texture.
+    #[must_use]
+    pub fn original_bounds(&self, index: usize) -> Option<yuyib_ui::Rect> {
+        self.original.get(index).copied()
     }
 
     /// Returns whether this list contains no image quads.
@@ -584,6 +603,12 @@ impl UiImageDrawList {
 /// CPU extraction, GPU upload, or recording failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UiRenderError {
+    /// Invalid or unavailable RGBA8 texture data.
+    Image(UiImageError),
+    /// Scale is not finite and positive or dimensions cannot be represented.
+    InvalidScale,
+    /// The frame belongs to a different device or colour target format.
+    IncompatibleTarget,
     /// The layout did not include a widget from the supplied retained tree.
     MissingLayoutBounds(WidgetId),
     /// The draw list exceeded the configured bounded-work limit.
@@ -609,6 +634,9 @@ pub enum UiRenderError {
 impl fmt::Display for UiRenderError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Image(error) => error.fmt(formatter),
+            Self::InvalidScale => formatter.write_str("invalid UI pixel scale or scaled extent"),
+            Self::IncompatibleTarget => formatter.write_str("UI renderer and frame targets differ"),
             Self::MissingLayoutBounds(id) => {
                 write!(formatter, "UI layout is missing widget {}", id.get())
             }
@@ -631,7 +659,20 @@ impl fmt::Display for UiRenderError {
     }
 }
 
-impl Error for UiRenderError {}
+impl Error for UiRenderError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Image(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<UiImageError> for UiRenderError {
+    fn from(error: UiImageError) -> Self {
+        Self::Image(error)
+    }
+}
 
 /// Counts commands issued by one UI rectangle pass.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -785,9 +826,9 @@ pub fn extract_image_draw_list_clipped(
     clip: Option<UiClipRect>,
     limits: UiRenderLimits,
 ) -> Result<UiImageDrawList, UiRenderError> {
-    let mut quads = Vec::new();
-    extract_image_widget(root, layout, clip, limits, &mut quads)?;
-    Ok(UiImageDrawList { quads })
+    let mut list = UiImageDrawList::default();
+    extract_image_widget(root, layout, clip, limits, &mut list)?;
+    Ok(list)
 }
 
 /// Extracts retained fills and input decorations with an optional pass clip.
@@ -811,8 +852,18 @@ pub fn extract_draw_list_with_input_clipped(
     clip: Option<UiClipRect>,
     limits: UiRenderLimits,
 ) -> Result<UiDrawList, UiRenderError> {
-    extract_draw_list_with_input_and_optional_custom_paint(
-        root, layout, tokens, input, visuals, None, clip, limits,
+    extract_geometry(
+        root,
+        layout,
+        tokens,
+        UiInputRenderOptions {
+            input,
+            visuals,
+            clip,
+            limits,
+        },
+        None,
+        None,
     )
 }
 
@@ -837,32 +888,35 @@ pub fn extract_draw_list_with_input_and_custom_paint_clipped(
     clip: Option<UiClipRect>,
     limits: UiRenderLimits,
 ) -> Result<UiDrawList, UiRenderError> {
-    extract_draw_list_with_input_and_optional_custom_paint(
+    extract_geometry(
         root,
         layout,
         tokens,
-        input,
-        visuals,
+        UiInputRenderOptions {
+            input,
+            visuals,
+            clip,
+            limits,
+        },
         Some(custom_paint),
-        clip,
-        limits,
+        None,
     )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The shared extractor intentionally mirrors public input and clipping parameters"
-)]
-fn extract_draw_list_with_input_and_optional_custom_paint(
+fn extract_geometry(
     root: &Widget,
     layout: &UiLayout,
     tokens: UiTokens,
-    input: &UiInputState,
-    visuals: UiVisualStyle,
+    options: UiInputRenderOptions<'_>,
     custom_paint: Option<&mut UiCustomPaintRegistry>,
-    clip: Option<UiClipRect>,
-    limits: UiRenderLimits,
+    slots: Option<&mut paint::Slots>,
 ) -> Result<UiDrawList, UiRenderError> {
+    let UiInputRenderOptions {
+        input,
+        visuals,
+        clip,
+        limits,
+    } = options;
     let mut rectangles = Vec::new();
     {
         let mut context = ExtractionContext {
@@ -874,11 +928,12 @@ fn extract_draw_list_with_input_and_optional_custom_paint(
             limits,
             clip,
             custom_paint,
+            slots,
             rectangles: &mut rectangles,
             focused_bounds: None,
         };
         extract_widget(root, layout, &mut context)?;
-        if let (Some(focused), Some(bounds), Some(outline)) = (
+        if let (Some(focused), Some((bounds, focus_clip)), Some(outline)) = (
             context.focused,
             context.focused_bounds,
             visuals.focus_outline,
@@ -887,7 +942,7 @@ fn extract_draw_list_with_input_and_optional_custom_paint(
                 focused,
                 bounds,
                 outline,
-                context.clip,
+                focus_clip,
                 context.limits,
                 context.rectangles,
             )?;
@@ -896,12 +951,15 @@ fn extract_draw_list_with_input_and_optional_custom_paint(
     Ok(UiDrawList { rectangles })
 }
 
-/// WGPU rectangle-fill renderer for a fixed Yuyib presentation format.
+/// WGPU renderer for a fixed Yuyib device and presentation format.
 ///
 /// Construct once during renderer setup. It records a colour-only pass using
 /// `LoadOp::Load`, so it overlays existing scene output without touching depth.
 pub struct UiRenderer {
     pipeline: wgpu::RenderPipeline,
+    device_id: RenderDeviceId,
+    format: wgpu::TextureFormat,
+    images: images::TextureCache,
 }
 
 impl UiRenderer {
@@ -909,13 +967,20 @@ impl UiRenderer {
     #[must_use]
     pub fn new(renderer: &Renderer) -> Self {
         let color_format = renderer.color_target_format();
-        renderer.with_raw_gpu(|device, _queue, _configuration| Self::create(device, color_format))
+        renderer
+            .with_raw_gpu(|device, _, _| Self::create(device, renderer.device_id(), color_format))
     }
 
     /// Creates a backend pipeline from an active frame.
     #[must_use]
     pub fn new_for_frame(frame: &RenderFrame<'_>) -> Self {
-        Self::create(frame.device(), frame.surface_format())
+        Self::create(frame.device(), frame.device_id(), frame.surface_format())
+    }
+
+    /// Whether this frame can reuse the renderer's pipelines and bindings.
+    #[must_use]
+    pub fn matches_frame(&self, frame: &RenderFrame<'_>) -> bool {
+        self.device_id == frame.device_id() && self.format == frame.surface_format()
     }
 
     /// Extracts, uploads, and records one UI rectangle-fill overlay pass.
@@ -1005,7 +1070,11 @@ impl UiRenderer {
         frame: &mut RenderFrame<'_>,
         draw_list: &UiDrawList,
     ) -> Result<UiRenderStats, UiRenderError> {
-        let surface = frame.surface_size();
+        if !self.matches_frame(frame) {
+            return Err(UiRenderError::IncompatibleTarget);
+        }
+        let surface = frame.draw_size();
+        let viewport = frame.viewport();
         if surface[0] == 0 || surface[1] == 0 {
             return Err(UiRenderError::ZeroSurfaceSize);
         }
@@ -1015,6 +1084,13 @@ impl UiRenderer {
         let commands = draw_commands_for(draw_list, surface)?;
         if commands.is_empty() {
             return Ok(UiRenderStats::default());
+        }
+        let bytes = draw_list
+            .rectangles
+            .len()
+            .saturating_mul(6 * size_of::<Vertex>());
+        if bytes as u64 > frame.device().limits().max_buffer_size {
+            return Err(UiRenderError::TooManyVertices);
         }
         let vertices = vertices_for(draw_list, surface)?;
         let rectangle_count =
@@ -1031,8 +1107,8 @@ impl UiRenderer {
             pass.set_vertex_buffer(0, buffer.slice(..));
             for command in commands {
                 pass.set_scissor_rect(
-                    command.scissor.x,
-                    command.scissor.y,
+                    viewport.x() + command.scissor.x,
+                    viewport.y() + command.scissor.y,
                     command.scissor.width,
                     command.scissor.height,
                 );
@@ -1073,46 +1149,64 @@ impl UiRenderer {
         )
     }
 
-    fn create(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib UI rectangle WGSL"),
-            source: wgpu::ShaderSource::Wgsl(RECTANGLE_WGSL.into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuyib UI rectangle pipeline layout"),
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuyib UI rectangle pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(VERTEX_LAYOUT)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self { pipeline }
+    fn create(
+        device: &wgpu::Device,
+        device_id: RenderDeviceId,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        Self {
+            pipeline: create_pipeline(device, format, "UI rectangles", RECTANGLE_WGSL, &[]),
+            device_id,
+            format,
+            images: images::TextureCache::default(),
+        }
     }
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    label: &str,
+    wgsl: &str,
+    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(VERTEX_LAYOUT)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 struct ExtractionContext<'a> {
@@ -1124,8 +1218,9 @@ struct ExtractionContext<'a> {
     limits: UiRenderLimits,
     clip: Option<UiClipRect>,
     custom_paint: Option<&'a mut UiCustomPaintRegistry>,
+    slots: Option<&'a mut paint::Slots>,
     rectangles: &'a mut Vec<UiRectangle>,
-    focused_bounds: Option<yuyib_ui::Rect>,
+    focused_bounds: Option<(yuyib_ui::Rect, Option<UiClipRect>)>,
 }
 
 fn extract_widget(
@@ -1144,7 +1239,7 @@ fn extract_widget(
     }
     let clip = merge_clips(context.clip, layout_clip);
     if context.focused == Some(widget.id()) {
-        context.focused_bounds = Some(bounds);
+        context.focused_bounds = Some((bounds, clip));
     }
     if let Some(token) = widget.style().background {
         push_rectangle(
@@ -1157,16 +1252,27 @@ fn extract_widget(
             context.limits,
             context.rectangles,
         )?;
-        if let Some(border) = context.widget_border {
-            append_border(
-                widget.id(),
-                bounds,
-                border,
-                clip,
-                context.limits,
-                context.rectangles,
-            )?;
-        }
+    }
+    if let Some(slots) = context.slots.as_deref_mut() {
+        slots.record(
+            widget,
+            bounds,
+            clip,
+            context.rectangles.len(),
+            context.limits,
+        )?;
+    }
+    if widget.style().background.is_some()
+        && let Some(border) = context.widget_border
+    {
+        append_border(
+            widget.id(),
+            bounds,
+            border,
+            clip,
+            context.limits,
+            context.rectangles,
+        )?;
     }
     if let Some(custom_paint) = context.custom_paint.as_deref_mut() {
         let capacity = context
@@ -1204,7 +1310,7 @@ fn extract_image_widget(
     layout: &UiLayout,
     pass_clip: Option<UiClipRect>,
     limits: UiRenderLimits,
-    quads: &mut Vec<UiImageQuad>,
+    quads: &mut UiImageDrawList,
 ) -> Result<(), UiRenderError> {
     let bounds = layout
         .bounds(widget.id())
@@ -1237,21 +1343,26 @@ fn extract_image_widget(
 fn push_image_quad(
     mut quad: UiImageQuad,
     limits: UiRenderLimits,
-    quads: &mut Vec<UiImageQuad>,
+    list: &mut UiImageDrawList,
 ) -> Result<(), UiRenderError> {
+    let original = quad.bounds;
+    if original.size.width == 0 || original.size.height == 0 {
+        return Ok(());
+    }
     if let Some(clip) = quad.clip {
         let Some(bounds) = intersect_rectangles(quad.bounds, clip.bounds()) else {
             return Ok(());
         };
         quad.bounds = bounds;
     }
-    if quads.len() >= limits.max_images {
+    if list.quads.len() >= limits.max_images {
         return Err(UiRenderError::TooManyImages {
-            actual: quads.len().saturating_add(1),
+            actual: list.quads.len().saturating_add(1),
             limit: limits.max_images,
         });
     }
-    quads.push(quad);
+    list.quads.push(quad);
+    list.original.push(original);
     Ok(())
 }
 

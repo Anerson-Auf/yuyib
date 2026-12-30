@@ -1,13 +1,13 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
-use yuyib_input::{WinitUiAdapter, WinitUiUpdate};
+use yuyib_input::{UiDpiPolicy, WinitUiAdapter, WinitUiUpdate};
 use yuyib_platform::winit::{
     dpi::PhysicalPosition,
-    event::{ElementState, MouseScrollDelta},
+    event::{DeviceId, ElementState, MouseScrollDelta, TouchPhase, WindowEvent},
     keyboard::KeyCode,
 };
 use yuyib_ui::{
-    Dimension, LayoutConstraints, Point, UiTree, Widget,
+    Dimension, LayoutConstraints, Point, UiAction, UiScrollInertia, UiTree, Widget,
     components::{UniformList, button, checkbox, column, toggle},
 };
 use yuyib_ui_text::accessibility::accesskit::{ActionData, Rect as Bounds, Toggled};
@@ -67,18 +67,13 @@ fn request(bridge: &Controls, id: WidgetId, action: Action) -> ActionRequest {
 }
 
 #[test]
-fn opt_in_requires_retained_input_and_the_renderers_pixel_space_before_startup() {
+fn opt_in_requires_retained_input_before_startup() {
     assert!(!WindowsTextAccess::new("Panel").controls);
-    let logical = WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 1.5 }).unwrap();
     for (app, reason) in [
         (Application::new(), UiAccessError::MissingUi),
         (
             Application::new().ui(ApplicationUi::new(panel())),
             UiAccessError::MissingInput,
-        ),
-        (
-            Application::new().ui(ApplicationUi::new(panel()).with_winit_input(logical, |_| {})),
-            UiAccessError::LogicalCoordinates,
         ),
     ] {
         let result = app.run_with_accessible_ui(WindowsTextAccess::new("Panel"));
@@ -87,6 +82,139 @@ fn opt_in_requires_retained_input_and_the_renderers_pixel_space_before_startup()
             WindowsTextError::Control(error)))) if error == reason)
         );
     }
+}
+
+#[test]
+fn logical_dpi_preserves_identity_and_uses_physical_bounds_after_resize() {
+    let adapter = WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 1.5 }).unwrap();
+    let mut ui = ApplicationUi::new(panel()).with_rebuilding_input(adapter, |events, _, size| {
+        assert_eq!(events[0].target(), Some(CHECK));
+        assert_eq!(size, Size::new(201, 51));
+        Ok(Some(panel()))
+    });
+    let mut bridge = Controls::default();
+    let clip = Rect {
+        size: Size::new(251, 63),
+        ..VIEWPORT
+    };
+    let first = snapshot(&mut bridge, &mut ui, clip);
+    let check = request(&bridge, CHECK, Action::Click);
+    assert_eq!(
+        first.control(check.target_node).unwrap().bounds(),
+        Some(Bounds::new(0., 36., 251., 63.))
+    );
+    assert!(!bridge.visible.contains_key(&LOCKED));
+    let focus = request(&bridge, BUTTON, Action::Focus);
+    bridge
+        .dispatch(&mut ui, clip.size, &focus, false, true)
+        .unwrap();
+    snapshot(&mut bridge, &mut ui, clip);
+    assert!(ui.change_scale(1.25).unwrap());
+    assert!(bridge.changed(&ui, clip.size));
+    assert!(matches!(
+        bridge.dispatch(&mut ui, clip.size, &check, false, true),
+        Err(ApplicationUiError::TextAccess(WindowsTextError::Action(
+            AccessError::StaleSnapshot
+        )))
+    ));
+    let scaled = snapshot(&mut bridge, &mut ui, clip);
+    assert_eq!(scaled.tree().focus, focus.target_node);
+    assert_eq!(
+        scaled.control(check.target_node).unwrap().bounds(),
+        Some(Bounds::new(0., 30., 251., 60.))
+    );
+    let last = bridge.visible[&LOCKED].node;
+    assert_eq!(
+        scaled.control(last).unwrap().bounds(),
+        Some(Bounds::new(0., 60., 251., 63.))
+    );
+    bridge
+        .dispatch(&mut ui, clip.size, &check, false, true)
+        .unwrap();
+    assert_eq!(ui.input_state().unwrap().focused(), Some(BUTTON));
+    assert_eq!(
+        ui.cached_layout().unwrap().bounds(BUTTON).unwrap().size,
+        Size::new(201, 24)
+    );
+    let smaller = Rect {
+        size: Size::new(191, 55),
+        ..clip
+    };
+    let resized = snapshot(&mut bridge, &mut ui, smaller);
+    assert_eq!(
+        resized.control(check.target_node).unwrap().bounds(),
+        Some(Bounds::new(0., 30., 191., 55.))
+    );
+    assert!(resized.control(last).is_none());
+    assert!(ui.change_scale(f64::MIN_POSITIVE).unwrap());
+    let mut invalid = WindowSnapshot::new("Слои").unwrap();
+    assert!(matches!(
+        bridge.append(&mut ui, smaller, &mut invalid),
+        Err(ApplicationUiError::TextAccess(WindowsTextError::Control(
+            UiAccessError::LogicalCoordinates
+        )))
+    ));
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn accessible_rebuild_moves_the_hit_bounds_and_reuses_the_scaled_texture() {
+    use crate::UiImages;
+    use yuyib_render::{ClearColor, OffscreenRenderer};
+    use yuyib_ui::{LayoutKind, UiBuilder, UiImageId};
+
+    const ICON: UiImageId = UiImageId::new(1);
+    const INK: [u8; 4] = [32, 96, 182, 255];
+    let panel = |moved| {
+        let button = Widget::button(BUTTON, "Слой").with_constraints(row());
+        let image = Widget::image(WidgetId::new(4), ICON).with_constraints(row());
+        let [first, second] = if moved {
+            [image, button]
+        } else {
+            [button, image]
+        };
+        UiBuilder::new(WidgetId::new(0), LayoutKind::Column)
+            .child(first)
+            .child(second)
+            .build()
+    };
+    let images = UiImages::default();
+    images.insert_rgba8(ICON, Size::new(1, 1), &INK).unwrap();
+    let adapter = WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 1.5 }).unwrap();
+    let mut ui = ApplicationUi::new(panel(false).unwrap())
+        .with_images(images)
+        .with_rebuilding_input(adapter, move |events, _, size| {
+            assert_eq!(size, Size::new(64, 42));
+            assert_eq!(events[0].target(), Some(BUTTON));
+            panel(true).map(Some)
+        });
+    let clip = Rect {
+        size: Size::new(95, 63),
+        ..VIEWPORT
+    };
+    let mut gpu = OffscreenRenderer::new(95, 63).unwrap();
+    let mut bridge = Controls::default();
+    let first = snapshot(&mut bridge, &mut ui, clip);
+    let click = request(&bridge, BUTTON, Action::Click);
+    let mut verify = |ui: &mut ApplicationUi, tree: &WindowSnapshot, top, bottom, uploads| {
+        let bounds = tree.control(click.target_node).unwrap().bounds().unwrap();
+        assert_eq!(bounds, Bounds::new(0., top, 95., bottom));
+        let frame = gpu
+            .render_and_capture_rgba8(ClearColor::default(), |frame| {
+                let stats = ui.render_to_frame(frame).unwrap();
+                assert_eq!((stats.images, stats.uploads), (1, uploads));
+            })
+            .unwrap();
+        for (i, &pixel) in frame.pixels().as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(pixel == INK, !(top..bottom).contains(&((i / 95) as f64)));
+        }
+    };
+    verify(&mut ui, &first, 0., 36., 1);
+    bridge
+        .dispatch(&mut ui, clip.size, &click, false, true)
+        .unwrap();
+    let moved = snapshot(&mut bridge, &mut ui, clip);
+    verify(&mut ui, &moved, 36., 63., 0);
 }
 
 #[test]
@@ -193,7 +321,7 @@ fn native_and_assistive_input_use_the_same_action_map_and_preserve_focus() {
             UiAccessError::InputPending
         )))
     ));
-    ui.emit_input(VIEWPORT.size).unwrap();
+    assert!(!ui.update_input(VIEWPORT.size, Duration::ZERO).unwrap());
     let keyboard = snapshot(&mut bridge, &mut ui, VIEWPORT);
     assert_eq!(
         fill(&ui.extract_draw_list(VIEWPORT.size).unwrap()),
@@ -235,8 +363,8 @@ fn one_native_frame_uses_one_action_map_even_if_the_first_action_removes_a_contr
             WinitUiUpdate::Buffered
         );
     }
-    ui.emit_input(VIEWPORT.size).unwrap();
-    ui.emit_input(VIEWPORT.size).unwrap();
+    assert!(!ui.update_input(VIEWPORT.size, Duration::ZERO).unwrap());
+    assert!(!ui.update_input(VIEWPORT.size, Duration::ZERO).unwrap());
     assert_eq!(batches.get(), 1);
     assert!(ui.input.as_ref().unwrap().state.focused().is_none());
     assert!(ui.cached_layout().unwrap().bounds(CHECK).is_none());
@@ -447,6 +575,118 @@ fn rows(state: &mut UiInputState) -> UiTree {
 }
 
 #[test]
+fn wheel_rebuilds_keep_real_keyboard_focus_but_retire_the_old_accessible_row() {
+    let clip = Rect {
+        size: Size::new(479, 360),
+        ..VIEWPORT
+    };
+    let adapter = WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 1.5 }).unwrap();
+    let invoked = Rc::new(Cell::new(None));
+    let seen = invoked.clone();
+    let mut ui = ApplicationUi::new(rows(&mut UiInputState::default()))
+        .with_scroll_inertia(UiScrollInertia::default())
+        .with_rebuilding_input(adapter, move |events, state, size| {
+            assert_eq!(size, VIEWPORT.size);
+            let mut scrolled = false;
+            for action in events.iter().flat_map(|event| event.actions()) {
+                match *action {
+                    UiAction::Activated(id) => seen.set(Some(id)),
+                    UiAction::Scrolled(_) => scrolled = true,
+                    _ => {}
+                }
+            }
+            Ok(scrolled.then(|| rows(state)))
+        });
+    let wheel = |lines| WindowEvent::MouseWheel {
+        device_id: DeviceId::dummy(),
+        delta: MouseScrollDelta::LineDelta(0., lines),
+        phase: TouchPhase::Moved,
+    };
+    let press = |ui: &mut ApplicationUi, key: KeyCode| {
+        assert_eq!(
+            ui.input
+                .as_mut()
+                .unwrap()
+                .adapter
+                .handle_key_code(key.into(), ElementState::Pressed),
+            WinitUiUpdate::Buffered
+        );
+        assert!(!ui.update_input(clip.size, Duration::ZERO).unwrap());
+    };
+    let mut bridge = Controls::default();
+    let row = list().row_id("0");
+    press(&mut ui, KeyCode::Tab);
+    let initial = snapshot(&mut bridge, &mut ui, clip);
+    let original = request(&bridge, row, Action::Click);
+    assert_eq!(initial.tree().focus, original.target_node);
+    assert!(ui.handle_window_event(&WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(48., 60.),
+    }));
+    assert!(ui.handle_window_event(&wheel(-2.)));
+    assert!(ui.update_input(clip.size, Duration::MAX).unwrap());
+    assert_eq!(
+        ui.input_state().unwrap().scroll_offset(WidgetId::new(7)),
+        48
+    );
+    let away = snapshot(&mut bridge, &mut ui, clip);
+    assert!(ui.cached_layout().unwrap().bounds(row).is_none());
+    assert_eq!(ui.input_state().unwrap().focused(), Some(row));
+    assert_eq!(away.tree().focus, away.tree().nodes[0].0);
+    assert!(away.control(original.target_node).is_none());
+    let step = Duration::from_millis(90);
+    assert!(ui.update_input(clip.size, step).unwrap());
+    assert_eq!(
+        ui.input_state().unwrap().scroll_offset(WidgetId::new(7)),
+        84
+    );
+    let midway = snapshot(&mut bridge, &mut ui, clip);
+    let top = bridge.visible[&list().row_id("3")].node;
+    assert_eq!(
+        midway.control(top).unwrap().bounds(),
+        Some(Bounds::new(0., 0., 479., 18.))
+    );
+    let bottom = bridge.visible[&list().row_id("13")].node;
+    assert_eq!(
+        midway.control(bottom).unwrap().bounds(),
+        Some(Bounds::new(0., 342., 479., 360.))
+    );
+    assert!(!ui.update_input(clip.size, step).unwrap());
+    assert_eq!(
+        ui.input_state().unwrap().scroll_offset(WidgetId::new(7)),
+        96
+    );
+    assert!(ui.handle_window_event(&wheel(4.)));
+    assert!(!ui.update_input(clip.size, step).unwrap());
+    let back = snapshot(&mut bridge, &mut ui, clip);
+    assert_eq!(ui.input_state().unwrap().focused(), Some(row));
+    assert_eq!(back.tree().focus, bridge.visible[&row].node);
+    assert_ne!(back.tree().focus, original.target_node);
+    assert!(
+        bridge
+            .dispatch(&mut ui, clip.size, &original, false, true)
+            .is_err()
+    );
+    assert_eq!(invoked.get(), None);
+    press(&mut ui, KeyCode::Enter);
+    assert_eq!(invoked.get(), Some(row));
+    assert!(ui.handle_window_event(&wheel(-1.)));
+    assert!(ui.update_input(clip.size, step).unwrap());
+    snapshot(&mut bridge, &mut ui, clip);
+    let target = list().row_id("1");
+    let focus = request(&bridge, target, Action::Focus);
+    bridge
+        .dispatch(&mut ui, clip.size, &focus, false, true)
+        .unwrap();
+    assert!(!ui.update_input(clip.size, step).unwrap());
+    assert_eq!(ui.input_state().unwrap().focused(), Some(target));
+    assert_eq!(
+        ui.input_state().unwrap().scroll_offset(WidgetId::new(7)),
+        24
+    );
+}
+
+#[test]
 fn scroll_clips_both_edges_and_retires_offscreen_rows_in_a_hundred_thousand() {
     let mut ui = ApplicationUi::new(rows(&mut UiInputState::default())).with_rebuilding_input(
         adapter(),
@@ -473,7 +713,7 @@ fn scroll_clips_both_edges_and_retires_offscreen_rows_in_a_hundred_thousand() {
         ))),
         WinitUiUpdate::Buffered
     );
-    ui.emit_input(VIEWPORT.size).unwrap();
+    assert!(!ui.update_input(VIEWPORT.size, Duration::ZERO).unwrap());
     assert!(bridge.changed(&ui, VIEWPORT.size));
     let partial = snapshot(&mut bridge, &mut ui, VIEWPORT);
     assert_eq!(bridge.visible.len(), 11);

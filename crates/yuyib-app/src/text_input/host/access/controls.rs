@@ -1,6 +1,5 @@
 use std::{collections::BTreeMap, num::NonZeroU32};
 
-use yuyib_input::UiDpiPolicy;
 use yuyib_ui::{
     KeyboardInput, Rect, Size, UiInputState, WidgetId, WidgetKind, handle_keyboard_input,
 };
@@ -10,7 +9,7 @@ use yuyib_ui_text::accessibility::{
 };
 
 use crate::{
-    ApplicationUi, ApplicationUiError, UiAccessError, WindowsTextAccess, WindowsTextError,
+    ApplicationUi, ApplicationUiError, UiAccessError, UiScale, WindowsTextAccess, WindowsTextError,
     text_input::accessibility::physical,
 };
 
@@ -39,17 +38,15 @@ pub(in crate::text_input::host) fn validate_controls(
     ui: Option<&ApplicationUi>,
 ) -> Result<(), UiAccessError> {
     let ui = ui.ok_or(UiAccessError::MissingUi)?;
-    let input = ui.input.as_ref().ok_or(UiAccessError::MissingInput)?;
-    if input.adapter.dpi_policy() != UiDpiPolicy::PhysicalPixels {
-        return Err(UiAccessError::LogicalCoordinates);
-    }
+    ui.input.as_ref().ok_or(UiAccessError::MissingInput)?;
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 struct View {
     revision: u64,
     size: Size,
+    scale: UiScale,
     scroll: u64,
     focused: Option<WidgetId>,
     active: bool,
@@ -61,6 +58,7 @@ impl View {
         Some(Self {
             revision: ui.tree_revision,
             size,
+            scale: ui.scale(),
             scroll: state.scroll_layout_fingerprint(),
             focused: state.focused(),
             active: ui.is_active(),
@@ -125,11 +123,23 @@ impl Controls {
         }
         let focused = input.state.focused();
         let composing = window.is_composing();
-        ui.layout_for(size)?;
+        let scale = ui.scale();
+        let logical_size = scale
+            .logical_size(size)
+            .map_err(|_| UiAccessError::LogicalCoordinates)?;
+        ui.layout_for(logical_size)?;
         let layout = ui
             .cached_layout()
             .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
         let viewport = physical(clip);
+        // The text surface and client clip are already physical. Convert
+        // only retained geometry, rounding both edges as the renderer does.
+        let to_pixels = |rect| {
+            scale
+                .physical_rect(rect)
+                .map(physical)
+                .map_err(|_| UiAccessError::LogicalCoordinates)
+        };
         let mut serial = self.serial;
         let mut visible = BTreeMap::new();
         let mut pending = vec![ui.tree().root()];
@@ -146,9 +156,9 @@ impl Controls {
             let bounds = layout
                 .bounds(id)
                 .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
-            let mut bounds = physical(bounds).intersect(viewport);
+            let mut bounds = to_pixels(bounds)?.intersect(viewport);
             if let Some(clip) = layout.clip(id) {
-                bounds = bounds.intersect(physical(clip));
+                bounds = bounds.intersect(to_pixels(clip)?);
             }
             if bounds.is_empty() {
                 continue;
@@ -246,14 +256,21 @@ impl Controls {
             .iter()
             .find(|(_, target)| target.enabled && target.node == request.target_node)
             .ok_or(WindowsTextError::Action(AccessError::WrongTarget))?;
+        let logical_size = ui
+            .scale()
+            .logical_size(size)
+            .map_err(|_| UiAccessError::LogicalCoordinates)?;
         let input = ui.input.as_mut().ok_or(UiAccessError::MissingInput)?;
         if input.adapter.pending_len() != 0 || input.pending_error.is_some() {
             return Err(UiAccessError::InputPending.into());
         }
-        let (_, _, layout) = ui
+        let (cached_size, scroll, layout) = ui
             .layout
             .as_ref()
             .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        if *cached_size != logical_size || *scroll != input.state.scroll_layout_fingerprint() {
+            return Err(WindowsTextError::Action(AccessError::StaleSnapshot).into());
+        }
         // Invoke and Toggle activate a specific target without moving either
         // keyboard focus or the editor's selection. Only Focus changes owners.
         let mut isolated = UiInputState::default();
@@ -273,6 +290,7 @@ impl Controls {
         if response.target() != Some(id) {
             return Err(WindowsTextError::Action(AccessError::WrongTarget).into());
         }
-        ui.dispatch_responses(&[response], size)
+        input.state.stop_scroll();
+        ui.dispatch_responses(&[response], logical_size)
     }
 }

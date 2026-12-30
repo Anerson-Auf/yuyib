@@ -35,7 +35,7 @@ impl WindowsTextAccess {
 
     /// Also expose the active [`ApplicationUi`](crate::ApplicationUi) buttons,
     /// checkboxes and switches alongside the editors on this HWND.
-    /// Requires a physical-pixel Winit input adapter and nonempty control labels.
+    /// Uses the Winit input adapter's DPI policy and requires nonempty labels.
     /// A live IME composition makes these controls temporarily unavailable.
     #[must_use]
     pub fn with_ui_controls(mut self) -> Self {
@@ -77,7 +77,7 @@ pub enum UiAccessError {
     MissingUi,
     /// The retained UI has no response handler.
     MissingInput,
-    /// The input adapter must use the same physical pixels as the renderer.
+    /// The viewport or a control edge cannot be represented at the current scale.
     LogicalCoordinates,
     /// A visible control name is blank, contains NUL or exceeds the UTF-8 budget.
     InvalidLabel(WidgetId),
@@ -98,7 +98,7 @@ impl fmt::Display for UiAccessError {
         f.write_str(match self {
             Self::MissingUi => "install ApplicationUi before enabling control access",
             Self::MissingInput => "accessible controls require a Winit input handler",
-            Self::LogicalCoordinates => "accessible controls require UiDpiPolicy::PhysicalPixels",
+            Self::LogicalCoordinates => "accessible geometry is out of range at this DPI scale",
             Self::InvalidLabel(id) => return write!(f, "invalid label on control {id:?}"),
             Self::TreeLimit => "mounted widget budget exceeded",
             Self::ControlLimit => "visible control budget exceeded",
