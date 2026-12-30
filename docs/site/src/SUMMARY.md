@@ -30,6 +30,7 @@
 # Application и UI
 
 - [Native Application](guides/application.md)
+- [Один мир и несколько камер 2D и 3D](guides/scene-views.md)
 - [Native UI foundation](guides/native-ui.md)
 - [WebView: Windows Phase 1](guides/webview-windows.md)
 

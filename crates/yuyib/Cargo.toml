@@ -153,6 +153,11 @@ serde_json = "1.0.149"
 tokio = { version = "1.53.1", features = ["rt-multi-thread"] }
 
 [[example]]
+name = "scene_views"
+path = "examples/scene_views.rs"
+required-features = ["game", "two-d", "three-d"]
+
+[[example]]
 name = "application_webview"
 path = "examples/application_webview.rs"
 required-features = ["webview"]

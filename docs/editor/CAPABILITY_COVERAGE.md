@@ -4,6 +4,13 @@ Capability coverage отвечает на вопрос: «как пользов�
 использует каждую curated возможность Yuyib?». Наличие runtime type или example
 само по себе не означает Editor coverage.
 
+[Слои камер 2D и 3D](../site/src/guides/scene-views.md) расширяют
+`yuyib.application`, `yuyib.game-lifecycle`, `yuyib.game-2d-scene` и
+`yuyib.game-3d-scene`. Встроенный Editor сохраняет для них `Unavailable`.
+Укладка видов и привязка камер задаются в коде. Пример `scene_views` читает
+TMX без записи в документ Editor. Для изменения статуса нужны сохраняемая
+схема, команды редактирования и проверка восстановления после Play.
+
 > **Текущий implementation status (2026-08-02):** `AuthoringRegistry` и
 > deterministic JSON manifest реализованы в `yuyib-authoring`; bootstrap в
 > `yuyib-authoring-yuyib` отдаётся host-ом как `host.coverage`.

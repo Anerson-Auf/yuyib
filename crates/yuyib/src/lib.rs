@@ -100,10 +100,20 @@ pub use yuyib_vtf as vtf;
 #[cfg(feature = "webview")]
 pub use yuyib_webview as webview;
 
+#[cfg(all(feature = "app", any(feature = "two-d", feature = "three-d")))]
+pub mod views;
+
 /// Imports that are useful in nearly every Yuyib application.
 pub mod prelude {
     #[cfg(feature = "app")]
-    pub use crate::app::{Application, FrameContext, RenderLoop, WindowEventContext};
+    pub use crate::app::{
+        Application, FrameContext, RenderLoop, ViewError, ViewHandle, ViewLayer, ViewLayers,
+        ViewLayout, ViewRect, WindowEventContext,
+    };
+    #[cfg(all(feature = "app", feature = "two-d"))]
+    pub use crate::views::SceneView2d;
+    #[cfg(all(feature = "app", feature = "three-d"))]
+    pub use crate::views::SceneView3d;
     #[cfg(feature = "ui")]
     pub use crate::app::{
         ApplicationUi, NativeUiTextConfig, NativeUiTextError, NativeUiTextInitError, UiDrawList,
@@ -179,7 +189,7 @@ pub mod prelude {
     pub use crate::game_2d::{
         AnimatedSprite2d, DrawBudget2d, Game2dScene, Game2dSceneConfig, Game2dSceneError,
         Game2dSceneStats, KinematicSpriteController2d, KinematicSpriteControllerError2d,
-        KinematicSpriteMove2d, Sprite2d, SpriteAnimationEvent2d, SpriteAnimator2d,
+        KinematicSpriteMove2d, SceneSnapshot2d, Sprite2d, SpriteAnimationEvent2d, SpriteAnimator2d,
         SpriteAnimatorError2d, SpriteExtractionLimits2d, SpriteFacing2d, SpriteMoveInput2d,
         SpriteViewport2d, TextureCacheConfig2d, TextureQueueError2d, TileCollision2d,
         TileKinematicAabbContact2d, TileKinematicAabbLimits2d, TileKinematicAabbMove2d, TileMap2d,
@@ -305,7 +315,7 @@ pub mod prelude {
     #[cfg(feature = "three-d")]
     pub use crate::render_3d::{
         BaseColorSceneRenderer3d, Camera3d, Game3dLighting, Game3dScene, Game3dSceneConfig,
-        Game3dSceneError, Game3dSceneStats, Game3dShading, GltfSceneColliderLayer3d,
+        Game3dSceneError, Game3dSceneStats, Game3dShading, SceneSnapshot3d, GltfSceneColliderLayer3d,
         GltfSceneColliderLayerId3d, GltfSceneCollisionConfig3d, GltfSceneCollisionConfigError3d,
         GltfSceneCollisionLimits3d, GltfSceneCollisionMatchMode3d, GltfSceneCollisionNameMatch3d,
         GltfSceneCollisionPredicate3d, GltfSceneCollisionSelector3d, GltfSceneGpuProgress,

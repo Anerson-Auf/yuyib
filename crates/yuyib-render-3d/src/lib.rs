@@ -57,6 +57,7 @@
 
 #![forbid(unsafe_code)]
 
+mod draw_uniforms;
 mod equirect;
 mod ggx_cook;
 mod ibl;
@@ -92,7 +93,7 @@ pub use pbr::{
 pub use scene::{
     Game3dLighting, Game3dScene, Game3dSceneConfig, Game3dSceneConfigError, Game3dSceneError,
     Game3dSceneStats, Game3dShading, PbrBlendPolicy3d, PbrBlendPolicyError3d, PbrSceneRenderError,
-    UnboundMaterialPolicy3d,
+    SceneSnapshot3d, UnboundMaterialPolicy3d,
 };
 pub use shadow::{
     DIRECTIONAL_SHADOW_MAX_CASCADES, DirectionalShadowCaster3d, DirectionalShadowConfig,
@@ -727,7 +728,7 @@ impl MeshRenderer3d {
         color: [f32; 4],
         depth_load: DepthLoad,
     ) -> Result<MeshDrawStats, MeshRenderError> {
-        self.draw_with_model_matrix_depth_load_rasterized(
+        self.draw_with_model_matrix_depth_load_rasterization(
             frame,
             camera,
             mesh,
@@ -750,7 +751,7 @@ impl MeshRenderer3d {
         color: [f32; 4],
         depth_load: DepthLoad,
     ) -> Result<MeshDrawStats, MeshRenderError> {
-        self.draw_with_model_matrix_depth_load_rasterized(
+        self.draw_with_model_matrix_depth_load_rasterization(
             frame,
             camera,
             mesh,
@@ -848,29 +849,6 @@ impl MeshRenderer3d {
             draw_calls,
             transient_uniform_buffer_allocations: 0,
         })
-    }
-
-    fn draw_with_model_matrix_depth_load_rasterized(
-        &self,
-        frame: &mut RenderFrame<'_>,
-        camera: Camera3d,
-        mesh: &GpuMesh,
-        model_matrix: [f32; 16],
-        color: [f32; 4],
-        depth_load: DepthLoad,
-        double_sided: bool,
-    ) -> Result<MeshDrawStats, MeshRenderError> {
-        let view_projection = camera.view_projection(frame.draw_size())?;
-        let uniform = MeshUniform::from_matrix(model_matrix, color)?;
-        self.draw_uniform(
-            frame,
-            view_projection,
-            mesh,
-            uniform,
-            depth_load,
-            double_sided,
-            false,
-        )
     }
 
     /// Records one unlit draw for the standard-material bridge.
@@ -7823,10 +7801,8 @@ pub struct TexturedLitMeshRenderer3d {
     mirrored_pipeline: wgpu::RenderPipeline,
     mirrored_double_sided_pipeline: wgpu::RenderPipeline,
     camera_uniforms: CameraUniformRing,
-    draw_buffer: wgpu::Buffer,
-    draw_uniform_stride: u64,
+    draw_uniforms: draw_uniforms::DrawUniforms<LitMeshUniform>,
     batch_capacity: usize,
-    draw_bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
 }
 
@@ -7991,24 +7967,16 @@ impl TexturedLitMeshRenderer3d {
             .camera_uniforms
             .write_for_frame(frame, view_projection)
             .map_err(TexturedLitMeshRenderError::Mesh)?;
-        for (index, uniform) in uniforms.iter().enumerate() {
-            let offset = u64::try_from(index)
-                .expect("batch capacity fits u64")
-                .saturating_mul(self.draw_uniform_stride);
-            frame
-                .queue()
-                .write_buffer(&self.draw_buffer, offset, bytemuck::bytes_of(uniform));
-        }
+        let batch = self
+            .draw_uniforms
+            .write(frame, &uniforms)
+            .map_err(TexturedLitMeshRenderError::Mesh)?;
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             for (index, draw) in draws.iter().enumerate() {
                 pass.set_pipeline(self.pipeline_for(draw.instance.model_matrix, draw.double_sided));
-                let offset = u64::try_from(index)
-                    .expect("batch capacity fits u64")
-                    .saturating_mul(self.draw_uniform_stride);
-                let offset =
-                    u32::try_from(offset).expect("textured Lambert dynamic offset fits u32");
-                pass.set_bind_group(1, &self.draw_bind_group, &[offset]);
+                let (group, offset) = batch.binding(index);
+                pass.set_bind_group(1, group, &[offset]);
                 pass.set_bind_group(2, draw.material.bind_group.as_ref(), &[]);
                 pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -8085,13 +8053,15 @@ impl TexturedLitMeshRenderer3d {
             .camera_uniforms
             .write_for_frame(frame, view_projection)
             .map_err(TexturedLitMeshRenderError::Mesh)?;
-        frame
-            .queue()
-            .write_buffer(&self.draw_buffer, 0, bytemuck::bytes_of(&uniform));
+        let batch = self
+            .draw_uniforms
+            .write(frame, &[uniform])
+            .map_err(TexturedLitMeshRenderError::Mesh)?;
+        let (group, offset) = batch.binding(0);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
             pass.set_pipeline(self.pipeline_for(instance.model_matrix, double_sided));
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
-            pass.set_bind_group(1, &self.draw_bind_group, &[0]);
+            pass.set_bind_group(1, group, &[offset]);
             pass.set_bind_group(2, texture_bind_group.bind_group.as_ref(), &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -8128,23 +8098,7 @@ impl TexturedLitMeshRenderer3d {
             textured_material_layout(device, "yuyib textured Lambert material layout");
         let camera_uniforms =
             CameraUniformRing::new(device, "yuyib textured Lambert camera", &camera_layout);
-        let draw_uniform_stride = aligned_uniform_stride(
-            device.limits().min_uniform_buffer_offset_alignment,
-            size_of::<LitMeshUniform>() as u64,
-        );
-        let draw_buffer = uniform_buffer(
-            device,
-            "yuyib textured Lambert draw",
-            draw_uniform_stride
-                .saturating_mul(u64::try_from(batch_capacity).expect("capacity fits u64")),
-        );
-        let draw_bind_group = dynamic_uniform_bind_group(
-            device,
-            "yuyib textured Lambert draw bind group",
-            &draw_layout,
-            &draw_buffer,
-            size_of::<LitMeshUniform>() as u64,
-        );
+        let draw_uniforms = draw_uniforms::DrawUniforms::new(device, &draw_layout, batch_capacity);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("yuyib textured Lambert mesh WGSL"),
             source: wgpu::ShaderSource::Wgsl(TEXTURED_LIT_MESH_WGSL.into()),
@@ -8218,10 +8172,8 @@ impl TexturedLitMeshRenderer3d {
                 None,
             ),
             camera_uniforms,
-            draw_buffer,
-            draw_uniform_stride,
+            draw_uniforms,
             batch_capacity,
-            draw_bind_group,
             texture_layout,
         }
     }
@@ -8851,9 +8803,9 @@ impl<T: Copy + PartialEq + Pod> DynamicUniformRing<T> {
 
 const CAMERA_UNIFORM_RING_CAPACITY: usize = 8;
 
-struct CameraUniformRing(DynamicUniformRing<[f32; 16]>);
+struct CameraUniformRing<T = [f32; 16]>(DynamicUniformRing<T>);
 
-impl CameraUniformRing {
+impl<T: Copy + PartialEq + Pod> CameraUniformRing<T> {
     fn new(device: &wgpu::Device, label: &'static str, layout: &wgpu::BindGroupLayout) -> Self {
         Self(DynamicUniformRing::new(
             device,
@@ -8863,13 +8815,9 @@ impl CameraUniformRing {
         ))
     }
 
-    fn write_for_frame(
-        &self,
-        frame: &RenderFrame<'_>,
-        view_projection: [f32; 16],
-    ) -> Result<u32, MeshRenderError> {
+    fn write_for_frame(&self, frame: &RenderFrame<'_>, camera: T) -> Result<u32, MeshRenderError> {
         self.0
-            .write_for_frame(frame, view_projection)
+            .write_for_frame(frame, camera)
             .map_err(|overflow| MeshRenderError::UniformRingFull {
                 uniform: "camera",
                 capacity: overflow.capacity,
@@ -9286,10 +9234,8 @@ pub struct LitMeshRenderer3d {
     double_sided_pipeline: wgpu::RenderPipeline,
     mirrored_pipeline: wgpu::RenderPipeline,
     mirrored_double_sided_pipeline: wgpu::RenderPipeline,
-    camera_buffer: wgpu::Buffer,
-    draw_buffer: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
-    draw_bind_group: wgpu::BindGroup,
+    camera_uniforms: CameraUniformRing,
+    draw_uniforms: draw_uniforms::DrawUniforms<LitMeshUniform>,
 }
 
 impl LitMeshRenderer3d {
@@ -9391,16 +9337,19 @@ impl LitMeshRenderer3d {
             .map_err(LitMeshRenderError::Mesh)?;
         let uniform =
             LitMeshUniform::new(instance.model_matrix, instance.material, instance.lighting)?;
-        frame
-            .queue()
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&view_projection));
-        frame
-            .queue()
-            .write_buffer(&self.draw_buffer, 0, bytemuck::bytes_of(&uniform));
+        let camera_offset = self
+            .camera_uniforms
+            .write_for_frame(frame, view_projection)
+            .map_err(LitMeshRenderError::Mesh)?;
+        let batch = self
+            .draw_uniforms
+            .write(frame, &[uniform])
+            .map_err(LitMeshRenderError::Mesh)?;
+        let (group, offset) = batch.binding(0);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
             pass.set_pipeline(self.pipeline_for(instance.model_matrix, double_sided));
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_bind_group(1, &self.draw_bind_group, &[]);
+            pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
+            pass.set_bind_group(1, group, &[offset]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -9418,37 +9367,24 @@ impl LitMeshRenderer3d {
         format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
-        let camera_layout = uniform_layout(
+        let camera_layout = dynamic_uniform_layout(
             device,
             "yuyib lit mesh camera layout",
             wgpu::ShaderStages::VERTEX,
+            size_of::<[f32; 16]>() as u64,
         );
-        let draw_layout = uniform_layout(
+        let draw_layout = dynamic_uniform_layout(
             device,
             "yuyib lit mesh draw layout",
             wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-        );
-        let camera_buffer = uniform_buffer(
-            device,
-            "yuyib lit mesh camera",
-            size_of::<[f32; 16]>() as u64,
-        );
-        let draw_buffer = uniform_buffer(
-            device,
-            "yuyib lit mesh draw",
             size_of::<LitMeshUniform>() as u64,
         );
-        let camera_bind_group = uniform_bind_group(
+        let camera_uniforms =
+            CameraUniformRing::new(device, "yuyib lit mesh camera", &camera_layout);
+        let draw_uniforms = draw_uniforms::DrawUniforms::new(
             device,
-            "yuyib lit mesh camera bind group",
-            &camera_layout,
-            &camera_buffer,
-        );
-        let draw_bind_group = uniform_bind_group(
-            device,
-            "yuyib lit mesh draw bind group",
             &draw_layout,
-            &draw_buffer,
+            TexturedLitMeshRenderer3d::DEFAULT_BATCH_CAPACITY,
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("yuyib Lambert mesh WGSL"),
@@ -9518,10 +9454,8 @@ impl LitMeshRenderer3d {
                 wgpu::FrontFace::Cw,
                 None,
             ),
-            camera_buffer,
-            draw_buffer,
-            camera_bind_group,
-            draw_bind_group,
+            camera_uniforms,
+            draw_uniforms,
         }
     }
 

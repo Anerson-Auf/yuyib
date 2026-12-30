@@ -646,7 +646,13 @@ impl GpuDirectionalShadow {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | if cfg!(test) {
+                    wgpu::TextureUsages::COPY_SRC
+                } else {
+                    wgpu::TextureUsages::empty()
+                },
             view_formats: &[],
         });
         let array_view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -826,12 +832,13 @@ pub struct TexturedShadowCasterDraw<'a> {
     pub alpha_cutoff: f32,
 }
 
+const SHADOW_PAGE_SIZE: usize = 512;
+
 /// Depth-only caster drawer for factor and textured PBR geometry.
 pub struct DirectionalShadowCaster3d {
     factor_pipeline: wgpu::RenderPipeline,
     textured_pipeline: wgpu::RenderPipeline,
-    draw_buffer: wgpu::Buffer,
-    draw_bind_group: wgpu::BindGroup,
+    uniforms: crate::draw_uniforms::DrawUniforms<ShadowCasterUniform>,
 }
 
 impl DirectionalShadowCaster3d {
@@ -850,8 +857,8 @@ impl DirectionalShadowCaster3d {
 
     /// Clears every cascade and draws factor-only casters into each layer.
     ///
-    /// Separate passes avoid stomping a shared model uniform inside one WGPU
-    /// render pass. Empty `casters` still clears each cascade to the far plane.
+    /// Each caster gets a distinct uniform per cascade. An empty list still
+    /// clears each depth target to the far plane.
     pub fn draw_casters(
         &self,
         frame: &mut RenderFrame<'_>,
@@ -873,12 +880,7 @@ impl DirectionalShadowCaster3d {
         casters: &[TexturedShadowCasterDraw<'_>],
         clear_first: bool,
     ) {
-        if clear_first {
-            self.draw_opaque_casters(frame, shadow, &[], casters);
-        } else {
-            let textured: Vec<_> = casters.iter().copied().map(CasterDraw::Textured).collect();
-            self.draw_cascades(frame, shadow, &[], &textured, false);
-        }
+        self.draw_cascades(frame, shadow, &[], casters, clear_first);
     }
 
     /// Clears each cascade once, then draws factor + textured casters.
@@ -889,94 +891,78 @@ impl DirectionalShadowCaster3d {
         factor: &[FactorShadowCasterDraw<'_>],
         textured: &[TexturedShadowCasterDraw<'_>],
     ) {
-        let factor: Vec<_> = factor.iter().copied().map(CasterDraw::Factor).collect();
-        let textured: Vec<_> = textured.iter().copied().map(CasterDraw::Textured).collect();
-        self.draw_cascades(frame, shadow, &factor, &textured, true);
+        self.draw_cascades(frame, shadow, factor, textured, true);
     }
 
     fn draw_cascades(
         &self,
         frame: &mut RenderFrame<'_>,
         shadow: &GpuDirectionalShadow,
-        factor: &[CasterDraw<'_>],
-        textured: &[CasterDraw<'_>],
+        factor: &[FactorShadowCasterDraw<'_>],
+        textured: &[TexturedShadowCasterDraw<'_>],
         clear_first: bool,
     ) {
+        let capacity = factor
+            .len()
+            .saturating_add(textured.len())
+            .min(SHADOW_PAGE_SIZE);
+        let mut draws = Vec::with_capacity(capacity);
+        let mut data = Vec::with_capacity(capacity);
         for cascade in 0..shadow.cascade_count() {
             let depth_view = shadow.cascade_depth_view(cascade);
-            let light_vp = shadow.light_view_proj_cascade(cascade);
-            if factor.is_empty() && textured.is_empty() {
-                if clear_first {
-                    frame.with_depth_only_pass(depth_view, wgpu::LoadOp::Clear(1.0), |_| {});
-                }
-                continue;
+            let light = shadow.light_view_proj_cascade(cascade);
+            if capacity == 0 && clear_first {
+                frame.with_depth_only_pass(depth_view, wgpu::LoadOp::Clear(1.0), |_| {});
             }
-            let mut first = clear_first;
-            for draw in factor.iter().chain(textured.iter()) {
-                let depth_load = if first {
-                    first = false;
+            let mut sources = factor
+                .iter()
+                .copied()
+                .map(CasterDraw::Factor)
+                .chain(textured.iter().copied().map(CasterDraw::Textured));
+            let mut clear = clear_first;
+            loop {
+                draws.clear();
+                draws.extend(sources.by_ref().take(SHADOW_PAGE_SIZE));
+                if draws.is_empty() {
+                    break;
+                }
+                data.clear();
+                data.extend(draws.iter().map(|draw| draw.uniform(light)));
+                let load = if clear {
                     wgpu::LoadOp::Clear(1.0)
                 } else {
                     wgpu::LoadOp::Load
                 };
-                self.encode_caster(frame, depth_view, light_vp, draw, depth_load);
-            }
-            if first {
-                frame.with_depth_only_pass(depth_view, wgpu::LoadOp::Clear(1.0), |_| {});
+                self.uniforms.record_page(frame, &data, |frame, batch| {
+                    frame.with_depth_only_pass(depth_view, load, |pass| {
+                        for (i, draw) in draws.iter().enumerate() {
+                            let (group, offset) = batch.binding(i);
+                            let (vertex, indices, count) = match draw {
+                                CasterDraw::Factor(item) => {
+                                    pass.set_pipeline(&self.factor_pipeline);
+                                    let mesh = &item.mesh.0;
+                                    (&mesh.vertex_buffer, &mesh.index_buffer, mesh.index_count)
+                                }
+                                CasterDraw::Textured(item) => {
+                                    pass.set_pipeline(&self.textured_pipeline);
+                                    pass.set_bind_group(1, item.material.bind_group(), &[]);
+                                    (
+                                        &item.mesh.vertex_buffer,
+                                        &item.mesh.index_buffer,
+                                        item.mesh.index_count,
+                                    )
+                                }
+                            };
+                            pass.set_bind_group(0, group, &[offset]);
+                            pass.set_vertex_buffer(0, vertex.slice(..));
+                            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..count, 0, 0..1);
+                        }
+                    });
+                });
+                clear = false;
             }
         }
-    }
-
-    fn encode_caster(
-        &self,
-        frame: &mut RenderFrame<'_>,
-        depth_view: &wgpu::TextureView,
-        light_view_proj: [f32; 16],
-        draw: &CasterDraw<'_>,
-        depth_load: wgpu::LoadOp<f32>,
-    ) {
-        let (pipeline, vertex, index, index_count, model, base_color, cutoff, material) =
-            match draw {
-                CasterDraw::Factor(item) => (
-                    &self.factor_pipeline,
-                    item.mesh.0.vertex_buffer.slice(..),
-                    item.mesh.0.index_buffer.slice(..),
-                    item.mesh.0.index_count,
-                    item.model_matrix,
-                    item.base_color,
-                    item.alpha_cutoff,
-                    None,
-                ),
-                CasterDraw::Textured(item) => (
-                    &self.textured_pipeline,
-                    item.mesh.vertex_buffer.slice(..),
-                    item.mesh.index_buffer.slice(..),
-                    item.mesh.index_count,
-                    item.model_matrix,
-                    item.base_color,
-                    item.alpha_cutoff,
-                    Some(item.material),
-                ),
-            };
-        let uniform = ShadowCasterUniform {
-            light_view_proj,
-            model,
-            base_color,
-            alpha_cutoff: [cutoff, 0.0, 0.0, 0.0],
-        };
-        frame
-            .queue()
-            .write_buffer(&self.draw_buffer, 0, bytemuck::bytes_of(&uniform));
-        frame.with_depth_only_pass(depth_view, depth_load, |pass| {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, Some(&self.draw_bind_group), &[]);
-            if let Some(material) = material {
-                pass.set_bind_group(1, Some(material.bind_group()), &[]);
-            }
-            pass.set_vertex_buffer(0, vertex);
-            pass.set_index_buffer(index, wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..index_count, 0, 0..1);
-        });
     }
 
     fn create(device: &wgpu::Device, depth_format: wgpu::TextureFormat) -> Self {
@@ -988,19 +974,12 @@ impl DirectionalShadowCaster3d {
             label: Some("yuyib directional shadow caster textured WGSL"),
             source: wgpu::ShaderSource::Wgsl(SHADOW_CASTER_TEXTURED_WGSL.into()),
         });
-        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yuyib shadow caster draw layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(size_of::<ShadowCasterUniform>() as u64),
-                },
-                count: None,
-            }],
-        });
+        let draw_layout = crate::dynamic_uniform_layout(
+            device,
+            "yuyib shadow caster draw layout",
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            size_of::<ShadowCasterUniform>() as u64,
+        );
         let material_layout = textured_pbr_material_layout(device);
         let factor_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("yuyib shadow caster factor pipeline layout"),
@@ -1065,25 +1044,12 @@ impl DirectionalShadowCaster3d {
             &textured_shader,
             TEXTURED_PBR_VERTEX_LAYOUT,
         );
-        let draw_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib shadow caster draw buffer"),
-            size: size_of::<ShadowCasterUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib shadow caster draw bind group"),
-            layout: &draw_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: draw_buffer.as_entire_binding(),
-            }],
-        });
+        let uniforms =
+            crate::draw_uniforms::DrawUniforms::new(device, &draw_layout, SHADOW_PAGE_SIZE);
         Self {
             factor_pipeline,
             textured_pipeline,
-            draw_buffer,
-            draw_bind_group,
+            uniforms,
         }
     }
 }
@@ -1091,6 +1057,21 @@ impl DirectionalShadowCaster3d {
 enum CasterDraw<'a> {
     Factor(FactorShadowCasterDraw<'a>),
     Textured(TexturedShadowCasterDraw<'a>),
+}
+
+impl CasterDraw<'_> {
+    fn uniform(&self, light_view_proj: [f32; 16]) -> ShadowCasterUniform {
+        let (model, base_color, cutoff) = match self {
+            Self::Factor(item) => (item.model_matrix, item.base_color, item.alpha_cutoff),
+            Self::Textured(item) => (item.model_matrix, item.base_color, item.alpha_cutoff),
+        };
+        ShadowCasterUniform {
+            light_view_proj,
+            model,
+            base_color,
+            alpha_cutoff: [cutoff, 0.0, 0.0, 0.0],
+        }
+    }
 }
 
 #[repr(C)]
@@ -1352,4 +1333,93 @@ mod tests {
         }
         out
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn both_casters_reach_both_shadow_cascades() {
+    use crate::{LitMeshInstance3d, PbrMeshRenderer3d};
+    use yuyib_render::{ClearColor, OffscreenRenderer};
+
+    let config = DirectionalShadowConfig::new(64, [0.0; 3], [3.0; 3], 0.001)
+        .unwrap()
+        .with_far_cascade([6.0; 3])
+        .unwrap();
+    let mut target = OffscreenRenderer::new(64, 64).unwrap();
+    let mut saved = None;
+    target.render_frame(ClearColor::linear(0.0, 0.0, 0.0, 1.0), |frame| {
+        let shadow =
+            GpuDirectionalShadow::create_for_frame(frame, config, [0.0, 0.0, -1.0]).unwrap();
+        let renderer = PbrMeshRenderer3d::new_for_frame(frame);
+        let mesh = renderer
+            .upload_mesh_for_frame(frame, &yuyib_model::MeshPrimitive::cube(0.42).unwrap())
+            .unwrap();
+        let draws = [-1.4, 1.4].map(|x| {
+            let mut model_matrix = LitMeshInstance3d::default().model_matrix;
+            model_matrix[12] = x;
+            FactorShadowCasterDraw {
+                mesh: &mesh,
+                model_matrix,
+                base_color: [1.0; 4],
+                alpha_cutoff: -1.0,
+            }
+        });
+        // The last draw starts a second page. It must load the previous depth,
+        // and must keep the original model and light matrix for each cascade.
+        let mut casters = vec![draws[0]; SHADOW_PAGE_SIZE];
+        casters.push(draws[1]);
+        DirectionalShadowCaster3d::new_for_frame(frame).draw_casters(frame, &shadow, &casters);
+        saved = Some(shadow);
+    });
+    let shadow = saved.unwrap();
+    target.with_raw_gpu(|device, queue| {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("two cascade depth readback"),
+            size: 2 * 64 * 64 * 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &shadow._texture,
+                aspect: wgpu::TextureAspect::DepthOnly,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(64),
+                },
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 2,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| sender.send(r).unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        receiver.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let mut counts = [[0; 2]; 2];
+        for (i, &depth) in mapped.as_chunks::<4>().0.iter().enumerate() {
+            if f32::from_le_bytes(depth) < 1.0 {
+                counts[i / 4096][(i % 64) / 32] += 1;
+            }
+        }
+        for half in 0..2 {
+            assert!(
+                counts[1][half] >= 4 && counts[0][half] > counts[1][half] * 2,
+                "{counts:?}"
+            );
+        }
+    });
 }

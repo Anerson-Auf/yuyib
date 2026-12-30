@@ -791,7 +791,7 @@ impl TexturedStaticWorld3d {
                 }
                 if let Some(cell_size) = cell_size {
                     let mut triangles_by_cell = BTreeMap::<SpatialCell3d, Vec<[u32; 3]>>::new();
-                    for triangle in primitive.indices().chunks_exact(3) {
+                    for triangle in primitive.indices().as_chunks::<3>().0 {
                         let triangle = [triangle[0], triangle[1], triangle[2]];
                         let cell = spatial_cell_for_triangle(primitive, triangle, cell_size);
                         triangles_by_cell.entry(cell).or_default().push(triangle);
@@ -1630,7 +1630,7 @@ fn camera_frustum(frame: &RenderFrame<'_>, camera: Camera3d) -> Option<Frustum3d
 }
 
 fn batch_intersects_frustum(bounds: LocalAabb3d, frustum: Option<&Frustum3d>) -> bool {
-    frustum.map_or(true, |frustum| {
+    frustum.is_none_or(|frustum| {
         frustum
             .intersects_local_bounds(LocalBounds3d::Aabb(bounds), identity_matrix())
             .unwrap_or(true)

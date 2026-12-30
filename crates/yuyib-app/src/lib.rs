@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+mod views;
+pub use views::{MAX_VIEWS, ViewError, ViewHandle, ViewLayer, ViewLayers, ViewLayout, ViewRect};
+
 #[cfg(feature = "ui")]
 use std::cell::Cell;
 #[cfg(all(feature = "ui", not(feature = "webview")))]
@@ -1173,15 +1176,12 @@ fn push_text_batch(
     if quads.quads().is_empty() {
         return Ok(());
     }
+    // An atlas resize during the frame starts a fresh batch and keeps earlier text visible.
     if let Some(last) = batches.last_mut()
         && last.clip == clip
+        && last.draw_list.append(quads).is_ok()
     {
-        match last.draw_list.append(quads) {
-            Ok(()) => return Ok(()),
-            // Atlas size mismatch mid-frame: start a fresh batch instead of
-            // dropping the whole UI text pass (which left only empty rects).
-            Err(_) => {}
-        }
+        return Ok(());
     }
     let mut draw_list = TextDrawList::default();
     draw_list
@@ -2102,6 +2102,7 @@ pub struct Application {
     on_window_event: Option<WindowEventCallback>,
     on_device_event: Option<DeviceEventCallback>,
     render_graph: Option<RenderGraph>,
+    views: Option<Box<dyn views::LayerHost>>,
     on_render: Option<RenderCallback>,
     #[cfg(feature = "webview")]
     webview: Option<ApplicationWebView>,
@@ -2123,6 +2124,7 @@ impl Application {
             on_window_event: None,
             on_device_event: None,
             render_graph: None,
+            views: None,
             on_render: None,
             #[cfg(feature = "webview")]
             webview: None,
@@ -2328,6 +2330,8 @@ pub enum ApplicationError {
     CursorControl(CursorControlError),
     /// A declared render-graph pass failed while recording the frame.
     RenderGraph(RenderGraphExecutionError),
+    /// Ordered view extraction or drawing failed.
+    Views(ViewError),
     /// The WGPU surface was lost; automatic device recovery is not available yet.
     SurfaceLost,
     /// Optional `WebView2` child creation, resize, or visibility update failed.
@@ -2349,6 +2353,7 @@ impl fmt::Display for ApplicationError {
             }
             Self::CursorControl(error) => write!(formatter, "cursor control failed: {error}"),
             Self::RenderGraph(error) => write!(formatter, "render graph failed: {error}"),
+            Self::Views(error) => write!(formatter, "view composition failed: {error}"),
             Self::SurfaceLost => formatter.write_str("GPU surface was lost"),
             #[cfg(feature = "webview")]
             Self::WebView(error) => write!(formatter, "WebView lifecycle failed: {error}"),
@@ -2367,6 +2372,7 @@ impl Error for ApplicationError {
             Self::SurfaceValidation(error) => Some(error),
             Self::CursorControl(error) => Some(error),
             Self::RenderGraph(error) => Some(error),
+            Self::Views(error) => Some(error),
             Self::SurfaceLost => None,
             #[cfg(feature = "webview")]
             Self::WebView(error) => Some(error),
@@ -2533,7 +2539,7 @@ impl ApplicationHandler for ApplicationHost {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        let context = self.dispatch_window_event_hook(&event);
+        let mut context = self.dispatch_window_event_hook(&event);
         if !self.apply_cursor_request(event_loop, &context) {
             return;
         }
@@ -2557,15 +2563,11 @@ impl ApplicationHandler for ApplicationHost {
             return;
         }
         #[cfg(feature = "ui")]
-        let context = {
-            let mut context = context;
-            if let Some(ui) = &mut self.application.ui
-                && ui.handle_window_event(&event)
-            {
-                context.request_redraw();
-            }
-            context
-        };
+        if let Some(ui) = &mut self.application.ui
+            && ui.handle_window_event(&event)
+        {
+            context.request_redraw();
+        }
         let close_requested = matches!(event, WindowEvent::CloseRequested);
         match event {
             WindowEvent::CloseRequested => {
@@ -2660,6 +2662,8 @@ impl ApplicationHandler for ApplicationHost {
                     return;
                 };
                 let render_graph = &mut self.application.render_graph;
+                let views = &mut self.application.views;
+                let mut view_error = None;
                 let on_render = &mut self.application.on_render;
                 let mut render_graph_error = None;
                 #[cfg(feature = "ui")]
@@ -2675,6 +2679,12 @@ impl ApplicationHandler for ApplicationHost {
                         ))
                     {
                         ui_error = Some(error);
+                        return;
+                    }
+                    if let Some(stack) = views
+                        && let Err(error) = stack.prepare(frame.viewport())
+                    {
+                        view_error = Some(error);
                         return;
                     }
                     if let Some(graph) = render_graph {
@@ -2697,6 +2707,16 @@ impl ApplicationHandler for ApplicationHost {
                             }
                         }
                     }
+                    if let Some(stack) = views {
+                        match stack.draw(frame) {
+                            Ok(true) => context.request_redraw(),
+                            Ok(false) => {}
+                            Err(error) => {
+                                view_error = Some(error);
+                                return;
+                            }
+                        }
+                    }
                     if let Some(callback) = on_render {
                         callback(frame);
                     }
@@ -2707,6 +2727,10 @@ impl ApplicationHandler for ApplicationHost {
                         ui_error = Some(error);
                     }
                 });
+                if let Some(error) = view_error {
+                    self.fail(event_loop, ApplicationError::Views(error));
+                    return;
+                }
                 if let Some(error) = render_graph_error {
                     self.fail(event_loop, ApplicationError::RenderGraph(error));
                     return;

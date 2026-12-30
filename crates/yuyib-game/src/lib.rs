@@ -13,6 +13,7 @@ use std::{cell::RefCell, error::Error, fmt, rc::Rc, time::Duration};
 
 #[cfg(feature = "ui")]
 use yuyib_app::ApplicationUi;
+use yuyib_app::ViewLayers;
 use yuyib_app::{Application, ApplicationError, FrameContext, RenderLoop, WindowEventContext};
 use yuyib_core::FrameInfo;
 use yuyib_ecs::bevy_ecs::{
@@ -268,6 +269,7 @@ pub struct Game {
     fixed_update: FixedUpdateConfig,
     on_start: Option<GameSetupCallback>,
     on_frame: Option<GameFrameCallback>,
+    views: Option<ViewLayers<World>>,
 }
 
 impl Default for Game {
@@ -289,6 +291,7 @@ impl Game {
             fixed_update: FixedUpdateConfig::default(),
             on_start: None,
             on_frame: None,
+            views: None,
         }
     }
 
@@ -452,6 +455,15 @@ impl Game {
         self
     }
 
+    /// Installs viewport layers over this game's own ECS world.
+    /// After updates, visible views extract owned snapshots for a drawable frame.
+    /// The world borrow ends before graph and layer draw callbacks start.
+    #[must_use]
+    pub fn view_layers(mut self, views: ViewLayers<World>) -> Self {
+        self.views = Some(views);
+        self
+    }
+
     /// Installs a declared render graph before the low-level render callback.
     #[must_use]
     pub fn render_graph(mut self, graph: RenderGraph) -> Self {
@@ -480,6 +492,11 @@ impl Game {
             fixed_elapsed: Duration::ZERO,
         }));
         let callback = Rc::new(RefCell::new(self.on_frame));
+        if let Some(views) = self.views.take() {
+            self.application =
+                self.application
+                    .view_layers_with(Rc::clone(&state), views, |runtime| &mut runtime.world);
+        }
         self.application
             .on_frame(move |application| {
                 let mut state = state.borrow_mut();
