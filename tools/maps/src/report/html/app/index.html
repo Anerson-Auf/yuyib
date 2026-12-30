@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{{NONCE}}'; style-src 'nonce-{{NONCE}}'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{TITLE}} | Yuyib Maps</title>
+  <style nonce="{{NONCE}}">{{STYLE}}</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+        <rect width="32" height="32" rx="7" fill="#ffc356"/>
+        <path d="M5 11 16 5 27 11 16 17Z" fill="#19222b"/>
+        <path d="m6 16 10 5 10-5M6 21l10 5 10-5" fill="none" stroke="#19222b" stroke-width="2.5"/>
+      </svg>
+      YUYIB MAPS
+    </div>
+    <div class="trail"><span>Сравнение карт</span><span>TMX</span></div>
+  </header>
+  <main>
+    <h1>{{TITLE}}</h1>
+    <div class="files">
+      <span class="file"><b>До</b><span id="file0"></span></span>
+      <span class="arrow" aria-hidden="true">→</span>
+      <span class="file"><b>После</b><span id="file1"></span></span>
+    </div>
+    <noscript>Включите JavaScript в браузере для просмотра локального отчёта.</noscript>
+    <div class="workspace">
+      <aside>
+        <section>
+          <div class="line">
+            <h2>План</h2>
+            <div class="switch" id="mode" role="group" aria-label="Вид плана">
+              <button data-mode="0">До</button>
+              <button data-mode="1">После</button>
+              <button data-mode="2" aria-pressed="true">Правки</button>
+            </div>
+          </div>
+          <canvas id="plan" width="480" height="300" aria-label="Выберите изменённую клетку или строку справа"></canvas>
+          <div class="legend">
+            <span class="add">Добавлено</span><span class="del">Убрано</span><span class="edit">Изменено</span>
+          </div>
+        </section>
+        <section class="atlas">
+          <div class="line"><h2>Набор плиток</h2><span id="pixelCount"></span></div>
+          <div class="samples">
+            <figure><figcaption>До</figcaption><canvas width="64" height="32" id="old"></canvas><div id="atlas0"></div></figure>
+            <figure><figcaption>После</figcaption><canvas width="64" height="32" id="new"></canvas><div id="atlas1"></div></figure>
+            <figure><figcaption>Разница</figcaption><canvas width="64" height="32" id="mask"></canvas><div id="pixelHint"></div></figure>
+          </div>
+        </section>
+      </aside>
+      <section class="list">
+        <div class="line"><h2>Список правок</h2><output id="count" aria-live="polite"></output></div>
+        <div class="filters" id="groups" role="group" aria-label="Группа изменений">
+          <button data-filter="all" aria-pressed="true">Все</button>
+          <button data-filter="tile">Плитки</button>
+          <button data-filter="point">Точки</button>
+          <button data-filter="map">Карта и PNG</button>
+        </div>
+        <div class="tools">
+          <input type="search" id="query" placeholder="Имя, поле, #ID или координаты" aria-label="Поиск изменений" maxlength="160" autocomplete="off">
+          <select id="sort" aria-label="Сортировка">
+            <option value="order">По порядку</option>
+            <option value="action">По действию</option>
+            <option value="position">По клетке</option>
+          </select>
+        </div>
+        <div class="head grid"><span>Действие</span><span>Объект</span><span>До</span><span>После</span></div>
+        <div id="viewport" tabindex="0" role="listbox" aria-label="Изменения. Навигация стрелками, Home и End">
+          <div id="space"></div>
+        </div>
+        <div id="empty" hidden></div>
+        <div id="detail" aria-live="polite"></div>
+      </section>
+    </div>
+  </main>
+  <script type="application/json" id="data" nonce="{{NONCE}}">{{DATA}}</script>
+  <script nonce="{{NONCE}}">{{SCRIPT}}</script>
+</body>
+</html>

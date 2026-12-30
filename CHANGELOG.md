@@ -9,6 +9,7 @@ minor. Подробный статус milestones — в
 
 ### Added
 
+- [Yuyib Maps](tools/maps/README.md) для редактирования карт TMX, проверки, сравнения версий и подготовки ZIP. Совместимость проверяется через `yuyib-tiled`.
 - Корневые GitHub-материалы: `README`, `CONTRIBUTING`, `KNOWN_ISSUES`, dual
   license (`LICENSE-MIT` / `LICENSE-APACHE`).
 - Документация Editor status (`docs/editor/ENGINE_HANDOFF.md`) приведена к
