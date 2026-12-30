@@ -149,9 +149,11 @@ impl Controls {
                 button: MouseButton::Left,
                 ..
             } if state.is_pressed() && !self.panning => {
-                return parent
-                    .zip(self.pointer)
-                    .is_some_and(|(vp, p)| self.focus(vp, p).is_some());
+                return parent.zip(self.pointer).is_some_and(|(vp, p)| {
+                    self.focus(vp, p)
+                        .or_else(|| self.pick_volume(vp, p))
+                        .is_some()
+                });
             }
             WindowEvent::MouseWheel { delta, phase, .. } if *phase != TouchPhase::Cancelled => {
                 if let Some(((vp, point), factor)) =

@@ -93,10 +93,13 @@ impl MapCamera2d {
     #[must_use]
     pub fn world_at(self, view: RenderViewport, cursor: [f64; 2]) -> Option<[f32; 2]> {
         let point = self.unproject(view, cursor)?;
+        self.contains(point).then_some(point)
+    }
+
+    fn contains(self, point: [f32; 2]) -> bool {
         let min = self.bounds.min();
         let max = self.bounds.max();
-        ((min[0]..max[0]).contains(&point[0]) && (min[1]..max[1]).contains(&point[1]))
-            .then_some(point)
+        (min[0]..max[0]).contains(&point[0]) && (min[1]..max[1]).contains(&point[1])
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -105,6 +108,25 @@ impl MapCamera2d {
         self.camera(view)
             .screen_to_world(local.map(|v| v as f32), [view.width(), view.height()])
             .ok()
+    }
+
+    /// Centre a point of interest at the requested multiple of the fit scale.
+    /// The map stays within its pan limits. As with [`Self::world_at`], the far
+    /// edges are exclusive. Invalid targets and non-positive zooms have no effect.
+    /// Returns whether the camera changed.
+    pub fn focus_at(&mut self, view: RenderViewport, point: [f32; 2], zoom: f32) -> bool {
+        if !zoom.is_finite() || zoom <= 0.0 || !self.contains(point) {
+            return false;
+        }
+        let mut next = *self;
+        next.center = point;
+        next.zoom = zoom.clamp(1.0, self.max_zoom);
+        next.center = next.camera(view).position;
+        if next == *self {
+            return false;
+        }
+        *self = next;
+        true
     }
 
     /// Multiply zoom around a global physical pointer, keeping its world
@@ -164,6 +186,31 @@ mod tests {
             a.into_iter().zip(b).all(|(x, y)| (x - y).abs() < 0.0001),
             "{a:?} {b:?}"
         );
+    }
+
+    #[test]
+    fn world_focus_survives_resize_and_rejects_outside_targets() {
+        let view = RenderViewport::new(27, 16, 502, 251).unwrap();
+        let mut nav = navigation(1.0);
+        let point = [52.0, -27.0];
+        assert!(nav.focus_at(view, point, 4.0));
+        assert!(!nav.focus_at(view, point, 4.0));
+        close(nav.camera(view).position, point);
+        let resized = RenderViewport::new(15, 20, 600, 400).unwrap();
+        close(nav.world_at(resized, [315.0, 220.0]).unwrap(), point);
+        let before = nav;
+        for target in [[130.0, 0.0], [1.0, 50.0], [1.0, -51.0], [f32::NAN, 1.0]] {
+            assert!(!nav.focus_at(view, target, 6.0));
+        }
+        for zoom in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
+            assert!(!nav.focus_at(view, point, zoom));
+        }
+        assert_eq!(nav, before);
+        assert!(nav.focus_at(view, [-70.0, -50.0], 24.0));
+        close(nav.camera(view).position, [-63.75, -46.875]);
+        assert!((nav.zoom() - 16.0).abs() < f32::EPSILON);
+        assert!(nav.focus_at(view, point, 0.5));
+        assert_eq!(nav, navigation(1.0));
     }
 
     #[test]

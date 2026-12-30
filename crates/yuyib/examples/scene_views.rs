@@ -10,6 +10,8 @@ mod navigation;
 mod pack;
 #[path = "scene_views/route.rs"]
 mod route;
+#[path = "scene_views/selection.rs"]
+mod selection;
 #[cfg(test)]
 #[path = "scene_views/tests.rs"]
 mod tests;
@@ -42,7 +44,7 @@ const HELP: &str =
 scene_views [map.tmx] --pack new.ypack
 Tab cycles views, Home resets both cameras, Esc exits. Scroll over a view to zoom.
 2D: right-drag or WASD to pan, +/- to zoom, left-click a point to focus 3D.
-3D: Left/Right to orbit and Up/Down to zoom.";
+3D: click geometry to locate the tile on the plan. Left/Right orbit, Up/Down zoom.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -117,6 +119,8 @@ impl Orbit {
 
 struct Controls {
     navigation: Rc<Cell<MapCamera2d>>,
+    selected: Rc<Cell<Option<[u32; 2]>>>,
+    boxes: selection::Boxes,
     pointer: Option<[f64; 2]>,
     panning: bool,
     layout: ViewLayout,
@@ -146,6 +150,7 @@ impl Controls {
     fn focus(&mut self, parent: RenderViewport, cursor: [f64; 2]) -> Option<()> {
         let view = self.plan_at(parent, cursor)?;
         let point = self.navigation.get().world_at(view, cursor)?;
+        self.selected.set(None);
         self.orbit.set(Orbit {
             center: point,
             zoom: self.orbit.get().zoom.max(2.4),
@@ -163,6 +168,7 @@ impl Controls {
             KeyCode::Tab => self.show(self.mode.next()),
             KeyCode::Home => {
                 self.panning = false;
+                self.selected.set(None);
                 let mut nav = self.navigation.get();
                 nav.reset();
                 self.navigation.set(nav);
@@ -184,16 +190,20 @@ struct Preview {
     world: World,
     layers: ViewLayers<World>,
     controls: Controls,
+    outline: selection::Outline,
 }
 
 impl Preview {
     fn new(map: map::Map, mode: Mode) -> Result<Self> {
         let map::Map {
-            world,
+            mut world,
             scene,
             models,
             size,
+            white,
         } = map;
+        let boxes = selection::Boxes::from_world(&mut world);
+        let outline = selection::Outline::new(&mut world, white);
         let mut layers = ViewLayers::default();
         let split = [
             ViewRect::from_edges(0, 0, 6300, 10_000)?,
@@ -219,6 +229,8 @@ impl Preview {
         )?;
         let mut controls = Controls {
             navigation,
+            selected: Rc::new(Cell::new(None)),
+            boxes,
             pointer: None,
             panning: false,
             layout: layers.layout().clone(),
@@ -234,10 +246,13 @@ impl Preview {
             world,
             layers,
             controls,
+            outline,
         })
     }
 
     fn capture(&mut self, target: &mut OffscreenRenderer) -> Result<Vec<u8>> {
+        self.outline
+            .sync(&mut self.world, self.controls.selected.get());
         let mut draw = Ok(());
         let image = target.render_and_capture_rgba8(CLEAR, |frame| {
             draw = self
@@ -251,14 +266,17 @@ impl Preview {
 
     fn run(self) -> Result<()> {
         let mut controls = self.controls;
+        let selected = Rc::clone(&controls.selected);
+        let mut outline = self.outline;
         let parent = Rc::new(Cell::new(None));
         let displayed = Rc::clone(&parent);
         Game::new().world(self.world).view_layers(self.layers)
             .render_loop(RenderLoop::OnDemand)
             .window(WindowConfig {
-                title: "Yuyib   2D / 3D     Колесо   масштаб     ПКМ   сдвиг плана     ЛКМ   фокус 3D     Tab   вид     Home   сброс".into(),
+                title: "Yuyib   2D / 3D     Колесо   масштаб     ПКМ   сдвиг плана     ЛКМ   показать в другом виде     Tab   вид     Home   сброс".into(),
                 width: WIDTH, height: HEIGHT, ..Default::default()
             }).clear_color(CLEAR)
+            .on_frame(move |frame| outline.sync(frame.world(), selected.get()))
             .on_render(move |frame| displayed.set(Some(frame.viewport())))
             .on_window_event(move |event, ctx| {
                 if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {

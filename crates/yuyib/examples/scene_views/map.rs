@@ -35,6 +35,7 @@ pub(super) struct Map {
     pub scene: Game2dScene,
     pub models: Assets<Model>,
     pub size: [f32; 2],
+    pub white: TextureRegion,
 }
 
 fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -151,7 +152,7 @@ impl Map {
         }
         let mut scene = Game2dScene::new(Game2dSceneConfig {
             texture_cache: TextureCacheConfig2d::new(2, MAX_RGBA + 4, MAX_RGBA + 4)?,
-            draw_budget: DrawBudget2d::new(MAX_MODELS, 256 * 256 * 8, 4096)?,
+            draw_budget: DrawBudget2d::new(MAX_MODELS + 4, 256 * 256 * 8, 4096)?,
             ..Default::default()
         });
         scene.set_view_mask(ViewMask::from_bits(ViewMask::BASE.bits() | MARKERS.bits()));
@@ -160,7 +161,7 @@ impl Map {
         scene.queue_texture(texture, image)?;
         let mut world = World::new();
         let mut models = Assets::<Model>::new();
-        blockout(
+        let white = blockout(
             &map,
             route,
             &mut world,
@@ -179,6 +180,7 @@ impl Map {
             scene,
             models,
             size,
+            white,
         })
     }
 }
@@ -235,7 +237,7 @@ fn blockout(
     models: &mut Assets<Model>,
     textures: &mut Assets<Texture>,
     scene: &mut Game2dScene,
-) -> Result<()> {
+) -> Result<TextureRegion> {
     let [width, depth] = map.grid();
     let [w, d] = map.grid().map(|n| n as f32);
     let mut solid = map.solid().to_vec();
@@ -345,7 +347,7 @@ fn blockout(
             ));
         }
     }
-    Ok(())
+    Ok(region)
 }
 
 #[cfg(test)]

@@ -344,6 +344,96 @@ fn map_navigation_changes_only_plan_pixels_until_focus_and_resets_exactly() -> R
     Ok(())
 }
 
+fn project(c: &Controls, parent: RenderViewport, point: [f32; 3]) -> Result<[f64; 2]> {
+    let v = c.volume.viewport(parent).unwrap();
+    c.orbit
+        .get()
+        .camera(c.size, v)
+        .world_to_viewport(v, point)?
+        .ok_or_else(|| "point outside volume".into())
+}
+
+#[test]
+fn picking_rendered_geometry_opens_the_corresponding_plan_cell() -> Result<()> {
+    let parent = RenderViewport::new(73, 49, 1267, 753)?;
+    let mut c = Preview::new(fixture()?, Mode::Volume)?.controls;
+    let click = button(MouseButton::Left, ElementState::Pressed);
+    assert!(c.pick_volume(parent, [73.5, 49.5]).is_none());
+    assert!(c.pick_volume(parent, [0.0, 0.0]).is_none());
+    assert!(!c.plan.visible());
+    for cell in [
+        [3, 3],
+        [12, 3],
+        [21, 3],
+        [8, 8],
+        [17, 8],
+        [3, 14],
+        [12, 14],
+        [22, 14],
+    ] {
+        let [x, z] = cell.map(|v| v as f32 + 0.5);
+        let [px, py] = project(&c, parent, [x, 1.55, z])?;
+        c.pointer_event(Some(parent), &moved(px, py));
+        assert!(c.pointer_event(Some(parent), &click));
+        assert!(c.plan.visible());
+        assert_eq!(c.selected.get(), Some(cell));
+        assert!(c.navigation.get().zoom() >= 4.0);
+        let view = c.plan.viewport(parent).unwrap();
+        let [a, b] = c
+            .navigation
+            .get()
+            .camera(view)
+            .world_to_screen([x, z], [view.width(), view.height()])?;
+        assert!(a > 0.0 && b > 0.0 && a < view.width() as f32 && b < view.height() as f32);
+        c.key(KeyCode::ArrowRight);
+    }
+    let wall = project(&c, parent, [4.5, 1.44, 0.5])?;
+    assert!(c.pick_volume(parent, wall).is_some());
+    assert_eq!(c.selected.get(), Some([4, 0]));
+    assert!(c.pick_volume(parent, wall).is_none());
+    c.key(KeyCode::Home);
+    assert_eq!(c.selected.get(), None);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn projected_beacon_pixels_select_the_matching_tile_and_keep_the_volume_still() -> Result<()> {
+    let (w, h) = (1001, 641);
+    let mut gpu = OffscreenRenderer::new(w, h)?;
+    let parent = RenderViewport::new(0, 0, w, h)?;
+    let mut preview = Preview::new(fixture()?, Mode::Split)?;
+    let before = preview.capture(&mut gpu)?;
+    // Aim at the lit top face, since the centre can project onto a darker side.
+    let [x, y] = project(&preview.controls, parent, [12.5, 1.55 + 0.43 / 2.0, 3.5])?;
+    let beacon = (y as usize * w as usize + x as usize) * 4;
+    assert!(before[beacon] > 140 && before[beacon + 1] > 45 && before[beacon + 2] < 90);
+    let pointer = [x.floor() + 0.5, y.floor() + 0.5];
+    assert!(preview.controls.pick_volume(parent, pointer).is_some());
+    assert_eq!(preview.controls.selected.get(), Some([12, 3]));
+    let after = preview.capture(&mut gpu)?;
+    let view = preview.controls.plan.viewport(parent).unwrap();
+    let nav = preview.controls.navigation.get();
+    let mut border = 0;
+    for (i, pixel) in after.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (i % w as usize, i / w as usize);
+        if x < view.x() as usize {
+            assert_eq!(pixel, &before[i * 4..i * 4 + 4]);
+        } else if pixel[0] < 50 && pixel[1] > 200 && pixel[2] > 210 {
+            let at = [x as f64 + 0.5, y as f64 + 0.5];
+            let world = nav.world_at(view, at).expect("selection inside plan");
+            assert_eq!(world.map(|v| v.floor() as u32), [12, 3]);
+            border += 1;
+        }
+    }
+    eprintln!("Selected tile border pixels {border}");
+    assert!(border > 100);
+    assert!(after == preview.capture(&mut gpu)?);
+    preview.controls.key(KeyCode::Home);
+    assert!(before == preview.capture(&mut gpu)?);
+    Ok(())
+}
+
 #[test]
 fn picking_uses_physical_plan_coordinates_and_ignores_borders() -> Result<()> {
     let mut preview = Preview::new(fixture()?, Mode::Split)?;
