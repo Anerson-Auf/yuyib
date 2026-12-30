@@ -59,7 +59,7 @@ pub use levels::{
 pub use nav::{TileNavError2d, TileNavGrid2d};
 pub use scene::{
     DrawBudget2d, Game2dScene, Game2dSceneConfig, Game2dSceneConfigError, Game2dSceneError,
-    Game2dSceneStats, TextureCacheConfig2d, TextureQueueError2d,
+    Game2dSceneStats, SceneSnapshot2d, TextureCacheConfig2d, TextureQueueError2d,
 };
 pub use vector::{
     Decal2d, ExtractedVectorShapes2d, Layer2d, Particle2d, ParticleEmitter2d, VectorShape2d,
@@ -475,7 +475,7 @@ fn batches_from_ordered_sprite_draws(extracted: Vec<(u64, SpriteDraw)>) -> Extra
     }
 }
 
-/// Extracts all [`Sprite2d`] components from `world` into ordered texture groups.
+/// Extracts [`Sprite2d`] components on any visible layer into ordered texture groups.
 ///
 /// Needs mutable world access because Bevy ECS query
 /// state is initialized lazily. It does not mutate any gameplay component or
@@ -483,9 +483,10 @@ fn batches_from_ordered_sprite_draws(extracted: Vec<(u64, SpriteDraw)>) -> Extra
 #[must_use]
 pub fn extract_sprites(world: &mut World) -> ExtractedSprites {
     let extracted: Vec<(u64, SpriteDraw)> = world
-        .query::<(Entity, &Sprite2d)>()
+        .query::<(Entity, &Sprite2d, Option<&ViewMask>)>()
         .iter(world)
-        .map(|(entity, sprite)| (entity.to_bits(), sprite.to_draw()))
+        .filter(|(_, _, member)| ViewMask::ALL.sees(*member))
+        .map(|(entity, sprite, _)| (entity.to_bits(), sprite.to_draw()))
         .collect();
     batches_from_ordered_sprite_draws(extracted)
 }
@@ -511,9 +512,21 @@ pub fn extract_visible_sprites_2d(
     viewport: SpriteViewport2d,
     limits: SpriteExtractionLimits2d,
 ) -> Result<ExtractedSprites, VisibleSpriteExtractError> {
+    extract_view_sprites(world, viewport, limits, ViewMask::ALL)
+}
+
+fn extract_view_sprites(
+    world: &mut World,
+    viewport: SpriteViewport2d,
+    limits: SpriteExtractionLimits2d,
+    mask: ViewMask,
+) -> Result<ExtractedSprites, VisibleSpriteExtractError> {
     let mut visible = Vec::new();
-    let mut query = world.query::<(Entity, &Sprite2d)>();
-    for (entity, sprite) in query.iter(world) {
+    let mut query = world.query::<(Entity, &Sprite2d, Option<&ViewMask>)>();
+    for (entity, sprite, member) in query.iter(world) {
+        if !mask.sees(member) {
+            continue;
+        }
         let intersects = viewport
             .intersects_draw(sprite.to_draw())
             .map_err(|_| VisibleSpriteExtractError::InvalidSpriteGeometry { entity })?;
@@ -1309,9 +1322,22 @@ pub fn extract_tiles_chunked_2d(
     viewport: TileViewport2d,
     config: TileChunkConfig2d,
 ) -> Result<ExtractedTiles2d, TileChunkExtractError> {
+    extract_view_tiles(world, viewport, config, ViewMask::ALL)
+}
+
+fn extract_view_tiles(
+    world: &mut World,
+    viewport: TileViewport2d,
+    config: TileChunkConfig2d,
+    mask: ViewMask,
+) -> Result<ExtractedTiles2d, TileChunkExtractError> {
     let mut ordered = Vec::new();
-    let mut query = world.query_filtered::<TileSource, TileSourceFilter>();
-    for (entity, map, _) in query.iter(world).filter_map(tile_source) {
+    let mut query = world.query_filtered::<(TileSource, Option<&ViewMask>), TileSourceFilter>();
+    for (entity, map, _) in query
+        .iter(world)
+        .filter(|(_, member)| mask.sees(*member))
+        .filter_map(|(source, _)| tile_source(source))
+    {
         if !map.visible {
             continue;
         }
@@ -1356,8 +1382,12 @@ pub fn extract_tiles_chunked_2d(
 #[must_use]
 pub fn extract_tiles_2d(world: &mut World, viewport: TileViewport2d) -> ExtractedTiles2d {
     let mut ordered = Vec::new();
-    let mut query = world.query_filtered::<TileSource, TileSourceFilter>();
-    for (entity, map, _) in query.iter(world).filter_map(tile_source) {
+    let mut query = world.query_filtered::<(TileSource, Option<&ViewMask>), TileSourceFilter>();
+    for (entity, map, _) in query
+        .iter(world)
+        .filter(|(_, member)| ViewMask::ALL.sees(*member))
+        .filter_map(|(source, _)| tile_source(source))
+    {
         if !map.visible {
             continue;
         }
@@ -2109,6 +2139,42 @@ mod tests {
         let texture = textures.insert(Texture::new(size));
         TextureRegion::new(texture, size, PixelPoint::default(), size)
             .expect("full-texture region is valid")
+    }
+
+    #[test]
+    fn view_mask_filters_tiles_and_sprites_before_extraction_budgets() {
+        let mut world = World::new();
+        let mut textures = Assets::new();
+        let pixel = region(&mut textures);
+        let second = ViewMask::from_bits(1 << 63);
+        let map = || TileMap2d::new([1, 1], [1.0; 2], vec![pixel], vec![Some(0)]).unwrap();
+        world.spawn(map().with_layer(5));
+        world.spawn((map().with_layer(10), second));
+        world.spawn(Sprite2d::new(pixel).with_layer(6));
+        world.spawn((Sprite2d::new(pixel).with_layer(11), second));
+        world.spawn((
+            Sprite2d::new(pixel).with_position([f32::NAN, 1.0]),
+            ViewMask::NONE,
+        ));
+        world.spawn((map().with_layer(99), ViewMask::NONE));
+        assert_eq!(extract_sprites(&mut world).sprite_count(), 2);
+        let viewport = TileViewport2d::new([0.0; 2], [2.0; 2]).unwrap();
+        assert_eq!(extract_tiles_2d(&mut world, viewport).len(), 2);
+        let mut view = Game2dScene::new(Game2dSceneConfig {
+            draw_budget: DrawBudget2d::new(1, 1, 2).unwrap(),
+            ..Default::default()
+        })
+        .with_view_mask(ViewMask::BASE);
+        let capture = view.extract_snapshot(&mut world, [100, 100]).unwrap();
+        view.set_view_mask(second);
+        let other = view.extract_snapshot(&mut world, [101, 100]).unwrap();
+        view.set_view_mask(ViewMask::ALL);
+        assert!(view.extract_snapshot(&mut world, [100, 100]).is_err());
+        world.clear_entities();
+        let layers = |s: &SceneSnapshot2d| s.draws().iter().map(|d| d.layer).collect::<Vec<_>>();
+        assert_eq!(layers(&capture), [5, 6]);
+        assert_eq!(layers(&other), [10, 11]);
+        assert_eq!(other.size(), [101, 100]);
     }
 
     #[test]

@@ -2889,6 +2889,12 @@ pub fn filter_extracted_model_meshes_where_3d(
 /// [`RenderFlags3d::draw`] false forces a skip even when [`Model3d::visible`].
 #[must_use]
 pub fn extract_models(world: &mut World) -> ExtractedModels {
+    extract_models_for_view(world, ViewMask::ALL)
+}
+
+/// Filter renderable models by view membership before sorting and batching.
+#[must_use]
+pub fn extract_models_for_view(world: &mut World, mask: ViewMask) -> ExtractedModels {
     let mut extracted: Vec<(u64, ModelDraw)> = world
         .query::<(
             Entity,
@@ -2896,26 +2902,29 @@ pub fn extract_models(world: &mut World) -> ExtractedModels {
             Option<&RenderFlags3d>,
             Option<&WorldTransform3d>,
             Option<&Transform3d>,
+            Option<&ViewMask>,
         )>()
         .iter(world)
-        .filter_map(|(entity, model, render_flags, world_transform, transform)| {
-            if !model_draw_enabled(model, render_flags) {
-                return None;
-            }
-            let model_matrix = world_transform
-                .map(|transform| transform.column_major())
-                .or_else(|| transform.map(|transform| transform_matrix(*transform)))?;
-            Some((
-                entity.to_bits(),
-                ModelDraw {
-                    model: model.model,
-                    mesh: model.mesh,
-                    model_matrix,
-                    render_order: model.render_order,
-                    overlay: model.overlay,
-                },
-            ))
-        })
+        .filter_map(
+            |(entity, model, render_flags, world_transform, transform, member)| {
+                if !mask.sees(member) || !model_draw_enabled(model, render_flags) {
+                    return None;
+                }
+                let model_matrix = world_transform
+                    .map(|transform| transform.column_major())
+                    .or_else(|| transform.map(|transform| transform_matrix(*transform)))?;
+                Some((
+                    entity.to_bits(),
+                    ModelDraw {
+                        model: model.model,
+                        mesh: model.mesh,
+                        model_matrix,
+                        render_order: model.render_order,
+                        overlay: model.overlay,
+                    },
+                ))
+            },
+        )
         .collect();
 
     extracted.sort_by_key(|(entity_bits, draw)| (draw.render_order, *entity_bits));
@@ -3793,6 +3802,14 @@ pub fn extract_lod_models_3d(
     world: &mut World,
     camera_position: [f32; 3],
 ) -> Result<ExtractedLodModels3d, LodSelectionError> {
+    select_view_lods(world, camera_position, ViewMask::ALL)
+}
+
+fn select_view_lods(
+    world: &mut World,
+    camera_position: [f32; 3],
+    mask: ViewMask,
+) -> Result<ExtractedLodModels3d, LodSelectionError> {
     if !camera_position.iter().all(|value| value.is_finite()) {
         return Err(LodSelectionError::InvalidCameraPosition);
     }
@@ -3804,11 +3821,12 @@ pub fn extract_lod_models_3d(
             Option<&WorldTransform3d>,
             Option<&Transform3d>,
             Option<&LodGroup3d>,
+            Option<&ViewMask>,
         )>()
         .iter(world)
         .filter_map(
-            |(entity, model, render_flags, world_transform, transform, lod)| {
-                if !model_draw_enabled(model, render_flags) {
+            |(entity, model, render_flags, world_transform, transform, lod, member)| {
+                if !mask.sees(member) || !model_draw_enabled(model, render_flags) {
                     return None;
                 }
                 let model_matrix = world_transform
@@ -3855,7 +3873,19 @@ pub fn extract_models_with_lod_3d(
     world: &mut World,
     camera_position: [f32; 3],
 ) -> Result<ExtractedModels, LodSelectionError> {
-    let lod = extract_lod_models_3d(world, camera_position)?;
+    extract_models_with_lod_for_view(world, camera_position, ViewMask::ALL)
+}
+
+/// Apply view membership before camera-distance LOD selection.
+///
+/// # Errors
+/// Rejects non-finite camera positions.
+pub fn extract_models_with_lod_for_view(
+    world: &mut World,
+    camera_position: [f32; 3],
+    mask: ViewMask,
+) -> Result<ExtractedModels, LodSelectionError> {
+    let lod = select_view_lods(world, camera_position, mask)?;
     let model_count = lod.draws.len();
     let mut batches: Vec<ModelDrawBatch> = Vec::new();
     for selected in lod.draws {
@@ -4092,11 +4122,20 @@ impl ExtractedDirectionalLights {
 /// query state lazily.
 #[must_use]
 pub fn extract_directional_lights(world: &mut World) -> ExtractedDirectionalLights {
+    extract_directional_lights_for_view(world, ViewMask::ALL)
+}
+
+/// Select enabled directional lights in a camera's render layers.
+#[must_use]
+pub fn extract_directional_lights_for_view(
+    world: &mut World,
+    mask: ViewMask,
+) -> ExtractedDirectionalLights {
     let mut lights: Vec<(u64, DirectionalLightDraw)> = world
-        .query::<(Entity, &DirectionalLight3d)>()
+        .query::<(Entity, &DirectionalLight3d, Option<&ViewMask>)>()
         .iter(world)
-        .filter_map(|(entity, light)| {
-            light.enabled.then_some((
+        .filter_map(|(entity, light, member)| {
+            (light.enabled && mask.sees(member)).then_some((
                 entity.to_bits(),
                 DirectionalLightDraw {
                     direction: light.direction,
@@ -5363,5 +5402,60 @@ mod tests {
         set_parent_3d(&mut world, child, parent).expect("valid parent edge");
         assert!(clear_parent_3d(&mut world, child).expect("child exists"));
         assert!(!clear_parent_3d(&mut world, child).expect("child still exists"));
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use yuyib_assets::Assets;
+    use yuyib_model::Model;
+
+    #[test]
+    fn camera_membership_applies_to_models_and_lights_without_changing_collisions() {
+        let mut world = World::new();
+        let mut assets = Assets::new();
+        let cube = assets.insert(Model::cube(0.5).unwrap());
+        let extra = ViewMask::from_bits(2);
+        let light = || DirectionalLight3d::new([0.0, -1.0, 0.0], [1.0; 3], 1.0).unwrap();
+        world.spawn((Model3d::new(cube), Transform3d::IDENTITY, light()));
+        world.spawn((Model3d::new(cube), Transform3d::IDENTITY, extra, light()));
+        world.spawn((
+            Model3d::new(cube),
+            Transform3d::IDENTITY,
+            ViewMask::NONE,
+            light(),
+        ));
+        world.spawn((
+            Model3d::new(cube),
+            Transform3d::IDENTITY,
+            ViewMask::from_bits(3),
+        ));
+        for (mask, models, lights) in [
+            (ViewMask::BASE, 2, 1),
+            (extra, 2, 1),
+            (ViewMask::ALL, 3, 2),
+            (ViewMask::NONE, 0, 0),
+            (ViewMask::from_bits(4), 0, 0),
+        ] {
+            assert_eq!(
+                extract_models_for_view(&mut world, mask).model_count(),
+                models
+            );
+            assert_eq!(
+                extract_models_with_lod_for_view(&mut world, [0.0; 3], mask)
+                    .unwrap()
+                    .model_count(),
+                models
+            );
+            assert_eq!(
+                extract_directional_lights_for_view(&mut world, mask).len(),
+                lights
+            );
+        }
+        assert_eq!(
+            extract_models_for_static_collision(&mut world).model_count(),
+            4
+        );
     }
 }

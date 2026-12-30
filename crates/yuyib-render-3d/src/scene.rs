@@ -4,13 +4,14 @@ use std::{collections::HashMap, error::Error, fmt, path::Path};
 
 use yuyib_2d::Texture;
 use yuyib_assets::Assets;
-use yuyib_ecs::prelude::World;
+use yuyib_ecs::{ViewMask, prelude::World};
 use yuyib_game_3d::{
     ClipDepthRange3d, ComputeModelBoundsError3d, Frustum3d, Frustum3dError, FrustumCullingError3d,
     FrustumCullingStats3d, LodSelectionError, MeshFrustumCullingError3d, MeshFrustumCullingStats3d,
-    ModelBoundsRegistry3d, TransformHierarchyError, extract_directional_lights, extract_models,
-    extract_models_with_lod_3d, filter_extracted_model_meshes_by_frustum_3d,
-    propagate_world_transforms, register_computed_model_bounds_3d,
+    ModelBoundsRegistry3d, TransformHierarchyError, extract_directional_lights_for_view,
+    extract_models_for_view, extract_models_with_lod_for_view,
+    filter_extracted_model_meshes_by_frustum_3d, propagate_world_transforms,
+    register_computed_model_bounds_3d,
 };
 use yuyib_model::{AlphaMode, Material, Model, ModelHandle};
 use yuyib_model_assets::{
@@ -176,7 +177,7 @@ pub enum UnboundMaterialPolicy3d {
 }
 
 impl UnboundMaterialPolicy3d {
-    pub(crate) fn resolve<'a>(self, material: Option<&'a Material>) -> Result<&'a Material, ()> {
+    pub(crate) fn resolve(self, material: Option<&Material>) -> Result<&Material, ()> {
         match material {
             Some(material) => Ok(material),
             None => match self {
@@ -324,6 +325,7 @@ impl Error for Game3dSceneConfigError {}
 /// High-level owner of 3D camera, extraction policy, model cache and standard shading.
 pub struct Game3dScene {
     config: Game3dSceneConfig,
+    mask: ViewMask,
     texture_loader: ModelTextureLoader,
     unlit: Option<BaseColorSceneRenderer3d>,
     lambert: Option<LitSceneRenderer3d>,
@@ -341,7 +343,70 @@ pub struct Game3dScene {
     ssao: Option<crate::ssao::GpuSsao>,
 }
 
+#[derive(Clone, Copy)]
+enum SnapshotLighting {
+    Unlit,
+    Lambert(LambertLighting3d),
+    Pbr(PbrLighting3d),
+}
+
+/// One CPU view, including the selected LODs, camera, light and hierarchy.
+/// Model handles are resolved against the same asset store at draw time.
+pub struct SceneSnapshot3d {
+    config: Game3dSceneConfig,
+    size: [u32; 2],
+    world: yuyib_game_3d::ExtractedModels,
+    overlays: yuyib_game_3d::ExtractedModels,
+    casters: Option<(
+        crate::DirectionalShadowPolicy,
+        yuyib_game_3d::ExtractedModels,
+    )>,
+    lighting: SnapshotLighting,
+    directional_lights: usize,
+    used_scene_light: bool,
+    frustum: FrustumCullingStats3d,
+    mesh_frustum: MeshFrustumCullingStats3d,
+}
+
+impl SceneSnapshot3d {
+    /// Camera used for LOD selection, culling and projection.
+    #[must_use]
+    pub const fn camera(&self) -> Camera3d {
+        self.config.camera
+    }
+
+    /// Prepared draw dimensions in physical pixels.
+    #[must_use]
+    pub const fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Retained model batches after visibility and frustum selection.
+    #[must_use]
+    pub const fn models(&self) -> &yuyib_game_3d::ExtractedModels {
+        &self.world
+    }
+
+    /// Overlay geometry excluded from the world frustum and shadows.
+    #[must_use]
+    pub const fn overlays(&self) -> &yuyib_game_3d::ExtractedModels {
+        &self.overlays
+    }
+}
+
 impl Game3dScene {
+    /// Restrict models, shadow casters, overlays and scene lights for this camera.
+    #[must_use]
+    pub fn with_view_mask(mut self, mask: ViewMask) -> Self {
+        self.mask = mask;
+        self
+    }
+
+    /// Change membership for subsequent snapshots while preserving render caches.
+    pub fn set_view_mask(&mut self, mask: ViewMask) {
+        self.mask = mask;
+    }
+
     /// Creates a scene whose external model textures are confined below `asset_root`.
     ///
     /// # Errors
@@ -354,6 +419,7 @@ impl Game3dScene {
     ) -> Result<Self, ModelTextureLoaderInitError> {
         Ok(Self {
             config,
+            mask: ViewMask::ALL,
             texture_loader: ModelTextureLoader::new(asset_root)?,
             unlit: None,
             lambert: None,
@@ -459,6 +525,17 @@ impl Game3dScene {
             renderer.shadow_policy = Some(policy);
             renderer.directional_shadow = None;
         }
+    }
+
+    fn shadow_policy(&self) -> Option<crate::DirectionalShadowPolicy> {
+        if self.config.shading != Game3dShading::Pbr {
+            return None;
+        }
+        self.pending_shadow_policy.or_else(|| {
+            self.pbr
+                .as_ref()
+                .and_then(|renderer| renderer.shadow_policy)
+        })
     }
 
     /// Returns the mutable active camera.
@@ -652,13 +729,28 @@ impl Game3dScene {
         world: &mut World,
         models: &Assets<Model>,
     ) -> Result<Game3dSceneStats, Game3dSceneError> {
+        let snapshot = self.extract_snapshot(world, models, frame.draw_size())?;
+        self.draw_snapshot(frame, models, &snapshot)
+    }
+
+    /// Resolve the CPU hierarchy, LODs, lighting and frustum for a single view.
+    /// The returned snapshot borrows neither the ECS world nor the model store.
+    ///
+    /// # Errors
+    /// Rejects invalid camera, hierarchy or lighting data and extraction limits.
+    pub fn extract_snapshot(
+        &mut self,
+        world: &mut World,
+        models: &Assets<Model>,
+        size: [u32; 2],
+    ) -> Result<SceneSnapshot3d, Game3dSceneError> {
         if self.config.propagate_hierarchy {
             propagate_world_transforms(world)?;
         }
         let extracted = if self.config.select_lod {
-            extract_models_with_lod_3d(world, self.config.camera.position)?
+            extract_models_with_lod_for_view(world, self.config.camera.position, self.mask)?
         } else {
-            extract_models(world)
+            extract_models_for_view(world, self.mask)
         };
         if extracted.model_count() > self.config.visible_model_limit {
             return Err(Game3dSceneError::VisibleModelLimitExceeded {
@@ -671,8 +763,10 @@ impl Game3dScene {
         // or with stale/tight bounds — would flicker out while still authored
         // visible. Shadows also ignore overlays.
         let (mut scene_extracted, overlay_extracted) = extracted.partition_overlay();
-        let shadow_casters = scene_extracted.clone();
-        let view_projection = self.config.camera.view_projection(frame.draw_size())?;
+        let casters = self
+            .shadow_policy()
+            .map(|policy| (policy, scene_extracted.clone()));
+        let view_projection = self.config.camera.view_projection(size)?;
         let mut frustum = FrustumCullingStats3d {
             input_draws: scene_extracted.model_count(),
             visible_draws: scene_extracted.model_count(),
@@ -686,53 +780,92 @@ impl Game3dScene {
             mesh_frustum = mesh_stats;
             scene_extracted = visible;
         }
-        let (draw, directional_lights, used_scene_light) = match self.config.shading {
-            Game3dShading::Unlit => {
+        let (lighting, directional_lights, used_scene_light) = match self.config.shading {
+            Game3dShading::Unlit => (SnapshotLighting::Unlit, 0, false),
+            Game3dShading::Lambert => {
+                let (light, count, from_scene) = self.resolve_lighting(world)?;
+                (SnapshotLighting::Lambert(light), count, from_scene)
+            }
+            Game3dShading::Pbr => {
+                let (light, count, from_scene) = self.resolve_pbr_lighting(world)?;
+                (SnapshotLighting::Pbr(light), count, from_scene)
+            }
+        };
+        Ok(SceneSnapshot3d {
+            config: self.config,
+            size,
+            world: scene_extracted,
+            overlays: overlay_extracted,
+            casters,
+            lighting,
+            directional_lights,
+            used_scene_light,
+            frustum,
+            mesh_frustum,
+        })
+    }
+
+    /// Draw one CPU snapshot using the same model store, without borrowing ECS.
+    /// The snapshot retains its own camera even if a later view moved the camera.
+    ///
+    /// # Errors
+    /// Rejects mismatched viewport dimensions or policies before GPU work.
+    /// Full-screen SSAO requires a full target. Other failures retain the
+    /// standard renderer error for the selected shading path.
+    pub fn draw_snapshot(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        models: &Assets<Model>,
+        snapshot: &SceneSnapshot3d,
+    ) -> Result<Game3dSceneStats, Game3dSceneError> {
+        let camera = snapshot.camera();
+        if snapshot.size != frame.draw_size()
+            || self.config.with_camera(camera) != snapshot.config
+            || self.shadow_policy() != snapshot.casters.as_ref().map(|(policy, _)| *policy)
+        {
+            return Err(Game3dSceneError::IncompatibleSnapshot);
+        }
+        if self.config.shading == Game3dShading::Pbr
+            && self.ssao_policy.is_some()
+            && frame.draw_size() != frame.surface_size()
+        {
+            return Err(Game3dSceneError::SsaoNeedsFullTarget);
+        }
+        let scene_extracted = &snapshot.world;
+        let overlay_extracted = &snapshot.overlays;
+        let draw = match snapshot.lighting {
+            SnapshotLighting::Unlit => {
                 let renderer = self.unlit.get_or_insert_with(|| {
                     BaseColorSceneRenderer3d::new_for_frame(frame, self.texture_loader.clone())
                 });
-                let mut draw =
-                    renderer.draw_for_frame(frame, self.config.camera, models, &scene_extracted)?;
+                let mut draw = renderer.draw_for_frame(frame, camera, models, scene_extracted)?;
                 if !overlay_extracted.is_empty() {
-                    let overlay = renderer.draw_for_frame(
-                        frame,
-                        self.config.camera,
-                        models,
-                        &overlay_extracted,
-                    )?;
+                    let overlay =
+                        renderer.draw_for_frame(frame, camera, models, overlay_extracted)?;
                     accumulate_scene_draw_stats(&mut draw, overlay);
                 }
-                (draw, 0, false)
+                draw
             }
-            Game3dShading::Lambert => {
-                let (lighting, directional_lights, used_scene_light) =
-                    self.resolve_lighting(world)?;
+            SnapshotLighting::Lambert(lighting) => {
                 let renderer = self.lambert.get_or_insert_with(|| {
                     LitSceneRenderer3d::new_for_frame(frame, self.texture_loader.clone())
                         .with_unbound_material_policy(self.config.unbound_material_policy)
                 });
-                let mut draw = renderer.draw_for_frame(
-                    frame,
-                    self.config.camera,
-                    lighting,
-                    models,
-                    &scene_extracted,
-                )?;
+                let mut draw =
+                    renderer.draw_for_frame(frame, camera, lighting, models, scene_extracted)?;
                 if !overlay_extracted.is_empty() {
                     let overlay = renderer.draw_for_frame(
                         frame,
-                        self.config.camera,
+                        camera,
                         lighting,
                         models,
-                        &overlay_extracted,
+                        overlay_extracted,
                     )?;
                     accumulate_scene_draw_stats(&mut draw, overlay);
                 }
-                (draw, directional_lights, used_scene_light)
+                draw
             }
-            Game3dShading::Pbr => {
-                let (lighting, directional_lights, used_scene_light) =
-                    self.resolve_pbr_lighting(world)?;
+            SnapshotLighting::Pbr(lighting) => {
                 let pending_env = self.pending_specular_environment.take();
                 let pending_sky = self.pending_skybox.take();
                 let pending_shadow = self.pending_shadow_policy.take();
@@ -758,52 +891,51 @@ impl Game3dScene {
                 }
                 let mut draw = renderer.draw_for_frame(
                     frame,
-                    self.config.camera,
+                    camera,
                     lighting,
                     models,
-                    &scene_extracted,
-                    Some(&shadow_casters),
-                    true,
+                    scene_extracted,
+                    snapshot.casters.as_ref().map(|(_, geometry)| geometry),
                 )?;
                 if !overlay_extracted.is_empty() {
                     let overlay = renderer.draw_for_frame(
                         frame,
-                        self.config.camera,
+                        camera,
                         lighting,
                         models,
-                        &overlay_extracted,
+                        overlay_extracted,
                         None,
-                        false,
                     )?;
                     accumulate_scene_draw_stats(&mut draw, overlay);
                 }
-                (draw, directional_lights, used_scene_light)
+                draw
             }
         };
-        if matches!(self.config.shading, Game3dShading::Pbr) {
-            if let Some(policy) = self.ssao_policy {
-                let full = frame.surface_size();
-                let half_w = (full[0] / 2).max(1);
-                let half_h = (full[1] / 2).max(1);
-                let recreate = self.ssao.as_ref().is_none_or(|ssao| {
-                    !ssao.matches(half_w, half_h, frame.surface_format())
-                });
-                if recreate {
-                    self.ssao = Some(crate::ssao::GpuSsao::new(frame));
-                }
-                if let Some(ssao) = &self.ssao {
-                    ssao.encode(frame, self.config.camera, policy)
-                        .map_err(Game3dSceneError::Camera)?;
-                }
+        if self.config.shading == Game3dShading::Pbr
+            && let Some(policy) = self.ssao_policy
+        {
+            let full = frame.surface_size();
+            let half_w = (full[0] / 2).max(1);
+            let half_h = (full[1] / 2).max(1);
+            let recreate = self
+                .ssao
+                .as_ref()
+                .is_none_or(|ssao| !ssao.matches(half_w, half_h, frame.surface_format()));
+            if recreate {
+                self.ssao = Some(crate::ssao::GpuSsao::new(frame));
+            }
+            if let Some(ssao) = &self.ssao {
+                ssao.encode(frame, camera, policy)
+                    .map_err(Game3dSceneError::Camera)?;
             }
         }
         Ok(Game3dSceneStats {
-            visible_models: frustum.visible_draws,
-            directional_lights,
-            used_scene_light,
+            visible_models: snapshot.frustum.visible_draws,
+            directional_lights: snapshot.directional_lights,
+            used_scene_light: snapshot.used_scene_light,
             shading: self.config.shading,
-            frustum,
-            mesh_frustum,
+            frustum: snapshot.frustum,
+            mesh_frustum: snapshot.mesh_frustum,
             draw,
         })
     }
@@ -846,7 +978,7 @@ impl Game3dScene {
             Game3dLighting::Fixed(lighting) => Ok((lighting, 0, false)),
             Game3dLighting::FixedPbr(lighting) => Ok((lighting.direct(), 0, false)),
             Game3dLighting::FirstDirectional { ambient, fallback } => {
-                let lights = extract_directional_lights(world);
+                let lights = extract_directional_lights_for_view(world, self.mask);
                 let Some(light) = lights.lights().first().copied() else {
                     return Ok((fallback, 0, false));
                 };
@@ -920,6 +1052,10 @@ impl Game3dSceneStats {
 /// Failure in high-level 3D extraction, standard material residency or drawing.
 #[derive(Debug)]
 pub enum Game3dSceneError {
+    /// Snapshot dimensions or immutable render policies differ from the active view.
+    IncompatibleSnapshot,
+    /// The full-screen ambient occlusion pass cannot be scoped to a partial view.
+    SsaoNeedsFullTarget,
     /// Scene hierarchy propagation failed transactionally.
     Hierarchy(TransformHierarchyError),
     /// Camera-distance LOD selection failed.
@@ -966,6 +1102,11 @@ pub enum Game3dSceneError {
 impl fmt::Display for Game3dSceneError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::IncompatibleSnapshot => formatter
+                .write_str("3D snapshot requires the same viewport size and scene policies"),
+            Self::SsaoNeedsFullTarget => {
+                formatter.write_str("SSAO requires the full render target")
+            }
             Self::Hierarchy(error) => write!(formatter, "3D hierarchy propagation failed: {error}"),
             Self::Lod(error) => write!(formatter, "3D LOD selection failed: {error}"),
             Self::Bounds(error) => write!(formatter, "3D model bounds failed: {error}"),
@@ -1009,7 +1150,9 @@ impl Error for Game3dSceneError {
             Self::Unlit(error) => Some(error),
             Self::Lambert(error) => Some(error),
             Self::Pbr(error) => Some(error),
-            Self::VisibleModelLimitExceeded { .. }
+            Self::IncompatibleSnapshot
+            | Self::SsaoNeedsFullTarget
+            | Self::VisibleModelLimitExceeded { .. }
             | Self::PreparedShadingUnsupported { .. }
             | Self::PreparedShadingChanged { .. } => None,
         }
@@ -1436,10 +1579,8 @@ impl PbrSceneRenderer {
         models: &Assets<Model>,
         scene: &yuyib_game_3d::ExtractedModels,
         shadow_casters: Option<&yuyib_game_3d::ExtractedModels>,
-        rebuild_shadows: bool,
     ) -> Result<SceneDrawStats, PbrSceneRenderError> {
         let mut stats = SceneDrawStats::default();
-        self.textured_renderer.reset_batch_uniform_ring();
         self.ensure_models_uploaded(frame, models, scene, &mut stats)?;
         if let Some(casters) = shadow_casters {
             self.ensure_models_uploaded(frame, models, casters, &mut stats)?;
@@ -1462,36 +1603,26 @@ impl PbrSceneRenderer {
         // pops when a caster leaves the view while its receivers stay visible.
         // GPU ortho still clips outside the shadow map; do not CPU-coverage-filter
         // by translation alone (that previously dropped large glTF meshes).
-        if rebuild_shadows {
-            if let Some(casters) = shadow_casters {
-                let mut factor_casters = Vec::new();
-                let mut textured_casters = Vec::new();
-                let mut transparent_ignored = Vec::new();
-                let mut caster_stats = SceneDrawStats::default();
-                self.collect_pbr_draw_requests(
-                    camera,
-                    casters,
-                    &mut factor_casters,
-                    &mut textured_casters,
-                    &mut transparent_ignored,
-                    &mut caster_stats,
-                )?;
-                self.prepare_directional_shadow(
-                    frame,
-                    camera,
-                    lighting,
-                    &factor_casters,
-                    &textured_casters,
-                )?;
-            } else {
-                self.prepare_directional_shadow(
-                    frame,
-                    camera,
-                    lighting,
-                    &factor_opaque_requests,
-                    &opaque_requests,
-                )?;
-            }
+        if let Some(casters) = shadow_casters {
+            let mut factor_casters = Vec::new();
+            let mut textured_casters = Vec::new();
+            let mut transparent_ignored = Vec::new();
+            let mut caster_stats = SceneDrawStats::default();
+            self.collect_pbr_draw_requests(
+                camera,
+                casters,
+                &mut factor_casters,
+                &mut textured_casters,
+                &mut transparent_ignored,
+                &mut caster_stats,
+            )?;
+            self.prepare_directional_shadow(
+                frame,
+                camera,
+                lighting,
+                &factor_casters,
+                &textured_casters,
+            )?;
         }
         let shadow = self.directional_shadow.as_ref();
 
@@ -2396,6 +2527,39 @@ impl From<crate::DirectionalShadowError> for PbrSceneRenderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_snapshot_keeps_offscreen_casters_but_skips_overlays_and_other_layers() {
+        use yuyib_game_3d::{Model3d, Transform3d};
+
+        let mut world = World::new();
+        let mut models = Assets::new();
+        let model = Model3d::new(models.insert(Model::cube(0.5).unwrap()));
+        for x in [0.0, 7.0] {
+            world.spawn((model, Transform3d::from_translation([x, 0.0, 0.0])));
+        }
+        world.spawn((model.with_overlay(true), Transform3d::default()));
+        world.spawn((model, Transform3d::default(), ViewMask::from_bits(2)));
+        let config = Game3dSceneConfig::default().with_shading(Game3dShading::Pbr);
+        let mut scene = Game3dScene::new(".", config)
+            .unwrap()
+            .with_view_mask(ViewMask::BASE);
+        let plain = scene
+            .extract_snapshot(&mut world, &models, [400, 400])
+            .unwrap();
+        assert!(plain.casters.is_none());
+        let policy = crate::DirectionalShadowPolicy::new(512, [12.0; 3], 0.001, 0.0).unwrap();
+        scene.set_directional_shadow(policy);
+        let snapshot = scene
+            .extract_snapshot(&mut world, &models, [400, 400])
+            .unwrap();
+        world.clear_entities();
+        assert_eq!(snapshot.models().model_count(), 1);
+        assert_eq!(snapshot.overlays().model_count(), 1);
+        let (captured, casters) = snapshot.casters.unwrap();
+        assert_eq!(captured, policy);
+        assert_eq!(casters.model_count(), 2);
+    }
 
     #[test]
     fn visible_model_limit_is_explicit_and_positive() {

@@ -7,7 +7,7 @@ use std::{
 };
 
 use yuyib_2d::TextureHandle;
-use yuyib_ecs::prelude::World;
+use yuyib_ecs::{ViewMask, prelude::World};
 use yuyib_image::DecodedImage;
 use yuyib_render::RenderFrame;
 use yuyib_render_2d::{
@@ -18,7 +18,7 @@ use yuyib_render_2d::{
 use crate::{
     SpriteExtractionLimits2d, SpriteViewport2d, SpriteViewportError, TileChunkConfig2d,
     TileChunkExtractError, TileMapError, TileViewport2d, VisibleSpriteExtractError,
-    extract_tiles_chunked_2d, extract_visible_sprites_2d,
+    extract_view_sprites, extract_view_tiles,
 };
 
 /// Bounded GPU residency and per-frame upload policy for a [`Game2dScene`].
@@ -207,10 +207,40 @@ struct PendingTexture {
 /// End-to-end 2D scene facade over ECS extraction and the low-level sprite renderer.
 pub struct Game2dScene {
     config: Game2dSceneConfig,
+    mask: ViewMask,
     renderer: Option<SpriteRenderer>,
     resident: HashMap<TextureHandle, GpuSpriteTexture>,
     pending: VecDeque<PendingTexture>,
     pending_bytes: usize,
+}
+
+/// Owned painter-ordered draws, independent of the ECS world and GPU.
+pub struct SceneSnapshot2d {
+    size: [u32; 2],
+    camera: Camera2d,
+    sprites: usize,
+    tiles: usize,
+    draws: Vec<SpriteDraw>,
+}
+
+impl SceneSnapshot2d {
+    /// Camera used for culling and projection in this frame.
+    #[must_use]
+    pub const fn camera(&self) -> Camera2d {
+        self.camera
+    }
+
+    /// View dimensions in physical pixels.
+    #[must_use]
+    pub const fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Tiles and sprites in stable compositing order, before texture residency checks.
+    #[must_use]
+    pub fn draws(&self) -> &[SpriteDraw] {
+        &self.draws
+    }
 }
 
 impl Game2dScene {
@@ -219,11 +249,24 @@ impl Game2dScene {
     pub fn new(config: Game2dSceneConfig) -> Self {
         Self {
             config,
+            mask: ViewMask::ALL,
             renderer: None,
             resident: HashMap::new(),
             pending: VecDeque::new(),
             pending_bytes: 0,
         }
+    }
+
+    /// Filter sprites, tile maps and active tile levels before applying draw limits.
+    #[must_use]
+    pub fn with_view_mask(mut self, mask: ViewMask) -> Self {
+        self.mask = mask;
+        self
+    }
+
+    /// Change membership for future snapshots without clearing GPU resources.
+    pub fn set_view_mask(&mut self, mask: ViewMask) {
+        self.mask = mask;
     }
 
     /// Returns the mutable camera used by the next extraction and render.
@@ -317,33 +360,74 @@ impl Game2dScene {
         frame: &mut RenderFrame<'_>,
         world: &mut World,
     ) -> Result<Game2dSceneStats, Game2dSceneError> {
-        if self.renderer.is_none() {
-            self.renderer = Some(SpriteRenderer::new_for_frame(frame));
-        }
-        let mut stats = self.upload_pending(frame)?;
-        let (sprite_viewport, tile_viewport) = self.viewports(frame.draw_size())?;
-        let sprites = extract_visible_sprites_2d(
+        let snapshot = self.extract_snapshot(world, frame.draw_size())?;
+        self.draw_snapshot(frame, &snapshot)
+    }
+
+    /// Cull and sort against the target view without uploading textures or drawing.
+    ///
+    /// # Errors
+    /// Rejects invalid camera data and over-budget sprite or tile extraction.
+    pub fn extract_snapshot(
+        &self,
+        world: &mut World,
+        size: [u32; 2],
+    ) -> Result<SceneSnapshot2d, Game2dSceneError> {
+        let (sprite_viewport, tile_viewport) = self.viewports(size)?;
+        let sprites = extract_view_sprites(
             world,
             sprite_viewport,
             SpriteExtractionLimits2d::new(self.config.draw_budget.sprites)
                 .map_err(|_| Game2dSceneError::InvalidInternalPolicy)?,
+            self.mask,
         )?;
-        let tiles = extract_tiles_chunked_2d(
+        let tiles = extract_view_tiles(
             world,
             tile_viewport,
             TileChunkConfig2d::new(self.config.tile_chunk_size, self.config.draw_budget.tiles)
                 .map_err(|_| Game2dSceneError::InvalidInternalPolicy)?,
+            self.mask,
         )?;
 
-        stats.visible_sprites = sprites.sprite_count();
-        stats.visible_tiles = tiles.len();
-        let mut draws = Vec::with_capacity(stats.visible_sprites + stats.visible_tiles);
+        let mut draws = Vec::with_capacity(sprites.sprite_count() + tiles.len());
         draws.extend_from_slice(tiles.draws());
         for batch in sprites.batches() {
             draws.extend_from_slice(batch.draws());
         }
         draws.sort_by_key(|draw| draw.layer);
-        self.draw_batches(frame, &draws, &mut stats)?;
+        Ok(SceneSnapshot2d {
+            size,
+            camera: self.config.camera,
+            sprites: sprites.sprite_count(),
+            tiles: tiles.len(),
+            draws,
+        })
+    }
+
+    /// Submit an extracted view without accessing ECS. Texture handles must
+    /// refer to the same asset store as the textures queued on this scene.
+    ///
+    /// # Errors
+    /// Rejects a resized viewport or incompatible budgets before uploading.
+    /// Texture upload and renderer failures retain their underlying errors.
+    pub fn draw_snapshot(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        snapshot: &SceneSnapshot2d,
+    ) -> Result<Game2dSceneStats, Game2dSceneError> {
+        if snapshot.size != frame.draw_size()
+            || snapshot.sprites > self.config.draw_budget.sprites
+            || snapshot.tiles > self.config.draw_budget.tiles
+        {
+            return Err(Game2dSceneError::IncompatibleSnapshot);
+        }
+        if self.renderer.is_none() {
+            self.renderer = Some(SpriteRenderer::new_for_frame(frame));
+        }
+        let mut stats = self.upload_pending(frame)?;
+        stats.visible_sprites = snapshot.sprites;
+        stats.visible_tiles = snapshot.tiles;
+        self.draw_batches(frame, snapshot.camera, &snapshot.draws, &mut stats)?;
         Ok(stats)
     }
 
@@ -396,6 +480,7 @@ impl Game2dScene {
     fn draw_batches(
         &mut self,
         frame: &mut RenderFrame<'_>,
+        camera: Camera2d,
         draws: &[SpriteDraw],
         stats: &mut Game2dSceneStats,
     ) -> Result<(), Game2dSceneError> {
@@ -447,7 +532,7 @@ impl Game2dScene {
             };
             prepared.push((texture, batch));
         }
-        let submitted = renderer.draw_prepared_batches(frame, self.config.camera, &prepared)?;
+        let submitted = renderer.draw_prepared_batches(frame, camera, &prepared)?;
         stats.drawn_sprites += submitted.sprites as usize;
         Ok(())
     }
@@ -507,6 +592,8 @@ impl Error for TextureQueueError2d {}
 /// Failure in high-level 2D extraction, upload or drawing.
 #[derive(Debug)]
 pub enum Game2dSceneError {
+    /// Re-extract for the current viewport dimensions and scene budgets.
+    IncompatibleSnapshot,
     /// Ordinary sprite culling failed.
     SpriteExtraction(VisibleSpriteExtractError),
     /// Camera-derived ordinary-sprite viewport was invalid.
@@ -526,6 +613,9 @@ pub enum Game2dSceneError {
 impl fmt::Display for Game2dSceneError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::IncompatibleSnapshot => {
+                formatter.write_str("2D snapshot does not fit the active view or extraction budget")
+            }
             Self::SpriteExtraction(error) => {
                 write!(formatter, "2D sprite extraction failed: {error}")
             }
@@ -550,7 +640,7 @@ impl Error for Game2dSceneError {
             Self::TileViewport(error) => Some(error),
             Self::TextureUpload(error) => Some(error),
             Self::SpriteRender(error) => Some(error),
-            Self::InvalidInternalPolicy => None,
+            Self::IncompatibleSnapshot | Self::InvalidInternalPolicy => None,
         }
     }
 }
