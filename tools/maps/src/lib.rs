@@ -1,6 +1,7 @@
 //! Offline editing, interchange and validation for a bounded TMX profile.
 mod assets;
 mod atlas;
+mod blockout;
 mod checks;
 mod compare;
 mod exchange;

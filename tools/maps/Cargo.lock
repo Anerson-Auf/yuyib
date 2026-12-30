@@ -599,6 +599,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bincode"
+version = "1.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1550,6 +1559,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "gltf"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3ce1918195723ce6ac74e80542c5a96a40c2b26162c1957a5cd70799b8cacf7"
+dependencies = [
+ "byteorder",
+ "gltf-json",
+ "lazy_static",
+ "serde_json",
+]
+
+[[package]]
+name = "gltf-derive"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14070e711538afba5d6c807edb74bcb84e5dbb9211a3bf5dea0dfab5b24f4c51"
+dependencies = [
+ "inflections",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "gltf-json"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6176f9d60a7eab0a877e8e96548605dedbde9190a7ae1e80bbcc1c9af03ab14"
+dependencies = [
+ "gltf-derive",
+ "serde",
+ "serde_derive",
+ "serde_json",
+]
+
+[[package]]
 name = "glutin"
 version = "0.32.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1754,6 +1799,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "inflections"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
+
+[[package]]
 name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1876,6 +1927,12 @@ dependencies = [
  "polycool",
  "smallvec",
 ]
+
+[[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
@@ -4450,6 +4507,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "yuyib-character-3d"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "yuyib-ecs",
+ "yuyib-game-3d",
+ "yuyib-physics",
+]
+
+[[package]]
 name = "yuyib-ecs"
 version = "0.1.0"
 dependencies = [
@@ -4471,11 +4538,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "yuyib-game-3d"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "yuyib-assets",
+ "yuyib-ecs",
+ "yuyib-model",
+ "yuyib-physics",
+]
+
+[[package]]
+name = "yuyib-gameplay"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "yuyib-ecs",
+ "yuyib-physics",
+]
+
+[[package]]
+name = "yuyib-gltf"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bincode",
+ "gltf",
+ "serde",
+ "yuyib-assets",
+ "yuyib-model",
+]
+
+[[package]]
 name = "yuyib-image"
 version = "0.1.0"
 dependencies = [
  "image",
  "yuyib-2d",
+]
+
+[[package]]
+name = "yuyib-input"
+version = "0.1.0"
+dependencies = [
+ "winit",
+ "yuyib-gameplay",
+ "yuyib-physics",
+ "yuyib-platform",
+ "yuyib-render-3d",
+ "yuyib-ui",
 ]
 
 [[package]]
@@ -4493,7 +4604,10 @@ dependencies = [
  "yuyib-assets",
  "yuyib-image",
  "yuyib-map-tools",
+ "yuyib-physics",
+ "yuyib-profile-3d",
  "yuyib-render",
+ "yuyib-render-3d",
  "yuyib-ui",
  "yuyib-ui-layout",
  "yuyib-ui-render",
@@ -4511,8 +4625,31 @@ dependencies = [
  "tempfile",
  "tiled",
  "yuyib-assets",
+ "yuyib-gltf",
+ "yuyib-model",
  "yuyib-tiled",
  "zip",
+]
+
+[[package]]
+name = "yuyib-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "yuyib-assets",
+]
+
+[[package]]
+name = "yuyib-model-assets"
+version = "0.1.0"
+dependencies = [
+ "wgpu",
+ "yuyib-2d",
+ "yuyib-assets",
+ "yuyib-image",
+ "yuyib-model",
+ "yuyib-render",
+ "yuyib-render-texture",
 ]
 
 [[package]]
@@ -4529,6 +4666,25 @@ version = "0.1.0"
 dependencies = [
  "windows-sys 0.59.0",
  "winit",
+]
+
+[[package]]
+name = "yuyib-profile-3d"
+version = "0.1.0"
+dependencies = [
+ "yuyib-assets",
+ "yuyib-character-3d",
+ "yuyib-game-3d",
+ "yuyib-gltf",
+ "yuyib-image",
+ "yuyib-input",
+ "yuyib-model",
+ "yuyib-model-assets",
+ "yuyib-physics",
+ "yuyib-platform",
+ "yuyib-render",
+ "yuyib-render-3d",
+ "yuyib-tasks",
 ]
 
 [[package]]
@@ -4550,6 +4706,46 @@ dependencies = [
  "yuyib-2d",
  "yuyib-image",
  "yuyib-render",
+]
+
+[[package]]
+name = "yuyib-render-3d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "image",
+ "yuyib-2d",
+ "yuyib-assets",
+ "yuyib-ecs",
+ "yuyib-game-3d",
+ "yuyib-gltf",
+ "yuyib-model",
+ "yuyib-model-assets",
+ "yuyib-render",
+ "yuyib-render-texture",
+ "yuyib-scene",
+ "yuyib-tasks",
+]
+
+[[package]]
+name = "yuyib-render-texture"
+version = "0.1.0"
+dependencies = [
+ "yuyib-2d",
+ "yuyib-image",
+ "yuyib-render",
+]
+
+[[package]]
+name = "yuyib-scene"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "yuyib-assets",
+ "yuyib-ecs",
+ "yuyib-game-3d",
+ "yuyib-gltf",
+ "yuyib-model",
 ]
 
 [[package]]

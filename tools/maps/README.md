@@ -54,6 +54,7 @@ cargo build --workspace --locked
 | `mapcheck atlas tiles.png` | Проверка размера, имени и читаемости PNG |
 | `mapcheck export a.tmx plan.png` | Полный вид карты с отметками |
 | `mapcheck export a.tmx plan.json` | Слои и объекты для интеграции с другим ПО |
+| `mapcheck export a.tmx plan.glb` | [Объёмная сцена](studio/README.md#перенести-карту-в-3d) с текстурами и именованными точками |
 | `mapcheck pack a.tmx plan.zip` | Пакет с TMX, набором, JSON и предпросмотром |
 | `mapcheck inspect plan.zip --json` | Готовность пакета к передаче, без распаковки на диск |
 
@@ -126,3 +127,9 @@ cargo test --locked -p yuyib-map-studio map_layout_and_sprite_editors -- --ignor
 Для сквозного теста F5 соберите `scene_views` в корне, как указано выше. Из `tools/maps` выполните `cargo test --locked -p yuyib-map-studio --no-run` и скопируйте собранный `scene_views.exe` рядом с тестовым файлом из строки `Executable`. Запустите `cargo test --locked -p yuyib-map-studio f5_renders -- --ignored`. Тест передаёт несохранённую карту дочернему процессу и получает PNG на GPU без открытия окна.
 
 Для отдельной проверки импорта выполните `cargo test --locked -p yuyib-map-tools --test yuyib`. Для проверки интерфейса используйте [сценарий редактора](studio/docs/ACCEPTANCE.md).
+
+Проверка GLB без GPU доступна через `cargo test --locked -p yuyib-map-tools --test blockout`. [Пример с GPU](studio/examples/load_blockout.rs) сохраняет GLB во временную папку, загружает его через `Game3dProfile`, сверяет высоту коллайдера с каждой клеткой и рисует кадр 1920 × 1080 с двумя каскадами теней. При передаче пути для PNG выберите новое имя.
+
+```powershell
+cargo run --locked -p yuyib-map-studio --example load_blockout -- examples/survey.tmx scene.png
+```

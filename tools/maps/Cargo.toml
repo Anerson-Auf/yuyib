@@ -30,6 +30,8 @@ zip = { version = "9", default-features = false }
 
 [dev-dependencies]
 yuyib-assets = { path = "../../crates/yuyib-assets" }
+yuyib-gltf = { path = "../../crates/yuyib-gltf" }
+yuyib-model = { path = "../../crates/yuyib-model" }
 yuyib-tiled = { path = "../../crates/yuyib-tiled" }
 tiled = { version = "=0.16.1", default-features = false }
 

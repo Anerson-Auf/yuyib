@@ -9,6 +9,7 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Output {
     Png,
+    Glb,
     Json,
     Zip,
 }
@@ -17,6 +18,7 @@ impl Output {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Png => "png",
+            Self::Glb => "glb",
             Self::Json => "json",
             Self::Zip => "zip",
         }
@@ -50,6 +52,7 @@ impl Map {
         match kind {
             Output::Json => self.json(),
             Output::Png => self.preview(),
+            Output::Glb => crate::blockout::encode(self),
             Output::Zip => self.bundle(),
         }
     }

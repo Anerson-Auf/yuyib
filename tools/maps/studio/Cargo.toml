@@ -7,6 +7,10 @@ edition = "2024"
 publish = false
 rust-version = "1.101"
 
+[[example]]
+name = "load_blockout"
+test = true
+
 [dependencies]
 mapkit = { package = "yuyib-map-tools", path = ".." }
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "clipboard", "accesskit", "x11"] }
@@ -25,3 +29,6 @@ yuyib-ui-layout = { path = "../layout" }
 [dev-dependencies]
 egui-wgpu = { version = "0.38.1", default-features = false }
 yuyib-render = { path = "../../../crates/yuyib-render" }
+yuyib-render-3d = { path = "../../../crates/yuyib-render-3d" }
+yuyib-profile-3d = { path = "../../../crates/yuyib-profile-3d" }
+yuyib-physics = { path = "../../../crates/yuyib-physics" }

@@ -604,3 +604,41 @@ fn minimized_map_close_restores_dirty_work_and_allows_clean_exit() {
     assert!(matches!(h.studio.popup, Some(Popup::Confirm(Action::Quit))));
     assert!(h.studio.ed.doc.changed());
 }
+
+#[test]
+fn glb_export_uses_the_unsaved_stroke_and_preserves_undo() {
+    use std::time::Duration;
+    use yuyib_physics::{Ray3d, Vec3};
+    use yuyib_profile_3d::{Game3dProfile, Game3dProfileConfig};
+
+    let mut h = Harness::new();
+    let original = h.studio.ed.map().clone();
+    let pos = pos2(350., 280.);
+    h.frame(vec![Event::PointerMoved(pos)]);
+    let cell = h.studio.view.hover.unwrap();
+    assert_eq!(original.tile(Layer::Walls, cell), Some(0));
+    h.click(pos);
+    assert_eq!(h.studio.ed.map().tile(Layer::Walls, cell), Some(2));
+    h.key(Key::E, Modifiers::COMMAND);
+    assert!(matches!(h.studio.popup, Some(Popup::Export)));
+    assert!(h.text_center("GLB").is_finite());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stroke.glb");
+    h.studio.ed.map().export(Output::Glb, &path).unwrap();
+    let mut profile = Game3dProfile::new(Game3dProfileConfig::new(dir.path())).unwrap();
+    profile.start_gltf(&path).unwrap();
+    let map = profile.wait_ready(Duration::from_secs(30)).unwrap();
+    let origin = Vec3::new(cell.x as f32 + 0.5, 3., cell.y as f32 + 0.5);
+    let ray = Ray3d::new(origin, Vec3::new(0., -1., 0.)).unwrap();
+    let hit = map
+        .collider()
+        .unwrap()
+        .mesh()
+        .raycast(ray, 4.)
+        .unwrap()
+        .unwrap();
+    assert!((hit.position.y - 1.44).abs() < 0.001);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.studio.ed.map(), &original);
+}

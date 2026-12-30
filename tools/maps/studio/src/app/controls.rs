@@ -73,7 +73,7 @@ impl Studio {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, Icon::Export, "Экспорт", 110., true, true)
-                    .on_hover_text("PNG, JSON или ZIP   Ctrl+E")
+                    .on_hover_text("PNG, JSON, GLB или ZIP   Ctrl+E")
                     .clicked()
                     && self.valid()
                 {
