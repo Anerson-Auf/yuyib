@@ -9,13 +9,14 @@ use yuyib_platform::winit::{
 use yuyib_ui::{Point, Rect, Size, UiTokens};
 use yuyib_ui_render::UiRenderer;
 use yuyib_ui_text::{
-    ShapedText, TextAffinity, TextCaret, TextEditError, TextEditor, TextError, TextLayout,
-    TextLayoutOptions, TextMovement, TextWrap,
+    ShapedText, TextCaret, TextEditError, TextEditor, TextError, TextLayout, TextLayoutOptions,
+    TextMovement, TextWrap,
 };
 use yuyib_ui_text_render::TextDrawList;
 
 use super::{ApplicationUiText, NativeUiTextConfig, NativeUiTextInitError, to_f32, to_f32_i32};
 
+mod accessibility;
 mod host;
 mod paint;
 #[cfg(all(test, windows))]
@@ -57,6 +58,7 @@ pub struct NativeTextInput {
     dragging: bool,
     window_focused: bool,
     modifiers: ModifiersState,
+    ime_requested: bool,
     ime_enabled: bool,
     reset_ime: bool,
     rectangles: Option<UiRenderer>,
@@ -145,6 +147,7 @@ impl NativeTextInput {
             dragging: false,
             window_focused: true,
             modifiers: ModifiersState::empty(),
+            ime_requested: false,
             ime_enabled: false,
             reset_ime: false,
             rectangles: None,
@@ -205,13 +208,10 @@ impl NativeTextInput {
     }
 
     fn scroll_target(&self) -> Option<TextCaret> {
-        if let Some(caret) = self.caret() {
-            return Some(caret);
-        }
-        if let Some(marked) = self.editor.marked_range() {
-            return self.layout().caret(marked.end, TextAffinity::Before);
-        }
-        let selection = self.editor.selection();
+        let selection = self
+            .editor
+            .ime_anchor()
+            .unwrap_or_else(|| self.editor.selection());
         self.layout().caret(selection.head, selection.affinity)
     }
 
@@ -241,6 +241,10 @@ impl NativeTextInput {
         if let Err(error) = change(&mut next) {
             return TextInputResponse::Rejected(error);
         }
+        self.commit(next)
+    }
+
+    fn commit(&mut self, next: TextEditor) -> TextInputResponse {
         if next.display_text() != self.editor.display_text() {
             let content = self.content();
             match measure(&mut self.text, &next, content, false) {
@@ -369,7 +373,10 @@ impl NativeTextInput {
                     self.dragging = false;
                     return self.apply(|editor| editor.set_preedit(text, *cursor));
                 }
-                Ime::Commit(text) if self.ime_enabled && !text.is_empty() => {
+                Ime::Commit(text) if self.ime_enabled => {
+                    if text.is_empty() {
+                        return self.cancel_preedit();
+                    }
                     return self.replace_selection(text);
                 }
                 _ => {}

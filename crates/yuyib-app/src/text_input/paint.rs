@@ -40,10 +40,17 @@ impl NativeTextInput {
     /// the caret while composing, in which case the end of the preview anchors it.
     #[must_use]
     pub fn ime_area(&self) -> Option<Rect> {
+        self.ime_area_with_clip(self.content())
+    }
+
+    /// Returns only the visible portion of the IME area inside a host clip.
+    #[must_use]
+    pub fn ime_area_with_clip(&self, clip: Rect) -> Option<Rect> {
         if !self.editor.is_focused() {
             return None;
         }
-        self.scroll_target().map(caret_rect)
+        let caret = caret_rect(self.scroll_target()?);
+        super::accessibility::clipped_area(caret, self.content(), clip)
     }
 
     fn backgrounds(&self) -> Vec<UiRectangle> {

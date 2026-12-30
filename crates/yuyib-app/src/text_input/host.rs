@@ -5,9 +5,9 @@ use yuyib_platform::winit::{
     dpi::{PhysicalPosition, PhysicalSize},
     event::{DeviceEvent, DeviceId, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
-    window::WindowId,
+    window::{Window, WindowId},
 };
-use yuyib_ui::{Rect, Size};
+use yuyib_ui::{Point, Rect, Size};
 use yuyib_ui_text::TextEditor;
 
 use super::{NativeTextInput, TextInputResponse};
@@ -56,7 +56,6 @@ impl Application {
             field,
             bounds,
             on_response,
-            ime_allowed: false,
         };
         let result = event_loop.run_app(&mut host);
         #[cfg(feature = "webview")]
@@ -78,7 +77,6 @@ struct TextHost<B, F> {
     field: Rc<RefCell<Field>>,
     bounds: B,
     on_response: F,
-    ime_allowed: bool,
 }
 
 impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextHost<B, F> {
@@ -100,30 +98,34 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextHost<B, 
         let Some(window) = &self.app.window else {
             return;
         };
-        let (focused, reset, area) = {
-            let mut field = self.field.borrow_mut();
-            let input = &mut field.input;
-            let area = if input.ime_enabled {
-                input.ime_area()
-            } else {
-                None
-            };
-            (
-                input.editor().is_focused(),
-                std::mem::take(&mut input.reset_ime),
-                area,
-            )
+        let size = window.physical_size();
+        let clip = Rect {
+            origin: Point::new(0, 0),
+            size: Size::new(size.width, size.height),
         };
-        if reset && self.ime_allowed {
-            window.raw().set_ime_allowed(false);
-            self.ime_allowed = false;
+        self.field.borrow_mut().input.sync_ime(window.raw(), clip);
+    }
+}
+
+impl NativeTextInput {
+    /// Synchronizes the field's focus, cancellation and candidate position
+    /// with its Winit window. Use one field per window. Low-level hosts call
+    /// this after routing input, assistive actions, IME events and resizes.
+    /// The clip is in physical client pixels.
+    pub fn sync_ime(&mut self, window: &Window, clip: Rect) {
+        let focused = self.window_focused && self.editor().is_focused();
+        if std::mem::take(&mut self.reset_ime) && self.ime_requested {
+            window.set_ime_allowed(false);
+            self.ime_requested = false;
         }
-        if focused != self.ime_allowed {
-            window.raw().set_ime_allowed(focused);
-            self.ime_allowed = focused;
+        if focused != self.ime_requested {
+            window.set_ime_allowed(focused);
+            self.ime_requested = focused;
         }
-        if let Some(area) = area {
-            window.raw().set_ime_cursor_area(
+        if self.ime_enabled
+            && let Some(area) = self.ime_area_with_clip(clip)
+        {
+            window.set_ime_cursor_area(
                 PhysicalPosition::new(area.origin.x, area.origin.y),
                 PhysicalSize::new(area.size.width, area.size.height),
             );
@@ -163,7 +165,14 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationH
                 window.request_redraw();
             }
         }
-        if updated || matches!(event, WindowEvent::Ime(_) | WindowEvent::Resized(_)) {
+        if updated
+            || matches!(
+                event,
+                WindowEvent::Ime(_)
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+            )
+        {
             self.sync_ime();
         }
         if !consumed {

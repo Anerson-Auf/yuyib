@@ -122,6 +122,9 @@ pub struct TextEditor {
     value: Value,
     // Keep an index for the active text only, not for each undo snapshot.
     stops: Arc<[usize]>,
+    // A queued request must not cross a focus or IME session, even if the
+    // committed text and both selection endpoints happen to be unchanged.
+    pub(crate) input_epoch: u64,
     on_focus: Option<Value>,
     edited_since_focus: bool,
     preedit: Option<Preedit>,
@@ -146,6 +149,7 @@ impl TextEditor {
         Ok(Self {
             limits,
             stops: grapheme_stops(&text),
+            input_epoch: 0,
             value: Value {
                 text: text.into(),
                 selection,
@@ -191,6 +195,10 @@ impl TextEditor {
             .map_or_else(|| self.text(), |p| &p.display)
     }
 
+    pub(crate) fn display_stops(&self) -> &Arc<[usize]> {
+        self.preedit.as_ref().map_or(&self.stops, |p| &p.stops)
+    }
+
     /// Returns the marked IME span in [`Self::display_text`].
     #[must_use]
     pub fn marked_range(&self) -> Option<Range<usize>> {
@@ -206,6 +214,20 @@ impl TextEditor {
             .map_or(Some(self.selection()), |p| p.cursor)
     }
 
+    /// Where to position the IME candidate popup. With a hidden cursor the
+    /// anchor follows the grapheme containing the last preview byte, even
+    /// when a combining sequence extends into the committed suffix.
+    #[must_use]
+    pub fn ime_anchor(&self) -> Option<TextSelection> {
+        self.display_selection().or_else(|| {
+            let preview = self.preedit.as_ref()?;
+            Some(TextSelection::caret(
+                ceil_boundary(&preview.stops, preview.marked.end),
+                TextAffinity::Before,
+            ))
+        })
+    }
+
     /// Whether this field owns text input.
     #[must_use]
     pub const fn is_focused(&self) -> bool {
@@ -215,6 +237,7 @@ impl TextEditor {
     /// Begins a session or accepts committed text on blur. Blur drops any preview.
     pub fn set_focused(&mut self, focused: bool) {
         if self.is_focused() != focused {
+            self.input_epoch = self.input_epoch.wrapping_add(1);
             self.on_focus = focused.then(|| self.value.clone());
             self.edited_since_focus = false;
             self.preedit = None;
@@ -267,8 +290,9 @@ impl TextEditor {
     }
 
     /// Replaces the selection in the preview only. Cursor endpoints are byte
-    /// offsets relative to `text`. Inside a grapheme, the visible cursor snaps
-    /// to its end. An empty preview restores the old selection.
+    /// offsets relative to `text`. A caret inside a grapheme snaps to its end.
+    /// A nonempty range covers the entire grapheme and retains its direction.
+    /// An empty preview restores the old selection.
     ///
     /// # Errors
     /// Rejects invalid UTF-8 offsets, unsupported controls and over-budget previews.
@@ -278,6 +302,11 @@ impl TextEditor {
         cursor: Option<(usize, usize)>,
     ) -> Result<(), TextEditError> {
         self.require_focus()?;
+        if cursor.is_some_and(|(anchor, head)| {
+            !text.is_char_boundary(anchor) || !text.is_char_boundary(head)
+        }) {
+            return Err(TextEditError::InvalidPreeditCursor);
+        }
         if text.is_empty() {
             self.cancel_preedit();
             return Ok(());
@@ -287,12 +316,17 @@ impl TextEditor {
         let stops = grapheme_stops(&display);
         let marked = range.start..range.start + text.len();
         let cursor = if let Some((anchor, head)) = cursor {
-            if !text.is_char_boundary(anchor) || !text.is_char_boundary(head) {
-                return Err(TextEditError::InvalidPreeditCursor);
-            }
+            let endpoint = |index, other| {
+                let byte = range.start + index;
+                if index < other {
+                    stops[stops.partition_point(|&i| i <= byte) - 1]
+                } else {
+                    ceil_boundary(&stops, byte)
+                }
+            };
             Some(TextSelection {
-                anchor: ceil_boundary(&stops, range.start + anchor),
-                head: ceil_boundary(&stops, range.start + head),
+                anchor: endpoint(anchor, head),
+                head: endpoint(head, anchor),
                 affinity: if head == 0 {
                     TextAffinity::After
                 } else {
@@ -302,6 +336,7 @@ impl TextEditor {
         } else {
             None
         };
+        self.input_epoch = self.input_epoch.wrapping_add(1);
         self.preedit = Some(Preedit {
             display: display.into(),
             stops,
@@ -323,6 +358,14 @@ impl TextEditor {
     /// Rejects unfocused input, unsupported controls and edits exceeding the limits.
     pub fn replace_selection(&mut self, text: &str) -> Result<(), TextEditError> {
         self.replace(self.selection().range(), text)
+    }
+
+    /// Replaces the value as one edit. Undo restores the previous selection.
+    ///
+    /// # Errors
+    /// Applies the same input and focus checks as [`Self::replace_selection`].
+    pub fn replace_all(&mut self, text: &str) -> Result<(), TextEditError> {
+        self.replace(0..self.text().len(), text)
     }
 
     /// Deletes the selection or the preceding extended grapheme cluster.

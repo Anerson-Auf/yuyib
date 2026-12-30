@@ -7,6 +7,8 @@
 //! metrics for a later atlas renderer. [`ShapedText::layout_at`] maps between
 //! UTF-8 cluster boundaries and logical pixels without shaping a second time.
 //! [`TextEditor`] adds bounded Unicode editing and an independent IME preview.
+//! [`accessibility`] exposes measured text to assistive technology. Only its
+//! optional `windows-accessibility` bridge needs a host window.
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +30,7 @@ use cosmic_text::{
 mod editor;
 mod interaction;
 pub use editor::{TextEditError, TextEditLimits, TextEditor, TextMovement, TextSelection};
+pub use interaction::accessibility;
 pub use interaction::{SelectionRect, TextAffinity, TextCaret, TextHit, TextLayout};
 
 /// Explicit source for one application-controlled font file or byte payload.
@@ -269,6 +272,7 @@ pub struct PositionedLine {
 /// Complete positioned glyph output for one UTF-8 request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShapedText {
+    source_len: usize,
     metrics: TextMetrics,
     lines: Vec<PositionedLine>,
     line_maps: Vec<interaction::LineMap>,
@@ -447,6 +451,7 @@ impl TextEngine {
             });
         }
         Ok(ShapedText {
+            source_len: text.len(),
             metrics: TextMetrics {
                 width: max_width,
                 height,

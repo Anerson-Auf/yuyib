@@ -13,7 +13,7 @@ use yuyib_platform::{
 };
 use yuyib_render::{CapturedFrameRgba8, ClearColor, OffscreenRenderer};
 use yuyib_ui::{Point, Rect, Size};
-use yuyib_ui_text::{FontSource, TextEditLimits, TextEditor};
+use yuyib_ui_text::{FontSource, TextAffinity, TextEditLimits, TextEditor};
 
 const SIZE: Size = Size::new(560, 200);
 
@@ -88,6 +88,10 @@ fn pixel(image: &CapturedFrameRgba8, x: u32, y: u32) -> &[u8] {
 
 fn replay(mut input: NativeTextInput) -> Result<(), Box<dyn Error>> {
     let mut gpu = OffscreenRenderer::new(SIZE.width, SIZE.height)?;
+    let clip = Rect {
+        origin: Point::new(0, 0),
+        size: SIZE,
+    };
     let selected = capture(&mut gpu, &mut input)?;
     let caret = input.ime_area().ok_or("Нет каретки")?;
     let x = u32::try_from(caret.origin.x)?;
@@ -122,6 +126,9 @@ fn replay(mut input: NativeTextInput) -> Result<(), Box<dyn Error>> {
     assert_eq!(input.editor().text(), "ёж\n");
     assert_eq!(input.editor().display_text(), "ёж\nе\u{301}");
     let composing = capture(&mut gpu, &mut input)?;
+    let preview = input.access_snapshot("Заметка", clip)?;
+    assert_eq!(preview.composition_utf16(), Some(3..5));
+    assert_eq!(preview.selection_utf16(), Some((5, 5)));
     let marked = input.ime_area().ok_or("Нет области ввода IME")?;
     for ime in [
         Ime::Preedit(String::new(), None),
@@ -135,10 +142,24 @@ fn replay(mut input: NativeTextInput) -> Result<(), Box<dyn Error>> {
     let baseline = u32::try_from(marked.origin.y)? + marked.size.height - 1;
     let end = u32::try_from(marked.origin.x)?;
     assert!((0..end).any(|x| pixel(&composing, x, baseline) != pixel(&committed, x, baseline)));
+    let view = input.access_snapshot("Заметка", clip)?;
+    assert_eq!(view.composition_utf16(), None);
+    let select = view.select_utf16(3, 5, TextAffinity::Before)?;
+    assert!(matches!(
+        input.handle_access_action(&view, &select)?,
+        TextInputResponse::Updated
+    ));
+    let highlight = input.access_snapshot("Заметка", clip)?;
+    let span = highlight.selection_rects().first().ok_or("Нет выделения")?;
+    let accessible = capture(&mut gpu, &mut input)?;
+    let x = span.x0.ceil() as u32;
+    let y = span.y0.ceil() as u32 + 1;
+    assert_ne!(pixel(&accessible, x, y), pixel(&committed, x, y));
     input.handle_key(KeyCode::Backspace.into(), ElementState::Pressed, None);
     assert_eq!(input.editor().text(), "ёж\n");
     input.handle_window_event(&WindowEvent::Focused(false));
     assert!(input.caret().is_none());
-    println!("Проверены ввод, IME, глифы, выделение и каретка");
+    assert!(input.access_snapshot("Заметка", clip)?.caret().is_none());
+    println!("Проверены ввод, IME, глифы, каретка и выделение через AccessKit");
     Ok(())
 }
