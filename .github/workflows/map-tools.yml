@@ -85,22 +85,22 @@ jobs:
       - name: Validate an isolated world bundle
         shell: pwsh
         run: |
-          $bin = 'target/debug/mapcheck.exe'
+          $check = @('run', '--quiet', '--locked', '-p', 'yuyib-map-tools', '--bin', 'mapcheck', '--')
           $world = 'examples/levels.yworld'
-          $before = & $bin world --json $world | ConvertFrom-Json
+          $before = cargo @check world --json $world | ConvertFrom-Json
           if ($LASTEXITCODE -or !$before.ready -or $before.steps -ne 35 -or $before.visits.Count -ne 3 -or $before.portals -ne 2) {
             throw 'Unexpected route in the source world'
           }
           $bundle = Join-Path $env:RUNNER_TEMP 'two-floors.zip'
           $dest = Join-Path $env:RUNNER_TEMP 'two-floors'
-          & $bin bundle $world $bundle
+          cargo @check bundle $world $bundle
           if ($LASTEXITCODE) { throw 'World export failed' }
           Expand-Archive -LiteralPath $bundle -DestinationPath $dest
           $files = (Get-ChildItem -LiteralPath $dest -Recurse -File | Sort-Object Name).Name
           if (($files -join ',') -ne 'level-1.ypack,level-2.ypack,world.yworld') {
             throw 'Unexpected bundle contents'
           }
-          $after = & $bin world --json (Join-Path $dest 'world.yworld') | ConvertFrom-Json
+          $after = cargo @check world --json (Join-Path $dest 'world.yworld') | ConvertFrom-Json
           if ($LASTEXITCODE -or !$after.ready -or $after.steps -ne $before.steps -or
               ($before.visits | ConvertTo-Json -Compress -Depth 6) -cne ($after.visits | ConvertTo-Json -Compress -Depth 6)) {
             throw 'Route changed after extracting the archive'
