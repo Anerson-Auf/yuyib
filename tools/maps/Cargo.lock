@@ -4484,9 +4484,19 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "eframe",
+ "egui-wgpu",
  "rfd",
+ "serde",
+ "serde_json",
  "tempfile",
+ "yuyib-2d",
+ "yuyib-assets",
+ "yuyib-image",
  "yuyib-map-tools",
+ "yuyib-render",
+ "yuyib-ui",
+ "yuyib-ui-layout",
+ "yuyib-ui-render",
 ]
 
 [[package]]
@@ -4559,6 +4569,28 @@ dependencies = [
  "yuyib-2d",
  "yuyib-assets",
  "yuyib-game-2d",
+]
+
+[[package]]
+name = "yuyib-ui"
+version = "0.1.0"
+
+[[package]]
+name = "yuyib-ui-layout"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "yuyib-ui",
+]
+
+[[package]]
+name = "yuyib-ui-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "yuyib-render",
+ "yuyib-ui",
 ]
 
 [[package]]

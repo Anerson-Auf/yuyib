@@ -1,6 +1,6 @@
 # Yuyib Maps
 
-В `tools/maps` находятся [редактор](studio/README.md), утилита `mapcheck` и библиотека `mapkit`. Это отдельный Cargo workspace. Его зависимости не попадают в сборку движка. Для обмена используйте TMX и соседний PNG. Для проверки перед передачей есть схема свойств, сравнение версий и проверка ZIP.
+В `tools/maps` находятся [редактор карт](studio/README.md), [редакторы Native UI и анимаций](studio/docs/DESIGN.md), утилита `mapcheck` и библиотеки `mapkit` и `yuyib-ui-layout`. Это отдельный Cargo workspace. Сборка движка не включает редактор. Для обмена картами используйте TMX и соседний PNG. Перед передачей можно проверить свойства, сравнить версии и проверить ZIP.
 
 [Создание карты в Tiled](docs/TILED.md) | [Формат и диагностика](docs/FORMAT.md) | [Пример карты](examples/survey.tmx)
 
@@ -14,6 +14,10 @@ cargo build --workspace --locked
 .\target\debug\mapcheck.exe check --strict --schema examples/survey.schema.json examples/survey.tmx
 .\target\debug\yuyib-map-studio.exe examples/survey.tmx
 ```
+
+Для правки панелей и анимаций нажмите Ctrl+Shift+D или запустите `yuyib-map-studio.exe --design`. В комплекте есть [панель](examples/panel.yui) и [анимация](examples/rotor.ysprite) с [листом кадров](examples/rotor.png). Команда `cargo run --locked -p yuyib-map-studio --example load_design` проверяет их в движке без окна.
+
+Для [просмотра текущей карты по F5](studio/README.md#посмотреть-карту-в-2d-и-3d) соберите `cargo build --locked --release -p yuyib --example scene_views` в корне репозитория и положите `target/release/examples/scene_views.exe` рядом с исполняемым файлом редактора. Без этого файла редактирование и проверка карт по-прежнему доступны.
 
 В редакторе используйте «Сохранить как» и новую папку. Для проверки обмена без окна выполните следующие команды из `tools/maps` с новыми именами файлов.
 
@@ -110,12 +114,15 @@ cargo build --workspace --locked
 
 ## Проверки
 
-Запускайте из `tools/maps`. Зависимости от `yuyib-assets` и `yuyib-tiled` используются только в тестах.
+Запускайте из `tools/maps`. Для последней проверки нужен адаптер Vulkan или DX12.
 
 ```powershell
-cargo fmt -p yuyib-map-tools -p yuyib-map-studio --check
+cargo fmt -p yuyib-map-tools -p yuyib-ui-layout -p yuyib-map-studio --check
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+cargo test --locked -p yuyib-map-studio map_layout_and_sprite_editors -- --ignored --test-threads=1
 ```
+
+Для сквозного теста F5 соберите `scene_views` в корне, как указано выше. Из `tools/maps` выполните `cargo test --locked -p yuyib-map-studio --no-run` и скопируйте собранный `scene_views.exe` рядом с тестовым файлом из строки `Executable`. Запустите `cargo test --locked -p yuyib-map-studio f5_renders -- --ignored`. Тест передаёт несохранённую карту дочернему процессу и получает PNG на GPU без открытия окна.
 
 Для отдельной проверки импорта выполните `cargo test --locked -p yuyib-map-tools --test yuyib`. Для проверки интерфейса используйте [сценарий редактора](studio/docs/ACCEPTANCE.md).

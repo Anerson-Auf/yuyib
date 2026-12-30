@@ -1,5 +1,5 @@
 [workspace]
-members = ["studio"]
+members = ["studio", "layout"]
 resolver = "3"
 
 [package]

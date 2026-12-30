@@ -149,6 +149,7 @@ pub enum Icon {
     Eye,
     Region,
     History,
+    Play,
     EyeOff,
     Target,
     Grid,
@@ -200,6 +201,13 @@ pub fn glyph(p: &Painter, at: Pos2, i: Icon, c: Color32) {
         Icon::Close => {
             line(&[(-5., -5.), (5., 5.)]);
             line(&[(5., -5.), (-5., 5.)]);
+        }
+        Icon::Play => {
+            p.add(Shape::convex_polygon(
+                vec![coord(-5., -7.), coord(7., 0.), coord(-5., 7.)],
+                c,
+                Stroke::NONE,
+            ));
         }
         Icon::Check => line(&[(-6., 0.), (-2., 4.), (6., -5.)]),
         Icon::Chevron => line(&[(-5., -2.), (0., 3.), (5., -2.)]),

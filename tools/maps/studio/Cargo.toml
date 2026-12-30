@@ -1,6 +1,6 @@
 [package]
 name = "yuyib-map-studio"
-description = "Standalone TMX editor for Yuyib maps"
+description = "Desktop editor for Yuyib maps, native UI layouts and sprite animations"
 license = "MIT OR Apache-2.0"
 version = "0.1.0"
 edition = "2024"
@@ -13,3 +13,15 @@ eframe = { version = "0.38.1", default-features = false, features = ["default_fo
 rfd = "0.18"
 tempfile = "3"
 crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+yuyib-2d = { path = "../../../crates/yuyib-2d" }
+yuyib-assets = { path = "../../../crates/yuyib-assets" }
+yuyib-image = { path = "../../../crates/yuyib-image" }
+yuyib-ui = { path = "../../../crates/yuyib-ui" }
+yuyib-ui-render = { path = "../../../crates/yuyib-ui-render" }
+yuyib-ui-layout = { path = "../layout" }
+
+[dev-dependencies]
+egui-wgpu = { version = "0.38.1", default-features = false }
+yuyib-render = { path = "../../../crates/yuyib-render" }

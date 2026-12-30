@@ -579,3 +579,28 @@ fn dismiss_or_decline_recovery_and_remove_only_current_cleaned_slot() {
     assert_eq!(records.len(), 2);
     assert_eq!(records.iter().filter(|e| e.problem.is_some()).count(), 1);
 }
+
+#[test]
+fn minimized_map_close_restores_dirty_work_and_allows_clean_exit() {
+    let mut h = Harness::new();
+    let mut input = RawInput::default();
+    let root = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+    root.minimized = Some(true);
+    root.events.push(ViewportEvent::Close);
+    let output = h.ctx.run_logic(&input, |ctx| h.studio.guard_close(ctx));
+    assert!(
+        !output
+            .viewport_commands
+            .values()
+            .flatten()
+            .any(|cmd| *cmd == ViewportCommand::CancelClose)
+    );
+    h.click(pos2(350., 280.));
+    assert!(h.studio.ed.doc.changed());
+    let output = h.ctx.run_logic(&input, |ctx| h.studio.guard_close(ctx));
+    let commands = &output.viewport_commands[&ViewportId::ROOT];
+    assert!(commands.contains(&ViewportCommand::CancelClose));
+    assert!(commands.contains(&ViewportCommand::Minimized(false)));
+    assert!(matches!(h.studio.popup, Some(Popup::Confirm(Action::Quit))));
+    assert!(h.studio.ed.doc.changed());
+}

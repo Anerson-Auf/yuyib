@@ -19,7 +19,8 @@ pub fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+/// Read a local regular file up to a caller-supplied byte budget.
+pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{}. {e}", path.display()))?;
     if !meta.file_type().is_file() || is_link(&meta) {
         return Err("Нужен обычный локальный файл без ссылок".into());
@@ -29,7 +30,7 @@ pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     }
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
+        .and_then(|f| f.take(limit.saturating_add(1)).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > limit {
         return Err("Файл слишком большой".into());

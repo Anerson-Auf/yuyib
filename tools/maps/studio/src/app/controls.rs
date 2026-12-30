@@ -7,7 +7,19 @@ impl Studio {
             ui.spacing_mut().item_spacing = vec2(4., 0.);
             let (r, _) =
                 ui.allocate_exact_size(vec2(if narrow { 135. } else { 175. }, 36.), Sense::hover());
+            let switch = ui.interact(r, ui.scope_id().with("open-design"), Sense::click());
+            describe(ui, &switch, "Интерфейс и анимация", None);
+            if switch.hovered() {
+                ui.painter().rect_filled(r, 5, HOVER);
+            }
+            if switch
+                .on_hover_text("Интерфейс и анимация   Ctrl+Shift+D")
+                .clicked()
+            {
+                self.open_design(&ctx, None);
+            }
             let p = ui.painter();
+            glyph(p, r.right_center() - vec2(12., 0.), Icon::Chevron, MUTED);
             mark(p, r.left_center() + vec2(16., 0.));
             p.text(
                 r.left_center() + vec2(44., -1.),
@@ -79,6 +91,15 @@ impl Studio {
                 };
                 if drafts.clicked() {
                     self.open_drafts(false);
+                }
+                let hint = "Показать текущую карту в 2D и 3D без сохранения   F5";
+                let preview = if ui.available_width() >= 103. {
+                    button(ui, Icon::Play, "2D / 3D", 98., false, true).on_hover_text(hint)
+                } else {
+                    icon_button(ui, Icon::Play, hint, true)
+                };
+                if preview.clicked() {
+                    self.preview_scene(&ctx);
                 }
             });
         });
@@ -387,6 +408,23 @@ impl Studio {
         }
         if key(none, Key::F1) {
             self.popup = Some(Popup::Help);
+            return;
+        }
+        if ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::F5,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        }) && key(none, Key::F5)
+        {
+            self.preview_scene(ctx);
             return;
         }
         if ctx.text_edit_focused() {
