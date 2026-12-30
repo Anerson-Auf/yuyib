@@ -1,0 +1,26 @@
+{
+  "identifier": "Upper", "iid": "00000000-0000-4000-8000-000000000002",
+  "worldX": -24, "worldY": -8, "worldDepth": 0, "pxWid": 32, "pxHei": 24,
+  "__neighbours": [{ "levelIid": "00000000-0000-4000-8000-000000000001", "dir": "<" }],
+  "layerInstances": [
+    {
+      "__type": "Entities", "__identifier": "Labels", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+      "entityInstances": [
+        { "iid": "anchor", "__identifier": "Marker", "px": [4,4], "width": 0, "height": 0 }
+      ]
+    },
+    {
+      "__type": "IntGrid", "__identifier": "Walls", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+      "intGridCsv": [0,0,0,0, 0,1,0,0, 0,0,0,0]
+    },
+    {
+      "__type": "AutoLayer", "__identifier": "Offset", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+      "__pxTotalOffsetX": 2, "__pxTotalOffsetY": -1, "__tilesetDefUid": 1,
+      "autoLayerTiles": [{ "px": [8,0], "src": [8,0], "f": 2 }]
+    },
+    {
+      "__type": "Tiles", "__identifier": "Grid", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+      "__tilesetDefUid": 2, "gridTiles": [{ "px": [0,0], "src": [0,0], "f": 0 }]
+    }
+  ]
+}

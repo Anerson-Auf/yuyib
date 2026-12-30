@@ -1,0 +1,37 @@
+{
+  "type": "map", "orientation": "orthogonal", "infinite": true,
+  "width": 0, "height": 0, "tilewidth": 8, "tileheight": 8,
+  "tilesets": [
+    {
+      "firstgid": 1, "tilecount": 2, "columns": 2, "image": "atlas.png",
+      "imagewidth": 16, "imageheight": 8, "tilewidth": 8, "tileheight": 8,
+      "tiles": [{"id": 0, "animation": [{"tileid": 1, "duration": 75}, {"tileid": 0, "duration": 150}]}]
+    }
+  ],
+  "layers": [
+    {
+      "type": "tilelayer", "name": "base",
+      "chunks": [{"x": -2, "y": -1, "width": 3, "height": 1, "data": [3758096385, 0, 2]}]
+    },
+    {
+      "type": "group", "name": "offset", "offsetx": -1.5, "parallaxy": 0.25,
+      "layers": [
+        {
+          "type": "objectgroup", "name": "shapes", "objects": [
+            {"x": -8, "y": -4, "name": "pin", "point": true},
+            {"x": -9, "y": -6, "name": "ring", "width": 6, "height": 4, "ellipse": true, "visible": false},
+            {"x": -6, "y": -2, "name": "face", "polygon": [{"x": -1, "y": -1}, {"x": 1, "y": 2}, {"x": 4, "y": 2}]}
+          ]
+        },
+        {
+          "type": "objectgroup", "name": "disabled", "visible": false,
+          "objects": [{"x": -8, "y": -4, "name": "hidden", "gid": 1}]
+        }
+      ]
+    },
+    {
+      "type": "tilelayer", "name": "collision",
+      "chunks": [{"x": -1, "y": -1, "width": 1, "height": 1, "data": [1]}]
+    }
+  ]
+}

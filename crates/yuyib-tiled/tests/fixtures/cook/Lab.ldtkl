@@ -1,0 +1,31 @@
+{
+  "identifier": "Lab",
+  "layerInstances": [
+    {
+      "__type": "Entities", "__identifier": "Labels", "__cWid": 2, "__cHei": 2, "__gridSize": 8,
+      "entityInstances": [
+        {
+          "__identifier": "Label", "iid": "north", "px": [-3, 5], "width": 10, "height": 4,
+          "fieldInstances": [
+            { "__identifier": "text", "__value": "Север\u0000 №2" },
+            { "__identifier": "weight", "__value": -0.125 },
+            { "__identifier": "enabled", "__value": true }
+          ]
+        }
+      ]
+    },
+    {
+      "__type": "IntGrid", "__identifier": "Wall", "__cWid": 2, "__cHei": 2, "__gridSize": 8,
+      "intGridCsv": [0, 1, -1, 0]
+    },
+    {
+      "__type": "AutoLayer", "__identifier": "Top", "__cWid": 2, "__cHei": 2, "__gridSize": 8,
+      "__tilesetDefUid": 2, "__pxTotalOffsetX": -3, "__pxTotalOffsetY": 5,
+      "autoLayerTiles": [{ "px": [8, 8], "src": [0, 8], "f": 3 }]
+    },
+    {
+      "__type": "Tiles", "__identifier": "Base", "__cWid": 2, "__cHei": 2, "__gridSize": 8,
+      "__tilesetDefUid": 1, "gridTiles": [{ "px": [0, 0], "src": [11, 1], "f": 1 }]
+    }
+  ]
+}

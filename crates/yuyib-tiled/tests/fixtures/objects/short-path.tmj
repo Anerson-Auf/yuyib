@@ -1,0 +1,9 @@
+{
+  "type": "map", "orientation": "orthogonal", "width": 1, "height": 1, "tilewidth": 8, "tileheight": 16,
+  "tilesets": [{"firstgid": 1, "tilewidth": 8, "tileheight": 16, "tilecount": 1,
+                "columns": 1, "image": "ground.png", "imagewidth": 8, "imageheight": 16}],
+  "layers": [
+    {"type": "tilelayer", "name": "floor", "data": [1]},
+    {"type": "objectgroup", "name": "markers", "objects": [{"polyline": [{"x": 0, "y": 0}]}]}
+  ]
+}

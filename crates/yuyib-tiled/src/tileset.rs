@@ -3,7 +3,7 @@
 use yuyib_2d::{PixelPoint, TextureSize};
 use yuyib_assets::ImportDependencyKind;
 
-use super::{RawTile, TiledImportError, TiledImportLimits};
+use super::{RawTile, TiledImportError, TiledImportLimits, TiledObjectAlignment2d};
 
 /// Host-supplied external tileset document (`uri` as written in map `source`).
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +26,10 @@ impl<'a> ExternalTilesetBytes<'a> {
 #[derive(Clone, Debug)]
 pub(super) struct ResolvedTileset {
     pub firstgid: u32,
+    pub alignment: TiledObjectAlignment2d,
+    pub offset: [i32; 2],
+    pub preserve_aspect: bool,
+    pub grid_compatible: bool,
     pub image_uri: String,
     pub image_w: u32,
     pub image_h: u32,
@@ -58,8 +62,19 @@ impl ResolvedTileset {
     }
 }
 
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+pub(super) struct RawTileOffset {
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+}
+
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct RawTileset {
+    pub objectalignment: Option<String>,
+    pub tileoffset: Option<RawTileOffset>,
+    pub fillmode: Option<String>,
     pub firstgid: Option<u32>,
     pub name: Option<String>,
     pub image: Option<String>,
@@ -101,6 +116,9 @@ pub(super) fn resolve_map_tileset(
             || entry.tilecount.is_some()
             || entry.tilewidth.is_some()
             || entry.tileheight.is_some()
+            || entry.objectalignment.is_some()
+            || entry.tileoffset.is_some()
+            || entry.fillmode.is_some()
         {
             return Err(TiledImportError::Unsupported(
                 "external tileset map entry must not embed image/tile fields",
@@ -143,6 +161,9 @@ pub(super) fn resolve_map_tileset(
 fn clone_entry_as_body(entry: &RawTileset) -> RawTileset {
     RawTileset {
         firstgid: entry.firstgid,
+        objectalignment: entry.objectalignment.clone(),
+        tileoffset: entry.tileoffset,
+        fillmode: entry.fillmode.clone(),
         name: entry.name.clone(),
         image: entry.image.clone(),
         imagewidth: entry.imagewidth,
@@ -186,11 +207,24 @@ fn build_resolved(
             "tileset tile size must be positive",
         ));
     }
-    if tilewidth != map_tile_size[0] || tileheight != map_tile_size[1] {
+    if firstgid
+        .checked_add(tilecount - 1)
+        .is_none_or(|last| last > super::GID_MASK)
+    {
         return Err(TiledImportError::Unsupported(
-            "map tile size must match tileset tile size in this slice",
+            "tileset GID range overlaps reserved flags",
         ));
     }
+    let alignment = TiledObjectAlignment2d::parse(body.objectalignment.as_deref())?;
+    let offset = body.tileoffset.map_or([0; 2], |v| [v.x, v.y]);
+    let preserve_aspect = match body.fillmode.as_deref() {
+        None | Some("stretch") => false,
+        Some("preserve-aspect-fit") => true,
+        _ => return Err(TiledImportError::Unsupported("unknown tileset fillmode")),
+    };
+    // Objects may reference an atlas larger than a grid cell. Grid layers
+    // have only a single size and offset for the entire layer.
+    let grid_compatible = [tilewidth, tileheight] == map_tile_size && offset == [0; 2];
     let image_uri = body
         .image
         .as_deref()
@@ -296,6 +330,10 @@ fn build_resolved(
 
     Ok(ResolvedTileset {
         firstgid,
+        alignment,
+        offset,
+        preserve_aspect,
+        grid_compatible,
         image_uri,
         image_w,
         image_h,

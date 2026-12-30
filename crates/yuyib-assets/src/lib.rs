@@ -20,9 +20,9 @@ pub use cook::{
 };
 pub use cook_cache::{CookCache, CookCacheError};
 pub use ypack::{
-    YPACK_FORMAT_ID, YPACK_FORMAT_VERSION, YPACK_MAGIC, YPackEntry, YPackError, YPackHydrateReport,
-    collect_ypack_entries_from_cook_root, decode_ypack, encode_ypack,
-    hydrate_cook_cache_from_ypack, read_ypack, write_ypack,
+    YPACK_FORMAT_ID, YPACK_FORMAT_VERSION, YPACK_MAGIC, YPackDecodeLimits, YPackEntry, YPackError,
+    YPackHydrateReport, collect_ypack_entries_from_cook_root, decode_ypack,
+    decode_ypack_with_limits, encode_ypack, hydrate_cook_cache_from_ypack, read_ypack, write_ypack,
 };
 
 pub use importer::{
