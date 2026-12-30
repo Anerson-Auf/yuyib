@@ -36,6 +36,7 @@
 mod animator;
 mod batch;
 mod composer;
+mod levels;
 mod nav;
 mod scene;
 mod vector;
@@ -51,6 +52,7 @@ pub use batch::{
     SpriteBatch2dStats, SpriteInstance2d,
 };
 pub use composer::{TileMapComposer2d, TileMapComposerError2d, TileStamp2d};
+pub use levels::{TileLevel2d, TileLevelError2d, TileLevelHit2d, TileLevels2d};
 pub use nav::{TileNavError2d, TileNavGrid2d};
 pub use scene::{
     DrawBudget2d, Game2dScene, Game2dSceneConfig, Game2dSceneConfigError, Game2dSceneError,

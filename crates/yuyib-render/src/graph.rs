@@ -264,7 +264,6 @@ impl RenderGraph {
     }
 
     /// Returns descriptors in their compiled execution order.
-    #[must_use]
     pub fn passes(&self) -> impl ExactSizeIterator<Item = (RenderPassId, &RenderPassDescriptor)> {
         self.passes.iter().map(|pass| (pass.id, &pass.descriptor))
     }

@@ -25,3 +25,7 @@ yuyib-webview = { path = "../yuyib-webview", optional = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "native_components_window"
+required-features = ["ui-text"]
