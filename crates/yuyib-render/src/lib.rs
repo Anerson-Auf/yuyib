@@ -186,12 +186,29 @@ impl fmt::Display for SurfaceValidationError {
 
 impl Error for SurfaceValidationError {}
 
+/// Process-local cache key for one GPU device. WGPU resource numbers can
+/// coincide across independent instances, including two offscreen renderers.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RenderDeviceId(u64);
+
+impl RenderDeviceId {
+    fn allocate() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("render device identifiers exhausted"),
+        )
+    }
+}
+
 /// A presentable GPU surface with deliberate low-level WGPU access.
 pub struct Renderer {
     instance: Instance,
     window: Arc<winit::window::Window>,
     surface: Surface<'static>,
     device: Device,
+    device_id: RenderDeviceId,
     queue: Queue,
     configuration: SurfaceConfiguration,
     depth: DepthAttachment,
@@ -633,6 +650,7 @@ fn apply_render_viewport(pass: &mut wgpu::RenderPass<'_>, viewport: RenderViewpo
 /// may encode passes but cannot retain the surface texture or present it.
 pub struct RenderFrame<'frame> {
     device: &'frame Device,
+    device_id: RenderDeviceId,
     queue: &'frame Queue,
     encoder: &'frame mut wgpu::CommandEncoder,
     surface_view: &'frame wgpu::TextureView,
@@ -647,6 +665,12 @@ pub struct RenderFrame<'frame> {
 }
 
 impl RenderFrame<'_> {
+    /// Stable across frames, nested viewports and targets on the same device.
+    #[must_use]
+    pub const fn device_id(&self) -> RenderDeviceId {
+        self.device_id
+    }
+
     /// Returns the WGPU device used by this frame.
     #[must_use]
     pub const fn device(&self) -> &Device {
@@ -730,6 +754,7 @@ impl RenderFrame<'_> {
         }));
         let mut nested = RenderFrame {
             device: self.device,
+            device_id: self.device_id,
             queue: self.queue,
             encoder: &mut *self.encoder,
             surface_view: self.surface_view,
@@ -784,6 +809,7 @@ impl RenderFrame<'_> {
         let mut target_viewport_depths = HashMap::new();
         let mut nested = RenderFrame {
             device: self.device,
+            device_id: self.device_id,
             queue: self.queue,
             encoder: &mut *self.encoder,
             surface_view: target.color_view,
@@ -961,6 +987,12 @@ impl RenderFrame<'_> {
 }
 
 impl Renderer {
+    /// Key shared with all frames produced by this device.
+    #[must_use]
+    pub const fn device_id(&self) -> RenderDeviceId {
+        self.device_id
+    }
+
     /// Creates and configures a GPU surface synchronously for simple apps and demos.
     ///
     /// Production hosts with their own async lifecycle may prefer
@@ -1027,6 +1059,7 @@ impl Renderer {
             window: native_window,
             surface,
             device,
+            device_id: RenderDeviceId::allocate(),
             queue,
             configuration,
             depth,
@@ -1229,6 +1262,7 @@ impl Renderer {
             };
             let mut frame = RenderFrame {
                 device: &self.device,
+                device_id: self.device_id,
                 queue: &self.queue,
                 encoder: &mut encoder,
                 surface_view: color_view,

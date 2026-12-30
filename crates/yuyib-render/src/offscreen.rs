@@ -18,8 +18,8 @@ use wgpu::{
 };
 
 use crate::{
-    ClearColor, DepthAttachment, MAX_CACHED_VIEWPORT_DEPTH_ATTACHMENTS, RenderFrame,
-    RenderViewport, TextureReadbackError, TextureReadbackFormat, read_texture_rgba8,
+    ClearColor, DepthAttachment, MAX_CACHED_VIEWPORT_DEPTH_ATTACHMENTS, RenderDeviceId,
+    RenderFrame, RenderViewport, TextureReadbackError, TextureReadbackFormat, read_texture_rgba8,
     required_device_limits,
 };
 
@@ -32,6 +32,7 @@ pub const MAX_OFFSCREEN_DIMENSION: u32 = 8192;
 /// Headless device + offscreen colour/depth attachments.
 pub struct OffscreenRenderer {
     device: Device,
+    device_id: RenderDeviceId,
     queue: Queue,
     width: u32,
     height: u32,
@@ -124,6 +125,7 @@ impl OffscreenRenderer {
         let depth = DepthAttachment::new(&device, width, height);
         Ok(Self {
             device,
+            device_id: RenderDeviceId::allocate(),
             queue,
             width,
             height,
@@ -179,6 +181,7 @@ impl OffscreenRenderer {
         {
             let mut frame = RenderFrame {
                 device: &self.device,
+                device_id: self.device_id,
                 queue: &self.queue,
                 encoder: &mut encoder,
                 surface_view: &self.color_view,

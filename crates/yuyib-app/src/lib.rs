@@ -18,7 +18,7 @@ use std::{error::Error, fmt};
 
 use yuyib_core::{FrameInfo, Runtime};
 #[cfg(feature = "ui")]
-use yuyib_input::{WinitUiAdapter, WinitUiError, WinitUiUpdate};
+use yuyib_input::{UiDpiPolicy, WinitUiAdapter, WinitUiError, WinitUiUpdate};
 #[cfg(feature = "webview")]
 use yuyib_platform::winit::event_loop::EventLoopProxy;
 use yuyib_platform::{
@@ -51,7 +51,7 @@ use yuyib_ui::{LayoutWithMeasureError, UiMeasurer, layout_with_measurer_and_inpu
 use yuyib_ui_render::UiRectangle;
 #[cfg(feature = "ui")]
 use yuyib_ui_render::{
-    UiCustomPaintRegistry, UiInputRenderOptions, UiRenderError, UiRenderLimits, UiRenderStats,
+    UiCustomPaintRegistry, UiInputRenderOptions, UiPaintList, UiRenderError, UiRenderLimits,
     UiRenderer, extract_draw_list, extract_draw_list_with_input,
     extract_draw_list_with_input_and_custom_paint, extract_image_draw_list,
 };
@@ -70,7 +70,10 @@ use yuyib_webview::{
 };
 
 #[cfg(feature = "ui")]
-pub use yuyib_ui_render::{UiDrawList, UiImageDrawList, UiVisualStyle};
+pub use yuyib_ui_render::{
+    UiDrawList, UiImageDrawList, UiImageError, UiImageLimits, UiImageOptions, UiImages,
+    UiPaintStats, UiScale, UiVisualStyle,
+};
 
 #[cfg(feature = "ui-text")]
 mod text_input;
@@ -842,10 +845,9 @@ impl Error for NativeUiTextError {
 /// With the `ui-text` feature, [`Self::with_text`] adds labels and button
 /// captions from one explicitly configured font. Glyph draws honour retained
 /// [`UiLayout::clip`] from `ScrollView` (WGPU scissor). Customise rectangle
-/// chrome via [`Self::with_visual_style`]; for full paint control use
-/// [`Self::extract_draw_list`] / [`Self::extract_image_draw_list`] and a
-/// host-owned [`UiRenderer`] (or custom textured pass). IME, accessibility and
-/// custom GPU render ordering remain lower-level host responsibilities.
+/// chrome via [`Self::with_visual_style`]. [`Self::with_images`] enables
+/// sampled icons in retained paint order. For custom passes use
+/// [`Self::extract_draw_list`] and [`Self::extract_image_draw_list`].
 /// [`Widget::custom`] can use [`Self::with_behaviors`] for detailed events and
 /// [`Self::with_custom_paint`] for retained, bounded rectangle paint.
 #[cfg(feature = "ui")]
@@ -857,6 +859,8 @@ pub struct ApplicationUi {
     /// Cached layout keyed by presentation size and scroll fingerprint.
     layout: Option<(UiSize, u64, UiLayout)>,
     renderer: Option<UiRenderer>,
+    images: Option<UiImages>,
+    scale: UiScale,
     #[cfg(feature = "ui-text")]
     text: Option<ApplicationUiText>,
     input: Option<ApplicationUiInput>,
@@ -887,8 +891,8 @@ struct ApplicationUiText {
     gpu_atlas: Option<GpuGlyphAtlas>,
     /// Glyph regions already uploaded to [`Self::gpu_atlas`].
     uploaded_glyph_count: usize,
-    /// CPU glyph batches reused while layout size + scroll fingerprint match.
-    batches_cache: Option<(UiSize, u64, Vec<ApplicationUiTextBatch>)>,
+    /// Retained per-widget glyphs. Actual draw runs depend on interleaved geometry.
+    batches_cache: Option<ApplicationUiTextCache>,
 }
 
 #[cfg(feature = "ui-text")]
@@ -931,138 +935,130 @@ impl ApplicationUiText {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "One private frame operation keeps the UI renderer, layout, text and input state explicit"
-    )]
-    fn render(
+    fn reset_gpu(&mut self) {
+        self.glyph_renderer = None;
+        self.gpu_atlas = None;
+        self.uploaded_glyph_count = 0;
+    }
+
+    fn prepare(
         &mut self,
-        frame: &mut RenderFrame<'_>,
-        rectangles: &UiRenderer,
+        frame: &RenderFrame<'_>,
         root: &Widget,
         layout: &UiLayout,
         tokens: UiTokens,
-        limits: UiRenderLimits,
-        visuals: UiVisualStyle,
-        input: Option<&UiInputState>,
-        custom_paint: Option<&mut UiCustomPaintRegistry>,
-    ) -> Result<UiRenderStats, NativeUiTextError> {
-        let stats = if let Some(custom_paint) = custom_paint {
-            let default_input = UiInputState::default();
-            let state = input.unwrap_or(&default_input);
-            let paint_visuals = input.map_or(UiVisualStyle::none(), |_| visuals);
-            let draw_list = extract_draw_list_with_input_and_custom_paint(
-                root,
-                layout,
+        scale: UiScale,
+    ) -> Result<(), NativeUiTextError> {
+        if self
+            .batches_cache
+            .as_ref()
+            .is_none_or(|c| c.scale != scale || c.tokens != tokens)
+        {
+            let mut cache = ApplicationUiTextCache {
+                scale,
                 tokens,
-                state,
-                // The focus outline is drawn later, above glyphs, by the
-                // existing interaction overlay pass.
-                paint_visuals.with_focus_outline(None),
-                custom_paint,
-                limits,
-            )
-            .map_err(NativeUiTextError::Ui)?;
-            rectangles
-                .draw_list(frame, &draw_list)
-                .map_err(NativeUiTextError::Ui)?
-        } else {
-            match input {
-                Some(state) => rectangles
-                    .draw_with_input(
-                        frame,
-                        root,
-                        layout,
-                        tokens,
-                        UiInputRenderOptions::new(state)
-                            .with_limits(limits)
-                            // Focus outline on the rect pass would sit under glyphs;
-                            // hosts that need both use extract_draw_list + custom order.
-                            .with_visuals(visuals.with_focus_outline(None)),
-                    )
-                    .map_err(NativeUiTextError::Ui)?,
-                None => rectangles
-                    .draw(frame, root, layout, tokens, limits)
-                    .map_err(NativeUiTextError::Ui)?,
-            }
-        };
-        let size = UiSize::new(frame.surface_size()[0], frame.surface_size()[1]);
-        let scroll_key = input.map_or(0, yuyib_ui::UiInputState::scroll_layout_fingerprint);
-        let batches = match self.batches_cache.as_ref() {
-            Some((cached_size, cached_scroll, batches))
-                if *cached_size == size && *cached_scroll == scroll_key =>
-            {
-                batches.clone()
-            }
-            _ => {
-                let mut batches = Vec::new();
-                self.collect_text(root, layout, tokens, &mut batches)?;
-                self.batches_cache = Some((size, scroll_key, batches.clone()));
-                batches
-            }
-        };
-        if batches.is_empty() {
-            return Ok(stats);
+                ..Default::default()
+            };
+            self.collect_text(root, layout, &mut cache)?;
+            self.batches_cache = Some(cache);
         }
-        let glyph_renderer = self
+        if self
+            .batches_cache
+            .as_ref()
+            .is_none_or(|cache| cache.quads == 0)
+        {
+            return Ok(());
+        }
+        let renderer = self
             .glyph_renderer
             .get_or_insert_with(|| TextGlyphRenderer::new_for_frame(frame));
-        if self.gpu_atlas.is_none() {
-            self.gpu_atlas = Some(
-                glyph_renderer
-                    .upload_atlas(frame, self.rasterizer.atlas(), self.config.gpu_limits)
-                    .map_err(NativeUiTextError::Gpu)?,
-            );
-            self.uploaded_glyph_count = self.rasterizer.atlas().glyph_count();
+        let atlas = self.rasterizer.atlas();
+        let limits = self.config.gpu_limits;
+        match &mut self.gpu_atlas {
+            Some(gpu) if gpu.size() == atlas.size() => {
+                if self.uploaded_glyph_count != atlas.glyph_count() {
+                    renderer
+                        .update_atlas(frame, gpu, atlas, limits)
+                        .map_err(NativeUiTextError::Gpu)?;
+                }
+            }
+            _ => {
+                self.gpu_atlas = Some(
+                    renderer
+                        .upload_atlas(frame, atlas, limits)
+                        .map_err(NativeUiTextError::Gpu)?,
+                );
+            }
         }
-        let Some(gpu_atlas) = self.gpu_atlas.as_mut() else {
-            return Ok(stats);
+        self.uploaded_glyph_count = atlas.glyph_count();
+        Ok(())
+    }
+
+    fn draw_run(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        ids: &[WidgetId],
+    ) -> Result<(), NativeUiTextError> {
+        let Some(cache) = &self.batches_cache else {
+            return Ok(());
         };
-        let viewport = TextViewport::new(0, 0, frame.surface_size()[0], frame.surface_size()[1]);
-        let cpu_glyphs = self.rasterizer.atlas().glyph_count();
-        if cpu_glyphs != self.uploaded_glyph_count {
-            glyph_renderer
-                .update_atlas(
-                    frame,
-                    gpu_atlas,
-                    self.rasterizer.atlas(),
-                    self.config.gpu_limits,
-                )
-                .map_err(NativeUiTextError::Gpu)?;
-            self.uploaded_glyph_count = cpu_glyphs;
+        let mut batches = ids
+            .iter()
+            .filter_map(|id| cache.widgets.get(id))
+            .filter(|text| !text.draw_list.quads().is_empty())
+            .peekable();
+        if batches.peek().is_none() {
+            return Ok(());
         }
-        for batch in &batches {
+        let (Some(renderer), Some(atlas)) = (&mut self.glyph_renderer, &self.gpu_atlas) else {
+            return Err(NativeUiTextError::Gpu(
+                TextGpuRenderError::RendererStateUnavailable,
+            ));
+        };
+        let [width, height] = frame.surface_size();
+        let viewport = TextViewport::new(0, 0, width, height);
+        while let Some(batch) = batches.next() {
+            // A single caption can use the retained draw list directly.
+            let mut glyphs = std::borrow::Cow::Borrowed(&batch.draw_list);
+            while let Some(next) = batches.next_if(|next| {
+                next.clip == batch.clip
+                    && next.draw_list.atlas_size() == batch.draw_list.atlas_size()
+            }) {
+                glyphs
+                    .to_mut()
+                    .append(&next.draw_list)
+                    .map_err(|_| NativeUiTextError::MetricsOutsideUiRange)?;
+            }
             let options = TextGlyphDrawOptions::new(viewport)
                 .with_limits(self.config.gpu_limits)
                 .with_clip(batch.clip);
-            let _ = glyph_renderer
-                .draw(frame, gpu_atlas, &batch.draw_list, options)
+            renderer
+                .draw(frame, atlas, &glyphs, options)
                 .map_err(NativeUiTextError::Gpu)?;
         }
-        let overlays = interaction_overlays(input, layout);
-        if !overlays.is_empty() {
-            let _ = rectangles
-                .draw_rectangles(frame, &overlays)
-                .map_err(NativeUiTextError::Ui)?;
-        }
-        Ok(stats)
+        Ok(())
     }
 
     fn collect_text(
         &mut self,
         widget: &Widget,
         layout: &UiLayout,
-        tokens: UiTokens,
-        batches: &mut Vec<ApplicationUiTextBatch>,
+        cache: &mut ApplicationUiTextCache,
     ) -> Result<(), NativeUiTextError> {
         let bounds = layout
             .bounds(widget.id())
             .ok_or(NativeUiTextError::MetricsOutsideUiRange)?;
-        if let Some(content) = widget.text() {
-            self.collect_widget_text(widget, layout, bounds, tokens, content, batches)?;
+        if let Some(content) = widget.text()
+            && layout.clip(widget.id()).is_none_or(|clip| {
+                yuyib_ui_render::UiClipRect::new(clip)
+                    .intersection(bounds)
+                    .is_some()
+            })
+        {
+            self.collect_widget_text(widget, layout, bounds, content, cache)?;
         }
         for child in widget.children() {
-            self.collect_text(child, layout, tokens, batches)?;
+            self.collect_text(child, layout, cache)?;
         }
         Ok(())
     }
@@ -1072,9 +1068,8 @@ impl ApplicationUiText {
         widget: &Widget,
         layout: &UiLayout,
         bounds: yuyib_ui::Rect,
-        tokens: UiTokens,
         content: &str,
-        batches: &mut Vec<ApplicationUiTextBatch>,
+        cache: &mut ApplicationUiTextCache,
     ) -> Result<(), NativeUiTextError> {
         let padding = widget.style().padding;
         let padded = yuyib_ui::Rect {
@@ -1109,12 +1104,25 @@ impl ApplicationUiText {
         if inner.size.width == 0 || inner.size.height == 0 {
             return Ok(());
         }
+        let physical = cache
+            .scale
+            .physical_rect(inner)
+            .map_err(NativeUiTextError::Ui)?;
+        if physical.size.width == 0 || physical.size.height == 0 {
+            return Ok(());
+        }
+        let mut options = self.layout_options(widget, bounds.size);
+        let factor = cache.scale.factor() as f32;
+        options.font_size *= factor;
+        options.line_height *= factor;
+        options.max_width = options.max_width.map(|_| to_f32(physical.size.width));
         let shaped = self
             .engine
-            .shape(content, self.layout_options(widget, bounds.size))
+            .shape(content, options)
             .map_err(NativeUiTextError::Shape)?;
         let color = text_color(
-            tokens
+            cache
+                .tokens
                 .colors
                 .resolve(widget.style().foreground.unwrap_or(ColorToken::Text)),
         );
@@ -1122,10 +1130,22 @@ impl ApplicationUiText {
             .rasterizer
             .rasterize(&shaped, color)
             .map_err(NativeUiTextError::Rasterize)?;
-        let translated = text_frame
+        let draw_list = text_frame
             .draw_list()
-            .translated(to_f32_i32(inner.origin.x), to_f32_i32(inner.origin.y));
-        push_text_batch(batches, text_clip_rect(layout, widget.id()), &translated)?;
+            .translated(to_f32_i32(physical.origin.x), to_f32_i32(physical.origin.y));
+        let limit = self.config.gpu_limits.max_quads;
+        cache.quads = cache.quads.saturating_add(draw_list.quads().len());
+        if cache.quads > limit {
+            return Err(NativeUiTextError::Gpu(TextGpuRenderError::TooManyQuads {
+                actual: cache.quads,
+                limit,
+            }));
+        }
+        let clip =
+            text_clip_rect(layout, widget.id(), cache.scale).map_err(NativeUiTextError::Ui)?;
+        cache
+            .widgets
+            .insert(widget.id(), ApplicationUiTextBatch { clip, draw_list });
         Ok(())
     }
 
@@ -1137,13 +1157,22 @@ impl ApplicationUiText {
         layout: &UiLayout,
         tokens: UiTokens,
     ) -> Result<usize, NativeUiTextError> {
-        let mut batches = Vec::new();
-        self.collect_text(root, layout, tokens, &mut batches)?;
-        Ok(batches
-            .iter()
-            .map(|batch| batch.draw_list.quads().len())
-            .sum())
+        let mut cache = ApplicationUiTextCache {
+            tokens,
+            ..Default::default()
+        };
+        self.collect_text(root, layout, &mut cache)?;
+        Ok(cache.quads)
     }
+}
+
+#[cfg(feature = "ui-text")]
+#[derive(Default)]
+struct ApplicationUiTextCache {
+    scale: UiScale,
+    tokens: UiTokens,
+    quads: usize,
+    widgets: std::collections::BTreeMap<WidgetId, ApplicationUiTextBatch>,
 }
 
 /// One glyph submission with a shared scroll viewport clip.
@@ -1156,39 +1185,21 @@ struct ApplicationUiTextBatch {
 
 /// Maps retained UI scroll clip into a viewport-local glyph scissor rectangle.
 #[cfg(feature = "ui-text")]
-fn text_clip_rect(layout: &UiLayout, id: yuyib_ui::WidgetId) -> Option<TextClipRect> {
-    let rect = layout.clip(id)?;
-    Some(TextClipRect::new(
+fn text_clip_rect(
+    layout: &UiLayout,
+    id: WidgetId,
+    scale: UiScale,
+) -> Result<Option<TextClipRect>, UiRenderError> {
+    let Some(clip) = layout.clip(id) else {
+        return Ok(None);
+    };
+    let rect = scale.physical_rect(clip)?;
+    Ok(Some(TextClipRect::new(
         rect.origin.x,
         rect.origin.y,
         rect.size.width,
         rect.size.height,
-    ))
-}
-
-/// Appends quads into the last batch when the clip matches; otherwise starts a new batch.
-#[cfg(feature = "ui-text")]
-fn push_text_batch(
-    batches: &mut Vec<ApplicationUiTextBatch>,
-    clip: Option<TextClipRect>,
-    quads: &TextDrawList,
-) -> Result<(), NativeUiTextError> {
-    if quads.quads().is_empty() {
-        return Ok(());
-    }
-    // An atlas resize during the frame starts a fresh batch and keeps earlier text visible.
-    if let Some(last) = batches.last_mut()
-        && last.clip == clip
-        && last.draw_list.append(quads).is_ok()
-    {
-        return Ok(());
-    }
-    let mut draw_list = TextDrawList::default();
-    draw_list
-        .append(quads)
-        .map_err(|_| NativeUiTextError::MetricsOutsideUiRange)?;
-    batches.push(ApplicationUiTextBatch { clip, draw_list });
-    Ok(())
+    )))
 }
 
 #[cfg(feature = "ui-text")]
@@ -1220,104 +1231,30 @@ fn text_color(color: UiColor) -> TextColor {
     }
 }
 
-/// Builds the small high-level interaction layer after text has been drawn.
-///
-/// It intentionally uses translucent fills and a thin focus frame rather than
-/// inventing a second button style system. Applications wanting a different
-/// look can still consume `UiInputState` and render their own low-level list.
+/// Hover and pressed colours share the same clipping, DPI and geometry limits
+/// as fills and the final keyboard focus outline.
 #[cfg(feature = "ui-text")]
-fn interaction_overlays(input: Option<&UiInputState>, layout: &UiLayout) -> Vec<UiRectangle> {
-    let Some(input) = input else {
-        return Vec::new();
-    };
-    let mut overlays = Vec::new();
+fn interaction_overlays(
+    input: &UiInputState,
+    layout: &UiLayout,
+    list: &mut UiPaintList,
+) -> Result<(), UiRenderError> {
     for (widget, color) in [
-        (
-            input.hovered(),
-            UiColor {
-                red: u8::MAX,
-                green: u8::MAX,
-                blue: u8::MAX,
-                alpha: 24,
-            },
-        ),
-        (
-            input.pressed(),
-            UiColor {
-                red: 0,
-                green: 0,
-                blue: 0,
-                alpha: 56,
-            },
-        ),
+        (input.hovered(), UiColor::rgba(255, 255, 255, 24)),
+        (input.pressed(), UiColor::rgba(0, 0, 0, 56)),
     ] {
         if let Some(widget) = widget
             && let Some(bounds) = layout.bounds(widget)
         {
-            overlays.push(UiRectangle {
+            list.push_overlay(UiRectangle {
                 widget,
                 bounds,
                 color,
-                clip: None,
-            });
+                clip: layout.clip(widget).map(yuyib_ui_render::UiClipRect::new),
+            })?;
         }
     }
-    let Some(widget) = input.focused() else {
-        return overlays;
-    };
-    let Some(bounds) = layout.bounds(widget) else {
-        return overlays;
-    };
-    let thickness = 2_u32.min(bounds.size.width / 2).min(bounds.size.height / 2);
-    if thickness == 0 {
-        return overlays;
-    }
-    let color = UiColor::rgb(250, 204, 21);
-    let right = bounds.origin.x.saturating_add(
-        i32::try_from(bounds.size.width.saturating_sub(thickness)).unwrap_or(i32::MAX),
-    );
-    let bottom = bounds.origin.y.saturating_add(
-        i32::try_from(bounds.size.height.saturating_sub(thickness)).unwrap_or(i32::MAX),
-    );
-    overlays.extend([
-        UiRectangle {
-            widget,
-            bounds: yuyib_ui::Rect {
-                origin: bounds.origin,
-                size: UiSize::new(bounds.size.width, thickness),
-            },
-            color,
-            clip: None,
-        },
-        UiRectangle {
-            widget,
-            bounds: yuyib_ui::Rect {
-                origin: yuyib_ui::Point::new(bounds.origin.x, bottom),
-                size: UiSize::new(bounds.size.width, thickness),
-            },
-            color,
-            clip: None,
-        },
-        UiRectangle {
-            widget,
-            bounds: yuyib_ui::Rect {
-                origin: bounds.origin,
-                size: UiSize::new(thickness, bounds.size.height),
-            },
-            color,
-            clip: None,
-        },
-        UiRectangle {
-            widget,
-            bounds: yuyib_ui::Rect {
-                origin: yuyib_ui::Point::new(right, bounds.origin.y),
-                size: UiSize::new(thickness, bounds.size.height),
-            },
-            color,
-            clip: None,
-        },
-    ]);
-    overlays
+    Ok(())
 }
 
 #[cfg(feature = "ui-text")]
@@ -1363,6 +1300,8 @@ impl ApplicationUi {
             visuals: UiVisualStyle::default(),
             layout: None,
             renderer: None,
+            images: None,
+            scale: UiScale::default(),
             #[cfg(feature = "ui-text")]
             text: None,
             input: None,
@@ -1370,6 +1309,65 @@ impl ApplicationUi {
             custom_paint: None,
             active: None,
         }
+    }
+
+    /// Enables textured widgets. A missing visible key is an explicit render
+    /// error. Without this opt-in, existing background-only placeholders remain
+    /// supported. Keep a clone of the registry for live replacements.
+    #[must_use]
+    pub fn with_images(mut self, images: UiImages) -> Self {
+        self.images = Some(images);
+        self
+    }
+
+    /// The active CPU image registry, if textured painting is enabled.
+    #[must_use]
+    pub fn images(&self) -> Option<&UiImages> {
+        self.images.as_ref()
+    }
+
+    /// Drops resident textures without discarding decoded sources.
+    pub fn invalidate_images(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.invalidate_images();
+        }
+    }
+
+    /// Sets the logical-to-physical scale when no input adapter is installed.
+    /// A Winit adapter's explicit DPI policy takes precedence.
+    #[must_use]
+    pub fn with_scale(mut self, scale: UiScale) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Effective scale for layout, painting and pointer coordinates.
+    #[must_use]
+    pub fn scale(&self) -> UiScale {
+        match self.input.as_ref().map(|input| input.adapter.dpi_policy()) {
+            Some(UiDpiPolicy::PhysicalPixels) => UiScale::default(),
+            Some(UiDpiPolicy::LogicalPixels { scale_factor }) => {
+                UiScale::new(scale_factor).expect("WinitUiAdapter validated the scale")
+            }
+            None => self.scale,
+        }
+    }
+
+    fn change_scale(&mut self, scale_factor: f64) -> Result<bool, WinitUiError> {
+        let Some(input) = &mut self.input else {
+            return Ok(false);
+        };
+        let UiDpiPolicy::LogicalPixels { scale_factor: old } = input.adapter.dpi_policy() else {
+            return Ok(false);
+        };
+        if old == scale_factor {
+            return Ok(false);
+        }
+        // Pending pointer positions belong to the old coordinate space.
+        input.adapter = WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor })?;
+        input.state.clear_pointer();
+        self.layout = None;
+        Ok(true)
     }
 
     /// Replaces resolved native UI colour and spacing tokens.
@@ -1464,6 +1462,7 @@ impl ApplicationUi {
     #[cfg(feature = "ui-text")]
     pub fn with_text(mut self, config: NativeUiTextConfig) -> Result<Self, NativeUiTextInitError> {
         self.text = Some(ApplicationUiText::new(config)?);
+        self.layout = None;
         Ok(self)
     }
 
@@ -1602,21 +1601,33 @@ impl ApplicationUi {
             .map_err(ApplicationUiError::TextRender)
     }
 
-    fn initialize(&mut self, renderer: &Renderer) {
-        self.renderer = Some(UiRenderer::new(renderer));
-    }
-
-    /// Test helper: bind a frame-local [`UiRenderer`] and render into `frame`.
-    #[cfg(all(test, feature = "ui-text"))]
-    fn test_render_to_frame(
+    fn initialize(
         &mut self,
-        frame: &mut RenderFrame<'_>,
-    ) -> Result<UiRenderStats, ApplicationUiError> {
-        self.renderer = Some(UiRenderer::new_for_frame(frame));
-        self.render(frame)
+        renderer: &Renderer,
+        scale_factor: f64,
+    ) -> Result<(), ApplicationUiError> {
+        self.change_scale(scale_factor)
+            .map_err(ApplicationUiError::Input)?;
+        self.renderer = Some(UiRenderer::new(renderer));
+        #[cfg(feature = "ui-text")]
+        if let Some(text) = &mut self.text {
+            text.reset_gpu();
+        }
+        Ok(())
     }
 
     fn handle_window_event(&mut self, event: &WindowEvent) -> bool {
+        if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+            return match self.change_scale(*scale_factor) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    if let Some(input) = &mut self.input {
+                        input.pending_error = Some(error);
+                    }
+                    true
+                }
+            };
+        }
         if !self.is_active() {
             return false;
         }
@@ -1642,7 +1653,7 @@ impl ApplicationUi {
         {
             return Err(ApplicationUiError::Input(error));
         }
-        self.layout_for(size)?;
+        self.layout_for(self.scale().logical_size(size)?)?;
         let Self {
             tree,
             layout,
@@ -1670,82 +1681,85 @@ impl ApplicationUi {
         Ok(())
     }
 
-    fn render(&mut self, frame: &mut RenderFrame<'_>) -> Result<UiRenderStats, ApplicationUiError> {
+    /// Draws the same overlay used by [`Application`] to a full surface or
+    /// headless frame. A different device or format recreates GPU resources.
+    /// No window or file access is required for a decoded image registry.
+    ///
+    /// # Errors
+    ///
+    /// Propagates layout, missing texture, budget, publication and text errors.
+    /// Use the low-level renderer for a sub-viewport.
+    pub fn render_to_frame(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+    ) -> Result<UiPaintStats, ApplicationUiError> {
         if !self.is_active() {
-            return Ok(UiRenderStats::default());
+            return Ok(UiPaintStats::default());
+        }
+        if frame.draw_size() != frame.surface_size() {
+            return Err(ApplicationUiError::Render(
+                UiRenderError::IncompatibleTarget,
+            ));
         }
         let [width, height] = frame.surface_size();
-        self.layout_for(UiSize::new(width, height))?;
-        let layout = self
-            .cached_layout()
-            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?
-            .clone();
-        let renderer = self
+        let scale = self.scale();
+        self.layout_for(scale.logical_size(UiSize::new(width, height))?)?;
+        if self
             .renderer
             .as_ref()
+            .is_none_or(|renderer| !renderer.matches_frame(frame))
+        {
+            self.renderer = Some(UiRenderer::new_for_frame(frame));
+            #[cfg(feature = "ui-text")]
+            if let Some(text) = &mut self.text {
+                text.reset_gpu();
+            }
+        }
+        let renderer = self
+            .renderer
+            .as_mut()
             .ok_or(ApplicationUiError::NotInitialized)?;
-        #[cfg(feature = "ui-text")]
-        let input = self.input.as_ref().map(|value| &value.state);
-        #[cfg(feature = "ui-text")]
-        let visuals = self.visuals;
+        let (_, _, layout) = self
+            .layout
+            .as_ref()
+            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        let default_input = UiInputState::default();
+        let input = self
+            .input
+            .as_ref()
+            .map_or(&default_input, |value| &value.state);
+        let visuals = self
+            .input
+            .as_ref()
+            .map_or(UiVisualStyle::none(), |_| self.visuals);
+        let options = UiInputRenderOptions::new(input)
+            .with_limits(self.limits)
+            .with_visuals(visuals);
+        let list = UiPaintList::extract(
+            self.tree.root(),
+            layout,
+            self.tokens,
+            options,
+            self.custom_paint.as_mut(),
+        )?;
         #[cfg(feature = "ui-text")]
         if let Some(text) = &mut self.text {
-            let custom_paint = self.custom_paint.as_mut();
-            return text
-                .render(
-                    frame,
-                    renderer,
-                    self.tree.root(),
-                    &layout,
-                    self.tokens,
-                    self.limits,
-                    visuals,
-                    input,
-                    custom_paint,
-                )
-                .map_err(ApplicationUiError::TextRender);
+            let mut list = list;
+            interaction_overlays(input, layout, &mut list)?;
+            text.prepare(frame, self.tree.root(), layout, self.tokens, scale)
+                .map_err(ApplicationUiError::TextRender)?;
+            return renderer.draw_paint_list_with_text(
+                frame,
+                &list,
+                self.images.as_ref(),
+                scale,
+                |frame, ids| {
+                    text.draw_run(frame, ids)
+                        .map_err(ApplicationUiError::TextRender)
+                },
+            );
         }
-        if let Some(custom_paint) = self.custom_paint.as_mut() {
-            let default_input = UiInputState::default();
-            let input = self
-                .input
-                .as_ref()
-                .map_or(&default_input, |value| &value.state);
-            let visuals = if self.input.is_some() {
-                self.visuals
-            } else {
-                UiVisualStyle::none()
-            };
-            let draw_list = extract_draw_list_with_input_and_custom_paint(
-                self.tree.root(),
-                &layout,
-                self.tokens,
-                input,
-                visuals,
-                custom_paint,
-                self.limits,
-            )
-            .map_err(ApplicationUiError::Render)?;
-            return renderer
-                .draw_list(frame, &draw_list)
-                .map_err(ApplicationUiError::Render);
-        }
-        if let Some(input) = &self.input {
-            return renderer
-                .draw_with_input(
-                    frame,
-                    self.tree.root(),
-                    &layout,
-                    self.tokens,
-                    UiInputRenderOptions::new(&input.state)
-                        .with_limits(self.limits)
-                        .with_visuals(self.visuals),
-                )
-                .map_err(ApplicationUiError::Render);
-        }
-        renderer
-            .draw(frame, self.tree.root(), &layout, self.tokens, self.limits)
-            .map_err(ApplicationUiError::Render)
+        Ok(renderer.draw_paint_list(frame, &list, self.images.as_ref(), scale)?)
     }
 
     /// CPU extract of the current overlay as a [`UiDrawList`] (no GPU).
@@ -1804,8 +1818,8 @@ impl ApplicationUi {
 
     /// CPU extract of [`yuyib_ui::WidgetKind::Image`] quads (no GPU).
     ///
-    /// Layouts for `size` first. The host resolves [`yuyib_ui::UiImageId`] to
-    /// textures; this method only returns destination bounds and clip.
+    /// Layouts for the logical `size` first. The list includes both the
+    /// clipped and original rectangles for UV-correct custom passes.
     ///
     /// # Errors
     ///
@@ -1884,7 +1898,7 @@ pub const DIALOGUE_CONTINUE_WIDGET_KEY: &str = "dlg-continue";
 /// Plain UI payload for [`dialogue_overlay_tree`].
 ///
 /// Kept renderer/gameplay-agnostic so `yuyib-app` does not depend on
-/// `yuyib-gameplay`. Hosts map [`yuyib_gameplay::DialoguePresentation`] into
+/// `yuyib-gameplay`. Hosts map `yuyib_gameplay::DialoguePresentation` into
 /// this struct (see the `dialogue_choice_flow` example).
 #[cfg(feature = "ui")]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2043,11 +2057,18 @@ pub enum ApplicationUiError {
     LayoutCacheUnavailable,
     /// Winit event conversion or retained UI input dispatch failed.
     Input(WinitUiError),
-    /// Rectangle extraction, upload, or WGPU recording failed.
+    /// Geometry, image publication or WGPU recording failed.
     Render(UiRenderError),
     /// Native text rasterization or its ordered UI pass failed.
     #[cfg(feature = "ui-text")]
     TextRender(NativeUiTextError),
+}
+
+#[cfg(feature = "ui")]
+impl From<UiRenderError> for ApplicationUiError {
+    fn from(error: UiRenderError) -> Self {
+        Self::Render(error)
+    }
 }
 
 #[cfg(feature = "ui")]
@@ -2519,8 +2540,11 @@ impl ApplicationHandler for ApplicationHost {
         };
 
         #[cfg(feature = "ui")]
-        if let Some(ui) = &mut self.application.ui {
-            ui.initialize(&renderer);
+        if let Some(ui) = &mut self.application.ui
+            && let Err(error) = ui.initialize(&renderer, window.raw().scale_factor())
+        {
+            self.fail(event_loop, ApplicationError::Ui(error));
+            return;
         }
 
         window.request_redraw();
@@ -2722,7 +2746,7 @@ impl ApplicationHandler for ApplicationHost {
                     }
                     #[cfg(feature = "ui")]
                     if let Some(ui) = ui
-                        && let Err(error) = ui.render(frame)
+                        && let Err(error) = ui.render_to_frame(frame)
                     {
                         ui_error = Some(error);
                     }
@@ -3149,7 +3173,7 @@ mod tests {
             .with_choices(vec![("dlg-choice:yes".into(), "Yes".into())]);
         let tree = dialogue_overlay_tree(&content).expect("dialogue tree");
         let mut ui = ApplicationUi::new(tree);
-        assert!(ui.tree().root().children().len() >= 1);
+        assert!(!ui.tree().root().children().is_empty());
         let next = dialogue_overlay_tree(&DialogueOverlayContent::line("Bye")).expect("next");
         ui.replace_tree(next);
         assert!(ui.cached_layout().is_none());
@@ -3238,7 +3262,12 @@ mod tests {
             .bounds(WidgetId::from_key("scroll"))
             .expect("scroll bounds");
         assert_eq!(
-            super::text_clip_rect(&layout, WidgetId::from_key("inside")),
+            super::text_clip_rect(
+                &layout,
+                WidgetId::from_key("inside"),
+                super::UiScale::default()
+            )
+            .unwrap(),
             Some(TextClipRect::new(
                 scroll.origin.x,
                 scroll.origin.y,
@@ -3247,7 +3276,12 @@ mod tests {
             ))
         );
         assert_eq!(
-            super::text_clip_rect(&layout, WidgetId::from_key("outside")),
+            super::text_clip_rect(
+                &layout,
+                WidgetId::from_key("outside"),
+                super::UiScale::default()
+            )
+            .unwrap(),
             None
         );
     }
@@ -3315,7 +3349,12 @@ mod tests {
             .clip(WidgetId::from_key("outer"))
             .expect("outer clip");
         assert_eq!(
-            super::text_clip_rect(&layout, WidgetId::from_key("nested")),
+            super::text_clip_rect(
+                &layout,
+                WidgetId::from_key("nested"),
+                super::UiScale::default()
+            )
+            .unwrap(),
             Some(TextClipRect::new(
                 inner.origin.x,
                 inner.origin.y,
@@ -3507,12 +3546,12 @@ mod tests {
         let clear = yuyib_render::ClearColor::linear(0.0, 0.0, 0.0, 1.0);
         let capture = gpu
             .render_and_capture_rgba8(clear, |frame| {
-                ui.test_render_to_frame(frame).expect("render ui+text");
+                ui.render_to_frame(frame).expect("render ui+text");
             })
             .expect("capture");
 
         let mut bright = 0_u32;
-        for pixel in capture.pixels().chunks_exact(4) {
+        for pixel in capture.pixels().as_chunks::<4>().0 {
             // Glyphs are white; button fill is near-black. Count near-white texels.
             if pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200 {
                 bright += 1;
@@ -3522,5 +3561,208 @@ mod tests {
             bright > 30,
             "ApplicationUi text pass produced no visible glyphs (bright={bright})"
         );
+    }
+}
+
+#[cfg(all(test, feature = "ui"))]
+mod textured_ui_tests {
+    use super::*;
+    use yuyib_platform::winit::{
+        dpi::PhysicalPosition,
+        event::{ElementState, MouseButton},
+    };
+    use yuyib_render::{CapturedFrameRgba8, OffscreenRenderer};
+    use yuyib_ui::UiImageId;
+
+    const ICON: UiImageId = UiImageId::new(1);
+    const BLACK: ClearColor = ClearColor::linear(0.0, 0.0, 0.0, 1.0);
+
+    fn id(name: &str) -> WidgetId {
+        WidgetId::from_key(name)
+    }
+
+    fn bounds(x: i32, width: u32) -> LayoutConstraints {
+        LayoutConstraints::auto()
+            .with_width(Dimension::Points(width))
+            .with_height(Dimension::Points(32))
+            .with_absolute_position(Point::new(x, 0))
+    }
+
+    fn icon_tree() -> UiTree {
+        UiBuilder::new(id("root"), LayoutKind::Absolute)
+            .child(
+                Widget::image(id("icon"), ICON)
+                    .with_constraints(bounds(8, 24))
+                    .with_style(
+                        WidgetStyle::default()
+                            .with_background(ColorToken::Custom(UiColor::rgb(10, 20, 30))),
+                    ),
+            )
+            .build()
+            .unwrap()
+    }
+
+    fn capture(
+        gpu: &mut OffscreenRenderer,
+        ui: &mut ApplicationUi,
+        uploads: usize,
+    ) -> CapturedFrameRgba8 {
+        gpu.render_and_capture_rgba8(BLACK, |frame| {
+            let stats = ui.render_to_frame(frame).unwrap();
+            assert_eq!(stats.uploads, uploads);
+        })
+        .unwrap()
+    }
+
+    fn pointer(x: f64, y: f64) -> WindowEvent {
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(x, y),
+        }
+    }
+
+    fn button(state: ElementState) -> WindowEvent {
+        WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: MouseButton::Left,
+        }
+    }
+
+    #[test]
+    fn dpi_changes_relayout_and_drop_stale_pointer_events_without_losing_focus() {
+        let tree = UiBuilder::new(id("root"), LayoutKind::Absolute)
+            .child(Widget::button(id("tool"), "Open").with_constraints(bounds(8, 24)))
+            .build()
+            .unwrap();
+        let adapter =
+            WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 2.0 }).unwrap();
+        let mut ui = ApplicationUi::new(tree).with_winit_input(adapter, |_| {});
+        let screen = UiSize::new(160, 80);
+        use yuyib_platform::winit::keyboard::{KeyCode, PhysicalKey};
+        assert_eq!(
+            ui.input
+                .as_mut()
+                .unwrap()
+                .adapter
+                .handle_key_code(PhysicalKey::Code(KeyCode::Tab), ElementState::Pressed),
+            WinitUiUpdate::Buffered
+        );
+        assert!(ui.handle_window_event(&pointer(48.0, 24.0)));
+        assert!(ui.handle_window_event(&button(ElementState::Pressed)));
+        ui.emit_input(screen).unwrap();
+        assert_eq!(
+            ui.cached_layout().unwrap().bounds(id("root")).unwrap().size,
+            UiSize::new(80, 40)
+        );
+        assert_eq!(ui.input.as_ref().unwrap().state.pressed(), Some(id("tool")));
+        assert_eq!(ui.input.as_ref().unwrap().state.focused(), Some(id("tool")));
+        assert!(ui.handle_window_event(&button(ElementState::Released)));
+        assert!(ui.change_scale(1.25).unwrap());
+        assert!(!ui.change_scale(1.25).unwrap());
+        assert!(ui.change_scale(0.0).is_err());
+        assert!(ui.cached_layout().is_none());
+        ui.emit_input(screen).unwrap();
+        let state = &ui.input.as_ref().unwrap().state;
+        assert_eq!(state.focused(), Some(id("tool")));
+        assert_eq!(state.pressed(), None);
+        assert_eq!(state.hovered(), None);
+        assert_eq!(
+            ui.cached_layout().unwrap().bounds(id("root")).unwrap().size,
+            UiSize::new(128, 64)
+        );
+        assert!(ui.handle_window_event(&pointer(48.0, 24.0)));
+        ui.emit_input(screen).unwrap();
+        assert_eq!(ui.input.as_ref().unwrap().state.hovered(), None);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or DX12 adapter"]
+    fn application_reuses_sources_across_dpi_devices_and_invalidations() {
+        let mut gpu = OffscreenRenderer::new(80, 64).unwrap();
+        let mut ui = ApplicationUi::new(icon_tree()).with_scale(UiScale::new(2.0).unwrap());
+        let background = capture(&mut gpu, &mut ui, 0);
+        assert_eq!(&background.pixels()[16 * 4..17 * 4], &[10, 20, 30, 255]);
+        let images = UiImages::default();
+        ui = ui.with_images(images.clone());
+        gpu.render_frame(BLACK, |frame| {
+            assert!(matches!(
+                ui.render_to_frame(frame),
+                Err(ApplicationUiError::Render(UiRenderError::Image(
+                    UiImageError::Missing(ICON)
+                )))
+            ));
+        });
+        images
+            .insert_rgba8(ICON, UiSize::new(1, 1), &[3, 121, 242, 255])
+            .unwrap();
+        let first = capture(&mut gpu, &mut ui, 1);
+        for (index, &pixel) in first.pixels().as_chunks::<4>().0.iter().enumerate() {
+            let expected = if (16..64).contains(&(index % 80)) {
+                [3, 121, 242, 255]
+            } else {
+                [0, 0, 0, 255]
+            };
+            assert_eq!(pixel, expected);
+        }
+        assert!(first == capture(&mut gpu, &mut ui, 0));
+        ui.invalidate_images();
+        assert!(first == capture(&mut gpu, &mut ui, 1));
+        let mut other = OffscreenRenderer::new(80, 64).unwrap();
+        assert!(first == capture(&mut other, &mut ui, 1));
+        images
+            .insert_rgba8(ICON, UiSize::new(1, 1), &[7, 8, 9, 255])
+            .unwrap();
+        ui = ui.with_scale(UiScale::new(1.25).unwrap());
+        let changed = capture(&mut other, &mut ui, 1);
+        assert_eq!(&changed.pixels()[10 * 4..11 * 4], &[7, 8, 9, 255]);
+        assert_eq!(&changed.pixels()[40 * 4..41 * 4], &[0, 0, 0, 255]);
+        assert_eq!(ui.images().unwrap().len(), 1);
+    }
+
+    #[cfg(all(feature = "ui-text", target_os = "windows"))]
+    #[test]
+    #[ignore = "requires a Vulkan or DX12 adapter and Segoe UI"]
+    fn glyph_runs_obey_icon_occlusion_in_both_directions_at_fractional_dpi() {
+        let font = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap())
+            .join("Fonts")
+            .join("segoeui.ttf");
+        let text = |name, x| {
+            Widget::label(id(name), "Folder")
+                .with_constraints(bounds(x, 96))
+                .with_style(
+                    WidgetStyle::default()
+                        .with_foreground(ColorToken::Custom(UiColor::rgb(255, 255, 255))),
+                )
+        };
+        let icon = |name, x| Widget::image(id(name), ICON).with_constraints(bounds(x, 96));
+        let tree = UiBuilder::new(id("root"), LayoutKind::Absolute)
+            .child(text("below", 0))
+            .child(icon("cover", 0))
+            .child(icon("underlay", 96))
+            .child(text("above", 96))
+            .build()
+            .unwrap();
+        let images = UiImages::default();
+        images
+            .insert_rgba8(ICON, UiSize::new(1, 1), &[32, 64, 96, 255])
+            .unwrap();
+        let mut ui = ApplicationUi::new(tree)
+            .with_images(images)
+            .with_scale(UiScale::new(1.5).unwrap())
+            .with_text(NativeUiTextConfig::new(FontSource::file(font)))
+            .unwrap();
+        let mut gpu = OffscreenRenderer::new(288, 48).unwrap();
+        let first = capture(&mut gpu, &mut ui, 1);
+        let mut bright = 0;
+        for (index, &pixel) in first.pixels().as_chunks::<4>().0.iter().enumerate() {
+            if index % 288 < 144 {
+                assert_eq!(pixel, [32, 64, 96, 255]);
+            } else if pixel[0] > 200 {
+                bright += 1;
+            }
+        }
+        assert!(bright > 60);
+        assert!(first == capture(&mut gpu, &mut ui, 0));
     }
 }
