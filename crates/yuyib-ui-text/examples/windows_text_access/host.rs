@@ -1,17 +1,13 @@
-use std::{
-    error::Error,
-    os::windows::process::CommandExt,
-    path::PathBuf,
-    process::{Child, Command},
-    time::{Duration, Instant},
-};
+use std::{error::Error, path::PathBuf, time::Duration};
+
+mod client;
 
 use winit::{
+    self,
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::{Window, WindowId},
 };
 use yuyib_ui_text::{
@@ -25,9 +21,8 @@ struct Probe {
     engine: TextEngine,
     field: TextEditor,
     proxy: EventLoopProxy<()>,
+    client: Option<client::Client>,
     bridge: Option<WindowsTextAdapter>,
-    client: Option<Child>,
-    deadline: Instant,
     result: Option<Result<()>>,
 }
 
@@ -58,31 +53,17 @@ impl Probe {
                 .with_visible(false)
                 .with_active(false),
         )?;
-        let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
-            return Err("expected Win32".into());
-        };
         let scale = window.scale_factor();
         let initial = self.snapshot(scale)?;
         let proxy = self.proxy.clone();
         let bridge = WindowsTextAdapter::attach(window, initial, move || {
             let _ = proxy.send_event(());
         })?;
-        let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot")?);
-        let client = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-            ])
-            .arg(include_str!("probe.ps1"))
-            .env("YUYIB_TEXT_PROBE_HANDLE", handle.hwnd.get().to_string())
-            .env("YUYIB_TEXT_PROBE_PID", std::process::id().to_string())
-            .env("YUYIB_TEXT_PROBE_SCALE", scale.to_string())
-            .spawn()?;
+        let dimensions = [
+            (364.0 * scale).round() as u32,
+            (128.0 * scale).round() as u32,
+        ];
+        let client = client::Client::start(bridge.window(), dimensions, None, false)?;
         self.bridge = Some(bridge);
         self.client = Some(client);
         Ok(())
@@ -95,6 +76,14 @@ impl Probe {
         let Some((view, request)) = bridge.next_request() else {
             return Ok(());
         };
+        if bridge.window().has_focus()
+            || matches!(
+                request.action,
+                yuyib_ui_text::accessibility::accesskit::Action::Focus
+            )
+        {
+            return Err("unexpected focus during UI Automation".into());
+        }
         view.apply(&mut self.field, &request)?;
         let snapshot = self.snapshot(bridge.window().scale_factor())?;
         self.bridge.as_mut().unwrap().publish(snapshot);
@@ -105,8 +94,8 @@ impl Probe {
         let Some(client) = &mut self.client else {
             return Ok(false);
         };
-        if let Some(status) = client.try_wait()? {
-            if !status.success() || self.field.text() != "新しい値" {
+        if client.done()? {
+            if self.field.text() != client::FINAL {
                 return Err("UI Automation client did not commit the expected value".into());
             }
             let bridge = self.bridge.as_ref().unwrap();
@@ -115,19 +104,11 @@ impl Probe {
             }
             return Ok(true);
         }
-        if Instant::now() >= self.deadline {
-            return Err("UI Automation client timed out".into());
-        }
         Ok(false)
     }
 
     fn finish(&mut self, events: &ActiveEventLoop, result: Result<()>) {
-        if let Some(mut client) = self.client.take() {
-            if result.is_err() {
-                let _ = client.kill();
-            }
-            let _ = client.wait();
-        }
+        self.client = None;
         self.result = Some(result);
         events.exit();
     }
@@ -149,6 +130,9 @@ impl ApplicationHandler for Probe {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::Focused(true)) {
+            self.finish(events, Err("unexpected keyboard focus".into()));
+        }
         if matches!(event, WindowEvent::CloseRequested) {
             self.finish(events, Err("closed before UI Automation completed".into()));
         }
@@ -176,7 +160,7 @@ pub fn run() -> Result<()> {
             PathBuf::from(std::env::var_os("WINDIR").unwrap_or_default()).join("Fonts/segoeui.ttf")
         });
     let engine = TextEngine::from_source(FontSource::file(path), TextLimits::default())?;
-    let mut field = TextEditor::new("A🚀е\u{301}漢\nאב", TextEditLimits::default())?;
+    let mut field = TextEditor::new(client::SAMPLE, TextEditLimits::default())?;
     field.set_focused(true);
     let events = EventLoop::new()?;
     let mut probe = Probe {
@@ -185,7 +169,6 @@ pub fn run() -> Result<()> {
         proxy: events.create_proxy(),
         bridge: None,
         client: None,
-        deadline: Instant::now() + Duration::from_secs(20),
         result: None,
     };
     events.run_app(&mut probe)?;

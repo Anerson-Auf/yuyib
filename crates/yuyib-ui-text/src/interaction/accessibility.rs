@@ -93,6 +93,22 @@ pub struct TextSnapshot {
 }
 
 impl TextEditor {
+    /// Checks the current display value against AccessKit's one-byte
+    /// UTF-8 length for each grapheme, without reshaping or building a tree.
+    ///
+    /// # Errors
+    /// Returns [`AccessError::GraphemeTooLong`] if a cluster exceeds 255 bytes.
+    pub fn check_accessible_graphemes(&self) -> Result<(), AccessError> {
+        if self
+            .display_stops()
+            .windows(2)
+            .any(|w| w[1] - w[0] > usize::from(u8::MAX))
+        {
+            return Err(AccessError::GraphemeTooLong);
+        }
+        Ok(())
+    }
+
     /// Exposes a measured [`Self::display_text`] as one editable AccessKit tree.
     ///
     /// Pass a layout produced by [`Self::layout_at`] from a fresh measurement of
@@ -366,13 +382,7 @@ impl TextSnapshot {
             }
             _ => return Err(AccessError::UnsupportedAction),
         }
-        if editor
-            .display_stops()
-            .windows(2)
-            .any(|w| w[1] - w[0] > usize::from(u8::MAX))
-        {
-            return Err(AccessError::GraphemeTooLong);
-        }
+        editor.check_accessible_graphemes()?;
         Ok(editor)
     }
 }

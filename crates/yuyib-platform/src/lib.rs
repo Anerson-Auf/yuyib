@@ -318,8 +318,34 @@ impl Window {
     ///
     /// Returns [`OsError`] when the operating system rejects window creation.
     pub fn create(event_loop: &ActiveEventLoop, config: &WindowConfig) -> Result<Self, OsError> {
-        let inner = event_loop.create_window(config.attributes())?;
-        if config.mode == WindowMode::Borderless
+        Self::create_with_attributes(event_loop, config.mode, config.attributes())
+    }
+
+    /// Creates an inactive window for providers that must attach before first show.
+    /// Winit can activate fullscreen windows during creation. Apply the requested
+    /// fullscreen mode through [`Self::raw`] only after installing the provider.
+    ///
+    /// # Errors
+    /// Returns [`OsError`] when the operating system rejects window creation.
+    pub fn create_hidden(
+        event_loop: &ActiveEventLoop,
+        config: &WindowConfig,
+    ) -> Result<Self, OsError> {
+        let attributes = config
+            .attributes()
+            .with_fullscreen(None)
+            .with_visible(false)
+            .with_active(false);
+        Self::create_with_attributes(event_loop, config.mode, attributes)
+    }
+
+    fn create_with_attributes(
+        event_loop: &ActiveEventLoop,
+        mode: WindowMode,
+        attributes: WindowAttributes,
+    ) -> Result<Self, OsError> {
+        let inner = event_loop.create_window(attributes)?;
+        if mode == WindowMode::Borderless
             && let Some(monitor) = event_loop.primary_monitor()
         {
             // Borderless intentionally is not Winit fullscreen: it remains a

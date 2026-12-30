@@ -76,6 +76,11 @@ pub use yuyib_ui_render::{UiDrawList, UiImageDrawList, UiVisualStyle};
 mod text_input;
 #[cfg(feature = "ui-text")]
 pub use text_input::{NativeTextInput, TextInputResponse};
+#[cfg(all(windows, feature = "windows-accessibility"))]
+#[path = "text_input/windows.rs"]
+mod windows_text;
+#[cfg(all(windows, feature = "windows-accessibility"))]
+pub use windows_text::{WindowsTextAccess, WindowsTextError};
 
 /// Render scheduling policy for a high-level application.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2048,6 +2053,9 @@ pub enum ApplicationUiError {
     /// Native text rasterization or its ordered UI pass failed.
     #[cfg(feature = "ui-text")]
     TextRender(NativeUiTextError),
+    /// The requested Windows UI Automation provider could not run.
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    TextAccess(WindowsTextError),
 }
 
 #[cfg(feature = "ui")]
@@ -2071,6 +2079,8 @@ impl fmt::Display for ApplicationUiError {
             Self::TextRender(source) => {
                 write!(formatter, "application UI text render failed: {source}")
             }
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            Self::TextAccess(source) => source.fmt(formatter),
         }
     }
 }
@@ -2086,6 +2096,8 @@ impl Error for ApplicationUiError {
             Self::Render(source) => Some(source),
             #[cfg(feature = "ui-text")]
             Self::TextRender(source) => Some(source),
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            Self::TextAccess(source) => Some(source),
             Self::NotInitialized | Self::LayoutCacheUnavailable => None,
         }
     }
@@ -2480,12 +2492,16 @@ fn cursor_control_to_restore_on_focus_gain(
     (matches!(event, WindowEvent::Focused(true)) && requested.is_none()).then_some(desired)
 }
 
-impl ApplicationHandler for ApplicationHost {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+impl ApplicationHost {
+    fn resume_with(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        create: fn(&ActiveEventLoop, &WindowConfig) -> Result<Window, OsError>,
+    ) {
         if self.window.is_some() || self.failure.is_some() {
             return;
         }
-        let window = match Window::create(event_loop, &self.application.window) {
+        let window = match create(event_loop, &self.application.window) {
             Ok(window) => window,
             Err(error) => {
                 self.fail(event_loop, ApplicationError::Window(error));
@@ -2530,6 +2546,12 @@ impl ApplicationHandler for ApplicationHost {
         }
         self.window = Some(window);
         self.renderer = Some(renderer);
+    }
+}
+
+impl ApplicationHandler for ApplicationHost {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.resume_with(event_loop, Window::create);
     }
 
     #[allow(clippy::too_many_lines)] // Event lifecycle branches remain adjacent for ordering review.

@@ -8,7 +8,7 @@ use yuyib_ui_text::{FontSource, TextAffinity, TextEditLimits, TextLimits};
 
 mod routing;
 
-fn action(action: Action, value: Option<&str>) -> ActionRequest {
+pub(super) fn action(action: Action, value: Option<&str>) -> ActionRequest {
     ActionRequest {
         action,
         data: value.map(|s| ActionData::Value(s.into())),
@@ -17,14 +17,14 @@ fn action(action: Action, value: Option<&str>) -> ActionRequest {
     }
 }
 
-fn bounds() -> Rect {
+pub(super) fn bounds() -> Rect {
     Rect {
         origin: Point::new(47, 21),
         size: Size::new(220, 76),
     }
 }
 
-fn input(text: &str, limits: TextEditLimits, shape: TextLimits) -> NativeTextInput {
+pub(super) fn input(text: &str, limits: TextEditLimits, shape: TextLimits) -> NativeTextInput {
     let path = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap())
         .join("Fonts")
         .join("segoeui.ttf");

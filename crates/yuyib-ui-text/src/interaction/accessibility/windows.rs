@@ -78,7 +78,11 @@ impl<W: FnMut()> ActionHandler for Actions<W> {
         if matches!(&request.data, Some(ActionData::Value(text)) if text.len() > snapshot.max_bytes())
             || self.sender.try_send((snapshot, request)).is_err()
         {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+            // An oversized first action has no matching queue entry. Wake
+            // once per unread batch so an idle host can report the rejection.
+            if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                (self.wake)();
+            }
             return;
         }
         (self.wake)();
@@ -97,6 +101,7 @@ pub struct WindowsTextAdapter {
 
 impl WindowsTextAdapter {
     /// Installs AccessKit on the window's owning thread before first show.
+    /// Pass the window directly or clone the `Arc<Window>` held by the renderer.
     /// `wake` should notify the event loop, for example via `EventLoopProxy`.
     /// It must not block, panic or call the editor.
     ///
@@ -107,10 +112,11 @@ impl WindowsTextAdapter {
     /// AccessKit requires exclusive ownership of the accessibility provider.
     /// It can panic if another provider is installed or Win32 registration fails.
     pub fn attach(
-        window: Window,
+        window: impl Into<Arc<Window>>,
         initial: TextSnapshot,
         wake: impl FnMut() + Send + 'static,
     ) -> Result<Self, AttachError> {
+        let window = window.into();
         if window.is_visible() != Some(false) || window.has_focus() {
             return Err(AttachError::NotHidden);
         }
@@ -134,7 +140,7 @@ impl WindowsTextAdapter {
         let adapter = SubclassingAdapter::new(hwnd, source.clone(), actions);
         Ok(Self {
             adapter,
-            window: Arc::new(window),
+            window,
             source,
             receiver,
             dropped,
@@ -184,20 +190,24 @@ fn callback_bounds_the_queue_and_preserves_the_request_snapshot() {
     let mut source = Source(Arc::new(Mutex::new(view.clone())));
     assert_eq!(source.request_initial_tree().unwrap().focus, FIELD);
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
-    let mut wakes = 0;
+    let wakes = std::cell::Cell::new(0);
     let mut actions = Actions {
         source: source.clone(),
         sender,
         dropped: Arc::new(AtomicUsize::new(0)),
-        wake: || wakes += 1,
+        wake: || wakes.set(wakes.get() + 1),
     };
     let set = |value: &str| request(Action::SetValue, Some(ActionData::Value(value.into())));
     actions.do_action(set(&"a".repeat(view.max_bytes() + 1)));
+    assert_eq!(wakes.get(), 1);
+    assert!(receiver.try_recv().is_err());
     for _ in 0..=QUEUE_CAPACITY {
         actions.do_action(set("次"));
     }
-    assert_eq!(actions.dropped.load(Ordering::Relaxed), 2);
-    assert_eq!(wakes, QUEUE_CAPACITY);
+    assert_eq!(actions.dropped.swap(0, Ordering::Relaxed), 2);
+    assert_eq!(wakes.get(), QUEUE_CAPACITY + 1);
+    actions.do_action(set("次"));
+    assert_eq!(wakes.get(), QUEUE_CAPACITY + 2);
     let (first, action) = receiver.try_recv().unwrap();
     first.apply(&mut field, &action).unwrap();
     *source.0.lock().unwrap() = Arc::new(snapshot(&field).unwrap());

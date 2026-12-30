@@ -1,7 +1,7 @@
 use yuyib_ui::{Point, Rect, Size};
 use yuyib_ui_text::accessibility::{
     AccessError, TextSnapshot,
-    accesskit::{ActionRequest, Rect as AccessRect},
+    accesskit::{Action, ActionRequest, Rect as AccessRect},
 };
 
 use super::{NativeTextInput, TextEditError, TextInputResponse};
@@ -55,8 +55,16 @@ impl NativeTextInput {
         if !self.window_focused {
             return Err(AccessError::Edit(TextEditError::Unfocused));
         }
+        self.apply_access_action(snapshot, request)
+    }
+
+    pub(super) fn apply_access_action(
+        &mut self,
+        snapshot: &TextSnapshot,
+        request: &ActionRequest,
+    ) -> Result<TextInputResponse, AccessError> {
         let next = snapshot.prepare(&self.editor, request)?;
-        if next.is_focused() != self.editor.is_focused() {
+        if matches!(request.action, Action::Focus | Action::Blur) {
             return Ok(self.set_focused(next.is_focused()));
         }
         let response = self.commit(next);

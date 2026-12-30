@@ -1,0 +1,313 @@
+use std::{ops::ControlFlow, sync::Arc};
+
+use yuyib_platform::{
+    Window as PlatformWindow,
+    winit::{application::ApplicationHandler, event::WindowEvent, event_loop::EventLoopProxy},
+};
+use yuyib_render::RendererState;
+use yuyib_ui_text::{
+    TextEditError,
+    accessibility::{
+        AccessError, TextSnapshot,
+        accesskit::{Action, ActionRequest},
+        windows::{QUEUE_CAPACITY, WindowsTextAdapter},
+    },
+};
+
+use super::{
+    ActiveEventLoop, Field, NativeTextInput, Rect, RefCell, Size, TextEditor, TextHost,
+    TextInputResponse,
+};
+use crate::{NativeUiTextError, WindowsTextAccess, WindowsTextError};
+
+#[cfg(test)]
+mod tests;
+
+pub(super) fn validate_initial(input: &NativeTextInput, label: &str) -> Result<(), AccessError> {
+    input.access_snapshot(label, input.bounds)?;
+    // A caller can supply a session already in progress. Both IME dismissal
+    // and Escape must still be representable after the provider is attached.
+    let editor = input.editor();
+    if editor.marked_range().is_some() {
+        let mut committed = editor.clone();
+        committed.cancel_preedit();
+        committed.check_accessible_graphemes()?;
+    }
+    if editor.original_text().is_some_and(|s| s != editor.text()) {
+        let mut original = editor.clone();
+        original.cancel_edit();
+        original.check_accessible_graphemes()?;
+    }
+    Ok(())
+}
+
+pub(super) struct Provider {
+    config: WindowsTextAccess,
+    proxy: EventLoopProxy<()>,
+    adapter: Option<WindowsTextAdapter>,
+    redraw: bool,
+}
+
+impl Provider {
+    pub(super) fn new(config: WindowsTextAccess, proxy: EventLoopProxy<()>) -> Self {
+        Self {
+            config,
+            proxy,
+            adapter: None,
+            redraw: false,
+        }
+    }
+
+    pub(super) fn hidden(&self) -> bool {
+        self.config.hidden.is_some()
+    }
+
+    fn reject(&mut self, error: WindowsTextError) {
+        if let Some(callback) = &mut self.config.rejected {
+            callback(error);
+        }
+    }
+
+    pub(super) fn route_native(
+        &mut self,
+        field: &RefCell<Field>,
+        event: &WindowEvent,
+    ) -> (TextInputResponse, bool) {
+        let result = field.borrow_mut().route_accessible(event);
+        match result {
+            Ok(response) => response,
+            Err(error) => {
+                self.reject(WindowsTextError::Action(error));
+                (TextInputResponse::Ignored, true)
+            }
+        }
+    }
+
+    fn attach(
+        &mut self,
+        window: &PlatformWindow,
+        field: &RefCell<Field>,
+        clip: Rect,
+    ) -> Result<(), WindowsTextError> {
+        let initial = field
+            .borrow()
+            .input
+            .access_snapshot(&self.config.label, clip)
+            .map_err(WindowsTextError::Snapshot)?;
+        let proxy = self.proxy.clone();
+        let adapter = WindowsTextAdapter::attach(Arc::clone(window.raw()), initial, move || {
+            let _ = proxy.send_event(());
+        })
+        .map_err(WindowsTextError::Attach)?;
+        self.adapter = Some(adapter);
+        self.redraw = self.hidden();
+        Ok(())
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        field: &RefCell<Field>,
+        clip: Rect,
+    ) -> Result<(), WindowsTextError> {
+        if let Some(adapter) = &mut self.adapter {
+            let snapshot = field
+                .borrow()
+                .input
+                .access_snapshot(&self.config.label, clip)
+                .map_err(WindowsTextError::Snapshot)?;
+            // Raising UIA events can re-enter native code. Release the field borrow first.
+            adapter.publish(snapshot);
+            self.redraw = self.hidden();
+        }
+        Ok(())
+    }
+
+    fn poll_hidden(&mut self, events: &ActiveEventLoop) -> Result<(), WindowsTextError> {
+        if let (Some(poll), Some(adapter)) = (&mut self.config.hidden, &self.adapter) {
+            let window = adapter.window();
+            if window.is_visible() != Some(false) || window.has_focus() {
+                return Err(WindowsTextError::Activated);
+            }
+            let next = poll(window);
+            if window.is_visible() != Some(false) || window.has_focus() {
+                return Err(WindowsTextError::Activated);
+            }
+            match next {
+                ControlFlow::Continue(delay) => events.set_control_flow(
+                    yuyib_platform::winit::event_loop::ControlFlow::wait_duration(delay),
+                ),
+                ControlFlow::Break(()) => events.exit(),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Field {
+    fn route_accessible(
+        &mut self,
+        event: &WindowEvent,
+    ) -> Result<(TextInputResponse, bool), AccessError> {
+        use yuyib_platform::winit::event::Ime;
+        let may_edit = matches!(event, WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed())
+            || matches!(event, WindowEvent::Ime(Ime::Commit(_) | Ime::Preedit(_, _)));
+        if !may_edit || self.input.editor().limits().max_bytes <= usize::from(u8::MAX) {
+            return Ok(self.route(event));
+        }
+        // A combining mark can push an existing cluster over the UIA limit.
+        // Check the resulting value, including any preedit, before notifying the host.
+        let previous = self.input.editor().clone();
+        let scroll = self.input.scroll;
+        let response = self.route(event);
+        if self.input.editor().display_text() != previous.display_text()
+            && let Err(error) = self.input.editor().check_accessible_graphemes()
+        {
+            if let TextInputResponse::LayoutRejected(reason) = self.input.commit(previous) {
+                self.failure = Some(NativeUiTextError::Shape(reason));
+            }
+            self.input.scroll = scroll;
+            return Err(error);
+        }
+        Ok(response)
+    }
+}
+
+fn action(
+    input: &mut NativeTextInput,
+    snapshot: &TextSnapshot,
+    request: &ActionRequest,
+    hidden: bool,
+    has_focus: bool,
+) -> Result<TextInputResponse, AccessError> {
+    if hidden {
+        // The synthetic document may have a logical selection while its HWND
+        // is inactive. Never manufacture a focus event or let UIA start a session.
+        if has_focus
+            || !input.editor().is_focused()
+            || !matches!(
+                request.action,
+                Action::SetValue | Action::ReplaceSelectedText | Action::SetTextSelection
+            )
+        {
+            return Err(AccessError::Edit(TextEditError::Unfocused));
+        }
+        return input.apply_access_action(snapshot, request);
+    }
+    if !has_focus {
+        return Err(AccessError::Edit(TextEditError::Unfocused));
+    }
+    input.handle_access_action(snapshot, request)
+}
+
+impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextHost<B, F> {
+    pub(super) fn idle_hidden(&mut self, events: &ActiveEventLoop) {
+        // A hidden HWND need not receive WM_PAINT. Coalesce pending edits into
+        // one frame. After a resize the first draw only reconfigures WGPU.
+        if let Some(access) = &mut self.access
+            && std::mem::take(&mut access.redraw)
+            && let Some(window) = &self.app.window
+        {
+            let id = window.raw().id();
+            let resize = self
+                .app
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.state() == RendererState::Recovering);
+            self.window_event(events, id, WindowEvent::RedrawRequested);
+            if resize && !events.exiting() {
+                self.window_event(events, id, WindowEvent::RedrawRequested);
+            }
+        }
+        if !events.exiting()
+            && let Some(access) = &mut self.access
+            && let Err(error) = access.poll_hidden(events)
+        {
+            self.app.fail(events, error.into());
+        }
+    }
+
+    pub(super) fn resume_access(&mut self, events: &ActiveEventLoop) {
+        self.app.resume_with(events, PlatformWindow::create_hidden);
+        let Some(window) = self.app.window.clone() else {
+            return;
+        };
+        self.resize(window.physical_size());
+        self.field.borrow_mut().input.window_focused = window.raw().has_focus();
+        let Some(access) = &mut self.access else {
+            return;
+        };
+        if access.adapter.is_some() {
+            self.sync_field(events);
+            return;
+        }
+        if let Err(error) = access.attach(&window, &self.field, self.clip) {
+            self.app.fail(events, error.into());
+            return;
+        }
+        if !access.hidden() {
+            if let Some(fullscreen) = self.app.application.window.attributes().fullscreen {
+                window.raw().set_fullscreen(Some(fullscreen));
+            }
+            window.raw().set_visible(true);
+            window.request_redraw();
+        }
+        self.field
+            .borrow_mut()
+            .input
+            .sync_ime(window.raw(), self.clip);
+    }
+
+    pub(super) fn dispatch_access(&mut self, events: &ActiveEventLoop) {
+        if let Some(provider) = &mut self.access
+            && let Some(adapter) = &provider.adapter
+        {
+            let dropped = adapter.take_dropped();
+            if dropped != 0 {
+                provider.reject(WindowsTextError::Dropped(dropped));
+            }
+        }
+        for _ in 0..QUEUE_CAPACITY {
+            let Some(provider) = &mut self.access else {
+                break;
+            };
+            let Some(adapter) = &provider.adapter else {
+                break;
+            };
+            let Some((snapshot, request)) = adapter.next_request() else {
+                break;
+            };
+            let has_focus = adapter.window().has_focus();
+            let result = {
+                let mut field = self.field.borrow_mut();
+                let result = action(
+                    &mut field.input,
+                    &snapshot,
+                    &request,
+                    provider.hidden(),
+                    has_focus,
+                );
+                if matches!(result, Ok(TextInputResponse::Blurred)) {
+                    field.keys.reset();
+                }
+                result
+            };
+            match result {
+                Err(error) => provider.reject(WindowsTextError::Action(error)),
+                Ok(TextInputResponse::Ignored) => {}
+                Ok(response) => {
+                    let changed = matches!(
+                        response,
+                        TextInputResponse::Updated | TextInputResponse::Blurred
+                    );
+                    self.respond(response);
+                    if changed {
+                        self.sync_field(events);
+                    }
+                }
+            }
+            if events.exiting() {
+                break;
+            }
+        }
+    }
+}

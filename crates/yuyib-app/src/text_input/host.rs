@@ -16,6 +16,9 @@ use crate::{
     Application, ApplicationError, ApplicationHost, ApplicationUiError, NativeUiTextError,
 };
 
+#[cfg(all(windows, feature = "windows-accessibility"))]
+mod access;
+
 impl Application {
     /// Runs one field in the application's existing event and presentation lifecycle.
     ///
@@ -27,15 +30,55 @@ impl Application {
     /// call [`yuyib_input::WinitProfileAdapter::release_keyboard`] on focus
     /// gain in `on_response`. For a retained `ViewState` route events through
     /// [`yuyib_input::WinitProfileAdapter::route_keyboard_event`] directly.
+    /// For Windows UI Automation use `run_with_accessible_text_input` with
+    /// the `windows-accessibility` feature.
     ///
     /// # Errors
     /// Returns the same lifecycle failures as [`Self::run`], plus field
     /// measurement and drawing errors. Rejected edits go to `on_response`.
     pub fn run_with_text_input(
+        self,
+        input: NativeTextInput,
+        bounds: impl Fn(Size) -> Rect,
+        on_response: impl FnMut(&TextEditor, TextInputResponse),
+    ) -> Result<(), ApplicationError> {
+        self.run_field(
+            input,
+            bounds,
+            on_response,
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            None,
+        )
+    }
+
+    /// Runs [`Self::run_with_text_input`] with a named Windows UI Automation
+    /// field on the same window and GPU surface. Requires `windows-accessibility`.
+    /// The provider is installed before first show. It never requests OS focus.
+    ///
+    /// # Errors
+    /// Returns the ordinary application errors and [`ApplicationUiError::TextAccess`]
+    /// if the provider cannot be installed or its snapshot cannot be represented.
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    pub fn run_with_accessible_text_input(
+        self,
+        input: NativeTextInput,
+        access: crate::WindowsTextAccess,
+        bounds: impl Fn(Size) -> Rect,
+        on_response: impl FnMut(&TextEditor, TextInputResponse),
+    ) -> Result<(), ApplicationError> {
+        access::validate_initial(&input, &access.label)
+            .map_err(crate::WindowsTextError::Snapshot)?;
+        self.run_field(input, bounds, on_response, Some(access))
+    }
+
+    fn run_field(
         mut self,
         input: NativeTextInput,
         bounds: impl Fn(Size) -> Rect,
         on_response: impl FnMut(&TextEditor, TextInputResponse),
+        #[cfg(all(windows, feature = "windows-accessibility"))] access: Option<
+            crate::WindowsTextAccess,
+        >,
     ) -> Result<(), ApplicationError> {
         let field = Rc::new(RefCell::new(Field {
             input,
@@ -58,9 +101,12 @@ impl Application {
             webview.install_event_loop_proxy(event_loop.create_proxy());
         }
         let mut host = TextHost {
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            access: access.map(|config| access::Provider::new(config, event_loop.create_proxy())),
             app: ApplicationHost::new(self),
             field,
             bounds,
+            clip: client_clip(PhysicalSize::new(0, 0)),
             on_response,
         };
         let result = event_loop.run_app(&mut host);
@@ -137,17 +183,29 @@ impl Field {
     }
 }
 
-// ApplicationHost remains the sole owner of the window, renderer and runtime.
+// ApplicationHost owns window creation, presentation and the runtime.
 // The restricted public event callback intentionally has no native window handle.
 struct TextHost<B, F> {
+    // Drop the subclass before the application releases the HWND.
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    access: Option<access::Provider>,
     app: ApplicationHost,
     field: Rc<RefCell<Field>>,
     bounds: B,
+    clip: Rect,
     on_response: F,
+}
+
+fn client_clip(size: PhysicalSize<u32>) -> Rect {
+    Rect {
+        origin: Point::new(0, 0),
+        size: Size::new(size.width, size.height),
+    }
 }
 
 impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextHost<B, F> {
     fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.clip = client_clip(size);
         if size.width == 0 || size.height == 0 {
             return;
         }
@@ -161,16 +219,35 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextHost<B, 
         }
     }
 
-    fn sync_ime(&mut self) {
+    fn sync_field(&mut self, _events: &ActiveEventLoop) {
         let Some(window) = &self.app.window else {
             return;
         };
-        let size = window.physical_size();
-        let clip = Rect {
-            origin: Point::new(0, 0),
-            size: Size::new(size.width, size.height),
-        };
-        self.field.borrow_mut().input.sync_ime(window.raw(), clip);
+        self.field
+            .borrow_mut()
+            .input
+            .sync_ime(window.raw(), self.clip);
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        if let Some(access) = &mut self.access
+            && let Err(error) = access.publish(&self.field, self.clip)
+        {
+            self.app.fail(_events, error.into());
+        }
+    }
+
+    fn respond(&mut self, response: TextInputResponse) {
+        (self.on_response)(self.field.borrow().input.editor(), response);
+        if let Some(window) = &self.app.window {
+            window.request_redraw();
+        }
+    }
+
+    fn route_field(&mut self, event: &WindowEvent) -> (TextInputResponse, bool) {
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        if let Some(provider) = &mut self.access {
+            return provider.route_native(&self.field, event);
+        }
+        self.field.borrow_mut().route(event)
     }
 }
 
@@ -204,36 +281,92 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationH
     for TextHost<B, F>
 {
     fn resumed(&mut self, events: &ActiveEventLoop) {
+        if events.exiting() {
+            return;
+        }
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        if self.access.is_some() {
+            self.resume_access(events);
+            return;
+        }
         self.app.resumed(events);
         if let Some(window) = &self.app.window {
             self.resize(window.physical_size());
-            self.sync_ime();
+            self.sync_field(events);
         }
     }
 
-    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if let WindowEvent::Resized(size) = &event {
-            self.resize(*size);
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn suspended(&mut self, events: &ActiveEventLoop) {
+        if self.access.is_none() || self.app.window.is_none() || events.exiting() {
+            return;
         }
-        let (response, consumed) = self.field.borrow_mut().route(&event);
-        let updated = !matches!(response, TextInputResponse::Ignored);
-        if updated {
-            (self.on_response)(self.field.borrow().input.editor(), response);
-            if let Some(window) = &self.app.window {
-                window.request_redraw();
+        let response = {
+            let mut field = self.field.borrow_mut();
+            field.keys.reset();
+            field.input.window_focused = false;
+            field.input.pointer = None;
+            field.input.modifiers = Default::default();
+            field.input.set_focused(false)
+        };
+        if !matches!(response, TextInputResponse::Ignored) {
+            self.respond(response);
+        }
+        self.sync_field(events);
+    }
+
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn exiting(&mut self, _events: &ActiveEventLoop) {
+        self.access = None;
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(window) = &self.app.window else {
+            return;
+        };
+        if window.raw().id() != id || events.exiting() {
+            return;
+        }
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        if matches!(event, WindowEvent::Focused(true))
+            && self.access.as_ref().is_some_and(access::Provider::hidden)
+        {
+            self.app
+                .fail(events, crate::WindowsTextError::Activated.into());
+            return;
+        }
+        match &event {
+            WindowEvent::Resized(size) => self.resize(*size),
+            WindowEvent::ScaleFactorChanged { .. } => self.resize(window.physical_size()),
+            WindowEvent::Destroyed => {
+                events.exit();
+                return;
             }
+            _ => {}
+        }
+        let (response, consumed) = self.route_field(&event);
+        let updated = matches!(
+            response,
+            TextInputResponse::Updated
+                | TextInputResponse::Blurred
+                | TextInputResponse::Submitted
+                | TextInputResponse::Cancelled
+        );
+        if !matches!(response, TextInputResponse::Ignored) {
+            self.respond(response);
         }
         if updated
             || matches!(
                 event,
                 WindowEvent::Ime(_)
+                    | WindowEvent::Focused(_)
                     | WindowEvent::Resized(_)
                     | WindowEvent::ScaleFactorChanged { .. }
             )
         {
-            self.sync_ime();
+            self.sync_field(events);
         }
-        if !consumed {
+        if !consumed && !events.exiting() {
             self.app.window_event(events, id, event);
         }
         if let Some(error) = self.field.borrow_mut().failure.take() {
@@ -249,10 +382,19 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationH
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        if self.access.as_ref().is_some_and(access::Provider::hidden) && !events.exiting() {
+            self.idle_hidden(events);
+            return;
+        }
         self.app.about_to_wait(events);
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        if self.access.is_some() && !events.exiting() {
+            self.dispatch_access(events);
+        }
         self.app.user_event(events, ());
     }
 }
