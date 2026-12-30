@@ -97,14 +97,19 @@ pub(super) fn map(bytes: &[u8], manifest_hash: Option<&str>) -> Result<ImportedT
     body(&meta, input)
 }
 
-pub(super) fn body(meta: &MapHeader, mut input: Reader<'_>) -> Result<ImportedTiledMap> {
-    let MapHeader {
-        tile_origin,
-        grid,
-        tile_pixel_size,
-        visuals,
-        area,
-    } = *meta;
+pub(super) fn body(meta: &MapHeader, input: Reader<'_>) -> Result<ImportedTiledMap> {
+    finish(meta, tilesets(input)?)
+}
+
+// Keep the cursor and cell width with the table. An image pack can check
+// all links and pixel budgets here, before expanding any map layers.
+pub(super) struct Tilesets<'a> {
+    pub sets: Vec<ImportedTiledTileset2d>,
+    width: usize,
+    input: Reader<'a>,
+}
+
+pub(super) fn tilesets(mut input: Reader<'_>) -> Result<Tilesets<'_>> {
     let atlases = input.count()?;
     limit("tilesets", atlases, MAX_TILESETS)?;
     let mut region_base = 0;
@@ -133,7 +138,26 @@ pub(super) fn body(meta: &MapHeader, mut input: Reader<'_>) -> Result<ImportedTi
         region_base += count as u32;
         Ok(atlas)
     })?;
-    let width = super::cell_bytes(region_base as usize);
+    Ok(Tilesets {
+        sets: tilesets,
+        width: super::cell_bytes(region_base as usize),
+        input,
+    })
+}
+
+pub(super) fn finish(meta: &MapHeader, table: Tilesets<'_>) -> Result<ImportedTiledMap> {
+    let MapHeader {
+        tile_origin,
+        grid,
+        tile_pixel_size,
+        visuals,
+        area,
+    } = *meta;
+    let Tilesets {
+        sets: tilesets,
+        width,
+        mut input,
+    } = table;
     let visual_layers = input.list(visuals, 20 + area * width, |r| r.visual_layer(area, width))?;
     let mask = input.take(area.div_ceil(8))?;
     if !area.is_multiple_of(8) && mask[area / 8] >> (area % 8) != 0 {

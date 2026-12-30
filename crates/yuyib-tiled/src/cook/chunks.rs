@@ -26,6 +26,7 @@ use std::{
 
 use super::{MapCookError, cell_bytes, limit};
 use crate::{ImportedTiledMap, TiledRegion, chunk_cache::ChunkCache, objects::ObjectIndex};
+pub(super) use atlases::Layout;
 use index::{Catalog, Record};
 use window::{Window, WindowLimits};
 use yuyib_assets::CookManifest;

@@ -57,7 +57,7 @@ pub fn cook_map(
     inputs: &[ImportSource<'_>],
     limits: TiledImportLimits,
 ) -> Result<CookedMap> {
-    cook_with_optional_cache(None, source, selection, inputs, limits)
+    cook_with_optional_cache(None, source, selection, inputs, limits).map(|(map, _)| map)
 }
 
 /// Загружает свежую запись или заново импортирует и сохраняет карту.
@@ -74,16 +74,17 @@ pub fn cook_map_cached(
     inputs: &[ImportSource<'_>],
     limits: TiledImportLimits,
 ) -> Result<CookedMap> {
-    cook_with_optional_cache(Some(cache), source, selection, inputs, limits)
+    cook_with_optional_cache(Some(cache), source, selection, inputs, limits).map(|(map, _)| map)
 }
 
-fn cook_with_optional_cache(
+// The atlas packer needs the exact same validated input table for PNG lookup.
+pub(super) fn cook_with_optional_cache<'a>(
     cache: Option<&CookCache>,
     source: ImportSource<'_>,
     selection: MapSelection<'_>,
-    inputs: &[ImportSource<'_>],
+    inputs: &[ImportSource<'a>],
     limits: TiledImportLimits,
-) -> Result<CookedMap> {
+) -> Result<(CookedMap, Inputs<'a>)> {
     let limits = limits.validate().map_err(MapCookError::Limits)?;
     limit(
         "source bytes",
@@ -112,11 +113,14 @@ fn cook_with_optional_cache(
             })
         {
             let map = decode::map(&artifact.bytes, Some(&hash))?;
-            return Ok(CookedMap {
-                map,
-                artifact,
-                cache_hit: true,
-            });
+            return Ok((
+                CookedMap {
+                    map,
+                    artifact,
+                    cache_hit: true,
+                },
+                inputs,
+            ));
         }
     }
 
@@ -125,11 +129,14 @@ fn cook_with_optional_cache(
     if let Some(cache) = cache {
         cache.put(&artifact).map_err(MapCookError::Cache)?;
     }
-    Ok(CookedMap {
-        map: output.asset,
-        artifact,
-        cache_hit: false,
-    })
+    Ok((
+        CookedMap {
+            map: output.asset,
+            artifact,
+            cache_hit: false,
+        },
+        inputs,
+    ))
 }
 
 pub(super) fn build_artifact(

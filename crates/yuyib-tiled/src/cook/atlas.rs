@@ -1,6 +1,17 @@
-//! Поставка конечной карты Tiled с одним встроенным набором тайлов и PNG.
-//! Текстура хранится в сжатом виде. Декодирование пикселей и назначение
-//! дескрипторов остаются у хоста. Имена в манифесте не открываются как пути.
+#![doc = include_str!("atlas/README.md")]
+
+mod multi;
+
+pub use crate::cook::chunks::{
+    ChunkAtlas as AtlasImage, ChunkAtlasLimits as AtlasLimits, ChunkAtlasSet as AtlasSet,
+    MAX_ATLAS_IMAGES, MAX_ATLAS_PIXELS, MAX_ATLAS_SIDE, MAX_TOTAL_PNG_BYTES,
+};
+#[cfg(feature = "source-import")]
+pub use multi::cook_atlases_pack;
+pub use multi::{
+    AtlasPackLimits, MAX_ATLASES_INDEX_BYTES, MAX_ATLASES_PACK_BYTES, MultiAtlasMap,
+    decode_atlases_pack, decode_atlases_pack_with_limits,
+};
 
 use super::{MAP_COOKER_ID, MapCookError, Result, decode_artifact, limit};
 use crate::ImportedTiledMap;

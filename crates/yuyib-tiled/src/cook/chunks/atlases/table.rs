@@ -1,5 +1,5 @@
-//! YDIR 3 stores one pair of indices per distinct image URI. Reconstruct the
-//! canonical table from the stamped YMAP and compare all links before any PNG I/O.
+//! Finite and chunked maps share a table derived from the stamped YMAP.
+//! YDIR 3 also stores one pair of indices per distinct image URI.
 
 use std::{
     collections::BTreeMap,
@@ -10,6 +10,7 @@ use super::{
     super::{ChunkError::Invalid, ImportedTiledMap, Record, embedded},
     ChunkAtlas, ChunkAtlasSet, MAX_ATLAS_PIXELS, MAX_ATLAS_SIDE, Result, limit,
 };
+use crate::ImportedTiledTileset2d;
 use yuyib_assets::{CookManifest, content_hash_blake3};
 
 struct Image {
@@ -18,10 +19,33 @@ struct Image {
     hash: String,
 }
 
-pub(in crate::cook::chunks) struct Layout {
+pub(in crate::cook) struct Layout {
     images: Vec<Image>,
     bindings: Vec<(String, usize)>,
     links: Vec<u8>,
+}
+
+pub(in crate::cook) struct CheckedImages<'a> {
+    images: Vec<(Image, &'a [u8])>,
+    bindings: Vec<(String, usize)>,
+}
+
+impl CheckedImages<'_> {
+    pub(in crate::cook) fn into_set(self) -> ChunkAtlasSet {
+        let images = self
+            .images
+            .into_iter()
+            .map(|(image, png)| ChunkAtlas {
+                image_uri: image.uri,
+                image_pixel_size: image.size,
+                png: png.to_vec(),
+            })
+            .collect();
+        ChunkAtlasSet {
+            images,
+            bindings: self.bindings,
+        }
+    }
 }
 
 impl Layout {
@@ -33,13 +57,48 @@ impl Layout {
         if map.tilesets().len() < 2 {
             return Err(Invalid("expected multiple tilesets for the atlas table"));
         }
-        // YMAP has checked that equal URIs have equal sizes. The stamped
-        // manifest contains sorted, unique dependencies and their fingerprints.
-        let mut names: BTreeMap<_, _> = map
-            .tilesets()
-            .iter()
-            .map(|set| (set.image_uri(), set.image_pixel_size()))
-            .collect();
+        Self::build(
+            map.tilesets(),
+            scene,
+            max_pixels,
+            "conflicting sizes for shared chunk PNG",
+            "chunk atlas URI missing from template dependencies",
+        )
+    }
+
+    pub(in crate::cook) fn from_tilesets(
+        sets: &[ImportedTiledTileset2d],
+        scene: &CookManifest,
+        max_pixels: usize,
+    ) -> Result<Self> {
+        Self::build(
+            sets,
+            scene,
+            max_pixels,
+            "conflicting sizes for shared PNG",
+            "atlas URI missing from map dependencies",
+        )
+    }
+
+    fn build(
+        sets: &[ImportedTiledTileset2d],
+        scene: &CookManifest,
+        max_pixels: usize,
+        size_conflict: &'static str,
+        missing_uri: &'static str,
+    ) -> Result<Self> {
+        // The stamped manifest contains sorted, unique dependencies and
+        // fingerprints. Finite maps reach this point before full YMAP validation.
+        let mut names = BTreeMap::new();
+        for set in sets {
+            let size = set.image_pixel_size();
+            if names
+                .insert(set.image_uri(), size)
+                .is_some_and(|prev| prev != size)
+            {
+                return Err(Invalid("conflicting image dimensions for one URI"));
+            }
+        }
         let mut images: Vec<Image> = Vec::new();
         let mut indices = BTreeMap::new();
         let mut links = vec![
@@ -58,7 +117,7 @@ impl Layout {
             };
             let index = if let Some(index) = images.iter().position(|i| i.hash == *hash) {
                 if images[index].size != size {
-                    return Err(Invalid("conflicting sizes for shared chunk PNG"));
+                    return Err(Invalid(size_conflict));
                 }
                 index
             } else {
@@ -78,16 +137,13 @@ impl Layout {
             links.push(u8::try_from(index).map_err(|_| Invalid("atlas record index"))?);
         }
         if !names.is_empty() {
-            return Err(Invalid(
-                "chunk atlas URI missing from template dependencies",
-            ));
+            return Err(Invalid(missing_uri));
         }
-        if scene.dependencies.len() - indices.len() > map.tilesets().len() {
+        if scene.dependencies.len() - indices.len() > sets.len() {
             return Err(Invalid("too many external tileset dependencies"));
         }
         links[0] = u8::try_from(images.len()).map_err(|_| Invalid("atlas image count"))?;
-        let bindings = map
-            .tilesets()
+        let bindings = sets
             .iter()
             .map(|set| {
                 let uri = set.image_uri();
@@ -102,7 +158,7 @@ impl Layout {
     }
 
     #[cfg(feature = "source-import")]
-    pub(in crate::cook::chunks) fn check_inputs(
+    pub(in crate::cook) fn check_inputs(
         &self,
         inputs: &crate::cook::cache::Inputs<'_>,
     ) -> Result<()> {
@@ -118,7 +174,7 @@ impl Layout {
     }
 
     #[cfg(feature = "source-import")]
-    pub(in crate::cook::chunks) fn encode(
+    pub(in crate::cook) fn encode(
         self,
         inputs: &crate::cook::cache::Inputs<'_>,
     ) -> (Vec<u8>, Vec<yuyib_assets::CookedArtifact>) {
@@ -131,6 +187,29 @@ impl Layout {
             })
             .collect();
         (self.links, entries)
+    }
+
+    // A finite map has no directory. Its stamped dependencies define the
+    // complete binding table, irrespective of physical record order.
+    pub(in crate::cook) fn check_images<'a>(
+        self,
+        pngs: &BTreeMap<&str, &'a [u8]>,
+    ) -> Result<CheckedImages<'a>> {
+        if self.images.len() != pngs.len() {
+            return Err(Invalid("PNG record count does not match the map"));
+        }
+        let mut checked = Vec::with_capacity(self.images.len());
+        for image in self.images {
+            let png = pngs
+                .get(image.hash.as_str())
+                .ok_or(Invalid("missing PNG for tileset fingerprint"))?;
+            embedded::check_png(image.size, png)?;
+            checked.push((image, *png));
+        }
+        Ok(CheckedImages {
+            images: checked,
+            bindings: self.bindings,
+        })
     }
 
     pub(in crate::cook::chunks) fn check<'a>(

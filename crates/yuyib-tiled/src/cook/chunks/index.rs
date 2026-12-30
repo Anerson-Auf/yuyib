@@ -22,10 +22,10 @@ use super::{
     MULTI_ATLAS_DIRECTORY_SCHEMA, MapCookError, ObjectIndex, PAGE_ID, Result, atlases::Layout,
     cell_bytes, edits::Target, embedded, limit, page,
 };
+pub(super) use crate::cook::pack::Entry;
 use crate::{
     TILED_ID,
-    bounds::bounded_list,
-    cook::{HASH_LEN, MAX_TILESETS, atlas, decode, manifest::manifest_hash, valid_hash},
+    cook::{HASH_LEN, atlas, decode, manifest::manifest_hash},
 };
 use ChunkError::Invalid;
 
@@ -82,26 +82,6 @@ struct Table {
     schema: u32,
     images: Vec<Record>,
     chunks: Vec<Record>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Entry {
-    relative_path: String,
-    artifact_hash: String,
-    byte_offset: u64,
-    byte_length: u64,
-    content_hash: String,
-    importer_id: String,
-    importer_version: String,
-    cooker_id: String,
-    cooker_version: String,
-    options_hash: String,
-    pub(super) artifact_schema_version: u32,
-    #[serde(deserialize_with = "dependencies")]
-    dependencies: Vec<String>,
-    #[serde(deserialize_with = "dependencies")]
-    dependency_fingerprints: Vec<String>,
 }
 
 // Discard per-entry strings as we go. Only the template can carry dependencies.
@@ -208,36 +188,15 @@ fn entries<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Table, D::Err
     d.deserialize_seq(Records)
 }
 
-fn dependencies<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
-    bounded_list(d, MAX_TILESETS * 2, "too many chunk dependencies").map(Option::unwrap_or_default)
-}
-
 impl Entry {
     pub(super) fn split(self, id: usize) -> Result<(Record, CookManifest)> {
-        let key = CookKey {
-            content_hash: self.content_hash,
-            importer_id: self.importer_id,
-            importer_version: self.importer_version,
-            cooker_id: self.cooker_id,
-            cooker_version: self.cooker_version,
-            options_hash: self.options_hash,
-            schema_version: self.artifact_schema_version,
-        };
-        if !valid_hash(self.artifact_hash.as_bytes()) || self.relative_path != key.relative_path() {
-            return Err(Invalid("invalid artifact hash or key path"));
-        }
-        let manifest = CookManifest {
-            key,
-            dependencies: self.dependencies,
-            dependency_fingerprints: self.dependency_fingerprints,
-        };
+        let (span, manifest) = self.parts().map_err(Invalid)?;
         let record = Record {
             id,
             last_used: 0,
-            offset: self.byte_offset,
-            len: usize::try_from(self.byte_length)
-                .map_err(|_| Invalid("record length overflow"))?,
-            hash: self.artifact_hash,
+            offset: span.offset,
+            len: span.len,
+            hash: span.hash,
         };
         Ok((record, manifest))
     }

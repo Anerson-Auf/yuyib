@@ -11,6 +11,7 @@ pub mod chunks;
 mod decode;
 mod encode;
 mod manifest;
+mod pack;
 mod validate;
 pub mod world;
 

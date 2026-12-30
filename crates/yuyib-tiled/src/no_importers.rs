@@ -33,6 +33,10 @@
 //! ```
 //!
 //! ```compile_fail,E0432
+//! use yuyib_tiled::cook::atlas::cook_atlases_pack;
+//! ```
+//!
+//! ```compile_fail,E0432
 //! use yuyib_tiled::cook::world::cook_ldtk_world;
 //! ```
 //!

@@ -7,7 +7,7 @@ use super::{ChunkAtlas, Result, limit};
 use crate::{TiledBindError, cook::MAX_TILESETS};
 use yuyib_2d::TextureHandle;
 
-pub(super) use table::Layout;
+pub(in crate::cook) use table::Layout;
 
 /// Версия каталога с таблицей ссылок на несколько PNG.
 pub const MULTI_ATLAS_DIRECTORY_SCHEMA: u32 = 3;
@@ -17,7 +17,7 @@ pub const MAX_ATLAS_IMAGES: usize = MAX_TILESETS;
 pub const MAX_TOTAL_PNG_BYTES: usize = 32 * 1024 * 1024;
 /// Суммарная площадь уникальных изображений. Для `RGBA8` это `64 МиБ` пикселей.
 pub const MAX_ATLAS_PIXELS: usize = 16_777_216;
-/// Максимальная ширина или высота изображения в каталоге версии 3.
+/// Максимальная ширина или высота изображения в наборе PNG.
 pub const MAX_ATLAS_SIDE: usize = 8192;
 
 /// Дополнительные бюджеты читателя. Повторные ссылки не расходуют их дважды.
@@ -42,7 +42,10 @@ impl Default for ChunkAtlasLimits {
 }
 
 impl ChunkAtlasLimits {
-    pub(super) fn check_lengths(self, lengths: impl ExactSizeIterator<Item = usize>) -> Result<()> {
+    pub(in crate::cook) fn check_lengths(
+        self,
+        lengths: impl ExactSizeIterator<Item = usize>,
+    ) -> crate::cook::Result<()> {
         limit(
             "PNG count",
             lengths.len(),
@@ -92,6 +95,13 @@ impl ChunkAtlasSet {
     #[must_use]
     pub fn images(&self) -> &[ChunkAtlas] {
         &self.images
+    }
+
+    /// Индекс в [`Self::images`] для тайлсета в порядке YMAP. Несколько
+    /// тайлсетов могут вернуть один индекс. Для отсутствующего вернётся `None`.
+    #[must_use]
+    pub fn image_index(&self, tileset: usize) -> Option<usize> {
+        self.bindings.get(tileset).map(|&(_, index)| index)
     }
 
     /// Ищет изображение по точному URI, включая имена с общим содержимым.
