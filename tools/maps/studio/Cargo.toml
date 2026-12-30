@@ -1,11 +1,16 @@
 [package]
 name = "yuyib-map-studio"
+default-run = "yuyib-map-studio"
 description = "Desktop editor for Yuyib maps, native UI layouts and sprite animations"
 license = "MIT OR Apache-2.0"
 version = "0.1.0"
 edition = "2024"
 publish = false
 rust-version = "1.101"
+
+[[bin]]
+name = "yuyib-viewer"
+path = "src/viewer.rs"
 
 [[example]]
 name = "load_blockout"

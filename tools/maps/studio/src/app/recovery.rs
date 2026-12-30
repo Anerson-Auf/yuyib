@@ -41,6 +41,12 @@ impl Studio {
             );
             return studio;
         }
+        if let Some(path) = source.as_deref().filter(|p| Self::preview_only(p)) {
+            let mut studio = Self::new(ctx, None);
+            studio.configure_data(app_data(), false);
+            studio.open_preview(ctx, path);
+            return studio;
+        }
         let prompt = source.is_none();
         let mut studio = Self::new(ctx, source);
         studio.configure_data(app_data(), prompt);

@@ -36,6 +36,16 @@ cargo build --workspace --locked
 
 Слои `floor` и `walls` визуальные. Слой `walls` сам по себе не заполняет `solid()`. Точки из `logic` доступны через `object_layers()` по имени, классу и координатам центра в пикселях. Ссылки `ref_*` остаются строками. Числовые ID для сравнения храните в исходном TMX. Импортёр по умолчанию принимает до 4 МиБ на карту. Локальный редактор допускает до 16 МиБ. Сохраните исходники для дальнейших правок.
 
+## Этажи в одном окне
+
+Команда `cargo build --locked --release -p yuyib-map-studio --bins` собирает
+редактор и оконный просмотрщик. Положите рядом с ними `scene_views.exe` из
+той же версии движка. Откройте в редакторе `examples/levels.yworld` через
+Ctrl+O или перетащите файл на `yuyib-viewer.exe`. Первый пример использует
+два редактируемых плана, `survey.tmx` и `upper.tmx`. Синяя метка и клавиша
+Enter переводят на другой этаж. Формат и ограничения описаны в
+[руководстве](../../docs/site/src/guides/scene-views.md#маршрут-между-этажами).
+
 ## Просмотр без исходников
 
 В редакторе нажмите Ctrl+E и выберите YPACK. Для сохранённого плана используйте
@@ -159,7 +169,7 @@ cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 cargo test --locked -p yuyib-map-studio map_layout_and_sprite_editors -- --ignored --test-threads=1
 ```
 
-Для сквозного теста F5 соберите `scene_views` в корне, как указано выше. Из `tools/maps` выполните `cargo test --locked -p yuyib-map-studio --no-run` и скопируйте собранный `scene_views.exe` рядом с тестовым файлом из строки `Executable`. Запустите `cargo test --locked -p yuyib-map-studio f5_renders -- --ignored`. Тест передаёт несохранённую карту дочернему процессу и получает PNG на GPU без открытия окна.
+Для сквозного теста F5 соберите `scene_views` в корне, как указано выше. Из `tools/maps` выполните `cargo test --locked -p yuyib-map-studio --no-run` и скопируйте собранный `scene_views.exe` рядом с тестовым файлом из строки `Executable`. Запустите `cargo test --locked -p yuyib-map-studio --bin yuyib-map-studio app::preview::tests -- --ignored`. Тест передаёт несохранённую карту дочернему процессу и получает PNG на GPU без открытия окна.
 
 Для отдельной проверки импорта выполните `cargo test --locked -p yuyib-map-tools --test yuyib`. Для проверки интерфейса используйте [сценарий редактора](studio/docs/ACCEPTANCE.md).
 

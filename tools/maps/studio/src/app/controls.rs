@@ -45,7 +45,7 @@ impl Studio {
                 self.request(&ctx, Action::New)
             }
             if button(ui, Icon::Open, "Открыть", 101., false, true)
-                .on_hover_text("Открыть TMX   Ctrl+O")
+                .on_hover_text("Открыть TMX или просмотреть YPACK и YWORLD   Ctrl+O")
                 .clicked()
             {
                 self.choose(&ctx)

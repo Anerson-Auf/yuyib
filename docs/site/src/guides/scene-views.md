@@ -14,7 +14,9 @@ cargo run -p yuyib --no-default-features --features game,two-d,three-d --example
 
 При запуске из корня без аргументов откроется `tools/maps/examples/survey.tmx`.
 Для своей карты добавьте `-- path/to/room.tmx`. В готовой сборке можно
-перетащить TMX, YPACK или YWORLD на `scene_views.exe`. Если рядом с программой
+перетащить TMX, YPACK или YWORLD на [yuyib-viewer.exe](map-studio.md#посмотреть-готовые-этажи)
+для просмотра без консоли. Команды для терминала принимает `scene_views.exe`.
+Если рядом с программой
 есть `examples/levels.yworld`, двойной щелчок откроет его. В остальных случаях
 программа ищет `examples/survey.tmx`. Команды `--pack` и `--route` без пути
 всегда выбирают пример с одной картой.

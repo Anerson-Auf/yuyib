@@ -1,60 +1,26 @@
 use super::Studio;
-use crate::features::edits::{Editor, RoutePreview, Tool};
+use crate::{
+    features::edits::{Editor, RoutePreview, Tool},
+    shared::viewer::{Snapshot, viewer},
+};
 use eframe::egui::Context;
 use mapkit::{Map, Output, Result, RouteStatus};
 use std::{
-    env, fs,
-    io::Read,
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    env,
+    path::Path,
+    process::{Child, Command},
     time::Duration,
 };
-use tempfile::TempDir;
-
-fn viewer(studio: &Path) -> Result<PathBuf> {
-    let name = if cfg!(windows) {
-        "scene_views.exe"
-    } else {
-        "scene_views"
-    };
-    let path = studio.with_file_name(name);
-    let meta = fs::symlink_metadata(&path)
-        .map_err(|_| format!("Для просмотра положите {name} рядом с редактором"))?;
-    if !path.is_absolute() || !meta.is_file() || meta.is_symlink() {
-        return Err(format!("Нужен обычный файл {name} рядом с редактором"));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err("Нельзя запускать просмотр через ссылку".into());
-        }
-    }
-    Ok(path)
-}
-
-struct Snapshot(TempDir);
 
 impl Snapshot {
     fn new(map: &Map) -> Result<Self> {
-        let dir = tempfile::Builder::new()
-            .prefix("yuyib-view-")
-            .tempdir()
-            .map_err(|e| e.to_string())?;
-        map.export(Output::YPack, &dir.path().join("view.ypack"))?;
-        Ok(Self(dir))
+        let snapshot = Self::empty()?;
+        map.export(Output::YPack, &snapshot.0.path().join("view.ypack"))?;
+        Ok(snapshot)
     }
 
-    fn command(&self, exe: &Path, editor: &Editor) -> Result<Command> {
-        let log =
-            fs::File::create_new(self.0.path().join("preview.log")).map_err(|e| e.to_string())?;
-        let mut command = Command::new(exe);
-        command
-            .current_dir(exe.parent().ok_or("Не найдена папка просмотра")?)
-            .arg(self.0.path().join("view.ypack"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log);
+    fn map_command(&self, exe: &Path, editor: &Editor) -> Result<Command> {
+        let mut command = self.command(exe, Some(&self.0.path().join("view.ypack")))?;
         if editor.tool == Tool::Route
             && let RoutePreview::Complete(route) = &editor.route
             && route.status == RouteStatus::Found
@@ -64,31 +30,7 @@ impl Snapshot {
                 command.arg(format!("{},{}", cell.x, cell.y));
             }
         }
-        #[cfg(test)]
-        command.arg("--output").arg(self.0.path().join("split.png"));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW suppresses the console only.
-        }
         Ok(command)
-    }
-
-    fn failure(&self) -> String {
-        let mut bytes = vec![];
-        if let Ok(log) = fs::File::open(self.0.path().join("preview.log")) {
-            let _ = log.take(2048).read_to_end(&mut bytes);
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let reason = text
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("Проверьте карту и доступность графического адаптера");
-        format!(
-            "Просмотр 2D / 3D завершился с ошибкой. {}",
-            reason.chars().take(350).collect::<String>()
-        )
     }
 }
 
@@ -99,11 +41,25 @@ pub(super) struct Preview {
 
 impl Preview {
     fn start(editor: &Editor) -> Result<Self> {
-        // Never look for programs in the map directory or on PATH.
         let exe = viewer(&env::current_exe().map_err(|e| e.to_string())?)?;
         let snapshot = Snapshot::new(editor.map())?;
-        let child = snapshot
-            .command(&exe, editor)?
+        let command = snapshot.map_command(&exe, editor)?;
+        Self::spawn(snapshot, command)
+    }
+
+    fn from_file(path: &Path) -> Result<Self> {
+        let exe = viewer(&env::current_exe().map_err(|e| e.to_string())?)?;
+        let snapshot = Snapshot::empty()?;
+        let command = snapshot.command(&exe, Some(path))?;
+        Self::spawn(snapshot, command)
+    }
+
+    fn spawn(snapshot: Snapshot, mut command: Command) -> Result<Self> {
+        #[cfg(test)]
+        command
+            .arg("--output")
+            .arg(snapshot.0.path().join("split.png"));
+        let child = command
             .spawn()
             .map_err(|e| format!("Не удалось открыть просмотр. {e}"))?;
         Ok(Self { child, snapshot })
@@ -132,13 +88,26 @@ impl Studio {
         if !self.valid() {
             return;
         }
-        match Preview::start(&self.ed) {
+        self.show_preview(
+            ctx,
+            Preview::start(&self.ed),
+            "Открыт снимок карты. F5 обновит просмотр, Tab сменит вид",
+        );
+    }
+
+    pub(super) fn open_preview(&mut self, ctx: &Context, path: &Path) {
+        self.show_preview(
+            ctx,
+            Preview::from_file(path),
+            "Просмотр в отдельном окне. Открытая карта остаётся в редакторе",
+        );
+    }
+
+    fn show_preview(&mut self, ctx: &Context, preview: Result<Preview>, message: &str) {
+        match preview {
             Ok(view) => {
                 self.preview = Some(view);
-                self.notify(
-                    ctx,
-                    "Открыт снимок карты. F5 обновит просмотр, Tab сменит вид",
-                );
+                self.notify(ctx, message);
                 ctx.request_repaint_after(Duration::from_millis(300));
             }
             Err(e) => self.popup = Some(super::Popup::Error(e)),
@@ -166,13 +135,16 @@ mod tests {
     use super::*;
     use eframe::egui::*;
     use mapkit::{Cell, Document, Layer};
+    use std::{fs, path::PathBuf};
 
     #[test]
     fn only_a_complete_visible_route_adds_coordinates_to_f5() {
         let mut editor = Editor::new(Document::new(Map::demo()));
         let args = |ed: &Editor| {
             let snapshot = Snapshot::new(ed.map()).unwrap();
-            let cmd = snapshot.command(&env::current_exe().unwrap(), ed).unwrap();
+            let cmd = snapshot
+                .map_command(&env::current_exe().unwrap(), ed)
+                .unwrap();
             cmd.get_args()
                 .skip(1)
                 .take_while(|s| *s != "--output")
@@ -228,6 +200,57 @@ mod tests {
         fs::create_dir(dir.path().join(&name)).unwrap();
         assert!(viewer(&studio).is_err());
         assert!(viewer(Path::new("studio")).is_err());
+    }
+
+    #[test]
+    fn only_ready_packs_and_worlds_bypass_the_editable_document() {
+        for name in ["basement.YPack", "Два этажа.yworld"] {
+            assert!(Studio::preview_only(Path::new(name)));
+        }
+        for name in ["map.tmx", "scene.yworld.bak", "untitled"] {
+            assert!(!Studio::preview_only(Path::new(name)));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires scene_views next to the test executable and a GPU"]
+    fn opening_levels_or_a_pack_preserves_dirty_work_and_reports_broken_input() {
+        let ctx = Context::default();
+        let mut studio = Studio::new(&ctx, None);
+        let cell = Cell::new(1, 1);
+        let occupied = studio.ed.doc.map.tile(Layer::Walls, cell).unwrap() != 0;
+        assert!(studio.ed.doc.map.paint(Layer::Walls, cell, !occupied));
+        let before = studio.ed.doc.map.to_bytes(Output::YPack).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let pack = work.path().join("Один этаж.YPACK");
+        fs::write(&pack, &before).unwrap();
+        let bad = work.path().join("ошибка.yworld");
+        fs::write(&bad, b"{}").unwrap();
+        let world = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/levels.yworld");
+        let mut images = vec![];
+        for (file, ok) in [(&world, true), (&pack, true), (&bad, false)] {
+            studio.open_file(&ctx, file.clone());
+            assert!(studio.popup.is_none());
+            let preview = studio.preview.as_mut().expect("launched viewer");
+            let dir = preview.snapshot.0.path().to_path_buf();
+            assert!(!dir.join("view.ypack").exists());
+            assert_eq!(preview.child.wait().unwrap().success(), ok);
+            let image = dir.join("split.png");
+            assert_eq!(image.exists(), ok);
+            if ok {
+                images.push(fs::read(image).unwrap());
+            }
+            studio.poll_preview(&ctx);
+            assert!(studio.preview.is_none() && !dir.exists());
+            if !ok {
+                assert!(matches!(studio.popup, Some(super::super::Popup::Error(_))));
+            }
+            assert!(studio.ed.doc.changed() && studio.ed.doc.path().is_none());
+            assert_eq!(studio.ed.doc.map.to_bytes(Output::YPack).unwrap(), before);
+        }
+        assert!(images[0] != images[1]);
+        assert_eq!(fs::read(pack).unwrap(), before);
+        assert_eq!(fs::read(bad).unwrap(), b"{}");
     }
 
     #[test]
