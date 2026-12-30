@@ -4,6 +4,7 @@ mod cache;
 mod decode;
 mod encode;
 mod validate;
+pub mod world;
 
 pub use cache::{CookedMap, MapSelection, cook_map_cached, decode_artifact};
 
@@ -38,7 +39,7 @@ const MAGIC: &[u8; 4] = b"YMAP";
 const HASH_LEN: usize = b"blake3:".len() + 64;
 const HEADER_LEN: usize = 12 + HASH_LEN;
 const MAX_TILESETS: usize = 64;
-const MAX_REGIONS: usize = 262_144;
+pub(super) const MAX_REGIONS: usize = 262_144;
 const MAX_LAYERS: usize = 256;
 const MAX_OBJECTS: usize = 32_768;
 const MAX_PROPERTIES: usize = 131_072;

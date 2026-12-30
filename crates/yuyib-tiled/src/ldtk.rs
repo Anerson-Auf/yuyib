@@ -10,6 +10,8 @@
 //! separate readout via [`LdtkProjectImporter::import_world_layout`] — it is
 //! not folded into [`ImportedTiledMap`].
 
+use std::{borrow::Cow, collections::BTreeSet};
+
 use serde::Deserialize;
 use yuyib_2d::{PixelPoint, TextureSize};
 use yuyib_assets::{
@@ -48,7 +50,8 @@ impl<'a> ExternalLdtkLevelBytes<'a> {
 }
 
 /// LDtk project `worldLayout` value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum LdtkWorldLayoutKind2d {
     /// Free placement (`Free`).
     Free,
@@ -75,7 +78,8 @@ impl LdtkWorldLayoutKind2d {
 }
 
 /// One `__neighbours` entry on an LDtk level.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LdtkLevelNeighbour2d {
     /// Target level instance id (`levelIid`).
     pub level_iid: String,
@@ -84,7 +88,8 @@ pub struct LdtkLevelNeighbour2d {
 }
 
 /// World-space placement of one LDtk level (no tile payload).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LdtkLevelPlacement2d {
     /// Level `identifier`.
     pub identifier: String,
@@ -99,7 +104,8 @@ pub struct LdtkLevelPlacement2d {
 }
 
 /// Project-wide world layout readout (separate from map tile import).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LdtkWorld2d {
     /// Project `worldLayout`.
     pub layout: LdtkWorldLayoutKind2d,
@@ -164,25 +170,25 @@ impl LdtkProjectImporter {
             });
         }
         let project: RawProject = serde_json::from_slice(strip_utf8_bom(source.bytes()))?;
-        let (imported, mut dependencies) =
-            convert_project(&project, &self.limits, level_identifier, external_levels)?;
-        let cpu_bytes = super::estimate_cpu_bytes(&imported);
-        for tileset in imported.tilesets() {
-            dependencies.push(ImportDependency {
-                uri: tileset.image_uri().to_owned(),
-                kind: ImportDependencyKind::Required,
-            });
-        }
-        let mut output = ImporterOutput::new(imported);
-        output.cpu_bytes = Some(cpu_bytes as u64);
-        output.dependencies = dependencies;
-        Ok(output)
+        let level = match level_identifier {
+            _ if project.levels.is_empty() => {
+                return Err(TiledImportError::Unsupported("ldtk project has no levels"));
+            }
+            Some(id) => project
+                .levels
+                .iter()
+                .find(|level| level.identifier == id)
+                .ok_or(TiledImportError::Unsupported(
+                    "ldtk level identifier not found",
+                ))?,
+            None => &project.levels[0],
+        };
+        convert_level(&project, &self.limits, level, external_levels, false)
     }
 
     /// Reads world layout / level placements without assembling tile maps.
     ///
-    /// Does not require external `.ldtkl` documents — only project-level
-    /// placement fields (`worldX`/`worldY`/`pxWid`/`pxHei`/`__neighbours`).
+    /// Only project-level placement fields are used, so external `.ldtkl` documents are optional.
     ///
     /// # Errors
     ///
@@ -200,6 +206,23 @@ impl LdtkProjectImporter {
         let project: RawProject = serde_json::from_slice(strip_utf8_bom(source.bytes()))?;
         Ok(convert_world_layout(&project))
     }
+}
+
+fn output(
+    imported: ImportedTiledMap,
+    mut dependencies: Vec<ImportDependency>,
+) -> ImporterOutput<ImportedTiledMap> {
+    let cpu_bytes = super::estimate_cpu_bytes(&imported);
+    for tileset in imported.tilesets() {
+        dependencies.push(ImportDependency {
+            uri: tileset.image_uri().to_owned(),
+            kind: ImportDependencyKind::Required,
+        });
+    }
+    let mut output = ImporterOutput::new(imported);
+    output.cpu_bytes = Some(cpu_bytes as u64);
+    output.dependencies = dependencies;
+    output
 }
 
 impl Default for LdtkProjectImporter {
@@ -267,11 +290,13 @@ fn contains_ldtk_marker(prefix: &[u8]) -> bool {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawProject {
+struct RawProject<L = Vec<RawLevel>> {
     #[serde(default, rename = "worldLayout")]
     world_layout: Option<String>,
     defs: RawDefs,
-    levels: Vec<RawLevel>,
+    levels: L,
+    #[serde(default)]
+    worlds: Option<Vec<serde::de::IgnoredAny>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,10 +332,12 @@ struct RawLevel {
     identifier: String,
     #[serde(default)]
     iid: String,
-    #[serde(default, rename = "worldX")]
-    world_x: i32,
-    #[serde(default, rename = "worldY")]
-    world_y: i32,
+    #[serde(rename = "worldX")]
+    world_x: Option<i32>,
+    #[serde(rename = "worldY")]
+    world_y: Option<i32>,
+    #[serde(rename = "worldDepth")]
+    world_depth: Option<i32>,
     #[serde(default, rename = "pxWid")]
     px_wid: u32,
     #[serde(default, rename = "pxHei")]
@@ -357,9 +384,9 @@ struct RawLayerInstance {
     #[serde(default, rename = "visible")]
     visible: Option<bool>,
     #[serde(default, rename = "__pxTotalOffsetX")]
-    px_total_offset_x: f32,
+    px_total_offset_x: f64,
     #[serde(default, rename = "__pxTotalOffsetY")]
-    px_total_offset_y: f32,
+    px_total_offset_y: f64,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -411,7 +438,10 @@ fn convert_world_layout(project: &RawProject) -> LdtkWorld2d {
             .map(|level| LdtkLevelPlacement2d {
                 identifier: level.identifier.clone(),
                 iid: level.iid.clone(),
-                world_px: [level.world_x, level.world_y],
+                world_px: [
+                    level.world_x.unwrap_or_default(),
+                    level.world_y.unwrap_or_default(),
+                ],
                 size_px: [level.px_wid, level.px_hei],
                 neighbours: level
                     .neighbours
@@ -426,28 +456,98 @@ fn convert_world_layout(project: &RawProject) -> LdtkWorld2d {
     }
 }
 
-fn convert_project(
+// Keep the one-level importer compatible with projects larger than a world pack.
+pub(super) const WORLD_LEVELS: usize = 64;
+pub(super) const WORLD_LEVEL_CELLS: usize = 1_048_576;
+pub(super) struct WorldProject(RawProject);
+
+impl WorldProject {
+    pub fn parse(bytes: &[u8]) -> Result<Self, TiledImportError> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Levels(#[serde(deserialize_with = "bounded_levels")] Vec<RawLevel>);
+
+        fn bounded_levels<'de, D: serde::Deserializer<'de>>(
+            d: D,
+        ) -> Result<Vec<RawLevel>, D::Error> {
+            super::encoding::bounded_list(d, WORLD_LEVELS, "too many LDtk world levels")
+                .map(Option::unwrap_or_default)
+        }
+
+        let raw: RawProject<Levels> = serde_json::from_slice(strip_utf8_bom(bytes))?;
+        if raw.worlds.as_ref().is_some_and(|worlds| !worlds.is_empty()) {
+            return Err(TiledImportError::Unsupported(
+                "expected a single LDtk world",
+            ));
+        }
+        let mut tilesets = BTreeSet::new();
+        if raw
+            .defs
+            .tilesets
+            .iter()
+            .any(|atlas| !tilesets.insert(atlas.uid))
+        {
+            return Err(TiledImportError::Unsupported("duplicate LDtk tileset uid"));
+        }
+        let layout = LdtkWorldLayoutKind2d::parse(raw.world_layout.as_deref());
+        if matches!(
+            layout,
+            LdtkWorldLayoutKind2d::Free | LdtkWorldLayoutKind2d::GridVania
+        ) && raw
+            .levels
+            .0
+            .iter()
+            .any(|l| l.world_x.is_none() || l.world_y.is_none())
+        {
+            return Err(TiledImportError::Unsupported(
+                "LDtk level missing world coordinates",
+            ));
+        }
+        Ok(Self(RawProject {
+            defs: raw.defs,
+            levels: raw.levels.0,
+            world_layout: raw.world_layout,
+            worlds: raw.worlds,
+        }))
+    }
+
+    pub fn layout(&self) -> (LdtkWorld2d, Vec<i32>) {
+        (
+            convert_world_layout(&self.0),
+            self.0
+                .levels
+                .iter()
+                .map(|l| l.world_depth.unwrap_or_default())
+                .collect(),
+        )
+    }
+
+    pub fn import_level(
+        &self,
+        index: usize,
+        limits: &TiledImportLimits,
+        external: &[ExternalLdtkLevelBytes<'_>],
+    ) -> Result<ImporterOutput<ImportedTiledMap>, TiledImportError> {
+        // Use the exact record. Display names can repeat.
+        let level = self
+            .0
+            .levels
+            .get(index)
+            .ok_or(TiledImportError::Unsupported(
+                "LDtk level index out of bounds",
+            ))?;
+        convert_level(&self.0, limits, level, external, true)
+    }
+}
+
+fn convert_level(
     project: &RawProject,
     limits: &TiledImportLimits,
-    level_identifier: Option<&str>,
+    level: &RawLevel,
     external_levels: &[ExternalLdtkLevelBytes<'_>],
-) -> Result<(ImportedTiledMap, Vec<ImportDependency>), TiledImportError> {
-    if project.levels.is_empty() {
-        return Err(TiledImportError::Unsupported("ldtk project has no levels"));
-    }
-    let level = if let Some(name) = level_identifier {
-        project
-            .levels
-            .iter()
-            .find(|level| level.identifier == name)
-            .ok_or(TiledImportError::Unsupported(
-                "ldtk level identifier not found",
-            ))?
-    } else {
-        &project.levels[0]
-    };
-
-    let (layers, external_dep) = resolve_level_layers(level, limits, external_levels)?;
+    world: bool,
+) -> Result<ImporterOutput<ImportedTiledMap>, TiledImportError> {
+    let (layers, external_dep) = resolve_level_layers(level, limits, external_levels, world)?;
     if layers.is_empty() {
         return Err(TiledImportError::Unsupported("ldtk level has no layers"));
     }
@@ -465,7 +565,7 @@ fn convert_project(
             "ldtk grid size must be positive",
         ));
     }
-    for layer in &layers {
+    for layer in layers.iter() {
         if layer.c_wid != grid[0] || layer.c_hei != grid[1] {
             return Err(TiledImportError::Unsupported(
                 "ldtk layers must share the same grid size in this slice",
@@ -485,10 +585,18 @@ fn convert_project(
         .iter()
         .filter(|layer| {
             layer.visible != Some(false)
-                && matches!(layer.layer_type.as_str(), "Tiles" | "AutoLayer")
+                && (matches!(layer.layer_type.as_str(), "Tiles" | "AutoLayer")
+                    || (world
+                        && layer.layer_type == "IntGrid"
+                        && !layer.auto_layer_tiles.is_empty()))
         })
         .count();
-    if cell_count > (super::layers::MAX_CELLS / visual_count.max(1)) as u64 {
+    let max_cells = if world {
+        WORLD_LEVEL_CELLS
+    } else {
+        super::layers::MAX_CELLS
+    };
+    if cell_count > (max_cells / visual_count.max(1)) as u64 {
         return Err(TiledImportError::Unsupported(
             "ldtk map exceeds cell budget",
         ));
@@ -506,8 +614,35 @@ fn convert_project(
             continue;
         }
         super::validate_layer_name(&layer.identifier, limits)?;
+        let offset = [layer.px_total_offset_x, layer.px_total_offset_y];
+        if world && !offset.into_iter().all(exact_pixel) {
+            return Err(TiledImportError::Unsupported(
+                "LDtk layer offset must be an exactly representable integer pixel",
+            ));
+        }
+        let offset_px = offset.map(|v| v as f32);
+        if layer.layer_type == "IntGrid" {
+            if world && offset_px != [0.; 2] {
+                return Err(TiledImportError::Unsupported(
+                    "LDtk collision grid must align with the level origin",
+                ));
+            }
+            if layer.int_grid_csv.len() != cell_count {
+                return Err(TiledImportError::LayerDataCount {
+                    expected: cell_count,
+                    actual: layer.int_grid_csv.len(),
+                });
+            }
+            for (dst, value) in solid.iter_mut().zip(&layer.int_grid_csv) {
+                *dst |= *value != 0;
+            }
+            // IntGrid может содержать и маску, и автотайлы.
+            if !world || layer.auto_layer_tiles.is_empty() {
+                continue;
+            }
+        }
         match layer.layer_type.as_str() {
-            "Tiles" | "AutoLayer" => {
+            "Tiles" | "AutoLayer" | "IntGrid" => {
                 if visual_layers.len() >= limits.max_visual_tile_layers {
                     return Err(TiledImportError::VisualLayerLimit {
                         limit: limits.max_visual_tile_layers,
@@ -527,13 +662,22 @@ fn convert_project(
                     limits,
                 )?;
                 let resolved = &used_tilesets[resolved_index];
+                if world
+                    && [layer.tileset_rel_path.as_deref(), resolved.def.rel_path()]
+                        .into_iter()
+                        .flatten()
+                        .any(|path| path != resolved.image_uri)
+                {
+                    return Err(TiledImportError::Unsupported(
+                        "inconsistent image URI for LDtk tileset uid",
+                    ));
+                }
                 let tiles = if layer.layer_type == "Tiles" {
                     &layer.grid_tiles
                 } else {
                     &layer.auto_layer_tiles
                 };
-                let (cells, flips) = decode_tile_layer(tiles, grid, tile_size, resolved)?;
-                let offset_px = [layer.px_total_offset_x, layer.px_total_offset_y];
+                let (cells, flips) = decode_tile_layer(tiles, grid, tile_size, resolved, world)?;
                 if !offset_px.iter().all(|value| value.is_finite()) {
                     return Err(TiledImportError::Unsupported(
                         "ldtk layer offset must be finite",
@@ -544,19 +688,6 @@ fn convert_project(
                         .map_err(assemble_err)?
                         .with_offset_px(offset_px),
                 );
-            }
-            "IntGrid" => {
-                if layer.int_grid_csv.len() != cell_count {
-                    return Err(TiledImportError::LayerDataCount {
-                        expected: cell_count,
-                        actual: layer.int_grid_csv.len(),
-                    });
-                }
-                for (dst, value) in solid.iter_mut().zip(layer.int_grid_csv.iter()) {
-                    if *value != 0 {
-                        *dst = true;
-                    }
-                }
             }
             "Entities" => {
                 if object_layers.len() >= limits.max_object_layers {
@@ -572,12 +703,14 @@ fn convert_project(
                 }
                 let mut objects = Vec::with_capacity(layer.entity_instances.len());
                 for entity in &layer.entity_instances {
-                    objects.push(convert_entity(entity, limits)?);
+                    objects.push(convert_entity(entity, limits, world.then_some(offset))?);
                 }
-                object_layers.push(ImportedTiledObjectLayer2d::new(
-                    layer.identifier.clone(),
-                    objects,
-                ));
+                let mut objects =
+                    ImportedTiledObjectLayer2d::new(layer.identifier.clone(), objects);
+                if world {
+                    objects.visual_layers_before = visual_layers.len();
+                }
+                object_layers.push(objects);
             }
             _ => {
                 return Err(TiledImportError::Unsupported(
@@ -597,11 +730,10 @@ fn convert_project(
             "ldtk level has no tileset reference",
         ));
     }
-    if used_tilesets.len() > limits.max_tilesets {
-        return Err(TiledImportError::TilesetLimit {
-            limit: limits.max_tilesets,
-            actual: used_tilesets.len(),
-        });
+    if world && region_base as usize > crate::cook::MAX_REGIONS {
+        return Err(TiledImportError::Unsupported(
+            "LDtk world level exceeds the region budget",
+        ));
     }
 
     let region_size =
@@ -635,16 +767,22 @@ fn convert_project(
             kind: ImportDependencyKind::Required,
         });
     }
-    Ok((map, dependencies))
+    Ok(output(map, dependencies))
 }
 
-fn resolve_level_layers(
-    level: &RawLevel,
+fn resolve_level_layers<'a>(
+    level: &'a RawLevel,
     limits: &TiledImportLimits,
     external_levels: &[ExternalLdtkLevelBytes<'_>],
-) -> Result<(Vec<RawLayerInstance>, Option<String>), TiledImportError> {
+    world: bool,
+) -> Result<(Cow<'a, [RawLayerInstance]>, Option<String>), TiledImportError> {
+    if world && level.layer_instances.is_some() && level.external_rel_path.is_some() {
+        return Err(TiledImportError::Unsupported(
+            "LDtk level has both embedded and external layers",
+        ));
+    }
     if let Some(layers) = &level.layer_instances {
-        return Ok((layers.clone(), None));
+        return Ok((Cow::Borrowed(layers), None));
     }
     let path = level
         .external_rel_path
@@ -670,12 +808,27 @@ fn resolve_level_layers(
         });
     }
     let external: RawLevel = serde_json::from_slice(strip_utf8_bom(bytes))?;
+    if world
+        && (external.iid != level.iid
+            || external.identifier != level.identifier
+            || external.px_wid != level.px_wid
+            || external.px_hei != level.px_hei
+            || external
+                .world_depth
+                .is_some_and(|depth| depth != level.world_depth.unwrap_or_default())
+            || external.world_x.is_some_and(|x| Some(x) != level.world_x)
+            || external.world_y.is_some_and(|y| Some(y) != level.world_y))
+    {
+        return Err(TiledImportError::Unsupported(
+            "external LDtk level identity or placement mismatch",
+        ));
+    }
     let layers = external
         .layer_instances
         .ok_or(TiledImportError::Unsupported(
             "ldtk external level file has null layerInstances",
         ))?;
-    Ok((layers, Some(path.to_owned())))
+    Ok((Cow::Owned(layers), Some(path.to_owned())))
 }
 
 fn ensure_tileset(
@@ -802,6 +955,7 @@ fn decode_tile_layer(
     grid: [u32; 2],
     tile_size: u32,
     atlas: &ResolvedTileset,
+    world: bool,
 ) -> Result<(Vec<Option<u32>>, Vec<TileFlip2d>), TiledImportError> {
     let expected = usize::try_from(u64::from(grid[0]) * u64::from(grid[1]))
         .map_err(|_| TiledImportError::Unsupported("ldtk map area too large"))?;
@@ -829,6 +983,14 @@ fn decode_tile_layer(
         }
         let index = usize::try_from(u64::from(row) * u64::from(grid[0]) + u64::from(column))
             .map_err(|_| TiledImportError::Unsupported("ldtk map area too large"))?;
+        if world && tile.f > 3 {
+            return Err(TiledImportError::Unsupported("invalid LDtk tile flip"));
+        }
+        if world && cells[index].is_some() {
+            return Err(TiledImportError::Unsupported(
+                "stacked LDtk tiles in one cell",
+            ));
+        }
         cells[index] = Some(atlas.region_index(src)?);
         flips[index] = TileFlip2d {
             horizontal: tile.f & 1 != 0,
@@ -839,9 +1001,14 @@ fn decode_tile_layer(
     Ok((cells, flips))
 }
 
+fn exact_pixel(value: f64) -> bool {
+    f64::from(value as i32) == value && f64::from(value as f32) == value
+}
+
 fn convert_entity(
     entity: &RawEntityInstance,
     limits: &TiledImportLimits,
+    offset: Option<[f64; 2]>,
 ) -> Result<ImportedTiledObject2d, TiledImportError> {
     let name = if entity.iid.is_empty() {
         entity.identifier.clone()
@@ -859,7 +1026,18 @@ fn convert_entity(
         ));
     }
     let size_px = [entity.width as f32, entity.height as f32];
-    let position_px = [entity.px[0] as f32, entity.px[1] as f32];
+    let mut position = entity.px.map(f64::from);
+    if let Some(offset) = offset {
+        for axis in 0..2 {
+            position[axis] += offset[axis];
+            if !exact_pixel(position[axis]) {
+                return Err(TiledImportError::Unsupported(
+                    "LDtk entity offset overflows pixel coordinates",
+                ));
+            }
+        }
+    }
+    let position_px = position.map(|v| v as f32);
     if entity.field_instances.len() > limits.max_properties_per_object {
         return Err(TiledImportError::ObjectPropertyLimit {
             limit: limits.max_properties_per_object,

@@ -1,0 +1,297 @@
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use yuyib_assets::{
+    AssetImporter, CookKey, CookManifest, CookedArtifact, ImportSource, YPACK_FORMAT_VERSION,
+    YPACK_MAGIC, YPackEntry, YPackError, content_hash_blake3, decode_ypack, encode_ypack,
+};
+
+use super::{
+    Directory, LdtkWorldPack, LevelRecord, MAX_LAYOUT_BYTES, MAX_LEVEL_BYTES,
+    MAX_WORLD_DOCUMENT_BYTES, MAX_WORLD_LEVELS, MAX_WORLD_PACK_BYTES, Result, WORLD_SCHEMA,
+    WorldError, check_grid,
+};
+use crate::{
+    ExternalLdtkLevelBytes, LdtkLevelPlacement2d, LdtkProjectImporter, TiledImportLimits,
+    cook::{
+        MAP_COOK_SCHEMA, MAP_COOKER_ID, MapCookError, MapSelection, cache, decode, limit,
+        valid_hash,
+    },
+    ldtk::{WORLD_LEVEL_CELLS, WorldProject},
+};
+
+const DIRECTORY_ID: &str = "yuyib.ldtk.world";
+const MAX_INDEX_BYTES: usize = 512 * 1024;
+
+/// Собирает стандартный ypack с раскладкой и отдельными записями YMAP.
+/// Исходный проект разбирается один раз. Файлы и кэш не изменяются.
+///
+/// # Errors
+/// Ошибка любого уровня, ссылки, лимита или зависимости отклоняет весь результат.
+pub fn cook_ldtk_world(
+    source: ImportSource<'_>,
+    inputs: &[ImportSource<'_>],
+    limits: TiledImportLimits,
+) -> Result<Vec<u8>> {
+    let limits = limits.validate().map_err(MapCookError::Limits)?;
+    cache::check_uri(source.uri())?;
+    limit(
+        "world source bytes",
+        source.bytes().len(),
+        limits.max_manifest_bytes.min(MAX_WORLD_DOCUMENT_BYTES),
+    )?;
+    let inputs = cache::index_inputs(inputs)?;
+    let external: Vec<_> = inputs
+        .iter()
+        .map(|(uri, data)| ExternalLdtkLevelBytes::new(uri, data.bytes))
+        .collect();
+    let project = WorldProject::parse(source.bytes()).map_err(MapCookError::Import)?;
+    let (layout, depths) = project.layout();
+    let mut key = MapSelection::Ldtk(None).key(source, limits)?;
+    let mut limits = cache::bounded_limits(limits);
+    limits.max_manifest_bytes = limits.max_manifest_bytes.min(MAX_WORLD_DOCUMENT_BYTES);
+    let directory = Directory {
+        layout,
+        depths,
+        project_options: key.options_hash.clone(),
+    };
+    directory.origins()?;
+    let bytes = serde_json::to_vec(&directory).map_err(WorldError::Layout)?;
+    limit("world layout bytes", bytes.len(), MAX_LAYOUT_BYTES)?;
+    key.cooker_id = DIRECTORY_ID.into();
+    key.schema_version = WORLD_SCHEMA;
+    key.options_hash = content_hash_blake3(&bytes);
+    let mut manifest = CookManifest {
+        key,
+        dependencies: Vec::new(),
+        dependency_fingerprints: Vec::new(),
+    };
+
+    let mut entries = Vec::with_capacity(directory.layout.levels.len() + 1);
+    let mut total = bytes.len();
+    let mut uri_bytes = 0;
+    let mut image_sizes = BTreeMap::new();
+    for (i, level) in directory.layout.levels.iter().enumerate() {
+        let output = project
+            .import_level(i, &limits, &external)
+            .map_err(|e| WorldError::Level(level.iid.clone(), MapCookError::Import(e)))?;
+        check_grid(level, output.asset.grid(), output.asset.tile_pixel_size())?;
+        for atlas in output.asset.tilesets() {
+            let size = atlas.image_pixel_size();
+            if image_sizes
+                .insert(atlas.image_uri().to_owned(), size)
+                .is_some_and(|other| other != size)
+            {
+                return Err(WorldError::Texture(
+                    atlas.image_uri().to_owned(),
+                    "conflicting image dimensions across levels",
+                ));
+            }
+        }
+        let key = directory.level_key(&manifest.key, level);
+        let artifact = cache::build_artifact(key, source.uri(), &output, &inputs)
+            .map_err(|e| WorldError::Level(level.iid.clone(), e))?;
+        limit("encoded level bytes", artifact.bytes.len(), MAX_LEVEL_BYTES)?;
+        total += artifact.bytes.len();
+        limit("world payload bytes", total, MAX_WORLD_PACK_BYTES)?;
+        uri_bytes += artifact
+            .manifest
+            .dependencies
+            .iter()
+            .map(String::len)
+            .sum::<usize>();
+        limit("world dependency URI bytes", uri_bytes, MAX_INDEX_BYTES)?;
+        let relative_path = artifact.manifest.key.relative_path();
+        manifest.dependencies.push(relative_path.clone());
+        manifest
+            .dependency_fingerprints
+            .push(content_hash_blake3(&artifact.bytes));
+        entries.push(YPackEntry {
+            relative_path,
+            artifact,
+        });
+    }
+    entries.push(YPackEntry {
+        relative_path: manifest.key.relative_path(),
+        artifact: CookedArtifact { bytes, manifest },
+    });
+    let bytes = encode_ypack(&entries).map_err(WorldError::Pack)?;
+    preflight(&bytes)?;
+    Ok(bytes)
+}
+
+impl Directory {
+    fn level_key(&self, world: &CookKey, level: &LdtkLevelPlacement2d) -> CookKey {
+        let options = format!("iid|{}|{}", self.project_options, level.iid);
+        CookKey {
+            cooker_id: MAP_COOKER_ID.into(),
+            schema_version: MAP_COOK_SCHEMA,
+            options_hash: content_hash_blake3(options.as_bytes()),
+            ..world.clone()
+        }
+    }
+
+    fn read(artifact: &CookedArtifact) -> Result<Self> {
+        let key = &artifact.manifest.key;
+        let importer = LdtkProjectImporter::default().descriptor();
+        if key.schema_version != WORLD_SCHEMA
+            || key.importer_id != importer.id()
+            || key.importer_version != importer.version()
+            || key.cooker_version != env!("CARGO_PKG_VERSION")
+        {
+            return Err(WorldError::Invalid(
+                "incompatible world schema, importer or cooker",
+            ));
+        }
+        if !valid_hash(key.content_hash.as_bytes())
+            || key.options_hash != content_hash_blake3(&artifact.bytes)
+        {
+            return Err(WorldError::Invalid("world source or layout fingerprint"));
+        }
+        limit("world layout bytes", artifact.bytes.len(), MAX_LAYOUT_BYTES)?;
+        let directory: Self =
+            serde_json::from_slice(&artifact.bytes).map_err(WorldError::Layout)?;
+        if !valid_hash(directory.project_options.as_bytes()) {
+            return Err(WorldError::Invalid("world options fingerprint"));
+        }
+        Ok(directory)
+    }
+}
+
+impl LdtkWorldPack {
+    /// Проверяет контейнер, связи, манифесты и заголовки всех карт без выделения сеток.
+    /// Порядок записей ypack не влияет на порядок этажей.
+    ///
+    /// # Errors
+    /// Повтор, пропуск, лишняя запись или подмена карты отклоняет пакет целиком.
+    pub fn open(bytes: &[u8]) -> Result<Self> {
+        preflight(bytes)?;
+        let mut world = None;
+        let mut maps = BTreeMap::new();
+        for entry in decode_ypack(bytes).map_err(WorldError::Pack)? {
+            let key = &entry.artifact.manifest.key;
+            if entry.relative_path != key.relative_path() {
+                return Err(WorldError::Invalid("ypack path does not match key"));
+            }
+            if key.cooker_id == DIRECTORY_ID {
+                if world.replace(entry.artifact).is_some() {
+                    return Err(WorldError::Invalid("multiple world directories"));
+                }
+            } else if maps.insert(entry.relative_path, entry.artifact).is_some() {
+                return Err(WorldError::Invalid("duplicate level entry"));
+            }
+        }
+        let world = world.ok_or(WorldError::Invalid("missing world directory"))?;
+        let directory = Directory::read(&world)?;
+        let origins = directory.origins()?;
+        let manifest = &world.manifest;
+        if maps.len() != origins.len()
+            || manifest.dependencies.len() != origins.len()
+            || manifest.dependency_fingerprints.len() != origins.len()
+        {
+            return Err(WorldError::Invalid("world and map counts differ"));
+        }
+
+        let mut records = Vec::with_capacity(maps.len());
+        for (i, (level, origin_px)) in directory.layout.levels.iter().zip(origins).enumerate() {
+            let failure = |error| WorldError::Level(level.iid.clone(), error);
+            let expected = directory.level_key(&manifest.key, level);
+            let path = &manifest.dependencies[i];
+            let artifact = maps
+                .remove(path)
+                .ok_or_else(|| failure(MapCookError::Invalid("missing level entry")))?;
+            if artifact.manifest.key != expected
+                || manifest.dependency_fingerprints[i] != content_hash_blake3(&artifact.bytes)
+            {
+                return Err(failure(MapCookError::Invalid(
+                    "level key or fingerprint does not match iid",
+                )));
+            }
+            let hash = cache::manifest_hash(&artifact.manifest).map_err(failure)?;
+            let (header, _) = decode::header(&artifact.bytes, Some(&hash)).map_err(failure)?;
+            if header.tile_origin != [0, 0] {
+                return Err(failure(MapCookError::Invalid(
+                    "LDtk map cannot have a tile window origin",
+                )));
+            }
+            check_grid(level, header.grid, header.tile_pixel_size)?;
+            let cells = header.area * header.visuals;
+            limit("level visual cells", cells, WORLD_LEVEL_CELLS).map_err(failure)?;
+            records.push(LevelRecord {
+                artifact,
+                origin_px,
+                cells,
+            });
+        }
+        Ok(Self { directory, records })
+    }
+}
+
+// decode_ypack copies each indexed range. Check the outer budget and reject
+// aliases before that call, even if a small input declares many overlapping blobs.
+#[derive(Deserialize)]
+struct Index {
+    #[serde(deserialize_with = "entry_ranges")]
+    entries: Vec<Span>,
+}
+
+#[derive(Deserialize)]
+struct Span {
+    byte_offset: u64,
+    byte_length: u64,
+    cooker_id: String,
+}
+
+fn entry_ranges<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<Span>, D::Error> {
+    crate::encoding::bounded_list(d, MAX_WORLD_LEVELS + 1, "too many world pack entries")
+        .map(Option::unwrap_or_default)
+}
+
+fn preflight(bytes: &[u8]) -> Result<()> {
+    limit("world pack bytes", bytes.len(), MAX_WORLD_PACK_BYTES)?;
+    let Some((header, body)) = bytes.split_first_chunk::<12>() else {
+        return Err(WorldError::Invalid("truncated ypack header"));
+    };
+    if &header[..4] != YPACK_MAGIC || header[4..8] != YPACK_FORMAT_VERSION.to_le_bytes() {
+        return Err(WorldError::Invalid("incompatible ypack header"));
+    }
+    let size = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    limit("world index bytes", size, MAX_INDEX_BYTES)?;
+    let (index, blobs) = body
+        .split_at_checked(size)
+        .ok_or(WorldError::Invalid("truncated ypack index"))?;
+    let mut index: Index = serde_json::from_slice(index)
+        .map_err(|e| WorldError::Pack(YPackError::Format(e.to_string())))?;
+    index.entries.sort_unstable_by_key(|span| span.byte_offset);
+    let mut end = 0;
+    for span in index.entries {
+        let is_layout = span.cooker_id == DIRECTORY_ID;
+        let max = if is_layout {
+            MAX_LAYOUT_BYTES
+        } else {
+            MAX_LEVEL_BYTES
+        };
+        let len = usize::try_from(span.byte_length).unwrap_or(usize::MAX);
+        limit(
+            if is_layout {
+                "world layout bytes"
+            } else {
+                "encoded level bytes"
+            },
+            len,
+            max,
+        )?;
+        if span.byte_offset != end as u64 || len == 0 || len > blobs.len() - end {
+            return Err(WorldError::Invalid(
+                "overlapping, empty or missing ypack range",
+            ));
+        }
+        end += len;
+    }
+    if end != blobs.len() {
+        return Err(WorldError::Invalid("trailing ypack bytes"));
+    }
+    Ok(())
+}

@@ -16,7 +16,18 @@ use super::{
 };
 use MapCookError::{Invalid, Truncated};
 
-pub(super) fn map(bytes: &[u8], manifest_hash: Option<&str>) -> Result<ImportedTiledMap> {
+pub(super) struct MapHeader {
+    pub tile_origin: [i32; 2],
+    pub grid: [u32; 2],
+    pub tile_pixel_size: [u32; 2],
+    pub visuals: usize,
+    pub area: usize,
+}
+
+pub(super) fn header<'a>(
+    bytes: &'a [u8],
+    manifest_hash: Option<&str>,
+) -> Result<(MapHeader, Reader<'a>)> {
     limit("artifact bytes", bytes.len(), MAX_COOKED_MAP_BYTES)?;
     let mut input = Reader {
         bytes,
@@ -62,6 +73,29 @@ pub(super) fn map(bytes: &[u8], manifest_hash: Option<&str>) -> Result<ImportedT
     let tile_pixel_size = input.pair()?;
     let visuals = input.count()?;
     let area = validate::grid_area(tile_origin, grid, visuals)?;
+    Ok((
+        MapHeader {
+            tile_origin,
+            grid,
+            tile_pixel_size,
+            visuals,
+            area,
+        },
+        input,
+    ))
+}
+
+pub(super) fn map(bytes: &[u8], manifest_hash: Option<&str>) -> Result<ImportedTiledMap> {
+    let (
+        MapHeader {
+            tile_origin,
+            grid,
+            tile_pixel_size,
+            visuals,
+            area,
+        },
+        mut input,
+    ) = header(bytes, manifest_hash)?;
     let atlases = input.count()?;
     limit("tilesets", atlases, MAX_TILESETS)?;
     let mut region_base = 0;
@@ -131,7 +165,7 @@ pub(super) fn map(bytes: &[u8], manifest_hash: Option<&str>) -> Result<ImportedT
     Ok(map)
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     bytes: &'a [u8],
     budget: Budget,
 }

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, io};
+use std::{cell::OnceCell, collections::BTreeMap, fs, io};
 
 use yuyib_assets::{
     AssetCooker, AssetImporter, CookCache, CookCacheError, CookContext, CookKey, CookManifest,
@@ -78,7 +78,7 @@ pub fn cook_map_cached(
             .all(|(uri, hash)| {
                 inputs
                     .get(uri.as_str())
-                    .is_some_and(|data| content_hash_blake3(data) == *hash)
+                    .is_some_and(|data| data.hash() == hash)
             })
         {
             let map = decode::map(&artifact.bytes, Some(&hash))?;
@@ -91,16 +91,31 @@ pub fn cook_map_cached(
     }
 
     let output = selection.import(source, &inputs, limits)?;
-    let mut dependencies: Vec<_> = output.dependencies.into_iter().map(|d| d.uri).collect();
+    let artifact = build_artifact(key, source.uri(), &output, &inputs)?;
+    cache.put(&artifact).map_err(MapCookError::Cache)?;
+    Ok(CookedMap {
+        map: output.asset,
+        artifact,
+        cache_hit: false,
+    })
+}
+
+pub(super) fn build_artifact(
+    key: CookKey,
+    uri: &str,
+    output: &ImporterOutput<ImportedTiledMap>,
+    inputs: &Inputs<'_>,
+) -> Result<CookedArtifact> {
+    let mut dependencies: Vec<_> = output.dependencies.iter().map(|d| d.uri.clone()).collect();
     dependencies.sort_unstable();
     dependencies.dedup();
     let mut dependency_fingerprints = Vec::with_capacity(dependencies.len());
     for uri in &dependencies {
         check_uri(uri)?;
-        let bytes = inputs
+        let input = inputs
             .get(uri.as_str())
             .ok_or_else(|| MapCookError::MissingDependency(uri.clone()))?;
-        dependency_fingerprints.push(content_hash_blake3(bytes));
+        dependency_fingerprints.push(input.hash().to_owned());
     }
     let manifest = CookManifest {
         key,
@@ -111,16 +126,10 @@ pub fn cook_map_cached(
         manifest_hash: Some(manifest_hash(&manifest)?),
     };
     let context = CookContext {
-        source: Some(source.uri().to_owned()),
+        source: Some(uri.to_owned()),
     };
     let bytes = cooker.cook(&output.asset, &context)?;
-    let artifact = CookedArtifact { bytes, manifest };
-    cache.put(&artifact).map_err(MapCookError::Cache)?;
-    Ok(CookedMap {
-        map: output.asset,
-        artifact,
-        cache_hit: false,
-    })
+    Ok(CookedArtifact { bytes, manifest })
 }
 
 /// Читает запись кэша или ypack без исходников и проверяет привязку манифеста.
@@ -132,7 +141,7 @@ pub fn decode_artifact(artifact: &CookedArtifact) -> Result<ImportedTiledMap> {
     decode::map(&artifact.bytes, Some(&hash))
 }
 
-fn check_uri(uri: &str) -> Result<()> {
+pub(super) fn check_uri(uri: &str) -> Result<()> {
     limit("URI bytes", uri.len(), MAX_URI)?;
     if uri.is_empty() {
         return Err(Invalid("empty URI"));
@@ -140,9 +149,20 @@ fn check_uri(uri: &str) -> Result<()> {
     Ok(())
 }
 
-type Inputs<'a> = BTreeMap<&'a str, &'a [u8]>;
+pub(super) struct Input<'a> {
+    pub bytes: &'a [u8],
+    hash: OnceCell<String>,
+}
 
-fn index_inputs<'a>(inputs: &[ImportSource<'a>]) -> Result<Inputs<'a>> {
+impl Input<'_> {
+    fn hash(&self) -> &str {
+        self.hash.get_or_init(|| content_hash_blake3(self.bytes))
+    }
+}
+
+pub(super) type Inputs<'a> = BTreeMap<&'a str, Input<'a>>;
+
+pub(super) fn index_inputs<'a>(inputs: &[ImportSource<'a>]) -> Result<Inputs<'a>> {
     limit("dependency inputs", inputs.len(), 256)?;
     let mut index = BTreeMap::new();
     let mut total = 0usize;
@@ -150,11 +170,34 @@ fn index_inputs<'a>(inputs: &[ImportSource<'a>]) -> Result<Inputs<'a>> {
         check_uri(input.uri())?;
         total = total.saturating_add(input.bytes().len());
         limit("dependency bytes", total, MAX_INPUT_BYTES)?;
-        if index.insert(input.uri(), input.bytes()).is_some() {
+        if index
+            .insert(
+                input.uri(),
+                Input {
+                    bytes: input.bytes(),
+                    hash: OnceCell::new(),
+                },
+            )
+            .is_some()
+        {
             return Err(MapCookError::DuplicateDependency(input.uri().to_owned()));
         }
     }
     Ok(index)
+}
+
+pub(super) fn bounded_limits(mut limits: TiledImportLimits) -> TiledImportLimits {
+    limits.max_manifest_bytes = limits.max_manifest_bytes.min(MAX_DOCUMENT);
+    limits.max_tilesets = limits.max_tilesets.min(MAX_TILESETS);
+    limits.max_tileset_tiles = limits.max_tileset_tiles.min(65_536);
+    limits.max_image_uri_bytes = limits.max_image_uri_bytes.min(MAX_URI);
+    limits.max_visual_tile_layers = limits.max_visual_tile_layers.min(MAX_LAYERS);
+    limits.max_object_layers = limits.max_object_layers.min(MAX_LAYERS);
+    limits.max_objects_per_layer = limits
+        .max_objects_per_layer
+        .min(crate::MAX_TILED_LAYER_OBJECTS);
+    limits.max_properties_per_object = limits.max_properties_per_object.min(MAX_OBJECT_PROPERTIES);
+    limits
 }
 
 impl MapSelection<'_> {
@@ -169,25 +212,15 @@ impl MapSelection<'_> {
         self,
         source: ImportSource<'_>,
         inputs: &Inputs<'_>,
-        mut limits: TiledImportLimits,
+        limits: TiledImportLimits,
     ) -> Result<ImporterOutput<ImportedTiledMap>> {
-        limits.max_manifest_bytes = limits.max_manifest_bytes.min(MAX_DOCUMENT);
-        limits.max_tilesets = limits.max_tilesets.min(MAX_TILESETS);
-        limits.max_tileset_tiles = limits.max_tileset_tiles.min(65_536);
-        limits.max_image_uri_bytes = limits.max_image_uri_bytes.min(MAX_URI);
-        limits.max_visual_tile_layers = limits.max_visual_tile_layers.min(MAX_LAYERS);
-        limits.max_object_layers = limits.max_object_layers.min(MAX_LAYERS);
-        limits.max_objects_per_layer = limits
-            .max_objects_per_layer
-            .min(crate::MAX_TILED_LAYER_OBJECTS);
-        limits.max_properties_per_object =
-            limits.max_properties_per_object.min(MAX_OBJECT_PROPERTIES);
+        let limits = bounded_limits(limits);
         match self {
             Self::Tiled | Self::Region(_) => {
                 let importer = TiledMapImporter::new(limits).map_err(MapCookError::Limits)?;
                 let external: Vec<_> = inputs
                     .iter()
-                    .map(|(uri, data)| ExternalTilesetBytes::new(uri, data))
+                    .map(|(uri, data)| ExternalTilesetBytes::new(uri, data.bytes))
                     .collect();
                 if let Self::Region(region) = self {
                     importer.import_region_with_external_tilesets(source, region, &external)
@@ -199,7 +232,7 @@ impl MapSelection<'_> {
                 let importer = LdtkProjectImporter::new(limits).map_err(MapCookError::Limits)?;
                 let external: Vec<_> = inputs
                     .iter()
-                    .map(|(uri, data)| ExternalLdtkLevelBytes::new(uri, data))
+                    .map(|(uri, data)| ExternalLdtkLevelBytes::new(uri, data.bytes))
                     .collect();
                 importer.import_project_with_external_levels(source, level, &external)
             }
@@ -207,7 +240,11 @@ impl MapSelection<'_> {
         .map_err(MapCookError::Import)
     }
 
-    fn key(self, source: ImportSource<'_>, limits: TiledImportLimits) -> Result<CookKey> {
+    pub(super) fn key(
+        self,
+        source: ImportSource<'_>,
+        limits: TiledImportLimits,
+    ) -> Result<CookKey> {
         let importer = self.descriptor();
         let cooker = MapCooker::default().identity();
         let mut options = content_hash_blake3(source.uri().as_bytes()).into_bytes();
@@ -276,7 +313,7 @@ impl MapSelection<'_> {
 
 // CookCache verifies the blob checksum. This stamp also binds the blob to the
 // exact dependency list and key when sidecars are swapped or edited.
-fn manifest_hash(manifest: &CookManifest) -> Result<String> {
+pub(super) fn manifest_hash(manifest: &CookManifest) -> Result<String> {
     let key = &manifest.key;
     if key.schema_version != MAP_COOK_SCHEMA {
         return Err(MapCookError::Schema(key.schema_version));
