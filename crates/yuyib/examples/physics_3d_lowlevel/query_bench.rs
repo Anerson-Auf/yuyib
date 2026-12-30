@@ -1,0 +1,142 @@
+//! Измерения пакетных запросов на одном потоке без файлов уровня.
+
+use super::{
+    DynamicsBackend3d, DynamicsWorldConfig3d, Error, RapierDynamicsWorld3d, Ray3d, TriangleMesh3d,
+    Vec3,
+};
+use std::{hint::black_box, time::Instant};
+use yuyib::physics::queries3d::{Filter, Limits, QueryResult};
+
+const SIDE: u32 = 128;
+const DOWN: Vec3 = Vec3::new(0., -1., 0.);
+
+fn level() -> Result<(RapierDynamicsWorld3d, TriangleMesh3d), Box<dyn Error>> {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for z in 0..=SIDE {
+        for x in 0..=SIDE {
+            let i = vertices.len() as u32;
+            vertices.push([x as f32, (2 * x + z) as f32 / 32., z as f32]);
+            if x < SIDE && z < SIDE {
+                let j = i + SIDE + 1;
+                faces.extend([[i, j + 1, i + 1], [i, j, j + 1]]);
+            }
+        }
+    }
+    let mut scene = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d::earth_60hz())?;
+    scene.insert_fixed_trimesh(&vertices, &faces)?;
+    for i in 0..10_000 {
+        scene.insert_fixed_cuboid([160. + (i % 100) as f32, 0., (i / 100) as f32], [0.4; 3])?;
+    }
+    let reference = TriangleMesh3d::from_indexed(
+        &vertices
+            .into_iter()
+            .map(|[x, y, z]| Vec3::new(x, y, z))
+            .collect::<Vec<_>>(),
+        faces.as_flattened(),
+    )?;
+    Ok((scene, reference))
+}
+
+fn median(mut run: impl FnMut()) -> f64 {
+    let mut ns = [0; 7];
+    for elapsed in &mut ns {
+        let start = Instant::now();
+        run();
+        *elapsed = start.elapsed().as_nanos();
+    }
+    ns.sort_unstable();
+    ns[ns.len() / 2] as f64
+}
+
+fn measure(label: &str, paths: &[Ray3d], cast: impl Fn(Ray3d) -> QueryResult) {
+    let mut max_nodes = 0;
+    let mut max_tests = 0;
+    for &path in paths {
+        let result = cast(path);
+        assert!(result.hit.is_some());
+        max_nodes = max_nodes.max(result.stats.nodes);
+        max_tests = max_tests.max(result.stats.tests);
+    }
+    let ns = median(|| {
+        for &path in paths {
+            black_box(cast(black_box(path)));
+        }
+    }) / paths.len() as f64;
+    println!("{label} {ns:.0} ns/query, max nodes {max_nodes}, max tests {max_tests}");
+}
+
+pub(super) fn run() -> Result<(), Box<dyn Error>> {
+    let (mut scene, reference) = level()?;
+    let rays = (0..4096)
+        .map(|k| {
+            let x = (k % SIDE) as f32 + 0.25;
+            let z = (4 * (k / SIDE)) as f32 + 0.625;
+            Ray3d::new(Vec3::new(x, 30., z), DOWN).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let blocks = (0..4096)
+        .map(|k| {
+            Ray3d::new(
+                Vec3::new(160. + (k % 100) as f32, 5., (k / 100) as f32),
+                DOWN,
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let limits = Limits {
+        colliders: 10_001,
+        nodes: 128,
+        tests: 8,
+    };
+    let f = Filter::default();
+    println!("32768 triangles, 10000 blocks, median of 7 batches, 4096 queries per batch");
+    for indexed in [false, true] {
+        if indexed {
+            scene.step(None)?;
+        }
+        // Заимствование готового дерева короче одного отсчёта таймера.
+        let preparations = if indexed { 16384 } else { 1 };
+        let build_ns = median(|| {
+            for _ in 0..preparations {
+                black_box(black_box(&scene).queries(limits).unwrap());
+            }
+        }) / f64::from(preparations);
+        let q = scene.queries(limits)?;
+        assert_eq!(q.uses_simulation_index(), indexed);
+        println!("simulation index {indexed}, prepare {build_ns:.1} ns/batch");
+        let mut max_error = 0.0_f32;
+        for &ray in &rays {
+            let expected = reference.raycast(ray, 32.)?.unwrap();
+            let point = q.raycast(ray, 32., f)?.hit.unwrap();
+            let sphere = q.sweep_ball(ray, 0.25, 32., f)?.hit.unwrap();
+            let capsule = q.sweep_capsule_y(ray, 0.5, 0.25, 32., f)?.hit.unwrap();
+            assert_eq!(point.triangle, Some(expected.triangle as u32));
+            for (hit, drop) in [
+                (point, 0.),
+                (sphere, 0.25 / expected.normal.y),
+                (capsule, 0.5 + 0.25 / expected.normal.y),
+            ] {
+                assert!((hit.normal - expected.normal).length_squared() < 1.0e-8);
+                max_error = max_error.max((hit.distance + drop - expected.distance).abs());
+            }
+        }
+        assert!(max_error < 0.0001);
+        for &path in &blocks {
+            let hit = q.raycast(path, 6., f)?.hit.unwrap();
+            let origin = path.origin();
+            assert_eq!(scene.translation(hit.body), Some([origin.x, 0., origin.z]));
+            assert!(hit.triangle.is_none() && (hit.distance - 4.6).abs() < 0.0001);
+        }
+        println!(
+            "matched 4096 static rays and analytical offsets, max distance error {max_error:.8} m"
+        );
+        measure("ray", &rays, |p| q.raycast(p, 32., f).unwrap());
+        measure("ball", &rays, |p| q.sweep_ball(p, 0.25, 32., f).unwrap());
+        measure("capsule", &rays, |p| {
+            q.sweep_capsule_y(p, 0.5, 0.25, 32., f).unwrap()
+        });
+        measure("block ray", &blocks, |p| q.raycast(p, 6., f).unwrap());
+    }
+    Ok(())
+}

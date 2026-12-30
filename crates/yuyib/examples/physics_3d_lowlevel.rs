@@ -7,6 +7,7 @@
 //! 2. **Direct mesh queries** — `resolve_sphere_with_slope` / raycast without a controller
 //! 3. **Collision groups** — ignore selected layers
 //! 4. **Contact / trigger inspection** — raw pairs after a backend step
+//! 5. Движение через запросы Rapier к мешу и кинематической платформе.
 //!
 //! High-level tour: `physics_3d_showcase`.
 //!
@@ -15,6 +16,11 @@
 //! ```
 
 use std::error::Error;
+
+#[path = "physics_3d_lowlevel/mesh_controller.rs"]
+mod mesh_controller;
+#[path = "physics_3d_lowlevel/query_bench.rs"]
+mod query_bench;
 
 use yuyib::{
     character_3d::{
@@ -239,6 +245,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     demo_custom_one_way_floor()?;
     demo_direct_mesh_queries()?;
     demo_collision_groups_and_contacts()?;
+    mesh_controller::demo()?;
+    if std::env::args().skip(1).any(|arg| arg == "--query-bench") {
+        query_bench::run()?;
+    }
     println!(
         "physics_3d_lowlevel OK: one-way step_with_collision + mesh queries + \
          collision groups/contacts/triggers"
