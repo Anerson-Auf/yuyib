@@ -16,6 +16,7 @@ mod shape_cast_tests;
 pub use fixed_chunks::{RapierFixedChunks2d, RapierFixedError2d};
 pub use shape_cast::{
     CastShape2d, ShapeCastError2d, ShapeCastHit2d, ShapeCastOptions2d, ShapeCastResult2d,
+    TopDownMove2d, TopDownMoveError2d, TopDownMoveOptions2d, TopDownMoveStatus2d,
 };
 
 use std::collections::HashSet;

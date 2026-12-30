@@ -1,5 +1,9 @@
 //! Запрос зазора в текущем состоянии Rapier, без шага и перемещения тел.
 
+mod motion;
+
+pub use motion::{TopDownMove2d, TopDownMoveError2d, TopDownMoveOptions2d, TopDownMoveStatus2d};
+
 use std::{error::Error, fmt};
 
 use rapier2d::parry::{
@@ -10,7 +14,7 @@ use rapier2d::parry::{
     },
     shape::Shape,
 };
-use rapier2d::prelude::{Aabb, Ball, Capsule, Collider, Pose, Ray, Vector};
+use rapier2d::prelude::{Aabb, Ball, Capsule, Collider, Cuboid, Pose, Ray, Rotation, Vector};
 
 use crate::{Ray2d, Vec2};
 
@@ -186,6 +190,12 @@ struct Sweep {
     ray: Ray,
     distance: f32,
     extent: Vector,
+    motion: Option<Vector>,
+}
+
+struct Impact {
+    hit: ShapeCastHit2d,
+    overlap: bool,
 }
 
 impl Sweep {
@@ -193,6 +203,15 @@ impl Sweep {
         let distance = require_positive_2d(distance)?;
         let origin = geometry_point([path.origin().x, path.origin().y])?;
         let dir = Vector::new(path.direction().x, path.direction().y);
+        Self::checked(Ray::new(origin, dir), shape, distance, None)
+    }
+
+    fn checked(
+        ray: Ray,
+        shape: CastShape2d,
+        distance: f32,
+        motion: Option<Vector>,
+    ) -> Result<Self, ShapeCastError2d> {
         let (half, radius) = match shape {
             CastShape2d::Circle { radius } => (0.0, radius),
             CastShape2d::CapsuleY {
@@ -205,8 +224,12 @@ impl Sweep {
         for axis in 0..2 {
             let segment = if axis == 1 { half } else { 0.0 };
             let limit = f64::from(RapierDynamicsWorld2d::MAX_GEOMETRY_COORDINATE);
-            let start = f64::from(origin[axis]);
-            let end = start + f64::from(dir[axis]) * f64::from(distance);
+            let start = f64::from(ray.origin[axis]);
+            let end = start
+                + motion.map_or_else(
+                    || f64::from(ray.dir[axis]) * f64::from(distance),
+                    |delta| f64::from(delta[axis]),
+                );
             for center in [start, end] {
                 if center.abs() + f64::from(segment) + f64::from(radius) > limit {
                     return Err(DynamicsBackendError2d::GeometryOutOfRange.into());
@@ -223,9 +246,10 @@ impl Sweep {
             return Err(ShapeCastError2d::UnrepresentableShape);
         }
         Ok(Self {
-            ray: Ray::new(origin, dir),
+            ray,
             distance,
             extent: Vector::new(radius, radius + half),
+            motion,
         })
     }
 
@@ -243,7 +267,130 @@ impl Sweep {
         collider: &Collider,
         body: BodyId2d,
         entry: f32,
-    ) -> Result<Option<ShapeCastHit2d>, ShapeCastError2d> {
+    ) -> Result<Option<Impact>, ShapeCastError2d> {
+        let Some(delta) = self.motion else {
+            return self.against_pair(shape, collider.shape(), collider, body, entry);
+        };
+        if self.outside_path(delta, shape, collider) {
+            return Ok(None);
+        }
+        // На стыке тайлов касание угла по касательной может выглядеть для GJK
+        // как чуть более ранний удар. Опорная грань отделяет весь путь.
+        if collider.position().rotation == Rotation::IDENTITY
+            && let Some(tile) = collider.shape().as_cuboid()
+        {
+            let offset = self.ray.origin.as_dvec2() - collider.position().translation.as_dvec2();
+            let reach = tile.half_extents.as_dvec2() + self.extent.as_dvec2();
+            if (0..2).any(|axis| {
+                offset[axis].abs() >= reach[axis]
+                    && offset[axis] * f64::from(self.ray.dir[axis]) >= 0.0
+            }) {
+                return Ok(None);
+            }
+        }
+        if let Some(polygon) = collider.shape().as_convex_polygon() {
+            use motion::polygon::PolygonCast;
+            match self.cast_polygon(shape, polygon, collider.position(), body)? {
+                PolygonCast::Clear => return Ok(None),
+                PolygonCast::Face {
+                    distance,
+                    point,
+                    normal,
+                } => {
+                    return self.impact(collider, body, distance, point, normal, false);
+                }
+                PolygonCast::CheckShape => {}
+            }
+        }
+        if let Some(capsule) = shape.as_capsule()
+            && collider.position().rotation == Rotation::IDENTITY
+        {
+            return self.against_aligned(capsule, collider, body, entry);
+        }
+        self.against_pair(shape, collider.shape(), collider, body, entry)
+    }
+
+    // У параллельных сторон GJK иногда меняет нормаль между шагами.
+    // Перенос осевого отрезка на препятствие даёт эквивалентный запрос
+    // Rapier для круга с одной ближайшей точкой.
+    fn against_aligned(
+        &self,
+        probe: &Capsule,
+        collider: &Collider,
+        body: BodyId2d,
+        entry: f32,
+    ) -> Result<Option<Impact>, ShapeCastError2d> {
+        let tile;
+        let round;
+        let obstacle = collider.shape();
+        let extra = probe.half_height();
+        let (extended, half, radius): (&dyn Shape, _, _) = if let Some(rect) = obstacle.as_cuboid()
+        {
+            let h = rect.half_extents;
+            tile = Cuboid::new(Vector::new(h.x, h.y + extra));
+            (&tile, h.y, 0.0)
+        } else if let Some(capsule) = obstacle.as_capsule() {
+            let h = capsule.half_height();
+            round = Capsule::new_y(h + extra, capsule.radius);
+            (&round, h, capsule.radius)
+        } else if let Some(ball) = obstacle.as_ball() {
+            round = Capsule::new_y(extra, ball.radius);
+            (&round, 0.0, ball.radius)
+        } else {
+            return self.against_pair(probe, obstacle, collider, body, entry);
+        };
+        let ball = Ball::new(probe.radius);
+        let mut impact = self.against_pair(&ball, extended, collider, body, entry)?;
+        if let Some(contact) = &mut impact {
+            // Возвращаем точку на исходной стене или на её закруглении.
+            let y = collider.position().translation.y;
+            let end = contact.hit.normal.y * radius;
+            contact.hit.point.y = (contact.hit.point.y - end).clamp(y - half, y + half) + end;
+        }
+        Ok(impact)
+    }
+
+    fn impact(
+        &self,
+        collider: &Collider,
+        body: BodyId2d,
+        distance: f32,
+        point: Vector,
+        normal: Vector,
+        overlap: bool,
+    ) -> Result<Option<Impact>, ShapeCastError2d> {
+        let point = point + collider.position().translation;
+        let normal = normal
+            .try_normalize()
+            .ok_or(ShapeCastError2d::InvalidContact(body))?;
+        if !point.is_finite() || !(0.0..=self.distance).contains(&distance) {
+            return Err(ShapeCastError2d::InvalidContact(body));
+        }
+        // Опорная прямая выпуклой формы отделяет её от всего отрезка
+        // при выходе или скольжении. Другие коллайдеры тела остаются в запросе.
+        if self.motion.is_some() && !overlap && normal.dot(self.ray.dir) >= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(Impact {
+            hit: ShapeCastHit2d {
+                body,
+                distance,
+                point: Vec2::new(point.x, point.y),
+                normal: Vec2::new(normal.x, normal.y),
+                is_sensor: collider.is_sensor(),
+            },
+            overlap: self.motion.is_some() && overlap,
+        }))
+    }
+
+    fn against_pair(
+        &self,
+        shape: &dyn Shape,
+        obstacle: &dyn Shape,
+        collider: &Collider,
+        body: BodyId2d,
+        entry: f32,
+    ) -> Result<Option<Impact>, ShapeCastError2d> {
         let target = collider.position();
         let origin = self.ray.origin.as_dvec2() - target.translation.as_dvec2();
         let dir = self.ray.dir.as_dvec2();
@@ -265,34 +412,19 @@ impl Sweep {
             translation: Vector::ZERO,
             ..*target
         };
-        let impact = |distance: f32, point: Vector, normal: Vector| {
-            let point = point + target.translation;
-            let normal = normal
-                .try_normalize()
-                .ok_or(ShapeCastError2d::InvalidContact(body))?;
-            if !point.is_finite() || !(0.0..=self.distance).contains(&distance) {
-                return Err(ShapeCastError2d::InvalidContact(body));
-            }
-            Ok(Some(ShapeCastHit2d {
-                body,
-                distance,
-                point: Vec2::new(point.x, point.y),
-                normal: Vec2::new(normal.x, normal.y),
-                is_sensor: collider.is_sensor(),
-            }))
-        };
         // При начальном пересечении witness прямого cast двух кругов может лежать
         // внутри препятствия. Контакт даёт точку именно на его поверхности.
         if skip == 0.0
-            && let Some(hit) = contact(&fixed, collider.shape(), &moving, shape, 0.0)
+            && let Some(hit) = contact(&fixed, obstacle, &moving, shape, 0.0)
                 .map_err(|_| ShapeCastError2d::Unsupported(body))?
+            && (self.motion.is_none() || hit.dist <= 0.0)
         {
-            return impact(0.0, hit.point1, hit.normal1);
+            return self.impact(collider, body, 0.0, hit.point1, hit.normal1, hit.dist < 0.0);
         }
         let Some(hit) = cast_shapes(
             &fixed,
             Vector::ZERO,
-            collider.shape(),
+            obstacle,
             &moving,
             self.ray.dir,
             shape,
@@ -313,7 +445,7 @@ impl Sweep {
             surface_offset(
                 body,
                 &fixed,
-                collider.shape(),
+                obstacle,
                 shape,
                 moving.translation + self.ray.dir * time,
             )
@@ -322,14 +454,18 @@ impl Sweep {
         let (mut point, mut delta) = project(time)?;
         // Около касательной малый зазор даёт заметную ошибку пути.
         // Опорная плоскость даёт нижнюю границу шага до контакта.
-        for _ in 0..3 {
+        let refinements = if self.motion.is_some() { 12 } else { 3 };
+        for _ in 0..refinements {
             let length = f64::from(delta.x).hypot(f64::from(delta.y));
             let gap = length - f64::from(self.extent.x);
             let approach = -delta.dot(self.ray.dir);
-            if gap <= 0.0 || approach <= 0.0 {
+            if (self.motion.is_none() && gap <= 0.0) || approach <= 0.0 {
                 break;
             }
             let next = time + (gap * length / f64::from(approach)) as f32;
+            // Если GJK остановился за поверхностью, для перемещения нужна
+            // поправка и назад. Начальная позиция уже проверена отдельно.
+            let next = next.max(0.0);
             if next == time {
                 break;
             }
@@ -339,7 +475,7 @@ impl Sweep {
             time = next;
             (point, delta) = project(time)?;
         }
-        impact(skip + time, point, delta)
+        self.impact(collider, body, skip + time, point, delta, false)
     }
 }
 
@@ -363,6 +499,20 @@ impl RapierDynamicsWorld2d {
         options: ShapeCastOptions2d,
     ) -> Result<ShapeCastResult2d, ShapeCastError2d> {
         let sweep = Sweep::new(path, shape, max_distance)?;
+        let mut result = ShapeCastResult2d::default();
+        self.cast_sweep(&sweep, shape, options, &mut result)?;
+        Ok(result)
+    }
+
+    // Сбрасываем только попадание. Узлы и кандидаты оплачиваются один раз
+    // из общего бюджета на все последовательные участки движения.
+    fn cast_sweep(
+        &self,
+        sweep: &Sweep,
+        shape: CastShape2d,
+        options: ShapeCastOptions2d,
+        result: &mut ShapeCastResult2d,
+    ) -> Result<bool, ShapeCastError2d> {
         let probe: &dyn Shape = match shape {
             CastShape2d::Circle { radius } => &Ball::new(radius),
             CastShape2d::CapsuleY {
@@ -376,8 +526,9 @@ impl RapierDynamicsWorld2d {
         let max_candidates = options
             .max_candidates
             .min(ShapeCastOptions2d::MAX_CANDIDATES);
-        let mut result = ShapeCastResult2d::default();
+        result.hit = None;
         let mut nearest = None;
+        let mut starts_inside = false;
         let mut error = None;
         queries.bvh.traverse(|node| {
             if result.visited_nodes == max_nodes {
@@ -411,10 +562,17 @@ impl RapierDynamicsWorld2d {
             let body = body_id_from_handle(parent);
             result.tested += 1;
             match sweep.against(probe, collider, body, entry) {
-                Ok(Some(hit)) => {
-                    let key = (hit.distance, body.index(), body.generation(), leaf);
+                Ok(Some(Impact { hit, overlap })) => {
+                    let key = (
+                        !overlap,
+                        hit.distance,
+                        body.index(),
+                        body.generation(),
+                        leaf,
+                    );
                     if nearest.is_none_or(|old| key < old) {
                         nearest = Some(key);
+                        starts_inside = overlap;
                         result.hit = Some(hit);
                     }
                 }
@@ -426,6 +584,6 @@ impl RapierDynamicsWorld2d {
             }
             TraversalAction::Prune
         });
-        error.map_or(Ok(result), Err)
+        error.map_or(Ok(starts_inside), Err)
     }
 }
