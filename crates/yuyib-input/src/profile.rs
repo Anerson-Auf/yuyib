@@ -8,15 +8,17 @@ use crate::{KeyBinding, KeyboardActionMap, VirtualStick2d};
 
 mod adapter;
 mod controls;
+mod shortcut_profile;
 mod storage;
 #[cfg(test)]
 mod tests;
 
 pub use adapter::{
     KeyChord, KeyStroke, KeyboardRoute, KeyboardTextInput, MAX_SHORTCUTS, ShortcutError,
-    ShortcutMap, ShortcutScope, TextKeyFilter, WinitProfileAdapter,
+    ShortcutKeys, ShortcutMap, ShortcutRegistry, ShortcutScope, TextKeyFilter, WinitProfileAdapter,
 };
 pub use controls::{GamepadButton, GamepadStick, InputControl, StickAxis, WheelDirection};
+pub use shortcut_profile::{SHORTCUT_PROFILE_VERSION, ShortcutProfile, ShortcutProfileError};
 
 /// Wire version of the `yuyib.input` profile.
 pub const INPUT_PROFILE_VERSION: u32 = 1;

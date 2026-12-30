@@ -39,10 +39,7 @@ impl InputProfile {
         for (token, action) in bindings {
             writeln!(text, "{token} {}", action.as_str()).expect("writing to a string");
         }
-        let hash = checksum(text.as_bytes());
-        writeln!(text, "end {} {hash:08x}", self.bindings.len()).expect("writing to a string");
-        debug_assert!(text.len() <= MAX_PROFILE_BYTES);
-        text.into_bytes()
+        finish(text, self.bindings.len())
     }
 
     /// Decodes a complete profile using a host-owned catalog of allowed actions.
@@ -52,20 +49,7 @@ impl InputProfile {
     /// Rejects oversized or malformed files, unsupported versions, missing or
     /// extra records, duplicate sources, unknown actions and damaged payloads.
     pub fn from_bytes(bytes: &[u8], allowed: &BTreeSet<ActionId>) -> Result<Self, ProfileError> {
-        if bytes.len() > MAX_PROFILE_BYTES {
-            return Err(ProfileError::TooLarge);
-        }
-        let text = std::str::from_utf8(bytes)
-            .map_err(|error| ProfileError::InvalidUtf8(error.valid_up_to()))?;
-        let mut lines = text.split_terminator('\n');
-        let version = lines
-            .next()
-            .and_then(|line| line.strip_prefix(HEADER))
-            .and_then(|s| s.parse::<u32>().ok().filter(|v| v.to_string() == s))
-            .ok_or(ProfileError::Malformed(1))?;
-        if version != INPUT_PROFILE_VERSION {
-            return Err(ProfileError::UnsupportedVersion(version));
-        }
+        let mut lines = records(bytes, HEADER, INPUT_PROFILE_VERSION)?;
         let raw = lines
             .next()
             .and_then(|line| line.strip_prefix("deadzone "))
@@ -95,23 +79,8 @@ impl InputProfile {
                 return Err(ProfileError::UnknownAction(id.clone()));
             }
         }
-        let footer_line = profile.bindings.len() + 3;
-        let (count, hash) = footer
-            .strip_prefix("end ")
-            .and_then(|s| s.split_once(' '))
-            .ok_or(ProfileError::Malformed(footer_line))?;
-        if !text.ends_with('\n')
-            || hash.len() != 8
-            || !hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(ProfileError::Malformed(footer_line));
-        }
-        let payload = &bytes[..bytes.len() - footer.len() - 1];
-        if count != profile.bindings.len().to_string()
-            || u32::from_str_radix(hash, 16).ok() != Some(checksum(payload))
-        {
-            return Err(ProfileError::Integrity);
-        }
+        let count = profile.bindings.len();
+        verify_footer(bytes, footer, count, count + 3)?;
         Ok(profile)
     }
 
@@ -125,19 +94,7 @@ impl InputProfile {
         path: impl AsRef<Path>,
         allowed: &BTreeSet<ActionId>,
     ) -> Result<Self, ProfileError> {
-        let path = path.as_ref();
-        let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_file() {
-            return Err(ProfileError::NotRegularFile);
-        }
-        if metadata.len() > MAX_PROFILE_BYTES as u64 {
-            return Err(ProfileError::TooLarge);
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        File::open(path)?
-            .take(MAX_PROFILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        Self::from_bytes(&bytes, allowed)
+        Self::from_bytes(&read_bytes(path.as_ref())?, allowed)
     }
 
     /// Writes and syncs a new sibling file, closes it, then renames it over
@@ -148,37 +105,109 @@ impl InputProfile {
     /// Rejects an existing non-file target and reports I/O errors. The old
     /// destination is never opened for writing or deleted to retry a rename.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ProfileError> {
-        let path = path.as_ref();
-        let name = path.file_name().ok_or(ProfileError::NotRegularFile)?;
-        match fs::symlink_metadata(path) {
-            Ok(meta) if !meta.is_file() => return Err(ProfileError::NotRegularFile),
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
-        let bytes = self.to_bytes();
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        for _ in 0..16 {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let mut temp = name.to_os_string();
-            temp.push(format!(".{}.{}.tmp", std::process::id(), id));
-            let temp = path.with_file_name(temp);
-            let mut file = match File::create_new(&temp) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let write = file.write_all(&bytes).and_then(|()| file.sync_all());
-            drop(file);
-            if let Err(error) = write.and_then(|()| fs::rename(&temp, path)) {
-                let _ = fs::remove_file(&temp);
-                return Err(error.into());
-            }
-            return Ok(());
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "no free profile temporary name",
-        )
-        .into())
+        write_bytes(path.as_ref(), &self.to_bytes())
     }
+}
+
+// Both input formats use a bounded UTF-8 envelope, explicit version and count.
+// The payloads and the registries used to validate them stay independent.
+pub(super) fn finish(mut text: String, count: usize) -> Vec<u8> {
+    let hash = checksum(text.as_bytes());
+    writeln!(text, "end {count} {hash:08x}").expect("writing to a string");
+    debug_assert!(text.len() <= MAX_PROFILE_BYTES);
+    text.into_bytes()
+}
+
+pub(super) fn records<'a>(
+    bytes: &'a [u8],
+    header: &str,
+    expected: u32,
+) -> Result<std::str::SplitTerminator<'a, char>, ProfileError> {
+    if bytes.len() > MAX_PROFILE_BYTES {
+        return Err(ProfileError::TooLarge);
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| ProfileError::InvalidUtf8(error.valid_up_to()))?;
+    let mut lines = text.split_terminator('\n');
+    let version = lines
+        .next()
+        .and_then(|line| line.strip_prefix(header))
+        .and_then(|s| s.parse::<u32>().ok().filter(|v| v.to_string() == s))
+        .ok_or(ProfileError::Malformed(1))?;
+    if version != expected {
+        return Err(ProfileError::UnsupportedVersion(version));
+    }
+    Ok(lines)
+}
+
+pub(super) fn verify_footer(
+    bytes: &[u8],
+    footer: &str,
+    entries: usize,
+    footer_line: usize,
+) -> Result<(), ProfileError> {
+    let (count, hash) = footer
+        .strip_prefix("end ")
+        .and_then(|s| s.split_once(' '))
+        .ok_or(ProfileError::Malformed(footer_line))?;
+    if !bytes.ends_with(b"\n")
+        || hash.len() != 8
+        || !hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(ProfileError::Malformed(footer_line));
+    }
+    let payload = &bytes[..bytes.len() - footer.len() - 1];
+    if count != entries.to_string() || u32::from_str_radix(hash, 16).ok() != Some(checksum(payload))
+    {
+        return Err(ProfileError::Integrity);
+    }
+    Ok(())
+}
+
+pub(super) fn read_bytes(path: &Path) -> Result<Vec<u8>, ProfileError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(ProfileError::NotRegularFile);
+    }
+    if metadata.len() > MAX_PROFILE_BYTES as u64 {
+        return Err(ProfileError::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    File::open(path)?
+        .take(MAX_PROFILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), ProfileError> {
+    let name = path.file_name().ok_or(ProfileError::NotRegularFile)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(ProfileError::NotRegularFile),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..16 {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut temp = name.to_os_string();
+        temp.push(format!(".{}.{}.tmp", std::process::id(), id));
+        let temp = path.with_file_name(temp);
+        let mut file = match File::create_new(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let write = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = write.and_then(|()| fs::rename(&temp, path)) {
+            let _ = fs::remove_file(&temp);
+            return Err(error.into());
+        }
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free profile temporary name",
+    )
+    .into())
 }

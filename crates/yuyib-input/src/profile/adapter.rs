@@ -17,7 +17,10 @@ use crate::{WinitInputUpdate, WinitKeyboardAdapter};
 mod routing;
 mod shortcuts;
 pub use routing::{KeyStroke, KeyboardRoute, KeyboardTextInput, TextKeyFilter};
-pub use shortcuts::{KeyChord, MAX_SHORTCUTS, ShortcutError, ShortcutMap, ShortcutScope};
+pub use shortcuts::{
+    KeyChord, MAX_SHORTCUTS, ShortcutError, ShortcutKeys, ShortcutMap, ShortcutRegistry,
+    ShortcutScope,
+};
 
 /// A frame-buffered input profile for one window and one local player.
 ///

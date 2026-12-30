@@ -191,6 +191,105 @@ cargo +1.101.0 test --locked -p yuyib-app --lib --features ui-text -j 1 text_inp
 с отпусканием и 2 000 переключений панели с перестройкой дерева.
 Ввод воспроизводится без окна и системной отправки клавиш.
 
+## Сохранение сочетаний панели
+
+[Пример с уровнями](examples/level_shortcuts.rs) запускает два процесса по очереди.
+Первый переназначает открытие панели и сохранение уровня, снимает привязку
+проекта и выходит. Второй строит интерфейс с другими `WidgetId` и читает файл
+при закрытой панели. Ctrl+K, затем Ctrl+L открывает панель. Enter выбирает
+«Этаж 3», Ctrl+Shift+S сохраняет выбор в памяти. Снятая привязка Ctrl+S
+остаётся отключённой. Пример использует временный каталог и удаляет свой файл.
+
+```sh
+cargo +1.101.0 run --locked -p yuyib-input --example level_shortcuts -j 1
+cargo +1.101.0 run --locked --release -p yuyib-input --example level_shortcuts -j 1 -- --bench
+```
+
+`--bench` измеряет разбор, проверку и установку 256 двухшаговых команд
+в памяти. Для обычных и предельно длинных записей выполняется по 1000
+циклов. Файловые операции и запуск процессов в замер не входят.
+
+Приложение регистрирует команды по постоянным именам. Каждому имени соответствует
+одна привязка. Одно действие можно зарегистрировать под несколькими именами.
+В файле хранятся только имена команд и нажатия. Область и действие определяет
+реестр приложения. Для ввода передайте `registry.map()` в `route_shortcut_event`.
+
+```rust
+use std::{error::Error, path::Path, time::Duration};
+use winit::keyboard::{KeyCode, ModifiersState};
+use yuyib_input::{KeyChord, ShortcutRegistry, WinitProfileAdapter};
+use yuyib_ui::WidgetId;
+
+#[derive(Clone)]
+enum Edit { Toggle, SaveLevel, SaveProject }
+
+fn catalog() -> Result<ShortcutRegistry<Edit>, Box<dyn Error>> {
+    let mut registry = ShortcutRegistry::new(Duration::from_millis(750))?;
+    registry.register("panel.toggle", Edit::Toggle)?;
+    registry.register("project.save", Edit::SaveProject)?;
+    registry.register_in("levels", "level.save", Edit::SaveLevel)?;
+    Ok(registry)
+}
+
+fn save_edit(
+    registry: &mut ShortcutRegistry<Edit>, input: &mut WinitProfileAdapter,
+    path: &Path, levels: WidgetId,
+) -> Result<(), Box<dyn Error>> {
+    let mut next = registry.profile().clone();
+    let ctrl = |key| KeyChord::new(key, ModifiersState::CONTROL);
+    next.set("panel.toggle", [ctrl(KeyCode::KeyK), ctrl(KeyCode::KeyL)])?;
+    next.set("level.save", KeyChord::new(
+        KeyCode::KeyS, ModifiersState::CONTROL | ModifiersState::SHIFT,
+    ))?;
+    next.unbind("project.save");
+    registry.apply_and_save(input, next, path, |name| (name == "levels").then_some(levels))?;
+    Ok(())
+}
+
+fn restart(
+    input: &mut WinitProfileAdapter, path: &Path, new_panel: WidgetId,
+) -> Result<ShortcutRegistry<Edit>, Box<dyn Error>> {
+    let mut registry = catalog()?;
+    registry.load(input, path, |_| None)?;
+    registry.remount(input, |name| (name == "levels").then_some(new_panel))?;
+    Ok(registry)
+}
+```
+
+1. `ShortcutProfile` хранит полный набор назначений. Отсутствие команды снимает
+   привязку даже при наличии начального значения. Пустой профиль отключает
+   все сочетания. Для обмена клавишами измените обе команды в копии до `apply`.
+2. `apply` проверяет весь набор, включая конфликты внутри закрытых панелей
+   и пересечения с активным `InputProfile`. Успех отменяет ожидание второй
+   клавиши, сохраняя состояние IME и устройств. При отказе прежняя карта,
+   профиль и ожидание сохраняются. `apply_and_save` сначала проверяет карту,
+   затем синхронизирует временный файл, заменяет целевой и применяет команды.
+3. Для закрытой панели верните `None`. При открытии, закрытии или смене ID
+   вызовите `remount` до передачи событий новому представлению. При ошибке
+   оставьте прежнее представление. Две области не могут получить один ID.
+4. Для `yuyib.shortcuts` выделите отдельный путь в каталоге приложения.
+   `yuyib.input` версии 1 остаётся профилем устройств. Файловые операции
+   синхронные. Для фоновой загрузки прочитайте кандидат через `ShortcutProfile::load`
+   и передайте его в `apply` на границе кадра. `from_bytes` и `load` у профиля
+   проверяют формат. Проверку по реестру выполняет `ShortcutRegistry`.
+
+### Формат и ошибки
+
+- `yuyib.shortcuts 1`, затем по одной строке `имя клавиша [клавиша]`.
+  Запись сортируется по имени. Завершение `end число сумма` использует
+  восемь строчных шестнадцатеричных цифр FNV-1a по предшествующим байтам.
+  Кодировка UTF-8, окончания LF. Сумма выявляет случайную порчу.
+- До 32 КиБ, 256 команд, 30 байт на клавишу. Имена команд и областей содержат
+  от 1 до 64 байт ASCII. Сначала буква, далее буквы, цифры и `_`, `-`, `.`, `/`.
+  Регистр значим. Перед физическим кодом `key.KeyS` допустимы префиксы
+  `C+` (Ctrl), `S+` (Shift), `A+` (Alt), `M+` (Super) в этом порядке.
+  Например, `C+S+key.KeyS`. Ctrl+Alt остаётся за AltGr.
+- `ShortcutProfileError` различает `InvalidCommand`, `InvalidScope`,
+  `UnknownCommand`, `DuplicateCommand`, `ScopeCollision`, `InvalidStroke` и
+  `UnsupportedKey`. `Binding` указывает имя и причину конфликта в области.
+  `Shortcut` передаёт ошибку лимита, резервирования или профиля устройств.
+  `File` сохраняет причину ошибки ввода-вывода, версии, размера или целостности.
+
 ## Переназначение
 
 Начните с `InputProfile::default()` или перенесите клавиши из

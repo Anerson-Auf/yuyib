@@ -1,5 +1,6 @@
 //! Public keyboard routes used with the retained action map and a live profile.
 
+mod common;
 #[path = "keyboard_routing/shortcuts.rs"]
 mod shortcuts;
 

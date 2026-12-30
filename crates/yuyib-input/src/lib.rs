@@ -22,6 +22,8 @@
 //! as the single keyboard entry point. Keep pointer input on its usual path.
 //! For scoped shortcuts and two-stroke sequences, supply a [`ShortcutMap`]
 //! to [`WinitProfileAdapter::route_shortcut_event`] with the host's clock.
+//! [`ShortcutRegistry`] resolves saved [`ShortcutProfile`] assignments by
+//! command name against the current window's panel IDs.
 //!
 //! # Свободная 3D-камера
 //!
@@ -61,8 +63,9 @@ pub use player_character::{
 pub use profile::{
     GamepadButton, GamepadStick, INPUT_PROFILE_VERSION, InputControl, InputProfile, KeyChord,
     KeyStroke, KeyboardRoute, KeyboardTextInput, MAX_ACTION_ID_BYTES, MAX_PROFILE_BINDINGS,
-    MAX_PROFILE_BYTES, MAX_SHORTCUTS, ProfileError, ShortcutError, ShortcutMap, ShortcutScope,
-    StickAxis, TextKeyFilter, WheelDirection, WinitProfileAdapter,
+    MAX_PROFILE_BYTES, MAX_SHORTCUTS, ProfileError, SHORTCUT_PROFILE_VERSION, ShortcutError,
+    ShortcutKeys, ShortcutMap, ShortcutProfile, ShortcutProfileError, ShortcutRegistry,
+    ShortcutScope, StickAxis, TextKeyFilter, WheelDirection, WinitProfileAdapter,
 };
 pub use virtual_stick::{VirtualStick2d, VirtualStickError2d};
 

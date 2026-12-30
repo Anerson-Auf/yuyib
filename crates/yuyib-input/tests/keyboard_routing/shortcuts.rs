@@ -1,3 +1,6 @@
+#[path = "shortcut_profiles.rs"]
+mod profiles;
+
 use super::*;
 use std::time::Duration;
 use winit::{

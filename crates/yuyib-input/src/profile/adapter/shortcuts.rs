@@ -16,6 +16,9 @@ use super::{
 };
 use crate::{InputControl, InputProfile, WinitUiAdapter};
 
+mod registry;
+pub use registry::ShortcutRegistry;
+
 /// Maximum number of actions in one map, counting every distinct second stroke.
 pub const MAX_SHORTCUTS: usize = 256;
 
@@ -60,6 +63,47 @@ impl KeyChord {
             && profile
                 .bindings()
                 .contains_key(&InputControl::Key(self.key))
+    }
+}
+
+/// One shortcut. Both physical positions and exact modifiers survive a layout change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShortcutKeys {
+    /// Single key or sequence prefix.
+    pub first: KeyChord,
+    /// Optional second press.
+    pub second: Option<KeyChord>,
+}
+
+impl From<KeyChord> for ShortcutKeys {
+    fn from(first: KeyChord) -> Self {
+        Self {
+            first,
+            second: None,
+        }
+    }
+}
+
+impl From<[KeyChord; 2]> for ShortcutKeys {
+    fn from([first, second]: [KeyChord; 2]) -> Self {
+        Self {
+            first,
+            second: Some(second),
+        }
+    }
+}
+
+impl ShortcutKeys {
+    pub(in crate::profile) fn validate(self) -> Result<(), ShortcutError> {
+        self.first.validate(self.second.is_some())?;
+        if let Some(key) = self.second {
+            key.validate(true)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::profile) fn strokes(self) -> impl Iterator<Item = KeyChord> {
+        std::iter::once(self.first).chain(self.second)
     }
 }
 
@@ -193,8 +237,38 @@ enum Binding<A> {
     Sequence(BTreeMap<KeyChord, A>),
 }
 
-/// Optional, bounded shortcuts for a [`View::Action`]. No extra event queue,
-/// key replay, command registry or timer. The window adapter owns one prefix.
+impl<A> Binding<A> {
+    fn insert<K: Ord>(
+        slot: std::collections::btree_map::Entry<'_, K, Self>,
+        keys: ShortcutKeys,
+        action: A,
+    ) -> Result<(), ShortcutError> {
+        use std::collections::btree_map::Entry;
+        match (slot, keys.second) {
+            (Entry::Vacant(slot), None) => {
+                slot.insert(Binding::Single(action));
+            }
+            (Entry::Vacant(slot), Some(key)) => {
+                slot.insert(Binding::Sequence(BTreeMap::from([(key, action)])));
+            }
+            (Entry::Occupied(slot), suffix) => match (slot.into_mut(), suffix) {
+                (Binding::Sequence(tails), Some(key)) => {
+                    let Entry::Vacant(slot) = tails.entry(key) else {
+                        return Err(ShortcutError::Duplicate);
+                    };
+                    slot.insert(action);
+                }
+                (Binding::Single(_), None) => return Err(ShortcutError::Duplicate),
+                _ => return Err(ShortcutError::AmbiguousPrefix(keys.first)),
+            },
+        }
+        Ok(())
+    }
+}
+
+/// Bounded shortcuts for a [`View::Action`]. Build directly for fixed keys or
+/// use [`ShortcutRegistry::map`] for user assignments. The window adapter owns
+/// the pending prefix and the host supplies time.
 pub struct ShortcutMap<A> {
     first: BTreeMap<KeyChord, BTreeMap<ShortcutScope, Binding<A>>>,
     count: usize,
@@ -229,7 +303,7 @@ impl<A> ShortcutMap<A> {
         key: KeyChord,
         action: A,
     ) -> Result<(), ShortcutError> {
-        self.insert(scope, key, None, action)
+        self.insert(scope, key.into(), action)
     }
 
     /// Registers two consecutive presses. A scope may share a prefix among
@@ -244,42 +318,21 @@ impl<A> ShortcutMap<A> {
         keys: [KeyChord; 2],
         action: A,
     ) -> Result<(), ShortcutError> {
-        self.insert(scope, keys[0], Some(keys[1]), action)
+        self.insert(scope, keys.into(), action)
     }
 
     fn insert(
         &mut self,
         scope: ShortcutScope,
-        first: KeyChord,
-        second: Option<KeyChord>,
+        keys: ShortcutKeys,
         action: A,
     ) -> Result<(), ShortcutError> {
-        first.validate(second.is_some())?;
-        if let Some(key) = second {
-            key.validate(true)?;
-        }
+        keys.validate()?;
         if self.count >= MAX_SHORTCUTS {
             return Err(ShortcutError::Full);
         }
-        use std::collections::btree_map::Entry;
-        match (self.first.entry(first).or_default().entry(scope), second) {
-            (Entry::Vacant(slot), None) => {
-                slot.insert(Binding::Single(action));
-            }
-            (Entry::Vacant(slot), Some(key)) => {
-                slot.insert(Binding::Sequence(BTreeMap::from([(key, action)])));
-            }
-            (Entry::Occupied(slot), suffix) => match (slot.into_mut(), suffix) {
-                (Binding::Sequence(tails), Some(key)) => {
-                    let Entry::Vacant(slot) = tails.entry(key) else {
-                        return Err(ShortcutError::Duplicate);
-                    };
-                    slot.insert(action);
-                }
-                (Binding::Single(_), None) => return Err(ShortcutError::Duplicate),
-                _ => return Err(ShortcutError::AmbiguousPrefix(first)),
-            },
-        }
+        let slot = self.first.entry(keys.first).or_default().entry(scope);
+        Binding::insert(slot, keys, action)?;
         self.count += 1;
         // Pending prefixes keep a reference to the old map version. A failed
         // bind must not invalidate them or leave a partial prefix behind.

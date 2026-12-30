@@ -1,11 +1,9 @@
 //! Public file and action APIs exercised together, without an event loop.
 
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU32, Ordering},
-};
+mod common;
+
+use common::Fixture;
+use std::{collections::BTreeSet, fs};
 
 use winit::{
     event::{
@@ -24,25 +22,6 @@ use yuyib_input::{
     GamepadButton, GamepadStick, InputControl, InputProfile, MAX_PROFILE_BYTES, ProfileError,
     StickAxis, WinitProfileAdapter,
 };
-
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("yuyib-input-{}-{id}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        Self(dir.join("профиль.input"))
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-        let _ = fs::remove_dir(self.0.parent().unwrap());
-    }
-}
 
 fn catalog() -> BTreeSet<ActionId> {
     ["view.accept", "view.previous", "view.next", "view.pan"]
