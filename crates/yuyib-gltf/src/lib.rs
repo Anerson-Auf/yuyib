@@ -124,13 +124,12 @@ impl ImportOptions {
         }
     }
 
-    /// Creates the high-level configuration for previewing a rigged model.
+    /// Настройки предварительного просмотра модели со скелетом.
     ///
-    /// It has the same skeletal contract as [`Self::skeletal`], but explicitly
-    /// omits `LINES`, `LINE_STRIP`, `LINE_LOOP` and `POINTS` primitives. Those
-    /// primitives cannot be represented by the triangle-only `Model` API.
-    /// Nothing is dropped silently: [`ImportedAsset::report`] lists the source
-    /// mesh, primitive and topology for each omission.
+    /// Сохраняет скелетные данные как [`Self::skeletal`]. В модель попадают
+    /// только `TRIANGLES`. Для `POINTS`, `LINES`, `LINE_LOOP`, `LINE_STRIP`,
+    /// `TRIANGLE_STRIP` и `TRIANGLE_FAN` отчёт [`ImportedAsset::report`]
+    /// указывает исходный меш, номер примитива и его топологию.
     #[must_use]
     pub fn skeletal_preview() -> Self {
         Self {
@@ -207,23 +206,29 @@ impl AssetImporter<ImportedAsset> for GltfAssetImporter {
         &self,
         source: ImportSource<'_>,
     ) -> Result<ImporterOutput<ImportedAsset>, Self::Error> {
-        let dependencies = discover_external_dependencies(source.bytes())?;
-        let asset = import_scene_bytes_embedded(source.bytes(), self.options)?;
-        let skipped = asset.report().skipped_primitive_count();
+        let gltf = gltf::Gltf::from_slice(source.bytes()).map_err(ImportError::Parse)?;
+        let asset = import_document(&gltf, None, self.options)?;
         let mut output = ImporterOutput::new(asset);
-        output.dependencies = dependencies;
+        output.dependencies = external_dependencies(&gltf.document);
         output.cpu_bytes = u64::try_from(source.bytes().len()).ok();
-        if skipped > 0 {
-            output.diagnostics.push(ImportDiagnostic {
-                code: "gltf-skipped-primitives".to_owned(),
-                message: format!("preview policy skipped {skipped} non-triangle primitives"),
-                severity: ImportDiagnosticSeverity::Warning,
-            });
-        }
-        push_model_material_diagnostics(&output.asset.model, &mut output.diagnostics);
-        push_model_texture_diagnostics(&output.asset.model, &mut output.diagnostics);
+        output.diagnostics = import_diagnostics(&output.asset);
         Ok(output)
     }
+}
+
+fn import_diagnostics(asset: &ImportedAsset) -> Vec<ImportDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let skipped = asset.report().skipped_primitive_count();
+    if skipped > 0 {
+        diagnostics.push(ImportDiagnostic {
+            code: "gltf-skipped-primitives".to_owned(),
+            message: format!("preview policy skipped {skipped} non-triangle primitives"),
+            severity: ImportDiagnosticSeverity::Warning,
+        });
+    }
+    push_model_material_diagnostics(&asset.model, &mut diagnostics);
+    push_model_texture_diagnostics(&asset.model, &mut diagnostics);
+    diagnostics
 }
 
 fn push_model_texture_diagnostics(model: &Model, diagnostics: &mut Vec<ImportDiagnostic>) {
@@ -623,15 +628,7 @@ pub fn import_scene_bytes_with_base_path(
     options: ImportOptions,
 ) -> Result<ImportedAsset, ImportError> {
     let gltf = gltf::Gltf::from_slice(bytes).map_err(ImportError::Parse)?;
-    validate_document(&gltf.document, options.policy)?;
-    let buffers = load_buffers(&gltf, base_path.as_ref(), options.limits)?;
-    let converted = convert_document(&gltf.document, &buffers, options)?;
-    let scene = convert_scene(&gltf.document, &buffers, options, &converted.mesh_mapping)?;
-    Ok(ImportedAsset {
-        model: converted.model,
-        scene,
-        report: converted.report,
-    })
+    import_document(&gltf, Some(base_path.as_ref()), options)
 }
 
 /// Imports a self-contained GLB or data-URI glTF without filesystem access.
@@ -649,8 +646,19 @@ pub fn import_scene_bytes_embedded(
     options: ImportOptions,
 ) -> Result<ImportedAsset, ImportError> {
     let gltf = gltf::Gltf::from_slice(bytes).map_err(ImportError::Parse)?;
+    import_document(&gltf, None, options)
+}
+
+fn import_document(
+    gltf: &gltf::Gltf,
+    base_path: Option<&Path>,
+    options: ImportOptions,
+) -> Result<ImportedAsset, ImportError> {
     validate_document(&gltf.document, options.policy)?;
-    let buffers = load_embedded_buffers(&gltf, options.limits)?;
+    let buffers = match base_path {
+        Some(path) => load_buffers(gltf, path, options.limits)?,
+        None => load_embedded_buffers(gltf, options.limits)?,
+    };
     let converted = convert_document(&gltf.document, &buffers, options)?;
     let scene = convert_scene(&gltf.document, &buffers, options, &converted.mesh_mapping)?;
     Ok(ImportedAsset {
@@ -671,6 +679,10 @@ pub fn import_scene_bytes_embedded(
 /// Returns [`ImportError::Parse`] when the glTF/GLB container cannot be parsed.
 pub fn discover_external_dependencies(bytes: &[u8]) -> Result<Vec<ImportDependency>, ImportError> {
     let gltf = gltf::Gltf::from_slice(bytes).map_err(ImportError::Parse)?;
+    Ok(external_dependencies(&gltf.document))
+}
+
+fn external_dependencies(gltf: &gltf::Document) -> Vec<ImportDependency> {
     let mut dependencies = Vec::new();
     let mut seen = HashSet::new();
 
@@ -700,7 +712,7 @@ pub fn discover_external_dependencies(bytes: &[u8]) -> Result<Vec<ImportDependen
         });
     }
 
-    Ok(dependencies)
+    dependencies
 }
 
 /// A loaded model and its renderer-neutral scene graph.
@@ -710,7 +722,8 @@ pub struct ImportedAsset {
     pub model: Model,
     /// Scene hierarchy and node instances that reference model meshes.
     pub scene: ImportedScene,
-    /// Explicit omissions made by an opt-in preview policy.
+    /// Явные пропуски при предварительном просмотре. Для сохранения отчёта
+    /// используйте [`encode_imported_asset`], обычный Serde его пропускает.
     #[serde(skip)]
     pub report: ImportReport,
 }
@@ -3797,7 +3810,7 @@ mod tests {
         assert_eq!(primitive.indices(), [0, 1, 2]);
     }
 
-    fn triangle_and_line_fixture_glb() -> Vec<u8> {
+    pub(super) fn triangle_and_line_fixture_glb() -> Vec<u8> {
         let mut binary = Vec::new();
         binary.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         binary.extend([0_u8; 2]);
