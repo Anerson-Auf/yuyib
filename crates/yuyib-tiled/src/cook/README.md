@@ -63,6 +63,46 @@ assert!(!cooked.cache_hit);
 # }
 ```
 
+## Карта и атлас в одном файле
+
+Для конечной карты TMX или Tiled JSON с одним встроенным набором тайлов
+используйте [atlas]. Функция [atlas::cook_atlas_pack] готовит YMAP и добавляет
+сжатый PNG в тот же `.ypack`. При открытии через [atlas::decode_atlas_pack]
+исходники и кэш не нужны.
+Приложению остаётся декодировать полученный PNG с лимитом на память, сверить
+размер с `map.image_pixel_size()` и передать дескриптор в `map.bind_texture()`.
+
+```rust
+use yuyib_assets::ImportSource;
+use yuyib_tiled::{TiledImportLimits, cook::{MapCookError, atlas}};
+
+fn build(tmx: &[u8], png: &[u8]) -> Result<Vec<u8>, MapCookError> {
+    atlas::cook_atlas_pack(
+        ImportSource::new("plan.tmx", tmx),
+        ImportSource::new("tiles.png", png),
+        TiledImportLimits::default(),
+    )
+}
+
+fn open(bytes: &[u8]) -> Result<atlas::AtlasMap, MapCookError> {
+    atlas::decode_atlas_pack(bytes)
+}
+```
+
+Имя `tiles.png` должно совпасть со ссылкой в карте. Декодер работает
+с логическими именами. При открытии он сверяет ключи, версии, содержимое
+обеих записей и привязку атласа к манифесту. У PNG проверяются сигнатура,
+наличие полного блока IHDR и указанные в нём размеры. CRC и пиксели
+проверяет декодер хоста.
+
+До чтения ограничьте объём входных данных через [atlas::MAX_PACK_BYTES].
+Бюджет составляет 32 МиБ для YMAP, 16 МиБ для сжатого PNG, 64 КиБ для
+индекса и 12 байт для заголовка. Две записи могут идти в любом порядке.
+До копирования данных загрузчик проверяет размеры обеих записей и отклоняет
+пропуски, пересечения и лишние байты в конце пакета.
+Для внешних TSX и TSJ, нескольких наборов или потоковых окон используйте
+[cook_map] и предоставьте текстуры отдельно.
+
 ## Кэш и поставка
 
 Передайте в `cook_map_cached` штатный `CookCache`, исходный `ImportSource`,

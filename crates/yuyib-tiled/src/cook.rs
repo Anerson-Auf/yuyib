@@ -1,5 +1,6 @@
 #![doc = include_str!("cook/README.md")]
 
+pub mod atlas;
 mod cache;
 mod decode;
 mod encode;
@@ -82,6 +83,8 @@ pub enum MapCookError {
     Import(TiledImportError),
     /// Ошибка штатного кэша.
     Cache(CookCacheError),
+    /// Ошибка формата или целостности пакета.
+    Pack(yuyib_assets::YPackError),
 }
 
 impl fmt::Display for MapCookError {
@@ -101,6 +104,7 @@ impl fmt::Display for MapCookError {
             Self::Limits(error) => error.fmt(f),
             Self::Import(error) => error.fmt(f),
             Self::Cache(error) => error.fmt(f),
+            Self::Pack(error) => error.fmt(f),
         }
     }
 }
@@ -111,6 +115,7 @@ impl Error for MapCookError {
             Self::Limits(error) => Some(error),
             Self::Import(error) => Some(error),
             Self::Cache(error) => Some(error),
+            Self::Pack(error) => Some(error),
             _ => None,
         }
     }
