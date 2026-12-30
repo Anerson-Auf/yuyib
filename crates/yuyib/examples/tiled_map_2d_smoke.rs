@@ -1,7 +1,7 @@
 //! Headless M7 smoke: Tiled JSON/TMX → `TileMap2d` (embedded + external `.tsj`/`.tsx`).
 //!
 //! ```text
-//! cargo run -p yuyib --example tiled_map_2d_smoke --features two-d
+//! cargo run -p yuyib --no-default-features --example tiled_map_2d_smoke --features two-d
 //! ```
 
 use std::error::Error;
@@ -10,9 +10,10 @@ use yuyib::{
     assets::{Assets, ImportSource, ImporterRegistry},
     image::{DecodePolicy, decode_bytes},
     tiled::{
-        ExternalTilesetBytes, ImportedTiledMap, TiledMapImporter, register_tiled_map_importer,
+        ExternalTilesetBytes, ImportedTiledMap, TiledMapImporter, TiledRegion,
+        register_tiled_map_importer,
     },
-    two_d::Texture,
+    two_d::{Texture, TextureHandle},
 };
 
 /// Same 32×16 four-cell atlas used by early 2D playgrounds.
@@ -30,6 +31,79 @@ const EXTERNAL_MAP_JSON: &str = include_str!("fixtures/tiled_external_tileset_ro
 const EXTERNAL_TILESET_JSON: &str = include_str!("fixtures/demo_atlas.tsj");
 const EXTERNAL_MAP_TMX: &str = include_str!("fixtures/tiled_external_tileset_room.tmx");
 const EXTERNAL_TILESET_TSX: &str = include_str!("fixtures/demo_atlas.tsx");
+
+const WORLD_JSON: &str = r#"{
+  "type":"map","infinite":true,"orientation":"orthogonal","width":0,"height":0,
+  "tilewidth":8,"tileheight":16,"tilesets":[{"firstgid":1,"source":"demo_atlas.tsj"}],
+  "layers":[{"type":"group","offsetx":8,"layers":[{"type":"group","offsety":16,"layers":[
+    {"type":"tilelayer","name":"ground","chunks":[
+      {"x":-4,"y":-2,"width":3,"height":2,"data":[1,3,1,1,0,2]},
+      {"x":-1,"y":-1,"width":1,"height":1,"data":[4]},
+      {"x":1000000,"y":1000000,"width":1,"height":1,"data":[3]}]},
+    {"type":"tilelayer","name":"collision","visible":false,
+     "chunks":[{"x":-1,"y":-2,"width":1,"height":1,"data":[1]}]},
+    {"type":"objectgroup","name":"markers","objects":[{"name":"spawn","x":-20,"y":-24,"point":true}]}
+  ]}]}]
+}"#;
+
+const WORLD_TMX: &str = r#"<map infinite="1" orientation="orthogonal" width="0" height="0" tilewidth="8" tileheight="16">
+  <tileset firstgid="1" source="demo_atlas.tsx"/>
+  <group offsetx="8"><group offsety="16">
+    <layer name="ground"><data encoding="csv">
+      <chunk x="-4" y="-2" width="3" height="2">1,3,1,1,0,2</chunk>
+      <chunk x="-1" y="-1" width="1" height="1">4</chunk>
+      <chunk x="1000000" y="1000000" width="1" height="1">3</chunk>
+    </data></layer>
+    <layer name="collision" visible="0"><data encoding="csv">
+      <chunk x="-1" y="-2" width="1" height="1">1</chunk>
+    </data></layer>
+    <objectgroup name="markers"><object name="spawn" x="-20" y="-24"><point/></object></objectgroup>
+  </group></group>
+</map>"#;
+
+fn check_infinite_region(texture: TextureHandle) -> Result<(), Box<dyn Error>> {
+    let importer = TiledMapImporter::default();
+    let region = TiledRegion::new([-2, -1], [3, 2]);
+    let json = importer.import_region_with_external_tilesets(
+        ImportSource::new("world.tmj", WORLD_JSON.as_bytes()),
+        region,
+        &[ExternalTilesetBytes::new(
+            "demo_atlas.tsj",
+            EXTERNAL_TILESET_JSON.as_bytes(),
+        )],
+    )?;
+    let tmx = importer.import_region_with_external_tilesets(
+        ImportSource::new("world.tmx", WORLD_TMX.as_bytes()),
+        region,
+        &[ExternalTilesetBytes::new(
+            "demo_atlas.tsx",
+            EXTERNAL_TILESET_TSX.as_bytes(),
+        )],
+    )?;
+    if json.asset != tmx.asset || json.dependencies.len() != 2 || tmx.dependencies.len() != 2 {
+        return Err("infinite TMX/JSON region or tileset dependency mismatch".into());
+    }
+    let map = json.asset;
+    if map.cells() != [Some(2), Some(0), None, None, Some(1), Some(3)]
+        || map.solid() != [true, false, true, false, false, false]
+    {
+        return Err("unexpected region cells or collision".into());
+    }
+    let bound = map.bind_texture_with_world_tile_size(texture, [32.0, 32.0])?;
+    let spawn = bound
+        .object_layers()
+        .first()
+        .and_then(|layer| layer.objects().first())
+        .ok_or("missing region spawn")?;
+    if bound.tile_origin() != region.origin
+        || bound.tile_map().grid() != region.size
+        || spawn.name() != "spawn"
+        || bound.object_world_rect(spawn).0 != [16.0, 16.0]
+    {
+        return Err("region origin, grid or spawn mismatch after binding".into());
+    }
+    Ok(())
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut registry = ImporterRegistry::<ImportedTiledMap>::default();
@@ -70,10 +144,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(format!("unexpected portal class {}", portal.class()).into());
     }
 
+    let tmx = TiledMapImporter::default().import_map(ImportSource::new(
+        "fixtures/tiled_unit_room.tmx",
+        MAP_TMX.as_bytes(),
+    ))?;
+    if tmx.asset.grid() != [4, 3] || tmx.asset.cells() != map.cells() {
+        return Err("tmx import mismatch vs json room".into());
+    }
+
     let image = decode_bytes(DEMO_ATLAS_PNG, DecodePolicy::default())?;
     let mut textures = Assets::<Texture>::new();
     let texture = textures.insert(image.texture().clone());
-    let bound = imported.asset.bind_texture_with_world_tile_size(texture, [32.0, 32.0])?;
+    let bound = imported
+        .asset
+        .bind_texture_with_world_tile_size(texture, [32.0, 32.0])?;
     let (tile_maps, _collision, objects) = bound.into_parts();
     if tile_maps.len() != 1 || tile_maps[0].grid() != [4, 3] {
         return Err("bound tile map grid mismatch".into());
@@ -110,14 +194,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let tmx = TiledMapImporter::default().import_map(ImportSource::new(
-        "fixtures/tiled_unit_room.tmx",
-        MAP_TMX.as_bytes(),
-    ))?;
-    if tmx.asset.grid() != [4, 3] || tmx.asset.cells() != map.cells() {
-        return Err("tmx import mismatch vs json room".into());
-    }
-
     let external_tsx = TiledMapImporter::default().import_map_with_external_tilesets(
         ImportSource::new(
             "fixtures/tiled_external_tileset_room.tmx",
@@ -128,14 +204,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             EXTERNAL_TILESET_TSX.as_bytes(),
         )],
     )?;
-    if external_tsx.asset.grid() != [4, 3]
-        || external_tsx.dependencies[0].uri != "demo_atlas.tsx"
-    {
+    if external_tsx.asset.grid() != [4, 3] || external_tsx.dependencies[0].uri != "demo_atlas.tsx" {
         return Err("external tsx import mismatch".into());
     }
 
+    check_infinite_region(texture)?;
     println!(
-        "tiled_map_2d_smoke OK: grid=4x3 layer=ground solid_tiles={solid_count} objects={} external_tsj=ok tmx=ok tsx=ok",
+        "tiled_map_2d_smoke OK: grid=4x3 layer=ground solid_tiles={solid_count} objects={} external_tsj=ok tmx=ok tsx=ok region=3x2 origin=(-2,-1) spawn=(16,16)",
         objects[0].objects().len()
     );
     Ok(())

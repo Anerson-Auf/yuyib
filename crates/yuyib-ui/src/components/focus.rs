@@ -1,0 +1,124 @@
+use crate::{
+    KeyboardInput, Rect, UiAction, UiInputState, UiLayout, Widget, WidgetId, WidgetKind,
+    intersect_rect, to_i32,
+};
+
+fn visible(layout: &UiLayout, id: WidgetId) -> bool {
+    layout
+        .bounds(id)
+        .is_some_and(|bounds| visible_at(layout, id, bounds))
+}
+
+fn visible_at(layout: &UiLayout, id: WidgetId, bounds: Rect) -> bool {
+    layout
+        .viewport()
+        .and_then(|viewport| intersect_rect(bounds, viewport))
+        .is_some_and(|rect| {
+            layout
+                .clip(id)
+                .is_none_or(|clip| intersect_rect(rect, clip).is_some())
+        })
+}
+
+impl UiInputState {
+    /// Gives focus to a visible enabled control. Returns false without changing
+    /// focus if it is absent, clipped out, disabled or non-interactive.
+    pub fn focus(&mut self, layout: &UiLayout, id: WidgetId) -> bool {
+        if layout.interactive.contains(&id) && visible(layout, id) {
+            self.focused = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Retires stale targets after replacing or filtering a model.
+    ///
+    /// For an ordinary scroll keep the state instead. A temporarily unmounted
+    /// row can then regain focus by key when it reappears.
+    pub fn reconcile(&mut self, layout: &UiLayout) {
+        let enabled = |id: &WidgetId| layout.interactive.contains(id);
+        self.focused = self.focused.filter(enabled);
+        self.pressed = self.pressed.filter(enabled);
+        self.hovered = self.hovered.filter(enabled);
+        self.scroll_offsets
+            .retain(|id, _| layout.bounds.contains_key(id));
+        self.scroll_drag = self
+            .scroll_drag
+            .filter(|drag| layout.bounds.contains_key(&drag.scroll_view));
+    }
+}
+
+// Overscan may extend a Tab sequence, but must never become an invisible
+// activation target, or steal focus on first entry into a scrolled list.
+pub(crate) fn focus_target(
+    layout: &UiLayout,
+    focused: Option<WidgetId>,
+    candidate: WidgetId,
+    input: KeyboardInput,
+) -> bool {
+    if visible(layout, candidate) {
+        return true;
+    }
+    let Some(current) =
+        focused.filter(|id| layout.interactive.contains(id) && visible(layout, *id))
+    else {
+        return false;
+    };
+    let (Some(clip), Some(mut bounds)) = (layout.clip(candidate), layout.bounds(candidate)) else {
+        return false;
+    };
+    if layout.clip(current) != Some(clip) {
+        return false;
+    }
+    // Only vertical movement is possible. A control outside the horizontal
+    // viewport stays unreachable even when its row slides into view.
+    let bottom = clip.origin.y.saturating_add(to_i32(clip.size.height));
+    bounds.origin.y = match input {
+        KeyboardInput::Tab if bounds.origin.y >= bottom => clip
+            .origin
+            .y
+            .saturating_add(to_i32(clip.size.height.saturating_sub(bounds.size.height))),
+        KeyboardInput::ShiftTab if bounds.origin.y < clip.origin.y => clip.origin.y,
+        _ => return false,
+    };
+    visible_at(layout, candidate, bounds)
+}
+
+// Return target bounds after each inner scroll, so outer scroll views can
+// reveal the same control without a second layout pass for every ancestor.
+pub(crate) fn reveal_focus(
+    widget: &Widget,
+    layout: &UiLayout,
+    id: WidgetId,
+    state: &mut UiInputState,
+    actions: &mut Vec<UiAction>,
+) -> Option<Rect> {
+    if widget.id() == id {
+        return layout.bounds(id);
+    }
+    let mut target = widget
+        .children()
+        .iter()
+        .find_map(|child| reveal_focus(child, layout, id, state, actions))?;
+    if matches!(widget.kind(), WidgetKind::ScrollView) {
+        let viewport = layout.bounds(widget.id())?;
+        let content = layout.bounds(widget.children().first()?.id())?;
+        let max = content.size.height.saturating_sub(viewport.size.height);
+        let old = state.scroll_offset(widget.id());
+        let delta = target.origin.y.saturating_sub(viewport.origin.y);
+        let slack = to_i32(viewport.size.height.saturating_sub(target.size.height));
+        let next = old
+            .saturating_add_signed(delta - delta.clamp(0, slack))
+            .min(max);
+        if next != old {
+            state.scroll_offsets.insert(widget.id(), next);
+            actions.push(UiAction::Scrolled(widget.id()));
+            target.origin.y = target
+                .origin
+                .y
+                .saturating_add(to_i32(old).saturating_sub(to_i32(next)));
+        }
+    }
+    Some(target)
+}

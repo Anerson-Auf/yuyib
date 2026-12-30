@@ -1,0 +1,15 @@
+[package]
+name = "yuyib-map-studio"
+description = "Standalone TMX editor for Yuyib maps"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+edition = "2024"
+publish = false
+rust-version = "1.101"
+
+[dependencies]
+mapkit = { package = "yuyib-map-tools", path = ".." }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "clipboard", "accesskit", "x11"] }
+rfd = "0.18"
+tempfile = "3"
+crc32fast = "1"

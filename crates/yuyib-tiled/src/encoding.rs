@@ -1,0 +1,96 @@
+//! A single base64 payload represents one complete tile grid or chunk.
+
+use std::io::Read;
+
+use super::TiledImportError::{self, Unsupported};
+
+const TOO_LARGE: &str = "decoded tile data exceeds map area or cell budget";
+
+pub(super) fn parse_base64_gids(
+    text: &str,
+    compression: &str,
+    limit: usize,
+) -> Result<Vec<u32>, TiledImportError> {
+    use base64::Engine;
+    let max = limit.checked_mul(4).ok_or(Unsupported(TOO_LARGE))?;
+    let trimmed: String = text.split_whitespace().collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|_| Unsupported("invalid base64 tile data"))?;
+    let bytes = match compression {
+        "" => decoded,
+        "zlib" => {
+            let mut decoder = flate2::Decompress::new(true);
+            let mut out = vec![0; max + 1];
+            let status = decoder
+                .decompress(&decoded, &mut out, flate2::FlushDecompress::Finish)
+                .map_err(|_| Unsupported("invalid zlib tile data"))?;
+            if decoder.total_out() > max as u64 {
+                return Err(Unsupported(TOO_LARGE));
+            }
+            if status != flate2::Status::StreamEnd || decoder.total_in() != decoded.len() as u64 {
+                return Err(Unsupported("incomplete or trailing zlib tile data"));
+            }
+            out.truncate(decoder.total_out() as usize);
+            out
+        }
+        "gzip" => {
+            let mut input = decoded.as_slice();
+            let mut out = Vec::new();
+            flate2::bufread::GzDecoder::new(&mut input)
+                .take(max as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|_| Unsupported("invalid gzip tile data"))?;
+            if !input.is_empty() {
+                return Err(Unsupported("trailing or oversized gzip tile data"));
+            }
+            out
+        }
+        "zstd" => decode_zstd(&decoded, max)?,
+        _ => {
+            return Err(Unsupported(
+                "only zlib/gzip/zstd tile compression is supported",
+            ));
+        }
+    };
+    if bytes.len() > max {
+        return Err(Unsupported(TOO_LARGE));
+    }
+    let (words, tail) = bytes.as_chunks::<4>();
+    if !tail.is_empty() {
+        return Err(Unsupported("tile byte length must be a multiple of 4"));
+    }
+    Ok(words.iter().copied().map(u32::from_le_bytes).collect())
+}
+
+fn decode_zstd(mut src: &[u8], max: usize) -> Result<Vec<u8>, TiledImportError> {
+    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+    let mut decoder = FrameDecoder::new();
+    decoder
+        .init(&mut src)
+        .map_err(|_| Unsupported("invalid zstd tile header"))?;
+    if decoder.content_size() > max as u64 {
+        return Err(Unsupported(TOO_LARGE));
+    }
+    // Stop at the first block over budget, even if the frame has a large history window.
+    let complete = decoder
+        .decode_blocks(&mut src, BlockDecodingStrategy::UptoBytes(max + 1))
+        .map_err(|_| Unsupported("invalid zstd tile data"))?;
+    if !complete || decoder.can_collect() > max {
+        return Err(Unsupported(TOO_LARGE));
+    }
+    let bytes = decoder
+        .collect()
+        .ok_or(Unsupported("missing zstd tile data"))?;
+    if !src.is_empty()
+        || (decoder.content_size() != 0 && decoder.content_size() != bytes.len() as u64)
+    {
+        return Err(Unsupported("incorrect length or trailing zstd tile data"));
+    }
+    if let Some(checksum) = decoder.get_checksum_from_data()
+        && Some(checksum) != decoder.get_calculated_checksum()
+    {
+        return Err(Unsupported("incorrect zstd tile checksum"));
+    }
+    Ok(bytes)
+}
