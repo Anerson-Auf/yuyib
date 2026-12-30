@@ -6,6 +6,8 @@ use eframe::egui::*;
 use mapkit::{Atlas, Cell, Layer, Map};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod route;
+
 #[cfg(test)]
 mod tests;
 
@@ -257,6 +259,7 @@ impl View {
             Stroke::new(1., Color32::from_rgb(102, 118, 136)),
             StrokeKind::Inside,
         );
+        let overlay = route::Overlay::new(ed, area, step, &to_rect);
         if ed.visible[2] {
             if self.links {
                 let mut names = BTreeMap::new();
@@ -331,7 +334,9 @@ impl View {
                 }
                 if self.labels && step >= 18. {
                     let galley = p.layout_no_wrap(short(&mark.name, 18), mono(12.), TEXT);
-                    let pos = pos2(at.x - galley.size().x / 2., at.y + radius + 2.);
+                    let Some(pos) = overlay.label_pos(at, radius, galley.size()) else {
+                        continue;
+                    };
                     let r = Rect::from_min_size(pos, galley.size()).expand2(vec2(5., 2.));
                     p.rect_filled(r, 3, Color32::from_black_alpha(182));
                     p.galley(pos, galley, fg);
@@ -357,6 +362,7 @@ impl View {
                 p.rect_stroke(cell, 0, Stroke::new(1.5, col), StrokeKind::Inside);
             }
         }
+        overlay.paint(&p);
         if let Some(region) = ed.region() {
             let r = Rect::from_min_size(
                 to_rect(region.start).min,
@@ -392,7 +398,9 @@ impl View {
             && !ed.pasting()
         {
             let r = to_rect(c);
-            let fg = if ed.tool == Tool::Erase {
+            let fg = if ed.tool == Tool::Route {
+                if m.walkable(c) { GREEN } else { BAD }
+            } else if ed.tool == Tool::Erase {
                 BAD
             } else if ed.plane == Plane::Points {
                 GOLD

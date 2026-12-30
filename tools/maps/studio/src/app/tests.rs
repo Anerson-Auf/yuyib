@@ -77,6 +77,36 @@ impl Harness {
 }
 
 #[test]
+fn route_clicks_draw_two_pins_and_clear_without_erasing() {
+    use crate::features::edits::RoutePreview;
+    let mut h = Harness::new();
+    let original = h.studio.ed.map().clone();
+    let button = h.text_center("Маршрут");
+    h.click(button);
+    assert_eq!(h.studio.ed.tool, Tool::Route);
+    let a = pos2(350., 280.);
+    let b = a + vec2(30., 0.);
+    h.click(a);
+    h.click(b);
+    assert!(matches!(&h.studio.ed.route,RoutePreview::Complete(r) if r.steps == Some(1)));
+    for label in ["A", "B"] {
+        h.text_center(label);
+    }
+    h.pointer(b, PointerButton::Secondary, true);
+    h.pointer(b, PointerButton::Secondary, false);
+    assert!(matches!(h.studio.ed.route, RoutePreview::Empty));
+    h.key(Key::B, Modifiers::NONE);
+    h.key(Key::P, Modifiers::NONE);
+    assert_eq!(h.studio.ed.tool, Tool::Route);
+    h.click(a);
+    assert!(matches!(h.studio.ed.route, RoutePreview::Start(_)));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(matches!(h.studio.ed.route, RoutePreview::Empty));
+    assert_eq!(h.studio.ed.map(), &original);
+    assert!(!h.studio.ed.can_undo() && !h.studio.ed.doc.changed());
+}
+
+#[test]
 fn desktop_pointer_keyboard_and_unsaved_cancel() {
     let mut h = Harness::new();
     let original = h.studio.ed.map().clone();

@@ -27,6 +27,7 @@ png = "0.18"
 tempfile = "3"
 getrandom = "0.4"
 zip = { version = "9", default-features = false }
+yuyib-game-2d = { path = "../../crates/yuyib-game-2d" }
 
 [dev-dependencies]
 yuyib-assets = { path = "../../crates/yuyib-assets" }

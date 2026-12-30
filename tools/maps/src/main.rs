@@ -8,6 +8,7 @@ const HELP: &str = r#"Yuyib Maps / mapcheck
   mapcheck new <план.tmx> <ширина> <высота>     Создать чистый план
   mapcheck check [--json] [--strict] [--schema <правила.json>] <файлы.tmx...>
   mapcheck scan <папка> [--json] [--strict] [--schema <правила.json>]
+  mapcheck route [--json] <план.tmx> <начало> <конец>   Имя точки или x,y
   mapcheck assets <каталог.json> [--json]       Проверить описания ресурсов
   mapcheck atlas <плитки.png>                   Проверить набор плиток
   mapcheck tiles <пол.png> <стены.png> <набор.png>
@@ -175,6 +176,10 @@ fn command(args: &[OsString]) -> Result<u8> {
         ("--version", []) => println!("mapcheck {}", env!("CARGO_PKG_VERSION")),
         ("check", _) => return report::run(params, report::Mode::Check),
         ("scan", _) => return report::run(params, report::Mode::Scan),
+        ("route", [path, from, to]) => return report::route::run(path, from, to, false),
+        ("route", [flag, path, from, to]) if flag == "--json" => {
+            return report::route::run(path, from, to, true);
+        }
         ("assets", [path]) if path != "--json" => return assets(path, false),
         ("assets", [flag, path]) | ("assets", [path, flag]) if flag == "--json" => {
             return assets(path, true);

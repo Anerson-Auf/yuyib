@@ -316,12 +316,18 @@ fn map_layout_and_sprite_editors_draw_meaningful_frames_offscreen() {
             (Some(Page::Ui), "layout"),
             (Some(Page::Motion), "sprites"),
             (None, "map"),
+            (None, "route"),
         ] {
             let ctx = Context::default();
             let mut studio = Studio::new(&ctx, None);
             if let Some(page) = page {
                 studio.open_design(&ctx, None);
                 studio.designer.as_mut().unwrap().select(page);
+            } else if name == "route" {
+                studio.ed.set_tool(crate::features::edits::Tool::Route);
+                for x in [3, 22] {
+                    studio.ed.begin(mapkit::Cell::new(x, 14), false).unwrap();
+                }
             }
             let mut output = FullOutput::default();
             for frame in 0..4 {
@@ -372,6 +378,29 @@ fn map_layout_and_sprite_editors_draw_meaningful_frames_offscreen() {
             .filter(|(a, b)| a != b)
             .count();
         assert!(changed > (w * h) as usize / 3);
+        let route_ink = frames[3]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(frames[2].as_chunks::<4>().0)
+            .enumerate()
+            .filter(|(index, (pixel, old))| {
+                let x = *index as u32 % w;
+                let y = *index as u32 / w;
+                x > 215
+                    && x < w - 295
+                    && y > 115
+                    && y < h - 40
+                    && pixel != old
+                    && pixel[1] > 170
+                    && pixel[0] < 145
+                    && pixel[2] > 130
+            })
+            .count();
+        assert!(
+            route_ink > 700,
+            "only {route_ink} route pixels at {w} × {h}"
+        );
     }
 }
 

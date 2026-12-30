@@ -1,4 +1,5 @@
 pub mod html;
+pub mod route;
 mod scan;
 
 use mapkit::{Issue, PROFILE, PropertySchema, Result, Severity, read_map};

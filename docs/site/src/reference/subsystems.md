@@ -54,6 +54,7 @@ points и намеренно не является полным API.
 | Точка входа | Задача | Проверка | Граница |
 |---|---|---|---|
 | `Application::view_layers`, `Game::view_layers` | Один мир с несколькими камерами | [scene_views](../guides/scene-views.md) | До 16 видов на окно |
+| `mapkit::Map::route`, `mapcheck route` | Проверка проходимости в редакторе и CLI | [Измерить путь](../guides/map-studio.md#измерить-путь) | Четыре направления, до 128 × 128 клеток, без радиуса |
 | `yuyib-map-studio`, `mapcheck` | Рисование стен и экспорт GLB с текстурами | [load_blockout](../guides/map-studio.md) | Карта от 3 × 3 до 128 × 128, статические поверхности |
 | `yuyib-ui-layout`, `register_sprite_atlas_importer` | Панели Native UI и клипы спрайтов | [load_design](../guides/map-studio.md) | Форматы YUI и YSPRITE версии 1, обработка событий в приложении |
 

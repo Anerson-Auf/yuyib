@@ -148,6 +148,7 @@ pub enum Icon {
     Hand,
     Eye,
     Region,
+    Route,
     History,
     Play,
     EyeOff,
@@ -210,6 +211,11 @@ pub fn glyph(p: &Painter, at: Pos2, i: Icon, c: Color32) {
             ));
         }
         Icon::Check => line(&[(-6., 0.), (-2., 4.), (6., -5.)]),
+        Icon::Route => {
+            line(&[(-5., 4.), (-5., -1.), (5., -1.), (5., -4.)]);
+            p.circle_stroke(coord(-5., 6.), 2., st);
+            p.circle_filled(coord(5., -6.), 2.4, c);
+        }
         Icon::Chevron => line(&[(-5., -2.), (0., 3.), (5., -2.)]),
         Icon::Copy => {
             p.rect_stroke(

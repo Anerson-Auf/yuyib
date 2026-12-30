@@ -7,6 +7,7 @@ mod compare;
 mod exchange;
 mod format;
 mod inspect;
+mod route;
 mod schema;
 mod storage;
 
@@ -16,6 +17,7 @@ pub use checks::{Issue, Severity};
 pub use compare::{Changes, MarkerChange, TileChange};
 pub use exchange::Output;
 pub use inspect::{Inspection, inspect};
+pub use route::{Route, RouteStatus};
 pub use schema::PropertySchema;
 pub use storage::{Document, is_link, read_limited, read_map, write_new};
 

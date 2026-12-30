@@ -244,6 +244,18 @@ impl Studio {
                 );
             } else if let Some((msg, _)) = &self.message {
                 ui.label(RichText::new(short(msg, 56)).font(body(13.)).color(GREEN));
+            } else if self.ed.tool == Tool::Route {
+                let (msg, blocked) = self.ed.route_hint();
+                ui.label(RichText::new(msg).font(body(13.)).color(if blocked {
+                    BAD
+                } else {
+                    GREEN
+                }));
+                ui.label(
+                    RichText::new("Esc сбрасывает путь")
+                        .font(body(13.))
+                        .color(MUTED),
+                );
             } else if self.ed.tool == Tool::Region && self.ed.visible[self.ed.plane.index()] {
                 let tip = if self.ed.region().is_some() {
                     "Ctrl+C копирует, Ctrl+V показывает вставку"
@@ -480,6 +492,7 @@ impl Studio {
             (Key::E, Tool::Erase),
             (Key::H, Tool::Pan),
             (Key::M, Tool::Region),
+            (Key::P, Tool::Route),
         ] {
             if key(none, k) {
                 self.ed.set_tool(t)

@@ -22,6 +22,14 @@ Copy-Item -LiteralPath ../../target/debug/examples/scene_views.exe -Destination 
 Если вы меняли каталог сборки, возьмите обе программы из соответствующих
 каталогов Cargo.
 
+## Измерить путь
+
+Нажмите P и выберите две клетки. На исходной карте путь от `origin` до
+`target` занимает 29 шагов. Закройте проход кистью и нажмите P ещё раз.
+Ctrl+Z вернёт проём и пересчитает путь. Esc очистит метки.
+Проверка использует `TileNavGrid2d` и учитывает стены даже на скрытом слое.
+Движение идёт по четырём направлениям между центрами клеток без учёта радиуса.
+
 ## Проверить проход
 
 1. Выберите слой «Стены» и кисть. Левой кнопкой нарисуйте перегородку.
@@ -51,6 +59,7 @@ F5 использует временный TMX и PNG. При отсутстви
 
 ```powershell
 .\target\debug\mapcheck.exe check --strict --schema examples/survey.schema.json examples/survey.tmx
+.\target\debug\mapcheck.exe route --json examples/survey.tmx origin target
 .\target\debug\mapcheck.exe export examples/survey.tmx survey.glb
 cargo run --locked -p yuyib-map-studio --example load_blockout -- examples/survey.tmx survey.png
 ```

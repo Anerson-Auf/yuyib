@@ -221,6 +221,52 @@ fn profile_collides_with_the_painted_cells_at_map_limits() -> Result<()> {
 }
 
 #[test]
+fn route_steps_match_horizontal_clearance_in_the_exported_mesh() -> Result<()> {
+    use mapkit::{Cell, RouteStatus};
+    let c = Cell::new;
+    let mut map = Map::new(9, 7)?;
+    for y in 0..7 {
+        map.paint(Layer::Walls, c(4, y), y != 5);
+    }
+    let start = c(1, 1);
+    let goal = c(7, 1);
+    let route = map.route(start, goal)?;
+    assert_eq!(route.steps, Some(14));
+    for sealed in [false, true] {
+        map.paint(Layer::Walls, c(4, 5), sealed);
+        let current = map.route(start, goal)?;
+        assert_eq!(
+            current.status,
+            if sealed {
+                RouteStatus::Unreachable
+            } else {
+                RouteStatus::Found
+            }
+        );
+        let dir = tempfile::tempdir()?;
+        let profile = load(&map, dir.path())?;
+        let mesh = profile.loaded().unwrap().collider().unwrap().mesh();
+        let mut blocked = Vec::new();
+        for pair in route.path.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            let origin = Vec3::new(a.x as f32 + 0.5, 0.72, a.y as f32 + 0.5);
+            let direction = Vec3::new(b.x as f32 - a.x as f32, 0., b.y as f32 - a.y as f32);
+            if let Some(hit) = mesh.raycast(Ray3d::new(origin, direction)?, 1.)? {
+                assert!((hit.position.x - 4.).abs() < 0.001 || (hit.position.x - 5.).abs() < 0.001);
+                blocked.push(b);
+            }
+        }
+        if sealed {
+            assert!(blocked.contains(&c(4, 5)));
+        } else {
+            assert!(blocked.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a WGPU adapter with depth textures"]
 fn two_shadow_cascades_leave_the_passage_open() -> Result<()> {
     render(&Map::demo(), None)

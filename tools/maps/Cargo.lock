@@ -4625,6 +4625,7 @@ dependencies = [
  "tempfile",
  "tiled",
  "yuyib-assets",
+ "yuyib-game-2d",
  "yuyib-gltf",
  "yuyib-model",
  "yuyib-tiled",
