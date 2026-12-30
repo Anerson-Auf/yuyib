@@ -7,11 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 pub use yuyib_2d as two_d;
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 pub use yuyib_animation as animation;
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 pub use yuyib_tiled as tiled;
 #[cfg(feature = "app")]
 pub use yuyib_app as app;
@@ -25,7 +25,7 @@ pub use yuyib_character_3d as character_3d;
 pub use yuyib_character_2d as character_2d;
 #[cfg(feature = "three-d")]
 pub use yuyib_profile_3d as profile_3d;
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 pub use yuyib_profile_2d as profile_2d;
 #[cfg(feature = "core")]
 pub use yuyib_core as core;
@@ -33,7 +33,7 @@ pub use yuyib_core as core;
 pub use yuyib_ecs as ecs;
 #[cfg(feature = "game")]
 pub use yuyib_game as game;
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 pub use yuyib_game_2d as game_2d;
 #[cfg(feature = "three-d")]
 pub use yuyib_game_3d as game_3d;
@@ -41,7 +41,7 @@ pub use yuyib_game_3d as game_3d;
 pub use yuyib_gameplay as gameplay;
 #[cfg(feature = "three-d")]
 pub use yuyib_gltf as gltf;
-#[cfg(any(feature = "two-d", feature = "three-d"))]
+#[cfg(any(feature = "two-d-runtime", feature = "three-d"))]
 pub use yuyib_image as image;
 #[cfg(feature = "three-d")]
 pub use yuyib_input as input;
@@ -57,11 +57,11 @@ pub use yuyib_physics as physics;
 pub use yuyib_platform as platform;
 #[cfg(feature = "render")]
 pub use yuyib_render as render;
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 pub use yuyib_render_2d as render_2d;
 #[cfg(feature = "three-d")]
 pub use yuyib_render_3d as render_3d;
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 pub use yuyib_render_texture as render_texture;
 #[cfg(feature = "three-d")]
 pub use yuyib_scene as scene;
@@ -100,7 +100,7 @@ pub use yuyib_vtf as vtf;
 #[cfg(feature = "webview")]
 pub use yuyib_webview as webview;
 
-#[cfg(all(feature = "app", any(feature = "two-d", feature = "three-d")))]
+#[cfg(all(feature = "app", any(feature = "two-d-runtime", feature = "three-d")))]
 pub mod views;
 
 /// Imports that are useful in nearly every Yuyib application.
@@ -110,7 +110,7 @@ pub mod prelude {
         Application, FrameContext, RenderLoop, ViewError, ViewHandle, ViewLayer, ViewLayers,
         ViewLayout, ViewRect, WindowEventContext,
     };
-    #[cfg(all(feature = "app", feature = "two-d"))]
+    #[cfg(all(feature = "app", feature = "two-d-runtime"))]
     pub use crate::views::SceneView2d;
     #[cfg(all(feature = "app", feature = "three-d"))]
     pub use crate::views::SceneView3d;
@@ -160,15 +160,17 @@ pub mod prelude {
         Game3dProfileError, Game3dProfileStatus, OUTDOOR_PROBE_HDR, PlayableDrawStatus,
         PlayableLoop3d, PlayableLoopDesc3d, PlayableLoopError3d,
     };
-    #[cfg(feature = "two-d")]
+    #[cfg(feature = "cooked-world")]
+    pub use crate::profile_2d::{WorldFloor2d, WorldScene2d};
+    #[cfg(feature = "two-d-runtime")]
     pub use crate::profile_2d::{
         CameraCut2d, CameraDirector2d, CameraFollow2d, CameraFollowRuntime2d, CameraShake2d,
-        Game2dProfile, Game2dProfileError, LevelCell2d, LevelNav2d, LevelNavError2d,
+        Game2dProfile, Game2dProfileError, LevelCell2d, LevelFlow2d, LevelNav2d, LevelNavError2d,
         LocationFrame2d, LocationPortal2d, LocationPortalAction2d, LocationStack2d,
         LocationStackError2d, MapCamera2d, PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d,
         WorldBounds2d, WorldBoundsError2d,
     };
-    #[cfg(all(feature = "two-d", feature = "character-2d"))]
+    #[cfg(all(feature = "two-d-runtime", feature = "character-2d"))]
     pub use crate::profile_2d::{
         PlatformerPlayable2d, PlatformerPlayableDesc2d, PlatformerPlayableError2d,
         physics_to_sprite,
@@ -182,11 +184,11 @@ pub mod prelude {
         FixedTime, FixedUpdateConfig, FixedUpdateConfigError, FixedUpdateStats, Game, GameFrame,
         GamePlugin, GameSchedule, GameTime,
     };
-    #[cfg(feature = "two-d")]
+    #[cfg(feature = "two-d-runtime")]
     pub use crate::animation::{
         AnimationError, AnimationSet, AnimationStateDef, AnimationStateMachine, PlayOutcome,
     };
-    #[cfg(feature = "two-d")]
+    #[cfg(feature = "two-d-runtime")]
     pub use crate::game_2d::{
         AnimatedSprite2d, DrawBudget2d, Game2dScene, Game2dSceneConfig, Game2dSceneError,
         Game2dSceneStats, KinematicSpriteController2d, KinematicSpriteControllerError2d,
@@ -204,7 +206,7 @@ pub mod prelude {
         Decal2d, ExtractedVectorShapes2d, Layer2d, Particle2d, ParticleEmitter2d, VectorShape2d,
         extract_vector_shapes_2d,
     };
-    #[cfg(feature = "two-d")]
+    #[cfg(feature = "two-d-runtime")]
     pub use crate::render_2d::{
         GpuVectorMesh2d, RetainedVectorScene2d, VectorBlendMode2d, VectorClipRect2d,
         VectorAabb2d, VectorDraw2d, VectorDrawStats2d, VectorFill2d, VectorGradientStop2d,
@@ -249,7 +251,7 @@ pub mod prelude {
         import_scene_bytes_embedded, import_scene_path, import_scene_path_with_options,
         sample_animation, GLTF_IMPORTED_COOKER_ID, GLTF_IMPORTED_COOK_SCHEMA,
     };
-    #[cfg(any(feature = "two-d", feature = "three-d"))]
+    #[cfg(any(feature = "two-d-runtime", feature = "three-d"))]
     pub use crate::image::{
         DecodePolicy, DecodedImage, ImageEncodeError, ImageFormat, ImageFormatPolicy,
         Rgba8ReferenceMetrics, compress_rgba8_luminance, encode_png_rgba8, reference_metrics_rgba8,
@@ -333,7 +335,7 @@ pub mod prelude {
         TexturedSkinnedMaterial3d, TexturedSkinnedMeshRenderer3d, UnboundMaterialPolicy3d,
         ViewportRay3d,
     };
-    #[cfg(feature = "two-d")]
+    #[cfg(feature = "two-d-runtime")]
     pub use crate::render_texture::{
         AnisotropyFallback, PreparedTextureUpload, TextureCache, TextureMipmapPolicy,
         TextureSampler, TextureSamplingDiagnostics, TextureSamplingPreset,
@@ -355,7 +357,7 @@ pub mod prelude {
     pub use crate::shader::{ShaderProgram, ShaderPrototype, ShaderSource};
     #[cfg(feature = "tasks")]
     pub use crate::tasks::{TaskPool, TaskPoolConfig};
-    #[cfg(feature = "two-d")]
+    #[cfg(feature = "two-d-runtime")]
     pub use crate::two_d::{
         ImportedSpriteAnimation, ImportedSpriteAnimationFrame, ImportedSpriteAtlas,
         ImportedSpriteRegion, RuntimeSpriteAtlas, SpriteAnimation, SpriteAnimationState,
@@ -363,14 +365,18 @@ pub mod prelude {
         SpriteAtlasImportLimitsError, SpriteAtlasImporter, SpriteSheet, Texture, TextureHandle,
         TextureRegion, register_sprite_atlas_importer,
     };
+    #[cfg(feature = "two-d-runtime")]
+    pub use crate::tiled::{
+        BoundTiledMap2d, ImportedTiledMap, ImportedTiledObject2d, ImportedTiledObjectLayer2d,
+        ImportedTiledTileset2d, ImportedTiledVisualLayer2d, TiledAssembleError, TiledBindError,
+        TiledPropertyValue, world_from_tiled_px,
+    };
     #[cfg(feature = "two-d")]
     pub use crate::tiled::{
-        BoundTiledMap2d, ExternalTilesetBytes, ImportedTiledMap, ImportedTiledObject2d,
-        ImportedTiledObjectLayer2d, ImportedTiledTileset2d, ImportedTiledVisualLayer2d,
-        LDTK_PROJECT_MEDIA_TYPE, LdtkProjectImporter, ExternalLdtkLevelBytes, TILED_MAP_MEDIA_TYPE,
-        TILED_MAP_XML_MEDIA_TYPE, TiledAssembleError, TiledBindError, TiledImportError,
-        TiledImportLimits, TiledImportLimitsError, TiledMapImporter, TiledPropertyValue,
-        register_ldtk_project_importer, register_tiled_map_importer, world_from_tiled_px,
+        ExternalLdtkLevelBytes, ExternalTilesetBytes, LDTK_PROJECT_MEDIA_TYPE, LdtkProjectImporter,
+        TILED_MAP_MEDIA_TYPE, TILED_MAP_XML_MEDIA_TYPE, TiledImportError, TiledImportLimits,
+        TiledImportLimitsError, TiledMapImporter, register_ldtk_project_importer,
+        register_tiled_map_importer,
     };
     #[cfg(feature = "ui")]
     pub use crate::ui::{

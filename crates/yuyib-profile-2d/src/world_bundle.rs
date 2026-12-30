@@ -14,7 +14,7 @@ use std::{
 use yuyib_tiled::cook::atlas::MAX_PACK_BYTES;
 use zip::{CompressionMethod, ZipArchive, unstable::read::ZipIterable};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "world-maps"))]
 mod tests;
 
 /// Upper bound for an entire stored bundle, including the directory.

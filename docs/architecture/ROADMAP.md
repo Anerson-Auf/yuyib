@@ -80,6 +80,9 @@
    При цели слева на верхнем этаже правая комната изолирована.
    Пример `level_flow` запрашивает следующий шаг для 1 024 объектов
    на четырёх этажах и сверяет выбранные пути с `find_path`.
+8. Открыть тот же ZIP через [cooked_world](../site/src/guides/levels-2d.md#запуск-2d-сцены-из-zip)
+   с `--no-default-features --features cooked-world`. Флаг `--gpu` после имени
+   архива проверяет смену этажей без повторной загрузки текстур.
 
 В [Windows CI](../../.github/workflows/map-tools.yml) отдельно проверяется
 workspace `tools/maps`. Проверки окна просмотра, рендера интерфейса и теней
@@ -209,8 +212,9 @@ budget) ещё открыт.
 8. instancing, GPU timings и allocation/draw diagnostics — **usable MVP
    (diagnostics + textured PBR UBO ring):** `SceneDrawStats` /
    `Game3dSceneStats::summary_line`; 8-slot UBO ring for textured PBR;
-   `YUYIB_RENDER_GRAPH_TIMINGS`. Открыто: true GPU mesh instancing, timestamp
-   queries, broader UBO rings.
+   `YUYIB_RENDER_GRAPH_TIMINGS`. Примеры измерений на GPU, пакетной отрисовки
+   и сравнения с эталоном перечислены ниже. Расширение кольцевых буферов
+   и утверждение целевого времени кадра остаются открытыми задачами.
 
 Definition of Done: outdoor, indoor PBR и transparent/emissive reference scenes,
 visual regression, resize/resource lifecycle tests и согласованный 1080p budget
@@ -245,16 +249,29 @@ Evidence:
 - [Подготовленные карты](../../crates/yuyib-tiled/src/cook/README.md).
   `cooked_map` и `ldtk_world` разделяют сборку и загрузку на два процесса.
   Для карты Tiled с одним атласом `cook_atlas_pack` и `decode_atlas_pack`
-  связывают YMAP и PNG в одном YPACK. Декодирование пикселей выполняет приложение.
+  связывают YMAP и PNG в одном YPACK. Для нескольких атласов в
+  [PR №15](https://github.com/Anerson-Auf/yuyib/pull/15) есть
+  `pack_maps --atlases` и `load_maps --atlases`. Читатель возвращает
+  отдельные изображения и соответствие тайлсетов дескрипторам.
+- `WorldScene2d::from_bundle` загружает отдельный набор одноатласных карт
+  в один `Game2dProfile`. Для одинаковых размеров и пикселей достаточно одной
+  текстуры. Первая загрузка обслуживает этаж начала маршрута.
 
 **Deferred to v2.0 / post-core (не блокирует M4–M5):**
 
 - full reverse dependency graph + editor hot-reload UI / file watchers;
-- shipping build without source importers (cooked-only feature);
+- Сборка без импортёров исходников для всех форматов. Для карт 2D уже есть
+  `two-d-runtime` и `cooked-world`. В графе зависимостей этого варианта
+  отсутствует `yuyib-tiled/source-import`. Отдельная проверка в Windows CI
+  сверяет путь через два перехода с результатом `mapcheck`.
 - [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19) проверяет сохранение `ImportReport` через `cook_report write` и `cook_report read` в двух процессах.
-- В том же PR `split_static` делит статическую геометрию до создания коллизий. Бюджет применяется явно через `split_static_primitives`. Автоматическое разбиение при потоковой загрузке и выбор резидентных ресурсов по камере ещё предстоят.
-- validated CSM, TAA/SMAA, GTAO, cooked 3D LUT, true GPU mesh instancing,
-  GPU timestamp queries, broader UBO rings;
+- В том же PR `split_static` и `streamed_split` проверяют деление статической
+  геометрии до создания коллизий. Укажите `with_static_mesh_split` при
+  загрузке. Пример `snapshot_residency --bench` распределяет общий бюджет
+  загрузки между несколькими камерами. Выгрузку моделей и политику выбора
+  бюджета определяет приложение.
+- TAA/SMAA, GTAO, сборка 3D LUT для поставки и расширение кольцевых буферов.
+  Инстансинг и запросы временных меток GPU проверяются в PR №18 и №19.
 - Editor post-process knob persistence / HUD diagnostics polish.
 
 Definition of Done (core): неизменённый GLB повторно не парсится (**done**);
@@ -339,7 +356,11 @@ policy is stable (`cyberpunk_city_playable` uses `Game3dProfile` +
 Deep 2D A/B/C/D (`PlayableLoop2d` / `PlatformerPlayable2d` / pause HUD /
 `SpriteAnimator2d`) + M7 Tiled objects / locations / composer (`yuyib-tiled`
 object layers, `LocationStack2d`, `TileMapComposer2d`).
-Audio/interaction remain opt-in adapters.
+[TopDownPlayable2d](https://github.com/Anerson-Auf/yuyib/pull/16) связывает
+Rapier, управление сверху, камеру и ECS в фиксированном такте 60 Гц.
+Пример `top_down_profile_2d` при `character-2d` сравнивает движение круга
+и капсулы при 30 и 120 кадрах в секунду. Аудио и взаимодействия остаются
+отдельными адаптерами.
 
 ## Ближайший порядок работ
 

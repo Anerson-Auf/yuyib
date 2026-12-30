@@ -12,7 +12,7 @@ use crate::{
     model::Model,
     render_3d::{Camera3d, Game3dScene, Game3dSceneError, SceneSnapshot3d},
 };
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 use crate::{
     game_2d::{Game2dScene, Game2dSceneError, SceneSnapshot2d},
     render_2d::Camera2d,
@@ -23,13 +23,13 @@ use std::rc::Rc;
 type CameraSource<C> = Box<dyn FnMut(&World, RenderViewport) -> C>;
 
 /// A sprite and tile layer. Queue decoded textures on the scene before registration.
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 pub struct SceneView2d {
     scene: Game2dScene,
     camera: Option<CameraSource<Camera2d>>,
 }
 
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 impl SceneView2d {
     /// Retain the renderer and its texture cache across frames.
     #[must_use]
@@ -51,7 +51,7 @@ impl SceneView2d {
     }
 }
 
-#[cfg(feature = "two-d")]
+#[cfg(feature = "two-d-runtime")]
 impl ViewLayer<World> for SceneView2d {
     type Snapshot = SceneSnapshot2d;
     type Error = Game2dSceneError;

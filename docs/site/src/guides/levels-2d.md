@@ -176,3 +176,62 @@ cargo run --locked --release -p yuyib-profile-2d --example level_flow
 адрес цели через `Address::point()`. Если сетки уже есть у приложения,
 используйте `Manifest::navigation(&grids)`. Для проверки из консоли
 подойдёт [mapcheck reach](map-studio.md#проверить-доступность-цели).
+
+## Запуск 2D-сцены из ZIP
+
+Из корня репозитория соберите мир один раз. Для двух следующих команд
+нужен только ZIP. Замените путь результата, если файл уже существует.
+
+```powershell
+cargo run --locked --manifest-path tools/maps/Cargo.toml -p yuyib-map-tools --bin mapcheck -- bundle tools/maps/examples/levels.yworld floors.zip
+cargo run --locked -p yuyib --no-default-features --features cooked-world --example cooked_world -- floors.zip
+cargo run --locked -p yuyib --no-default-features --features cooked-world --example cooked_world -- floors.zip --gpu
+```
+
+Первая проверка выводит `levels=2 steps=Some(35) transfers=2`.
+Вариант `--gpu` дополнительно рисует каждый этаж в 960 × 640, возвращается
+на первый, сравнивает все пиксели и проверяет отсутствие повторных загрузок.
+В примере обе карты используют один PNG. На первом кадре загрузится один атлас.
+
+| Возможность пакета `yuyib` | Доступно с `--no-default-features` |
+| --- | --- |
+| `two-d-runtime` | Сцена, спрайты, физика 2D без Rapier, YPACK и готовые сетки |
+| `cooked-world` | Предыдущий набор и запуск связанного мира из ZIP |
+| `two-d` | Runtime и импорт исходных карт Tiled и LDtk |
+| `world-bundle` | Импорт исходников и загрузка ZIP вместе |
+
+В конечном приложении выключите стандартные возможности пакета. Cargo
+объединяет флаги всех зависимостей в сборке. Если другой пакет включает
+`two-d` либо `yuyib-tiled/source-import`, импортёры тоже войдут в сборку.
+Для проверки примера из корня движка выполните
+`cargo tree -p yuyib --no-default-features --features cooked-world -e normal,build,features -i yuyib-tiled`.
+
+```rust,no_run
+use yuyib::{game_2d::Game2dSceneConfig, profile_2d::WorldScene2d};
+
+fn open(bytes: &[u8]) -> Result<WorldScene2d, Box<dyn std::error::Error>> {
+    let mut scene = WorldScene2d::from_bundle(bytes, [1.0, 1.0], Game2dSceneConfig::default())?;
+    assert_eq!(scene.active_id(), "Верх");
+    assert_eq!(scene.follow_exit([6, 5]), Some([4, 14]));
+    assert_eq!(scene.active_id(), "Тоннель");
+    Ok(scene)
+}
+```
+
+`WorldScene2d` хранит один `Game2dProfile` и одну очередь текстур. Передайте
+кадр в `scene.profile_mut().render(frame)`. Атлас начального этажа загружается
+первым. Если несколько карт используют одинаковые размеры и пиксели RGBA,
+они делят один дескриптор. Размер кэша и лимит очереди задаются в
+`Game2dSceneConfig::texture_cache`. Для этого пути нужны места под все
+уникальные атласы. У каждой карты в комплекте один встроенный набор тайлов.
+
+`activate(id)` меняет видимый этаж, `follow_exit(cell)` проходит по связи
+в разрешённом направлении и возвращает клетку назначения. Маска
+`active().mask` подходит для спрайтов выбранного этажа. Спрайт без маски
+виден на всех этажах. Перенос тела, выбор коллайдеров и перемещение камеры
+делает приложение. `navigation()` использует сетки из файла. Если игра
+поменяла стены в ECS, обновите свои сетки и постройте сеть заново.
+
+Ограничьте вход до [лимита ZIP](scene-views.md#открыть-zip-без-распаковки)
+перед чтением. При запуске проверяются все карты и связи. Если нужны данные
+без готовой сцены, достаточно `world_bundle::load(bytes)`.

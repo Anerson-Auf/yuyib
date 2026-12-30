@@ -2,13 +2,16 @@
 //! Source maps and cooked windows must describe the same terrain.
 
 use crate::world_file::{MAX_CELLS, WorldError};
+#[cfg(feature = "world-maps")]
 use yuyib_assets::ImportSource;
 use yuyib_game_2d::{TileCollision2d, TileNavGrid2d};
 use yuyib_image::{DecodePolicy, DecodedImage, decode_bytes};
 use yuyib_tiled::{
-    ImportedTiledMap, TiledImportLimits, TiledMapImporter,
+    ImportedTiledMap,
     cook::atlas::{AtlasMap, MAX_PNG_BYTES, decode_atlas_pack},
 };
+#[cfg(feature = "world-maps")]
+use yuyib_tiled::{TiledImportLimits, TiledMapImporter};
 
 type Result<T> = std::result::Result<T, WorldError>;
 
@@ -21,15 +24,21 @@ pub const MAX_RGBA: usize = 4096 * 4096 * 4;
 /// Maximum objects in one layer.
 pub const MAX_MARKERS: usize = 512;
 
+const MAX_AXIS: u32 = 256;
+const MAX_OBJECT_LAYERS: usize = 8;
+const MAX_VISUAL_LAYERS: usize = 8;
+
 /// Import limits for a single-atlas Tiled level.
+#[cfg(feature = "world-maps")]
 #[must_use]
 pub fn limits() -> TiledImportLimits {
     TiledImportLimits {
-        max_width: 256,
-        max_height: 256,
+        max_width: MAX_AXIS,
+        max_height: MAX_AXIS,
         max_tilesets: 1,
         max_objects_per_layer: MAX_MARKERS,
-        max_object_layers: 8,
+        max_object_layers: MAX_OBJECT_LAYERS,
+        max_visual_tile_layers: MAX_VISUAL_LAYERS,
         ..Default::default()
     }
 }
@@ -38,6 +47,7 @@ pub fn limits() -> TiledImportLimits {
 ///
 /// # Errors
 /// Rejects invalid source data, non-local atlas names and incompatible grids.
+#[cfg(feature = "world-maps")]
 pub fn source_map(tmx: &[u8]) -> Result<ImportedTiledMap> {
     let map = TiledMapImporter::new(limits())
         .map_err(asset)?
@@ -65,17 +75,16 @@ pub fn packed_map(bytes: &[u8]) -> Result<(ImportedTiledMap, Vec<u8>)> {
 /// # Errors
 /// A level must be a zero-origin grid within the layer and object limits.
 pub fn check_grid(map: &ImportedTiledMap) -> Result<()> {
-    let limits = limits();
     let [width, height] = map.grid();
-    if width > limits.max_width
-        || height > limits.max_height
+    if width > MAX_AXIS
+        || height > MAX_AXIS
         || map.tile_origin() != [0, 0]
-        || map.visual_layers().len() > limits.max_visual_tile_layers
-        || map.object_layers().len() > limits.max_object_layers
+        || map.visual_layers().len() > MAX_VISUAL_LAYERS
+        || map.object_layers().len() > MAX_OBJECT_LAYERS
         || map
             .object_layers()
             .iter()
-            .any(|layer| layer.objects().len() > limits.max_objects_per_layer)
+            .any(|layer| layer.objects().len() > MAX_MARKERS)
     {
         return Err(WorldError::Invalid("map exceeds the world level limits"));
     }
@@ -302,7 +311,7 @@ impl LoadedWorld {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "world-maps"))]
 mod tests {
     use super::*;
     const TMX: &[u8] = br#"<map version="1.10" orientation="orthogonal" width="3" height="2" tilewidth="32" tileheight="32" infinite="0">

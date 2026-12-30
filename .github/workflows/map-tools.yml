@@ -18,6 +18,10 @@ on:
       - "crates/yuyib-authoring-yuyib/**"
       - "crates/yuyib-gameplay/**"
       - "crates/yuyib/examples/dialogue_asset.rs"
+      - "crates/yuyib/examples/cooked_world.rs"
+      - "crates/yuyib/src/lib.rs"
+      - "crates/yuyib/src/views.rs"
+      - "crates/yuyib-profile-2d/src/lib.rs"
       - "crates/yuyib-app/src/lib.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
       - "crates/yuyib-render-3d/src/picking.rs"
@@ -41,6 +45,10 @@ on:
       - "crates/yuyib-authoring-yuyib/**"
       - "crates/yuyib-gameplay/**"
       - "crates/yuyib/examples/dialogue_asset.rs"
+      - "crates/yuyib/examples/cooked_world.rs"
+      - "crates/yuyib/src/lib.rs"
+      - "crates/yuyib/src/views.rs"
+      - "crates/yuyib-profile-2d/src/lib.rs"
       - "crates/yuyib-app/src/lib.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
       - "crates/yuyib-render-3d/src/picking.rs"
@@ -122,6 +130,26 @@ jobs:
               ($before.visits | ConvertTo-Json -Compress -Depth 6) -cne ($after.visits | ConvertTo-Json -Compress -Depth 6)) {
             throw 'Route changed after extracting the archive'
           }
+      - name: Load the ZIP without source map importers
+        working-directory: .
+        env:
+          CARGO_TARGET_DIR: tools/maps/target
+        shell: pwsh
+        run: |
+          $base = @('--locked', '-p', 'yuyib', '--no-default-features')
+          foreach ($mode in 'two-d-runtime', 'cooked-world', 'two-d', 'world-bundle') {
+            $graph = cargo tree @base --features $mode -e normal,build,features -i yuyib-tiled --prefix none
+            if ($LASTEXITCODE -or !($graph -match '^yuyib-tiled v')) { throw "Missing map reader in $mode" }
+            $source = @($graph -match 'yuyib-tiled feature "source-import"').Count -ne 0
+            if ($source -ne ($mode -in 'two-d', 'world-bundle')) { throw "Unexpected source importers in $mode" }
+          }
+          $bundle = Join-Path $env:RUNNER_TEMP 'two-floors.zip'
+          $summary = cargo run @base --quiet --features cooked-world --example cooked_world -- $bundle
+          if ($LASTEXITCODE -or $summary -cne 'levels=2 steps=Some(35) transfers=2') {
+            throw 'Unexpected trip in the cooked 2D scene'
+          }
+          cargo check @base --features game,cooked-world,character-2d --lib
+          if ($LASTEXITCODE) { throw 'The cooked game profile did not build' }
       - name: Load the layout and advance the sprite animation
         run: cargo run --locked -p yuyib-map-studio --example load_design -- examples/panel.yui examples/rotor.ysprite
       - name: Check the paired 2D and 3D views without a GPU

@@ -6,17 +6,22 @@
 //! `PlatformerPlayable2d` adds Rapier gravity/jump with sprite↔body sync.
 //! Opt-in [`yuyib_game_2d::SpriteAnimator2d`] state machines are stepped from
 //! [`Game2dProfile::step_animations`].
-//! Use `world-maps` to resolve linked floors through a host or `world-bundle`
-//! to load a complete world directly from an in-memory ZIP.
+//! Use `packed-maps` for prebuilt maps or `cooked-world` for a ZIP of linked
+//! floors. Enable `world-maps` for source TMX or `world-bundle` for both paths.
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "world-bundle")]
+#[cfg(feature = "cooked-world")]
 pub mod world_bundle;
 #[cfg(feature = "world-file")]
 pub mod world_file;
-#[cfg(feature = "world-maps")]
+#[cfg(feature = "packed-maps")]
 pub mod world_maps;
+#[cfg(feature = "cooked-world")]
+mod world_scene;
+
+#[cfg(feature = "cooked-world")]
+pub use world_scene::{WorldFloor2d, WorldScene2d};
 
 mod camera_director;
 mod camera_follow;
