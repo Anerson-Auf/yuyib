@@ -1,28 +1,26 @@
-//! Static glTF 2.0 import for [`yuyib_model::Model`].
+//! Импорт glTF 2.0 в [`yuyib_model::Model`] и [`ImportedScene`].
 //!
-//! The importer accepts textual `.gltf` and binary `.glb` documents, resolves
-//! local external buffers relative to the document, and supports data-URI and
-//! GLB binary buffers. It imports triangle primitives with `POSITION`, optional
-//! `NORMAL`, `TANGENT` and `TEXCOORD_0`, plus basic metallic-roughness material
-//! factors, referenced image URIs and encoded image buffer views.
+//! Импортёр читает текстовые `.gltf` и двоичные `.glb`, локальные буферы
+//! относительно документа и буферы data URI. Треугольники сохраняют `POSITION`,
+//! доступные потоки `NORMAL`, `TANGENT`, `TEXCOORD_0` по `TEXCOORD_7`, привязки
+//! материалов, ссылки на изображения и встроенные данные изображений.
 //!
-//! The default strict policy rejects rather than silently drops non-triangle
-//! primitive modes, sparse accessors, morph targets, skins, animations, Draco
-//! compression, data-URI images, and texture references
-//! that do not use UV set zero. [`ImportPolicy::StaticPreview`] is an explicit
-//! opt-in for a static preview: it drops skinning data, extra UV sets and
-//! animations, while retaining the same geometry, material and resource limits.
-//! [`ImportPolicy::SkeletalPreview`] additionally permits a model preview to
-//! skip non-triangle helper primitives, and records every skipped primitive in
-//! an [`ImportReport`].
-//! Node transforms are not baked: each source mesh becomes one
-//! [`yuyib_model::Mesh`]. Both glTF TRS and finite affine matrix transforms are
-//! preserved exactly in the imported scene graph.
+//! Строгий режим отклоняет нетреугольные примитивы, разреженные потоки,
+//! морфы, скелеты и анимации. Сжатие Draco и изображения data URI
+//! не поддерживаются. [`ImportPolicy::StaticPreview`] отбрасывает
+//! скелетные данные и анимации, сохраняя номера UV. При выборе
+//! [`ImportPolicy::SkeletalPreview`] пропущенные примитивы перечислены
+//! в [`ImportReport`]. Меш без треугольников пропускается целиком.
+//! Сцена хранит локальные трансформации узлов в форме TRS или аффинных матриц.
+//!
+//! [`ImportedAsset::split_static_primitives`] ограничивает размер геометрии
+//! после обычного импорта или чтения из кэша. По умолчанию разбиение выключено.
 
 #![forbid(unsafe_code)]
 
 mod cook;
 mod mixer;
+mod split;
 
 pub use cook::{
     GLTF_IMPORTED_COOK_SCHEMA, GLTF_IMPORTED_COOKER_ID, cook_key_for_gltf_source,
@@ -34,6 +32,8 @@ pub use mixer::{
     AnimationCrossFadeChange, AnimationCrossFadeDuration, AnimationCrossFadeDurationError,
     AnimationCrossFadeError, AnimationCrossFadeMixer, blend_animation_snapshots,
 };
+pub use split::StaticMeshSplitError;
+pub use yuyib_model::{MeshSplitLimits, MeshSplitReport};
 
 use std::{
     collections::HashSet,
@@ -3773,7 +3773,7 @@ mod tests {
     ///
     /// glTF declares the actual buffer length separately, so the binary chunk
     /// remains byte-for-byte equal to the source fixture payload.
-    fn glb_from_json_and_binary(json: &[u8], binary: Vec<u8>) -> Vec<u8> {
+    pub(super) fn glb_from_json_and_binary(json: &[u8], binary: Vec<u8>) -> Vec<u8> {
         let mut json = json.to_vec();
         while !json.len().is_multiple_of(4) {
             json.push(b' ');
@@ -3853,7 +3853,7 @@ mod tests {
         );
     }
 
-    fn static_preview_fixture_glb() -> Vec<u8> {
+    pub(super) fn static_preview_fixture_glb() -> Vec<u8> {
         let mut binary = Vec::new();
         binary.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         binary.extend([0_u8; 2]);
