@@ -20,7 +20,7 @@ const JSON: &str = r#"{
     "scenes":[{"nodes":[0]}],"scene":0
 }"#;
 
-fn finish(json: &str, config: GltfSceneLoadConfig) -> GltfSceneLoad {
+fn fixture_glb(json: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
     for [x, y] in [[0_f32, 0.], [1., 0.], [0., 1.], [1., 1.], [2., 0.]] {
         bytes.extend([x, y, 0.].into_iter().flat_map(f32::to_le_bytes));
@@ -30,9 +30,25 @@ fn finish(json: &str, config: GltfSceneLoadConfig) -> GltfSceneLoad {
             .into_iter()
             .flat_map(u16::to_le_bytes),
     );
+    tests::glb(json.as_bytes(), bytes)
+}
+
+fn finish(json: &str, config: GltfSceneLoadConfig) -> GltfSceneLoad {
     let path = temporary_path().with_extension("glb");
-    std::fs::write(&path, tests::glb(json.as_bytes(), bytes)).unwrap();
-    let mut load = GltfSceneLoad::start(&path, config).unwrap();
+    std::fs::write(&path, fixture_glb(json)).unwrap();
+    wait(GltfSceneLoad::start(&path, config).unwrap(), &path)
+}
+
+fn finish_cooked(bytes: &[u8], config: GltfSceneLoadConfig) -> GltfSceneLoad {
+    let path = temporary_path().with_extension("y3sp");
+    std::fs::write(&path, bytes).unwrap();
+    wait(
+        GltfSceneLoad::start_cooked_static(&path, config).unwrap(),
+        &path,
+    )
+}
+
+fn wait(mut load: GltfSceneLoad, path: &Path) -> GltfSceneLoad {
     let start = Instant::now();
     while !matches!(
         load.update().stage,
@@ -161,6 +177,107 @@ fn material_rules_address_source_primitives_and_all_parts_reach_collision_layers
         load.take_ready(),
         Err(AssetLoadTakeError::AlreadyPublished)
     ));
+}
+
+#[test]
+fn cooked_parts_preserve_original_material_addresses_and_semantic_layers() {
+    let config = GltfSceneLoadConfig::default().with_semantic_collision(semantic_config());
+    let mut direct = finish(
+        JSON,
+        config
+            .clone()
+            .with_static_mesh_split(limits())
+            .with_material_policy(policy()),
+    );
+    let scene = direct.take_ready().unwrap();
+    let cook = yuyib_gltf::StaticSceneCookConfig {
+        split: limits(),
+        ..Default::default()
+    };
+    let bytes = cook.cook(&fixture_glb(JSON), Some(&policy())).unwrap();
+    // В исходном лимите шесть индексов не помещались. При чтении без
+    // лимита повторное разбиение потеряло бы исходные адреса второй части.
+    let mut request = finish_cooked(&bytes, config);
+    let cooked = request.take_ready().unwrap();
+    assert!(matches!(
+        request.take_ready(),
+        Err(AssetLoadTakeError::AlreadyPublished)
+    ));
+    assert_eq!(cooked.static_mesh_split(), scene.static_mesh_split());
+    assert_eq!(cooked.bounds(), scene.bounds());
+    assert_eq!(
+        cooked.material_usage().unwrap(),
+        scene.material_usage().unwrap()
+    );
+    assert_eq!(cooked.collider().unwrap().triangle_count(), 3);
+    for (name, count) in [("surface", 2), ("edge", 1)] {
+        assert_eq!(
+            cooked
+                .collider_layer(&layer_id(name))
+                .unwrap()
+                .triangle_count(),
+            count
+        );
+    }
+    let codes: Vec<_> = cooked
+        .diagnostics()
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert_eq!(codes, ["gltf-static-cooked"]);
+}
+
+#[test]
+fn cooked_input_rejects_source_options_before_submission() {
+    for config in [
+        GltfSceneLoadConfig::default().with_material_policy(policy()),
+        GltfSceneLoadConfig::default().with_import_options(ImportOptions::static_preview()),
+        GltfSceneLoadConfig::default().with_cook_cache(CookCache::new(temporary_path())),
+    ] {
+        assert!(matches!(
+            GltfSceneLoad::start_cooked_static("unused", config),
+            Err(GltfSceneLoadStartError::CookedOption(_))
+        ));
+    }
+}
+
+#[test]
+fn corrupt_oversized_or_unsuitable_cooked_files_cannot_spawn() {
+    let cook = yuyib_gltf::StaticSceneCookConfig::default();
+    let bytes = cook.cook(&fixture_glb(JSON), None).unwrap();
+    let config = GltfSceneLoadConfig::default();
+    let mut limited = finish_cooked(
+        &bytes,
+        config
+            .clone()
+            .with_importer_registry_limits(ImporterRegistryLimits {
+                max_source_bytes: bytes.len() - 1,
+                ..ImporterRegistryLimits::default()
+            }),
+    );
+    assert!(matches!(
+        limited.take_ready(),
+        Err(AssetLoadTakeError::Failed)
+    ));
+    assert!(matches!(
+        limited.failure(),
+        Some(AssetLoadFailure::Loader(GltfSceneLoadError::Import(
+            RegistryImportError::SourceTooLarge { .. }
+        )))
+    ));
+    for mut bad in [
+        finish_cooked(&bytes, config.clone().with_static_mesh_split(limits())),
+        finish_cooked(&bytes[..bytes.len() - 1], config.clone()),
+        finish_cooked(&fixture_glb(JSON), config),
+    ] {
+        assert!(matches!(bad.take_ready(), Err(AssetLoadTakeError::Failed)));
+        assert!(matches!(
+            bad.failure(),
+            Some(AssetLoadFailure::Loader(
+                GltfSceneLoadError::StaticArtifact(_)
+            ))
+        ));
+    }
 }
 
 #[test]

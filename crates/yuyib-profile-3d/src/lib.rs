@@ -183,6 +183,7 @@ pub struct Game3dProfile {
     loading: Option<GltfSceneLoad>,
     loaded: Option<LoadedGltfScene>,
     last_failure: Option<String>,
+    last_scene_split: bool,
 }
 
 impl Game3dProfile {
@@ -247,6 +248,7 @@ impl Game3dProfile {
             loading: None,
             loaded: None,
             last_failure: None,
+            last_scene_split: false,
         })
     }
 
@@ -278,13 +280,37 @@ impl Game3dProfile {
     ///
     /// Returns [`Game3dProfileError`] when the load cannot be started.
     pub fn start_gltf(&mut self, path: impl AsRef<Path>) -> Result<(), Game3dProfileError> {
+        let loading =
+            GltfSceneLoad::start_on(path, self.load_config.clone(), Arc::clone(&self.task_pool))?;
+        self.begin(loading);
+        Ok(())
+    }
+
+    /// Читает [готовую статическую сцену](GltfSceneLoad::start_cooked_static)
+    /// на общем пуле. Исходный GLB и кэш импорта при этом не открываются.
+    /// Для ожидания и публикации используйте [`Self::poll`] и [`Self::prepare_for_frame`].
+    ///
+    /// # Errors
+    ///
+    /// [`GltfSceneLoadStartError`] при неверных настройках или отказе
+    /// очереди. В этом случае предыдущая сцена остаётся доступной.
+    pub fn start_cooked_static(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<(), GltfSceneLoadStartError> {
+        let loading = GltfSceneLoad::start_cooked_static_on(
+            path,
+            self.load_config.clone(),
+            Arc::clone(&self.task_pool),
+        )?;
+        self.begin(loading);
+        Ok(())
+    }
+
+    fn begin(&mut self, loading: GltfSceneLoad) {
         self.loaded = None;
         self.last_failure = None;
-        let loading =
-            GltfSceneLoad::start_on(path, self.load_config.clone(), Arc::clone(&self.task_pool))
-                .map_err(Game3dProfileError::LoadStart)?;
         self.loading = Some(loading);
-        Ok(())
     }
 
     /// Polls the active load and returns the current status.
@@ -306,9 +332,11 @@ impl Game3dProfile {
                 Ok(scene) => {
                     // Дескриптор из нового хранилища может совпасть со старым,
                     // даже если предыдущую сцену уже забрали через take_loaded.
-                    if scene.static_mesh_split().is_some() {
+                    let split = scene.static_mesh_split().is_some();
+                    if split || self.last_scene_split {
                         self.scene.invalidate_model(scene.model());
                     }
+                    self.last_scene_split = split;
                     self.loaded = Some(scene);
                     self.loading = None;
                     Game3dProfileStatus::Ready
@@ -577,6 +605,12 @@ impl fmt::Display for Game3dProfileError {
 }
 
 impl Error for Game3dProfileError {}
+
+impl From<GltfSceneLoadStartError> for Game3dProfileError {
+    fn from(error: GltfSceneLoadStartError) -> Self {
+        Self::LoadStart(error)
+    }
+}
 
 #[cfg(test)]
 mod tests {

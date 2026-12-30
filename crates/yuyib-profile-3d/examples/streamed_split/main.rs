@@ -1,8 +1,9 @@
-//! Потоковая загрузка одного GLB с исходной геометрией и с частями по 1 МиБ.
+//! Сравнение исходного GLB, кэша импорта и готовых частей по `1 МиБ`.
 
 mod gpu;
 #[path = "../../../yuyib-gltf/examples/split_static/grid.rs"]
 mod grid;
+mod static_file;
 #[cfg(test)]
 mod tests;
 
@@ -19,7 +20,7 @@ use yuyib_gltf::{
     ImportOptions, MeshSplitLimits, MeshSplitReport, cook_key_for_gltf_source,
     decode_imported_asset,
 };
-use yuyib_model::{MeshPrimitiveRef, ModelMaterialPolicy};
+use yuyib_model::MeshPrimitiveRef;
 use yuyib_physics::{Ray3d, TriangleMeshRayHit3d, Vec3};
 use yuyib_profile_3d::{Game3dProfile, Game3dProfileConfig, Game3dProfileError};
 use yuyib_render::OffscreenRenderer;
@@ -53,49 +54,48 @@ fn fixture() -> Result<Fixture> {
 }
 
 fn main() -> Result {
-    let fixture = fixture()?;
-    run(&fixture.0)
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => {
+            let fixture = fixture()?;
+            run(&fixture.0, false)
+        }
+        [mode, dir] if mode == "--write" => {
+            let root = Path::new(dir);
+            fs::create_dir(root)?;
+            for case in static_file::GRIDS {
+                case.build(root, &case.source()?)?;
+            }
+            Ok(())
+        }
+        [mode, dir] if mode == "--read" => run(Path::new(dir), true),
+        _ => Err("usage: streamed_split [--write NEW_DIR | --read DIR]".into()),
+    }
 }
 
-fn run(root: &Path) -> Result {
+fn run(root: &Path, cooked_only: bool) -> Result {
     let mut gpu = OffscreenRenderer::new(1024, 576)?;
     let info = gpu.with_raw_gpu(|device, _| device.adapter_info());
     println!(
         "backend={:?} type={:?} limit={LIMIT}",
         info.backend, info.device_type
     );
-    check(
-        &mut gpu,
-        root,
-        Game3dShading::Lambert,
-        grid::glb(CELLS)?,
-        "surface",
-    )?;
-    let pixels = [
-        [230, 15, 20, 255],
-        [15, 195, 40, 255],
-        [30, 50, 220, 255],
-        [255, 255, 255, 0],
-    ];
-    let png = yuyib_image::encode_png_rgba8(2, 2, pixels.as_flattened())?;
-    check(
-        &mut gpu,
-        root,
-        Game3dShading::Pbr,
-        grid::glb_with_texture(CELLS, &png)?,
-        "paint",
-    )
+    for case in static_file::GRIDS {
+        let config = profile_config(root, case.shading, case.material)?;
+        if cooked_only {
+            case.load(&mut gpu, root, config)?;
+        } else {
+            check(&mut gpu, root, case, config)?;
+        }
+    }
+    Ok(())
 }
 
-fn check(
-    gpu: &mut OffscreenRenderer,
+fn profile_config(
     root: &Path,
     shading: Game3dShading,
-    glb: Vec<u8>,
     material: &str,
-) -> Result {
-    let path = root.join("grid.glb");
-    fs::write(&path, &glb)?;
+) -> Result<Game3dProfileConfig> {
     let camera = Camera3d::new(
         [-5., 160., 132.],
         [-5., 0., 132.],
@@ -110,7 +110,7 @@ fn check(
             GltfSceneCollisionNameMatch3d::exact(material)?,
         )]),
     );
-    let mut config = Game3dProfileConfig::new(root)
+    Ok(Game3dProfileConfig::new(root)
         .with_scene(
             Game3dSceneConfig::default()
                 .with_camera(camera)
@@ -118,23 +118,29 @@ fn check(
         )
         .with_load(
             GltfSceneLoadConfig::default()
-                .with_semantic_collision(GltfSceneCollisionConfig3d::new([layer])?)
-                .with_material_policy(
-                    ModelMaterialPolicy::new()
-                        .remap_to_named([MeshPrimitiveRef::mesh(0)], material),
-                ),
-        );
+                .with_semantic_collision(GltfSceneCollisionConfig3d::new([layer])?),
+        ))
+}
 
+fn check(
+    gpu: &mut OffscreenRenderer,
+    root: &Path,
+    case: static_file::Grid,
+    base: Game3dProfileConfig,
+) -> Result {
+    let glb = case.source()?;
+    let path = root.join("grid.glb");
+    fs::write(&path, &glb)?;
+    let shading = case.shading;
+    let mut config = base.clone();
+    config.load = config.load.with_material_policy(case.policy());
     println!("{shading:?} glb_bytes={} vertices={VERTICES}", glb.len());
     let original = capture(gpu, &path, config.clone(), "original")?;
     assert!(original.report.is_none());
     let cache = CookCache::new(root.join("cache"));
     let key = cook_key_for_gltf_source(&glb, &ImportOptions::default());
     config.load = config.load.with_cook_cache(cache.clone());
-    let limits = MeshSplitLimits {
-        max_bytes_per_part: LIMIT,
-        ..Default::default()
-    };
+    let limits = static_file::limits();
     let split = config.clone().with_static_mesh_split(limits);
 
     let cold = capture(gpu, &path, split.clone(), "cold")?;
@@ -157,7 +163,10 @@ fn check(
     assert_eq!(report.parts_for(MeshPrimitiveRef::mesh(0)).len(), 6);
     assert_eq!(report.parts().last().unwrap().triangles.end, TRIANGLES);
 
-    for other in [&cold, &warm] {
+    case.build(root, &glb)?;
+    let prebuilt = case.load(gpu, root, base)?;
+    assert_eq!(prebuilt.report, cold.report);
+    for other in [&cold, &warm, &prebuilt] {
         assert_eq!(original.bounds, other.bounds);
         assert!(original.hits == other.hits, "ray hits changed");
         assert_eq!(original.rgba.len(), other.rgba.len());
@@ -209,7 +218,11 @@ fn capture(
 ) -> Result<Capture> {
     let mut profile = Game3dProfile::new(config)?;
     let start = Instant::now();
-    profile.start_gltf(path)?;
+    if label == "cooked" {
+        profile.start_cooked_static(path)?;
+    } else {
+        profile.start_gltf(path)?;
+    }
     let scene = profile.wait_ready(TIMEOUT)?;
     let ms = start.elapsed().as_secs_f64() * 1000.;
     let hit = scene
@@ -217,6 +230,16 @@ fn capture(
         .iter()
         .any(|d| d.code == "gltf-cook-cache-hit");
     assert_eq!(hit, label == "warm");
+    let cooked = scene
+        .diagnostics()
+        .iter()
+        .any(|d| d.code == "gltf-static-cooked");
+    let split = scene
+        .diagnostics()
+        .iter()
+        .any(|d| d.code == "gltf-static-mesh-split");
+    assert_eq!(cooked, label == "cooked");
+    assert_eq!(split, matches!(label, "warm" | "cold"));
     let bounds = scene.bounds().bounds().ok_or("missing scene bounds")?;
     assert_eq!(bounds.minimum(), [-261., 0., 4.]);
     assert_eq!(bounds.maximum(), [251., 0., 260.]);
