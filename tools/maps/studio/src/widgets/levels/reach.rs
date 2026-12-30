@@ -24,6 +24,13 @@ pub(super) fn status(s: &Session, cell: Option<[u32; 2]>) -> String {
     if let Some(c) = cell
         && s.active().walkable(c)
     {
+        if report
+            .blocked
+            .iter()
+            .any(|a| a.level == s.id() && a.cell == c)
+        {
+            return "Временно закрыто. Shift и щелчок откроют клетку".into();
+        }
         return match report.levels[s.floor].distance(c) {
             None => "Отсюда нет пути к цели".into(),
             Some(0) => "Цель проверки".into(),
@@ -39,14 +46,14 @@ fn first_island(report: &WorldReach, floor: usize) -> Option<(usize, [u32; 2])> 
         .find_map(|i| report.levels[i].first_unreachable.map(|cell| (i, cell)))
 }
 
-pub(super) fn panel(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) {
+pub(super) fn panel(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) -> mapkit::Result<()> {
     caption(ui, "ПУТЬ К ЦЕЛИ");
     let Some(r) = &s.coverage else {
         small(
             ui,
             "Щёлкните по полу. План покажет, из каких комнат можно попасть в эту клетку через доступные переходы.",
         );
-        return;
+        return Ok(());
     };
     let floor = &r.levels[s.floor];
     let color = if r.complete() { GREEN } else { TEXT };
@@ -104,9 +111,25 @@ pub(super) fn panel(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) {
     {
         focus = farthest;
     }
+    if r.blocked.is_empty() {
+        small(ui, "Shift и щелчок закрывают клетку");
+    } else if button(
+        ui,
+        Icon::Undo,
+        &format!("Открыть все    {}", r.blocked.len()),
+        ui.available_width(),
+        false,
+        true,
+    )
+    .on_hover_text("Снять все временные препятствия на всех этажах")
+    .clicked()
+    {
+        s.clear_obstacles()?;
+    }
     if let Some((index, cell)) = focus {
         s.switch(index);
         s.cursor = Some(cell);
         canvas.center = true;
     }
+    Ok(())
 }

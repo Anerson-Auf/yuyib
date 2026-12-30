@@ -47,12 +47,19 @@ impl Preview {
         Self::spawn(snapshot, command)
     }
 
-    pub(super) fn world(doc: &mapkit::world::WorldDocument, level: &str) -> Result<Self> {
+    pub(super) fn world(session: &crate::features::levels::Session) -> Result<Self> {
         let exe = viewer(&env::current_exe().map_err(|e| e.to_string())?)?;
         let snapshot = Snapshot::empty()?;
-        let project = doc.snapshot(snapshot.0.path())?;
+        let project = session.doc.snapshot(snapshot.0.path())?;
         let mut command = snapshot.command(&exe, Some(&project))?;
-        command.arg("--level").arg(level);
+        command.arg("--level").arg(session.id());
+        for at in session.obstacles() {
+            let [x, y] = at.cell;
+            command
+                .arg("--block")
+                .arg(&at.level)
+                .arg(format!("{x},{y}"));
+        }
         Self::spawn(snapshot, command)
     }
 
@@ -276,6 +283,57 @@ mod tests {
 
     #[test]
     #[ignore = "requires scene_views next to the test executable and a GPU"]
+    fn f5_draws_temporary_barriers_in_both_views_without_saving_them() {
+        use crate::features::levels::{Session, Tool};
+        use mapkit::world::WorldDocument;
+        let path = Path::new("../examples/levels.yworld");
+        let original = fs::read(path).unwrap();
+        let mut s = Session::new(WorldDocument::open(path).unwrap());
+        s.change_tool(Tool::Reach);
+        s.switch(1);
+        s.click([13, 5]).unwrap();
+        s.toggle_obstacle([6, 5]).unwrap();
+        s.switch(0);
+        s.toggle_obstacle([21, 14]).unwrap();
+        for floor in [0, 1] {
+            s.switch(floor);
+            let mut view = Preview::world(&s).unwrap();
+            let dir = view.snapshot.0.path().to_owned();
+            let status = view.child.wait().unwrap();
+            assert!(status.success(), "{}", view.snapshot.failure());
+            let snapshot = WorldDocument::open(&dir.join("world.yworld")).unwrap();
+            assert_eq!(snapshot.plan().unwrap().steps(), Some(35));
+            let png = fs::read(dir.join("split.png")).unwrap();
+            let frame =
+                yuyib_image::decode_bytes(&png, yuyib_image::DecodePolicy::default()).unwrap();
+            let width = frame.texture().size().width() as usize;
+            let mut bars = [0usize; 2];
+            let mut green = 0;
+            for (index, &[r, g, b, _]) in frame.pixels().as_chunks::<4>().0.iter().enumerate() {
+                if r > 165 && g < 95 && b < 95 {
+                    bars[usize::from(index % width >= width * 63 / 100)] += 1;
+                }
+                green += usize::from(r < 90 && g > 165 && b < g);
+            }
+            eprintln!("Floor {floor} barrier pixels {bars:?}, obsolete path {green}");
+            assert!(bars.iter().all(|n| *n > 30));
+            assert_eq!(green, 0);
+            if let Some(folder) = env::var_os("YUYIB_FRAME_DIR") {
+                mapkit::write_new(
+                    &PathBuf::from(folder).join(format!("f5-closed-{floor}.png")),
+                    &png,
+                )
+                .unwrap();
+            }
+            drop(view);
+            assert!(!dir.exists());
+        }
+        assert!(!s.doc.changed() && !s.can_undo());
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "requires scene_views next to the test executable and a GPU"]
     fn world_f5_starts_on_active_floor_and_keeps_unsaved_links() {
         use mapkit::world::WorldDocument;
         let path = Path::new("../examples/levels.yworld");
@@ -286,7 +344,10 @@ mod tests {
         world.route.as_mut().unwrap().goal.cell = [5, 5];
         doc.replace(world).unwrap();
         assert_eq!(doc.plan().unwrap().steps(), Some(2));
-        let mut preview = Preview::world(&doc, "Верх").unwrap();
+        let mut session = crate::features::levels::Session::new(doc);
+        session.switch(1);
+        let mut preview = Preview::world(&session).unwrap();
+        let doc = &session.doc;
         let dir = preview.snapshot.0.path().to_owned();
         let status = preview.child.wait().unwrap();
         assert!(status.success(), "{}", preview.snapshot.failure());

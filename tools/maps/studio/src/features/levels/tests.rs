@@ -114,6 +114,72 @@ fn history_is_bounded_and_incomplete_selection_is_discarded() {
 }
 
 #[test]
+fn testing_doors_keeps_the_authored_world_and_invalid_edits_are_atomic() {
+    let mut s = sample();
+    let original = s.world().clone();
+    s.change_tool(Tool::Reach);
+    s.switch(1);
+    assert!(s.toggle_obstacle([6, 5]).is_err());
+    s.click([13, 5]).unwrap();
+    s.toggle_obstacle([6, 5]).unwrap();
+    let report = s.coverage.as_ref().unwrap();
+    assert_eq!((report.reachable, report.walkable), (377, 429));
+    assert_eq!(report.levels[1].distance([6, 5]), None);
+    let revision = s.revision;
+    let before = s.coverage.clone();
+    for cell in [[13, 5], [8, 5], [u32::MAX, 0]] {
+        assert!(s.toggle_obstacle(cell).is_err());
+    }
+    assert!(s.click([6, 5]).is_err());
+    assert_eq!(s.coverage, before);
+    assert_eq!(s.revision, revision);
+    s.switch(0);
+    s.toggle_obstacle([21, 14]).unwrap();
+    s.switch(1);
+    s.click([12, 5]).unwrap();
+    let report = s.coverage.as_ref().unwrap();
+    assert_eq!((report.reachable, report.walkable), (53, 428));
+    assert_eq!(s.obstacles().len(), 2);
+    s.toggle_obstacle([6, 5]).unwrap();
+    s.reload().unwrap();
+    assert_eq!(s.obstacles().len(), 1);
+    s.clear_obstacles().unwrap();
+    assert!(s.coverage.as_ref().unwrap().complete());
+    assert!(s.obstacles().is_empty());
+    assert_eq!(s.world(), &original);
+    assert_eq!(s.doc.plan().unwrap().steps(), Some(35));
+    assert!(!s.doc.changed() && !s.can_undo() && !s.can_redo());
+    s.toggle_obstacle([6, 5]).unwrap();
+    s.change_tool(Tool::Select);
+    assert!(s.obstacles().is_empty());
+}
+
+#[test]
+fn closures_revalidate_across_edits_and_never_steal_an_undo_step() {
+    let mut s = sample();
+    s.change_tool(Tool::Reach);
+    s.switch(1);
+    s.click([13, 5]).unwrap();
+    s.switch(0);
+    s.toggle_obstacle([21, 14]).unwrap();
+    s.toggle(1).unwrap();
+    assert_eq!(s.coverage.as_ref().unwrap().reachable, 53);
+    s.history(true).unwrap();
+    assert!(s.can_redo() && !s.doc.changed());
+    assert_eq!(s.obstacles().len(), 1);
+    s.toggle_obstacle([21, 14]).unwrap();
+    assert!(s.can_redo());
+    assert!(s.coverage.as_ref().unwrap().complete());
+    s.history(false).unwrap();
+    assert!(s.world().portals[1].two_way);
+    s.cursor = Some([0, 0]);
+    s.step_cursor(-1, -1);
+    assert_eq!(s.cursor, Some([0, 0]));
+    s.step_cursor(i32::MAX, i32::MAX);
+    assert_eq!(s.cursor, Some([25, 17]));
+}
+
+#[test]
 fn checking_two_goals_never_authors_a_trip_or_discards_history() {
     let mut s = sample();
     let original = s.world().clone();

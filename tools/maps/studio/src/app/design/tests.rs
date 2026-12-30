@@ -320,19 +320,21 @@ fn map_layout_and_sprite_editors_draw_meaningful_frames_offscreen() {
             (None, "world"),
             (None, "reach"),
             (None, "reachable"),
+            (None, "closure"),
         ] {
             let ctx = Context::default();
             let mut studio = Studio::new(&ctx, None);
             if let Some(page) = page {
                 studio.open_design(&ctx, None);
                 studio.designer.as_mut().unwrap().select(page);
-            } else if matches!(name, "world" | "reach" | "reachable") {
+            } else if matches!(name, "world" | "reach" | "reachable" | "closure") {
                 studio.open_levels(&ctx, Some(PathBuf::from("../examples/levels.yworld")));
                 let desk = studio.levels.as_mut().unwrap();
                 assert!(desk.error.is_none());
                 match name {
                     "reach" => desk.inspect_upper_floor([3, 5]),
                     "reachable" => desk.inspect_upper_floor([13, 5]),
+                    "closure" => desk.inspect_closure(),
                     _ => {}
                 }
             } else if name == "route" {
@@ -360,7 +362,22 @@ fn map_layout_and_sprite_editors_draw_meaningful_frames_offscreen() {
                 gpu.with_raw_gpu(|device, queue| capture(&ctx, size, output, device, queue));
             assert_eq!(pixels.len(), w as usize * h as usize * 4);
             let colors = pixels.as_chunks::<4>().0;
-            if matches!(name, "reach" | "reachable") {
+            if name == "closure" {
+                let red = colors
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, p)| {
+                        let x = *index as u32 % w;
+                        x > 245
+                            && x < w - 285
+                            && p[0].abs_diff(209) <= 2
+                            && p[1].abs_diff(54) <= 2
+                            && p[2].abs_diff(53) <= 2
+                    })
+                    .count();
+                assert!(red > 200, "missing barrier at {w} {red}");
+            }
+            if matches!(name, "reach" | "reachable" | "closure") {
                 let mut island = 0;
                 let mut hatches = 0;
                 let mut near = 0;
@@ -377,7 +394,7 @@ fn map_layout_and_sprite_editors_draw_meaningful_frames_offscreen() {
                     near += usize::from(r < 45 && g > 110 && g <= 133 && b.abs_diff(109) <= 4);
                 }
                 assert!(near > 1000, "missing distance tint at {w} {name} {near}");
-                if name == "reach" {
+                if name != "reachable" {
                     assert!(
                         island > 8000 && hatches > 100,
                         "missing isolation at {w} {island} {hatches}"

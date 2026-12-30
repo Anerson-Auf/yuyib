@@ -201,6 +201,26 @@ impl Desk {
             } else if take(none, Key::Escape) {
                 s.change_tool(Tool::Select);
                 s.selected = None;
+            } else if s.tool == Tool::Reach && take(Modifiers::SHIFT, Key::Enter) {
+                if let Some(cell) = s.cursor {
+                    s.toggle_obstacle(cell)?;
+                }
+            } else if s.tool == Tool::Reach && take(none, Key::Enter) {
+                if let Some(cell) = s.cursor {
+                    s.click(cell)?;
+                }
+            } else if s.tool == Tool::Reach
+                && let Some((x, y)) = [
+                    (Key::ArrowLeft, -1, 0),
+                    (Key::ArrowRight, 1, 0),
+                    (Key::ArrowUp, 0, -1),
+                    (Key::ArrowDown, 0, 1),
+                ]
+                .into_iter()
+                .find_map(|(key, x, y)| take(Modifiers::SHIFT, key).then_some((x, y)))
+            {
+                s.step_cursor(x, y);
+                self.workspace.center();
             } else if let Some(index) = s.selected
                 && s.tool == Tool::Select
                 && take(none, Key::Delete)

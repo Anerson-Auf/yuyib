@@ -1,6 +1,8 @@
 use mapkit::{
     Result,
-    world::{Address, MAX_PORTALS, Manifest, Portal, Sheet, Trip, WorldDocument, WorldReach},
+    world::{
+        Address, MAX_BLOCKS, MAX_PORTALS, Manifest, Portal, Sheet, Trip, WorldDocument, WorldReach,
+    },
 };
 use std::path::Path;
 
@@ -92,7 +94,12 @@ impl Session {
     fn refresh(&mut self) {
         self.revision += 1;
         if let Some(field) = self.coverage.take() {
-            self.coverage = self.doc.reach(&field.goal).ok().filter(|r| r.goal_open);
+            self.coverage = self
+                .doc
+                .reach_with_obstacles(&field.goal, &field.blocked)
+                .or_else(|_| self.doc.reach(&field.goal))
+                .ok()
+                .filter(|r| r.goal_open);
         }
     }
 
@@ -290,6 +297,71 @@ impl Session {
         Ok(first)
     }
 
+    pub fn obstacles(&self) -> &[Address] {
+        self.coverage.as_ref().map_or(&[], |r| &r.blocked)
+    }
+
+    fn inspect(&self, goal: &Address, blocked: &[Address]) -> Result<WorldReach> {
+        let field = self
+            .doc
+            .reach_with_obstacles(goal, blocked)
+            .map_err(|e| e.to_string())?;
+        if !field.goal_open {
+            return Err("Для проверки выберите открытую клетку".into());
+        }
+        Ok(field)
+    }
+
+    pub fn toggle_obstacle(&mut self, cell: [u32; 2]) -> Result<()> {
+        let Some(report) = &self.coverage else {
+            return Err("Сначала выберите цель проверки".into());
+        };
+        let at = Address {
+            level: self.id().into(),
+            cell,
+        };
+        if !self.active().walkable(cell) {
+            return Err("Закрыть можно только свободную клетку".into());
+        }
+        if report.goal == at {
+            return Err("Чтобы закрыть эту клетку, перенесите цель проверки".into());
+        }
+        let mut blocked = report.blocked.clone();
+        if let Some(i) = blocked.iter().position(|a| a == &at) {
+            blocked.remove(i);
+        } else {
+            if blocked.len() >= MAX_BLOCKS {
+                return Err(format!(
+                    "Можно закрыть до {MAX_BLOCKS} клеток. Откройте одну из них"
+                ));
+            }
+            blocked.push(at);
+        }
+        self.coverage = Some(self.inspect(&report.goal, &blocked)?);
+        self.revision += 1;
+        self.cursor = Some(cell);
+        Ok(())
+    }
+
+    pub fn clear_obstacles(&mut self) -> Result<()> {
+        if let Some(report) = &self.coverage
+            && !report.blocked.is_empty()
+        {
+            self.coverage = Some(self.inspect(&report.goal, &[])?);
+            self.revision += 1;
+        }
+        Ok(())
+    }
+
+    pub fn step_cursor(&mut self, dx: i32, dy: i32) {
+        let [w, h] = self.active().grid();
+        let [x, y] = self.cursor.unwrap_or([w / 2, h / 2]);
+        self.cursor = Some([
+            x.saturating_add_signed(dx).min(w - 1),
+            y.saturating_add_signed(dy).min(h - 1),
+        ]);
+    }
+
     pub fn click(&mut self, cell: [u32; 2]) -> Result<()> {
         let at = Address {
             level: self.id().into(),
@@ -308,10 +380,12 @@ impl Session {
                 if self.coverage.as_ref().is_some_and(|field| field.goal == at) {
                     return Ok(());
                 }
-                let field = self.doc.reach(&at).map_err(|e| e.to_string())?;
+                if self.obstacles().contains(&at) {
+                    return Err("Сначала откройте клетку через Shift и щелчок".into());
+                }
+                self.coverage = Some(self.inspect(&at, self.obstacles())?);
                 self.revision += 1;
                 self.selected = None;
-                self.coverage = Some(field);
             }
             Tool::Erase => {
                 if let Some(index) = self.at(&at)? {

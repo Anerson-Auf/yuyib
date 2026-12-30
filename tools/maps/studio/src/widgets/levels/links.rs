@@ -13,14 +13,20 @@ fn label(at: &Address, n: usize) -> String {
     format!("{}   {},{}", short(&at.level, n), at.cell[0], at.cell[1])
 }
 
-fn link_row(ui: &mut Ui, index: usize, link: &Portal, selected: bool) -> Response {
+fn link_row(ui: &mut Ui, index: usize, link: &Portal, selected: bool, suspended: bool) -> Response {
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 51.), Sense::click());
     let p = ui.painter();
     if selected || response.hovered() {
         p.rect_filled(r, 4, if selected { SOFT } else { HOVER });
     }
     let at = r.left_center() + vec2(16., 0.);
-    let color = if link.two_way { BLUE } else { VIOLET };
+    let color = if suspended {
+        BAD
+    } else if link.two_way {
+        BLUE
+    } else {
+        VIOLET
+    };
     p.circle_stroke(at, 11., Stroke::new(1.5, color));
     p.text(
         at,
@@ -50,7 +56,13 @@ fn link_row(ui: &mut Ui, index: usize, link: &Portal, selected: bool) -> Respons
         body(13.),
         MUTED,
     );
-    let direction = if link.two_way { "↔" } else { "→" };
+    let direction = if suspended {
+        "×"
+    } else if link.two_way {
+        "↔"
+    } else {
+        "→"
+    };
     p.text(
         r.right_center() - vec2(12., 0.),
         Align2::CENTER_CENTER,
@@ -61,7 +73,11 @@ fn link_row(ui: &mut Ui, index: usize, link: &Portal, selected: bool) -> Respons
     let text = format!(
         "{} {} {}",
         label(&link.from, 48),
-        direction,
+        if suspended {
+            "временно закрыт"
+        } else {
+            direction
+        },
         label(&link.to, 48)
     );
     describe(ui, &response, &text, Some(selected));
@@ -89,7 +105,15 @@ fn list(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) {
             let link = &s.world().portals[i];
             let key = (&link.from.level, link.from.cell);
             let row = ui
-                .push_id(key, |ui| link_row(ui, i, link, s.selected == Some(i)))
+                .push_id(key, |ui| {
+                    link_row(
+                        ui,
+                        i,
+                        link,
+                        s.selected == Some(i),
+                        canvas.suspended.contains(&i),
+                    )
+                })
                 .inner;
             if row.clicked() {
                 target = Some((i, link.from.level == s.id()));
@@ -189,8 +213,7 @@ pub(super) fn links(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) -> Result
 
 pub(super) fn trip(ui: &mut Ui, s: &mut Session, canvas: &mut Canvas) -> Result<()> {
     if s.tool == Tool::Reach {
-        super::reach::panel(ui, s, canvas);
-        return Ok(());
+        return super::reach::panel(ui, s, canvas);
     }
     ui.horizontal(|ui| {
         caption(ui, "МАРШРУТ");

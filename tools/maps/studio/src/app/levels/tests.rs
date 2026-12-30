@@ -7,6 +7,15 @@ use mapkit::{
 };
 
 impl Desk {
+    pub(in crate::app) fn inspect_closure(&mut self) {
+        self.inspect_upper_floor([13, 5]);
+        self.session
+            .as_mut()
+            .unwrap()
+            .toggle_obstacle([6, 5])
+            .unwrap();
+    }
+
     pub(in crate::app) fn inspect_upper_floor(&mut self, goal: [u32; 2]) {
         let session = self.session.as_mut().unwrap();
         session.switch(1);
@@ -33,7 +42,7 @@ impl Harness {
         self.desk().session.as_ref().unwrap()
     }
 
-    fn choose_cell(&mut self, x: u32, y: u32) {
+    fn cell_pos(&self, x: u32, y: u32) -> Pos2 {
         let [w, h] = self.session().active().grid();
         let rect = self.desk().workspace.bounds();
         let pos = rect.min
@@ -42,7 +51,11 @@ impl Harness {
                 (y as f32 + 0.5) * rect.height() / h as f32,
             );
         assert!(Rect::from_min_size(Pos2::ZERO, self.size).contains(pos));
-        self.click(pos);
+        pos
+    }
+
+    fn choose_cell(&mut self, x: u32, y: u32) {
+        self.click(self.cell_pos(x, y));
     }
 
     fn choose_label(&mut self, name: &str) {
@@ -163,6 +176,58 @@ fn reach_inspection_uses_unsaved_links_and_preserves_the_trip() {
         h.key(Key::Z, Modifiers::COMMAND);
         assert!(h.session().coverage.as_ref().unwrap().complete());
         assert!(!h.desk().dirty());
+    }
+}
+
+#[test]
+fn shift_click_and_keyboard_preview_closures_on_both_floors() {
+    for size in [vec2(1000., 650.), vec2(1360., 864.)] {
+        let mut h = Harness::new();
+        h.open_world(size, Path::new("../examples/levels.yworld"));
+        h.tap(Key::PageDown);
+        h.tap(Key::R);
+        h.choose_cell(13, 5);
+        let pos = h.cell_pos(6, 5);
+        h.frame(vec![
+            Input::ModifiersChanged(Modifiers::SHIFT),
+            Input::PointerMoved(pos),
+        ]);
+        for pressed in [true, false] {
+            h.frame(vec![
+                Input::PointerMoved(pos),
+                Input::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::SHIFT,
+                },
+            ]);
+        }
+        h.frame(vec![Input::ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!(h.session().obstacles().len(), 1);
+        assert_eq!(h.session().coverage.as_ref().unwrap().reachable, 377);
+        h.text_center("×");
+        h.key(Key::Enter, Modifiers::SHIFT);
+        assert!(h.session().obstacles().is_empty());
+        h.key(Key::ArrowLeft, Modifiers::SHIFT);
+        assert_eq!(h.session().cursor, Some([5, 5]));
+        h.key(Key::Enter, Modifiers::SHIFT);
+        assert_eq!(h.session().obstacles()[0].cell, [5, 5]);
+        h.tap(Key::PageUp);
+        h.choose_cell(4, 14);
+        assert_eq!(h.session().coverage.as_ref().unwrap().goal.level, "Тоннель");
+        h.key(Key::ArrowRight, Modifiers::SHIFT);
+        h.tap(Key::Enter);
+        assert_eq!(h.session().coverage.as_ref().unwrap().goal.cell, [5, 14]);
+        h.key(Key::ArrowRight, Modifiers::SHIFT);
+        h.key(Key::Enter, Modifiers::SHIFT);
+        assert_eq!(h.session().obstacles().len(), 2);
+        h.choose_label("Открыть все    2");
+        assert!(h.session().obstacles().is_empty());
+        assert_eq!(h.session().coverage.as_ref().unwrap().walkable, 430);
+        h.tap(Key::Escape);
+        assert_eq!(h.session().doc.plan().unwrap().steps(), Some(35));
+        assert!(!h.desk().dirty() && !h.session().can_undo());
     }
 }
 

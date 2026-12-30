@@ -82,12 +82,12 @@ impl Studio {
         match desk.draw(ui) {
             Some(Event::Preview) => {
                 if let Some(s) = &desk.session {
-                    match Preview::world(&s.doc, s.id()) {
+                    match Preview::world(s) {
                         Ok(view) => {
                             self.preview = Some(view);
                             desk.notify(
                                 &ctx,
-                                "Открыт снимок проекта. Enter проходит через выбранный переход",
+                                "Открыт снимок проекта. Нажмите Enter на доступном переходе",
                             );
                             ctx.request_repaint_after(std::time::Duration::from_millis(300));
                         }

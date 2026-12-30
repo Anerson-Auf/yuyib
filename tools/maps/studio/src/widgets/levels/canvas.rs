@@ -7,7 +7,7 @@ use mapkit::{
     Result,
     world::{Address, Tile},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use yuyib_profile_2d::{MapCamera2d, WorldBounds2d};
 use yuyib_render::RenderViewport;
 
@@ -16,11 +16,13 @@ pub(super) const VIOLET: Color32 = Color32::from_rgb(187, 157, 255);
 const FLOOR: Color32 = Color32::from_rgb(43, 58, 72);
 const WALL: Color32 = Color32::from_rgb(113, 137, 154);
 const TRACK: Color32 = Color32::from_rgb(84, 232, 175);
+const BARRIER: Color32 = Color32::from_rgb(209, 54, 53);
+const CLOSED: u8 = 1 << 5;
 
 struct Plate {
     image: TextureHandle,
     shape: [u32; 2],
-    // One bit per direction in a contiguous visit. Isolated cells use bit 4.
+    // Route directions use bits 0..4, solitary steps bit 4 and temporary closures bit 5.
     edges: Vec<u8>,
 }
 
@@ -73,6 +75,14 @@ impl Plate {
                 });
             }
         }
+        for at in s
+            .obstacles()
+            .iter()
+            .filter(|a| a.level == s.world().levels[i].id)
+        {
+            edges[index(at.cell)] = CLOSED;
+            colors[index(at.cell)] = BARRIER;
+        }
         let image = ctx.load_texture(
             format!("level-{i}"),
             ColorImage::new([w as usize, h as usize], colors),
@@ -106,6 +116,7 @@ pub(super) struct Canvas {
     revision: Option<u64>,
     plates: Vec<Plate>,
     pub visits: Vec<Visit>,
+    pub suspended: BTreeSet<usize>,
     views: BTreeMap<String, ([u32; 2], MapCamera2d)>,
     pub hovered: Option<[u32; 2]>,
     pub scale: f32,
@@ -129,6 +140,18 @@ impl Canvas {
                 .index(name)
                 .is_ok_and(|i| self.plates[i].shape == *shape)
         });
+        let blocked: BTreeSet<_> = s.obstacles().iter().map(|a| (&a.level, a.cell)).collect();
+        self.suspended.clear();
+        if !blocked.is_empty() {
+            for (i, p) in s.world().portals.iter().enumerate() {
+                if [&p.from, &p.to]
+                    .iter()
+                    .any(|a| blocked.contains(&(&a.level, a.cell)))
+                {
+                    self.suspended.insert(i);
+                }
+            }
+        }
         self.visits.clear();
         if let Ok(plan) = s.doc.plan() {
             self.visits.extend(plan.segments().map(|visit| Visit {
@@ -240,7 +263,7 @@ impl Canvas {
         self.plates[s.floor].paint(&p, rect);
         let field = Field { p: &p, rect, unit };
         field.detail(s, &self.plates[s.floor]);
-        field.markers(s);
+        field.markers(s, &self.suspended);
         if let Some(cell) = self.hovered
             && !is_goal(s, cell)
         {
@@ -251,7 +274,11 @@ impl Canvas {
             && let Some(cell) = self.hovered
         {
             response.request_focus();
-            s.click(cell)?;
+            if s.tool == Tool::Reach && ui.input(|i| i.modifiers.shift) {
+                s.toggle_obstacle(cell)?;
+            } else {
+                s.click(cell)?;
+            }
         }
         Ok(())
     }
@@ -333,7 +360,10 @@ impl Field<'_> {
                     );
                 }
                 if let Some(report) = &s.coverage {
-                    if !wall && report.levels[s.floor].distance([x, y]).is_none() {
+                    if layer.edges[(y * w + x) as usize] == CLOSED {
+                        let stripe = cell.shrink2(vec2(u * 0.18, u * 0.41));
+                        p.rect_filled(stripe, 1, Color32::WHITE);
+                    } else if !wall && report.levels[s.floor].distance([x, y]).is_none() {
                         let box_rect = cell.shrink(u * 0.23);
                         p.line_segment(
                             [box_rect.left_bottom(), box_rect.right_top()],
@@ -385,7 +415,7 @@ impl Field<'_> {
         }
     }
 
-    fn markers(&self, s: &Session) {
+    fn markers(&self, s: &Session, suspended: &BTreeSet<usize>) {
         let on_floor = |a: &Address| a.level == s.id();
         if s.coverage.is_none()
             && let Some(trip) = &s.world().route
@@ -404,7 +434,7 @@ impl Field<'_> {
         // At a shared arrival give the selected link the last paint.
         for highlight in [false, true] {
             for (i, p) in s.world().portals.iter().enumerate() {
-                if (s.selected == Some(i)) != highlight {
+                if (s.selected == Some(i)) != highlight || suspended.contains(&i) {
                     continue;
                 }
                 let at = if on_floor(&p.from) {

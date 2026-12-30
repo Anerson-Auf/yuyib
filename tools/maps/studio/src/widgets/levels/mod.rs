@@ -100,7 +100,7 @@ impl Workspace {
                     Tool::Reach,
                     Icon::Target,
                     "К цели",
-                    "Проверить путь к цели со всех этажей   R",
+                    "К цели   R\nShift и щелчок закрывают или открывают клетку\nShift и стрелки двигают рамку. Enter выбирает цель, Shift+Enter меняет проход",
                     91.,
                 ),
                 (
@@ -305,6 +305,7 @@ impl Workspace {
             .frame(Frame::new().fill(PANEL))
             .show(ui, |ui| {
                 let h = (ui.available_height() * 0.32).clamp(171., 232.);
+                let h = if s.coverage.is_some() { h + 36. } else { h };
                 Panel::bottom("levels.trip")
                     .exact_size(h)
                     .resizable(false)
