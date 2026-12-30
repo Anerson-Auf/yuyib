@@ -66,38 +66,8 @@ pub(super) fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 fn atlas_name(name: &str) -> Result<&str> {
-    sibling_name(name, &["png"]).map_err(|_| "use a local PNG filename next to the map".into())
-}
-
-pub(super) fn sibling_name<'a>(name: &'a str, extensions: &[&str]) -> Result<&'a str> {
-    let (stem, ext) = name.rsplit_once('.').ok_or("missing file extension")?;
-    let first = stem
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    let device = matches!(
-        first.as_str(),
-        "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        first.strip_prefix(prefix).is_some_and(|tail| {
-            matches!(
-                tail,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    });
-    if !extensions.iter().any(|e| ext.eq_ignore_ascii_case(e))
-        || first.is_empty()
-        || device
-        || !stem
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
-    {
-        return Err("expected a local sibling filename".into());
-    }
-    Ok(name)
+    yuyib::profile_2d::world_file::sibling_name(name, &["png"])
+        .map_err(|_| "use a local PNG filename next to the map".into())
 }
 
 pub(super) fn limits() -> TiledImportLimits {

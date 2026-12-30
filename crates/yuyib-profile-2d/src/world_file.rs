@@ -1,0 +1,386 @@
+//! Version 1 of the `.yworld` format for levels joined by directed portals.
+//!
+//! The caller owns file access and grid construction. Neither parsing nor planning
+//! opens any paths. Resolve each checked name relative to the manifest and reject
+//! symlinks or reparse points before reading it.
+
+use crate::{LevelCell2d, LevelNav2d, LevelNavError2d};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+};
+use yuyib_game_2d::TileNavGrid2d;
+
+#[cfg(test)]
+mod tests;
+
+/// Largest accepted UTF-8 manifest.
+pub const MAX_FILE: usize = 64 * 1024;
+/// Maximum number of level entries, including repeated uses of one file.
+pub const MAX_LEVELS: usize = 8;
+/// Maximum number of portal records, whether one-way or two-way.
+pub const MAX_PORTALS: usize = 256;
+/// Maximum combined area of the navigation grids.
+pub const MAX_CELLS: usize = 128 * 1024;
+
+/// Zero-based column and row.
+pub type Cell = [u32; 2];
+/// Index into the manifest's levels plus the cell on that level.
+pub type Location = (usize, Cell);
+/// An exit is unambiguous. Arrivals need not have an exit.
+pub type Exits = BTreeMap<Cell, Location>;
+
+/// One reference to a sibling source map or cooked map.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Level {
+    /// Unique, case-sensitive ID used in saved addresses.
+    pub id: String,
+    /// Filename only, including the `.tmx` or `.ypack` extension.
+    pub map: String,
+}
+
+/// A named cell. Level reordering leaves saved addresses intact.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Address {
+    /// ID of a level in this manifest.
+    pub level: String,
+    /// Coordinates relative to the origin of the level.
+    pub cell: Cell,
+}
+
+impl Address {
+    /// Borrow this address for a query in a runtime navigation graph.
+    #[must_use]
+    pub fn point(&self) -> LevelCell2d<'_> {
+        LevelCell2d::new(&self.level, self.cell)
+    }
+}
+
+/// A transfer between two distinct floors.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Portal {
+    /// Departure tile.
+    pub from: Address,
+    /// Arrival tile on a different level.
+    pub to: Address,
+    /// Add the reverse exit too. Omission means one-way travel.
+    #[serde(default)]
+    pub two_way: bool,
+}
+
+/// An optional path to validate and display.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trip {
+    /// First cell of the journey.
+    pub start: Address,
+    /// Last cell, which may be on the initial floor.
+    pub goal: Address,
+}
+
+/// Editable world description. Validate and plan again after changes.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// The supported file version is 1.
+    pub version: u32,
+    /// Display order. Each entry has a distinct ID.
+    pub levels: Vec<Level>,
+    /// Explicit connections between walkable cells.
+    #[serde(default)]
+    pub portals: Vec<Portal>,
+    /// Optional route to compute using the same connections.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<Trip>,
+}
+
+/// Endpoints and interactive exits for one level.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FloorPlan {
+    /// All unique portal cells, including one-way arrivals.
+    pub pins: BTreeSet<Cell>,
+    /// Directed destinations by departure cell.
+    pub exits: Exits,
+}
+
+/// Validated, indexed data independent of the source grids.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Plan {
+    /// One floor per manifest entry in the original order.
+    pub floors: Vec<FloorPlan>,
+    /// Ordered cells, including both ends of each transfer.
+    pub route: Option<Vec<Location>>,
+}
+
+impl Plan {
+    /// Number of four-neighbour steps and portal transfers, or no query.
+    #[must_use]
+    pub fn steps(&self) -> Option<usize> {
+        self.route.as_ref().map(|p| p.len().saturating_sub(1))
+    }
+
+    /// Consecutive visits to a floor. A detour never draws through a wall
+    /// on the floor it temporarily leaves.
+    pub fn segments(&self) -> impl Iterator<Item = &[Location]> {
+        self.route
+            .as_deref()
+            .unwrap_or_default()
+            .chunk_by(|a, b| a.0 == b.0)
+    }
+}
+
+/// Format, grid or route failure.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum WorldError {
+    /// Malformed JSON or an unknown field.
+    Json(serde_json::Error),
+    /// Unsupported input or a resource limit.
+    Invalid(&'static str),
+    /// A named level was not supplied in the manifest.
+    UnknownLevel(String),
+    /// A portal endpoint is outside its level, in a gap or on a wall.
+    BlockedPortal(usize),
+    /// Navigation rejected a level, link or cell.
+    Navigation(LevelNavError2d),
+    /// The requested trip cannot be completed on the supplied grids.
+    NoPath,
+}
+
+impl fmt::Display for WorldError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(err) => err.fmt(out),
+            Self::Invalid(msg) => out.write_str(msg),
+            Self::UnknownLevel(id) => write!(out, "unknown level {id:?}"),
+            Self::BlockedPortal(i) => write!(
+                out,
+                "portal {} is outside the floor, in a gap or on a wall",
+                i.saturating_add(1)
+            ),
+            Self::Navigation(err) => err.fmt(out),
+            Self::NoPath => out.write_str("world route blocked or unreachable"),
+        }
+    }
+}
+
+impl Error for WorldError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Json(err) => Some(err),
+            Self::Navigation(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<LevelNavError2d> for WorldError {
+    fn from(value: LevelNavError2d) -> Self {
+        Self::Navigation(value)
+    }
+}
+
+type Result<T> = std::result::Result<T, WorldError>;
+
+/// Accept a single filename with a permitted extension, including on Windows.
+/// This lexical check cannot rule out filesystem links.
+///
+/// # Errors
+/// Rejects paths, device names, unsuitable extensions and oversized components.
+pub fn sibling_name<'a>(name: &'a str, extensions: &[&str]) -> Result<&'a str> {
+    if name.encode_utf16().take(256).count() > 255 {
+        return Err(WorldError::Invalid("sibling filename too long"));
+    }
+    let (stem, ext) = name
+        .rsplit_once('.')
+        .ok_or(WorldError::Invalid("missing file extension"))?;
+    let first = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(
+        first.as_str(),
+        "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        first.strip_prefix(prefix).is_some_and(|tail| {
+            matches!(
+                tail,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    if ext.is_empty()
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !extensions.iter().any(|e| ext.eq_ignore_ascii_case(e))
+        || first.is_empty()
+        || device
+        || !stem
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
+    {
+        return Err(WorldError::Invalid("expected a local sibling filename"));
+    }
+    Ok(name)
+}
+
+impl Manifest {
+    /// Decode version 1 and validate links before the caller opens any maps.
+    ///
+    /// # Errors
+    /// Rejects oversized files, malformed JSON and invalid declarations.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::check_size(bytes)?;
+        let world: Self = serde_json::from_slice(bytes).map_err(WorldError::Json)?;
+        world.validate()?;
+        Ok(world)
+    }
+
+    /// Encode checked data. Use compact JSON so a valid large manifest can be
+    /// saved even when formatting it with indentation would exceed the limit.
+    ///
+    /// # Errors
+    /// Returns a validation, encoding or size error without writing any files.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(WorldError::Json)?;
+        Self::check_size(&bytes)?;
+        Ok(bytes)
+    }
+
+    fn check_size(bytes: &[u8]) -> Result<()> {
+        if bytes.len() > MAX_FILE {
+            return Err(WorldError::Invalid("world manifest exceeds 64 KiB"));
+        }
+        Ok(())
+    }
+
+    /// Find a level by stable ID.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid or unknown level.
+    pub fn index(&self, id: &str) -> Result<usize> {
+        if id.len() > 48 {
+            return Err(WorldError::Invalid("world level ID exceeds 48 bytes"));
+        }
+        self.levels
+            .iter()
+            .position(|l| l.id == id)
+            .ok_or_else(|| WorldError::UnknownLevel(id.to_owned()))
+    }
+
+    /// Check declarations without loading maps. Use [`Self::plan`] to check
+    /// actual walkability and reachability before accepting a project.
+    ///
+    /// # Errors
+    /// Rejects invalid files, unknown references, duplicate exits and self-links.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 1
+            || !(1..=MAX_LEVELS).contains(&self.levels.len())
+            || self.portals.len() > MAX_PORTALS
+        {
+            return Err(WorldError::Invalid(
+                "expected world version 1, 1..8 levels and up to 256 portals",
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        for level in &self.levels {
+            if level.id.is_empty()
+                || level.id.len() > 48
+                || !level
+                    .id
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+                || !ids.insert(&level.id)
+            {
+                return Err(WorldError::Invalid(
+                    "world level IDs must be unique letters, digits, '-' or '_' up to 48 bytes",
+                ));
+            }
+            sibling_name(&level.map, &["tmx", "ypack"])?;
+        }
+        let mut departures = BTreeSet::new();
+        for portal in &self.portals {
+            let from = self.index(&portal.from.level)?;
+            let to = self.index(&portal.to.level)?;
+            if from == to {
+                return Err(LevelNavError2d::SameLevel.into());
+            }
+            if !departures.insert((from, portal.from.cell))
+                || (portal.two_way && !departures.insert((to, portal.to.cell)))
+            {
+                return Err(WorldError::Invalid("only one outgoing portal per cell"));
+            }
+        }
+        if let Some(trip) = &self.route {
+            self.index(&trip.start.level)?;
+            self.index(&trip.goal.level)?;
+        }
+        Ok(())
+    }
+
+    /// Bind one grid per ID, regardless of load order. Rebuild the plan when
+    /// collision tiles or dynamic obstacles change. Grids are never cloned.
+    ///
+    /// # Errors
+    /// Rejects missing or extra grids, excessive total area, blocked portals,
+    /// invalid endpoints and unreachable routes.
+    pub fn plan(&self, grids: &[(&str, &TileNavGrid2d)]) -> Result<Plan> {
+        self.validate()?;
+        if grids.len() != self.levels.len() {
+            return Err(WorldError::Invalid("expected one grid per level"));
+        }
+        let mut nav = LevelNav2d::default();
+        let mut ordered = Vec::with_capacity(grids.len());
+        let mut remaining = MAX_CELLS;
+        for level in &self.levels {
+            let (_, grid) = grids
+                .iter()
+                .find(|(id, _)| *id == level.id)
+                .ok_or(WorldError::Invalid("missing grid for world level"))?;
+            let [w, h] = grid.grid().map(|n| n as usize);
+            remaining = remaining
+                .checked_sub(w.saturating_mul(h))
+                .ok_or(WorldError::Invalid("world grid budget exceeded"))?;
+            nav.add_level(&level.id, grid)?;
+            ordered.push(*grid);
+        }
+        let mut floors = vec![FloorPlan::default(); grids.len()];
+        for (i, portal) in self.portals.iter().enumerate() {
+            let from = portal.from.point();
+            let to = portal.to.point();
+            let (a, b) = (self.index(from.level)?, self.index(to.level)?);
+            if !ordered[a].is_walkable(from.cell) || !ordered[b].is_walkable(to.cell) {
+                return Err(WorldError::BlockedPortal(i));
+            }
+            if portal.two_way {
+                nav.connect_both(from, to)?;
+                floors[b].exits.insert(to.cell, (a, from.cell));
+            } else {
+                nav.connect(from, to)?;
+            }
+            floors[a].exits.insert(from.cell, (b, to.cell));
+            floors[a].pins.insert(from.cell);
+            floors[b].pins.insert(to.cell);
+        }
+        let route = if let Some(trip) = &self.route {
+            let path = nav
+                .find_path(trip.start.point(), trip.goal.point(), MAX_CELLS)?
+                .ok_or(WorldError::NoPath)?;
+            Some(
+                path.into_iter()
+                    .map(|p| self.index(p.level).map(|id| (id, p.cell)))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        } else {
+            None
+        };
+        Ok(Plan { floors, route })
+    }
+}

@@ -9,11 +9,15 @@ description = "High-level 2D composition profiles for Yuyib (M5)."
 
 [features]
 default = []
+## JSON manifest and bounded named-grid planning for linked maps.
+world-file = ["dep:serde", "dep:serde_json"]
 ## Rapier platformer playable (`PlatformerPlayable2d`).
 character-2d = ["dep:yuyib-character-2d", "dep:yuyib-physics", "yuyib-physics/rapier2d"]
 
 [dependencies]
 bevy_ecs.workspace = true
+serde = { version = "1.0.228", features = ["derive"], optional = true }
+serde_json = { version = "1.0.149", optional = true }
 yuyib-2d = { path = "../yuyib-2d" }
 yuyib-character-2d = { path = "../yuyib-character-2d", optional = true }
 yuyib-ecs = { path = "../yuyib-ecs" }

@@ -65,6 +65,7 @@ two-d = [
     "dep:yuyib-render-2d",
     "dep:yuyib-render-texture",
     "dep:yuyib-profile-2d",
+    "yuyib-profile-2d/world-file",
 ]
 three-d = [
     "assets",

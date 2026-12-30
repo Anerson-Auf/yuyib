@@ -1,10 +1,11 @@
 use super::*;
 use serde_json::{Value, json};
+use yuyib::profile_2d::world_file::MAX_LEVELS;
 
 const EXAMPLE: &[u8] = include_bytes!("../../../../tools/maps/examples/levels.yworld");
 
 fn parse(value: &Value) -> Result<Manifest> {
-    Manifest::parse(&serde_json::to_vec(value)?)
+    Ok(Manifest::parse(&serde_json::to_vec(value)?)?)
 }
 
 fn plan(value: &Value) -> Result<(Vec<Overlay>, Option<usize>)> {
@@ -15,7 +16,15 @@ fn plan(value: &Value) -> Result<(Vec<Overlay>, Option<usize>)> {
         let (map, _) = map::read_parts(&path)?;
         grids.push(Terrain::new(&map, true)?.nav(map.grid())?);
     }
-    manifest.plan(&grids.iter().collect::<Vec<_>>())
+    overlays(
+        &manifest,
+        &manifest
+            .levels
+            .iter()
+            .zip(&grids)
+            .map(|(level, grid)| (level.id.as_str(), grid))
+            .collect::<Vec<_>>(),
+    )
 }
 
 #[test]
@@ -50,7 +59,7 @@ fn accepts_only_local_bounded_maps_and_unambiguous_ids() -> Result<()> {
     let valid = json!({"version":1,"levels":[{"id":"а_1-А","map":"Блок 1.v2.YPACK"}]});
     let ok = parse(&valid)?;
     let empty = route::navigation([1, 1], &[false], None)?;
-    let (levels, steps) = ok.plan(&[&empty])?;
+    let (levels, steps) = overlays(&ok, &[("а_1-А", &empty)])?;
     assert_eq!(steps, None);
     assert!(levels[0].pins.is_empty() && levels[0].path.is_empty());
 

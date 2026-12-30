@@ -6046,6 +6046,8 @@ name = "yuyib-profile-2d"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "serde",
+ "serde_json",
  "yuyib-2d",
  "yuyib-character-2d",
  "yuyib-ecs",
