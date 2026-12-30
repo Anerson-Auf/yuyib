@@ -636,6 +636,24 @@ fn minimized_map_close_restores_dirty_work_and_allows_clean_exit() {
 }
 
 #[test]
+fn export_panel_shows_all_formats_on_the_smallest_window() {
+    let mut h = Harness::new();
+    h.size = vec2(1000., 650.);
+    h.frame(vec![]);
+    h.key(Key::E, Modifiers::COMMAND);
+    h.frame(vec![]);
+    let mut last = 0.;
+    for text in ["PNG", "JSON", "GLB", "YPACK", "ZIP", "Отмена"] {
+        let center = h.text_center(text);
+        assert!(center.x >= 10. && center.x <= h.size.x - 10.);
+        assert!(center.y > last && center.y <= h.size.y - 16.);
+        last = center.y;
+    }
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.studio.popup.is_none());
+}
+
+#[test]
 fn glb_export_uses_the_unsaved_stroke_and_preserves_undo() {
     use std::time::Duration;
     use yuyib_physics::{Ray3d, Vec3};

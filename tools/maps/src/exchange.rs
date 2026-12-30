@@ -10,6 +10,7 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 pub enum Output {
     Png,
     Glb,
+    YPack,
     Json,
     Zip,
 }
@@ -19,6 +20,7 @@ impl Output {
         match self {
             Self::Png => "png",
             Self::Glb => "glb",
+            Self::YPack => "ypack",
             Self::Json => "json",
             Self::Zip => "zip",
         }
@@ -53,8 +55,29 @@ impl Map {
             Output::Json => self.json(),
             Output::Png => self.preview(),
             Output::Glb => crate::blockout::encode(self),
+            Output::YPack => self.atlas_pack(),
             Output::Zip => self.bundle(),
         }
+    }
+    fn atlas_pack(&self) -> Result<Vec<u8>> {
+        use yuyib_assets::ImportSource;
+        use yuyib_tiled::{TiledImportLimits, cook::atlas::cook_atlas_pack};
+
+        let limits = TiledImportLimits {
+            max_width: 256,
+            max_height: 256,
+            max_tilesets: 1,
+            max_objects_per_layer: 512,
+            max_object_layers: 8,
+            ..Default::default()
+        };
+        let tmx = format::encode(self);
+        cook_atlas_pack(
+            ImportSource::new("preview.tmx", tmx.as_bytes()),
+            ImportSource::new(self.atlas.name(), self.atlas.bytes()),
+            limits,
+        )
+        .map_err(|error| format!("Не удалось собрать карту YPACK. {error}"))
     }
     fn json(&self) -> Result<Vec<u8>> {
         let doc = Export {

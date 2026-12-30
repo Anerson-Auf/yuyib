@@ -1,7 +1,7 @@
 use super::Studio;
 use crate::features::edits::{Editor, RoutePreview, Tool};
 use eframe::egui::Context;
-use mapkit::{Document, Map, Result, RouteStatus};
+use mapkit::{Map, Output, Result, RouteStatus};
 use std::{
     env, fs,
     io::Read,
@@ -41,7 +41,7 @@ impl Snapshot {
             .prefix("yuyib-view-")
             .tempdir()
             .map_err(|e| e.to_string())?;
-        Document::new(map.clone()).save_as(&dir.path().join("view.tmx"))?;
+        map.export(Output::YPack, &dir.path().join("view.ypack"))?;
         Ok(Self(dir))
     }
 
@@ -51,7 +51,7 @@ impl Snapshot {
         let mut command = Command::new(exe);
         command
             .current_dir(exe.parent().ok_or("Не найдена папка просмотра")?)
-            .arg(self.0.path().join("view.tmx"))
+            .arg(self.0.path().join("view.ypack"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log);
@@ -165,7 +165,7 @@ impl Studio {
 mod tests {
     use super::*;
     use eframe::egui::*;
-    use mapkit::{Cell, Layer};
+    use mapkit::{Cell, Document, Layer};
 
     #[test]
     fn only_a_complete_visible_route_adds_coordinates_to_f5() {
@@ -202,16 +202,15 @@ mod tests {
         let cell = Cell::new(1, 1);
         let full = doc.map.tile(Layer::Walls, cell).unwrap() != 0;
         assert!(doc.map.paint(Layer::Walls, cell, !full));
-        let current = doc.map.clone();
+        let current = doc.map.to_bytes(Output::YPack).unwrap();
         let snapshot = Snapshot::new(&doc.map).unwrap();
         let folder = snapshot.0.path().to_owned();
         assert_eq!(doc.path().unwrap(), fs::canonicalize(&path).unwrap());
         assert!(doc.changed());
         doc.map.paint(Layer::Walls, cell, full);
-        assert_eq!(
-            Document::open(&folder.join("view.tmx")).unwrap().map,
-            current
-        );
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(fs::read(folder.join("view.ypack")).unwrap(), current);
+        assert_ne!(doc.map.to_bytes(Output::YPack).unwrap(), current);
         assert_eq!(fs::read(path).unwrap(), bytes);
         drop(snapshot);
         assert!(!folder.exists());
@@ -267,8 +266,8 @@ mod tests {
         let pid = preview.child.id();
         let dir = preview.snapshot.0.path().to_owned();
         assert_eq!(
-            Document::open(&dir.join("view.tmx")).unwrap().map,
-            studio.ed.doc.map
+            fs::read(dir.join("view.ypack")).unwrap(),
+            studio.ed.doc.map.to_bytes(Output::YPack).unwrap()
         );
         ctx.run_ui(input(true), |ui| studio.shortcuts(ui.ctx()))
             .textures_delta

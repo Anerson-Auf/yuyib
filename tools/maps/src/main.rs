@@ -14,7 +14,7 @@ const HELP: &str = r#"Yuyib Maps / mapcheck
   mapcheck tiles <пол.png> <стены.png> <набор.png>
   mapcheck diff [--json] <до.tmx> <после.tmx>   Сравнить две карты
   mapcheck diff --html <отчёт.html> <до.tmx> <после.tmx>
-  mapcheck export <план.tmx> <вид.png|данные.json|сцена.glb>
+  mapcheck export <план.tmx> <вид.png|данные.json|сцена.glb|карта.ypack>
   mapcheck pack <план.tmx> <набор.zip>          Собрать карту, атлас, JSON и вид
   mapcheck inspect <набор.zip> [--json]         Сверить пакет перед передачей
 
@@ -217,7 +217,8 @@ fn command(args: &[OsString]) -> Result<u8> {
                 "png" => Output::Png,
                 "json" => Output::Json,
                 "glb" => Output::Glb,
-                _ => return Err("Ожидается расширение .png, .json или .glb".into()),
+                "ypack" => Output::YPack,
+                _ => return Err("Ожидается расширение .png, .json, .glb или .ypack".into()),
             };
             read_map(path.as_ref())?.export(mode, out)?
         }

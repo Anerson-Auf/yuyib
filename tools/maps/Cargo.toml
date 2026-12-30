@@ -27,13 +27,13 @@ png = "0.18"
 tempfile = "3"
 getrandom = "0.4"
 zip = { version = "9", default-features = false }
+yuyib-assets = { path = "../../crates/yuyib-assets" }
 yuyib-game-2d = { path = "../../crates/yuyib-game-2d" }
+yuyib-tiled = { path = "../../crates/yuyib-tiled" }
 
 [dev-dependencies]
-yuyib-assets = { path = "../../crates/yuyib-assets" }
 yuyib-gltf = { path = "../../crates/yuyib-gltf" }
 yuyib-model = { path = "../../crates/yuyib-model" }
-yuyib-tiled = { path = "../../crates/yuyib-tiled" }
 tiled = { version = "=0.16.1", default-features = false }
 
 [profile.release]

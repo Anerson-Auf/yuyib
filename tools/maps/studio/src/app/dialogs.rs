@@ -72,6 +72,7 @@ impl Studio {
                         (Output::Png,"PNG","Вид всей карты с точками"),
                         (Output::Json,"JSON","Данные слоёв и свойства точек"),
                         (Output::Glb,"GLB","3D-сцена с текстурами и точками"),
+                        (Output::YPack,"YPACK","Карта и плитки для запуска в Yuyib"),
                         (Output::Zip,"ZIP","Карта TMX, набор плиток, JSON и вид PNG")
                     ]{
                         let (r,rsp)=ui.allocate_exact_size(vec2(ui.available_width(),62.),Sense::click());
