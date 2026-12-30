@@ -1,13 +1,15 @@
 //! Кинематическое движение в плоскости без гравитации и понятия пола.
 
 pub(super) mod polygon;
+mod relocate;
 #[cfg(test)]
 mod tests;
 
 use std::{error::Error, fmt};
 
 use rapier2d::prelude::{
-    Collider, ColliderBuilder, Ray, RigidBodyBuilder, RigidBodyType, Shape, Vector,
+    Collider, ColliderBuilder, ColliderHandle, Ray, RigidBody, RigidBodyBuilder, RigidBodyType,
+    Shape, Vector,
 };
 
 use crate::{BodyId2d, CollisionGroups2d, DynamicsBackendError2d, RapierDynamicsWorld2d};
@@ -36,6 +38,20 @@ pub struct TopDownMoveOptions2d {
 impl TopDownMoveOptions2d {
     /// Верхняя граница числа отрезков и записей контакта за вызов.
     pub const MAX_ITERATIONS: usize = 16;
+
+    fn cast_options(
+        self,
+        groups: CollisionGroups2d,
+        ignored: Option<BodyId2d>,
+    ) -> ShapeCastOptions2d {
+        ShapeCastOptions2d {
+            groups,
+            ignored,
+            include_sensors: self.include_sensors,
+            max_nodes: self.max_nodes,
+            max_candidates: self.max_candidates,
+        }
+    }
 }
 
 impl Default for TopDownMoveOptions2d {
@@ -96,6 +112,13 @@ pub enum TopDownMoveError2d {
     Cast(ShapeCastError2d),
     /// Нужна позиционная кинематика с одним кругом или вертикальной капсулой.
     UnsupportedBody(BodyId2d),
+    /// Целевая позиция занята с учётом новых групп столкновений.
+    DestinationBlocked {
+        /// Препятствие с наименьшим идентификатором среди пересечений.
+        body: BodyId2d,
+        /// Датчик при включённом `include_sensors`.
+        is_sensor: bool,
+    },
     /// Для проверки остатка нужен ещё один отрезок.
     IterationLimit {
         /// Эффективный предел с учётом жёсткой границы.
@@ -120,6 +143,12 @@ impl fmt::Display for TopDownMoveError2d {
         match self {
             Self::Cast(error) => error.fmt(f),
             Self::UnsupportedBody(body) => write!(f, "unsupported 2d kinematic body {body:?}"),
+            Self::DestinationBlocked { body, is_sensor } => {
+                write!(
+                    f,
+                    "2d destination blocked by {body:?} (sensor = {is_sensor})"
+                )
+            }
             Self::IterationLimit { limit } => write!(f, "2d motion exceeded {limit} sweeps"),
         }
     }
@@ -255,13 +284,7 @@ impl RapierDynamicsWorld2d {
         let limit = options
             .max_iterations
             .min(TopDownMoveOptions2d::MAX_ITERATIONS);
-        let filter = ShapeCastOptions2d {
-            groups,
-            ignored,
-            include_sensors: options.include_sensors,
-            max_nodes: options.max_nodes,
-            max_candidates: options.max_candidates,
-        };
+        let filter = options.cast_options(groups, ignored);
         let mut previous: Option<Vector> = None;
         let status = loop {
             let sweep = Sweep::movement(position, shape, delta)?;
@@ -316,21 +339,10 @@ impl RapierDynamicsWorld2d {
         })
     }
 
-    /// Проверяет и сразу применяет движение сверху. Берёт форму, центр и группы
-    /// самого тела. Не вызывает шаг мира и не меняет скорости других тел.
-    ///
-    /// # Errors
-    ///
-    /// [`TopDownMoveError2d`] для неизвестного или неподдерживаемого тела и при
-    /// ошибках [`Self::resolve_top_down_motion`]. До успеха мир не меняется.
-    ///
-    #[doc = include_str!("motion.md")]
-    pub fn move_kinematic_top_down(
-        &mut self,
+    fn top_down_actor(
+        &self,
         body: BodyId2d,
-        translation: [f32; 2],
-        options: TopDownMoveOptions2d,
-    ) -> Result<TopDownMove2d, TopDownMoveError2d> {
+    ) -> Result<(&RigidBody, ColliderHandle, CastShape2d), TopDownMoveError2d> {
         let actor = handle_from_body_id(body)
             .and_then(|id| self.bodies.get(id))
             .ok_or(DynamicsBackendError2d::UnknownBody(body))?;
@@ -354,7 +366,26 @@ impl RapierDynamicsWorld2d {
         } else {
             return Err(invalid);
         };
-        let layers = collider.collision_groups();
+        Ok((actor, *handle, shape))
+    }
+
+    /// Проверяет и сразу применяет движение сверху. Берёт форму, центр и группы
+    /// самого тела. Не вызывает шаг мира и не меняет скорости других тел.
+    ///
+    /// # Errors
+    ///
+    /// [`TopDownMoveError2d`] для неизвестного или неподдерживаемого тела и при
+    /// ошибках [`Self::resolve_top_down_motion`]. До успеха мир не меняется.
+    ///
+    #[doc = include_str!("motion.md")]
+    pub fn move_kinematic_top_down(
+        &mut self,
+        body: BodyId2d,
+        translation: [f32; 2],
+        options: TopDownMoveOptions2d,
+    ) -> Result<TopDownMove2d, TopDownMoveError2d> {
+        let (actor, handle, shape) = self.top_down_actor(body)?;
+        let layers = self.colliders[handle].collision_groups();
         let groups = CollisionGroups2d {
             memberships: layers.memberships.bits(),
             filter: layers.filter.bits(),

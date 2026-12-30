@@ -1,4 +1,4 @@
-//! Движение сверху, смена положения стены и стоимость фиксированного такта.
+//! Движение сверху, перенос между этажами и замеры на 4 097 препятствиях.
 //! `cargo run -p yuyib-profile-2d --features character-2d --example top_down_profile_2d --release`
 
 #[cfg(not(feature = "character-2d"))]
@@ -66,8 +66,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             reference = Some(state);
         }
+        transfer(shape)?;
         measure(shape)?;
     }
+    Ok(())
+}
+
+#[cfg(feature = "character-2d")]
+fn transfer(shape: yuyib_physics::CastShape2d) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+
+    use yuyib_game_2d::Game2dSceneConfig;
+    use yuyib_physics::{CollisionGroups2d, DynamicsBackend2d, TopDownMoveError2d};
+    use yuyib_profile_2d::{Game2dProfile, TopDownPlayableDesc2d, TopDownPlayableError2d};
+
+    let lower = CollisionGroups2d::new(1, 1);
+    let upper = CollisionGroups2d::new(2, 2);
+    let mut profile = Game2dProfile::new(Game2dSceneConfig::default());
+    let actor = profile.world_mut().spawn_empty().id();
+    let mut desc = TopDownPlayableDesc2d::new(actor, [-1.0, 0.0], shape);
+    desc.groups = lower;
+    let mut player = profile.spawn_top_down(desc)?;
+    let body = player.body();
+    let destination = [4.0, -3.0];
+    let world = player.dynamics_mut();
+    let wall = world.insert_fixed_cuboid(destination, [0.5; 2])?;
+    world.set_collision_groups(wall, lower)?;
+    let moving = world.insert_dynamic_ball(destination, 0.25)?;
+    world.set_collision_groups(moving, upper)?;
+    world.set_linear_velocity(moving, [3.0, 0.0])?;
+
+    let before = player.pose(&profile)?;
+    assert!(matches!(
+        player.relocate(&mut profile, destination, upper),
+        Err(TopDownPlayableError2d::Relocation(TopDownMoveError2d::DestinationBlocked {
+            body, ..
+        })) if body == moving
+    ));
+    assert_eq!(player.pose(&profile)?, before);
+    player.dynamics_mut().set_translation(moving, [6.0, -3.0])?;
+    let pose = player.relocate(&mut profile, destination, upper)?;
+    assert_eq!(pose.position, destination);
+    assert_eq!(profile.scene_mut().camera_mut().position, destination);
+    assert_eq!(player.dynamics().translation(moving), Some([6.0, -3.0]));
+
+    player.set_external_move_axis([1.0, 0.0])?;
+    let frame = player.step(&mut profile, Duration::from_nanos(16_666_667))?;
+    assert_eq!(frame.ticks.len(), 1);
+    assert!(frame.ticks[0].position[0] > destination[0]);
+    assert!((player.dynamics().translation(moving).unwrap()[0] - 6.05).abs() < 1e-5);
+    let back = player.relocate(&mut profile, desc.spawn, lower)?;
+    assert_eq!((player.body(), back.position), (body, desc.spawn));
+    assert_eq!(player.dynamics().translation(wall), Some(destination));
+    println!(
+        "{shape:?} blocked, then {:?} -> {destination:?} -> {:?}, 1 tick, same actor",
+        desc.spawn, back.position
+    );
     Ok(())
 }
 
@@ -76,14 +130,16 @@ fn measure(shape: yuyib_physics::CastShape2d) -> Result<(), Box<dyn std::error::
     use std::time::{Duration, Instant};
 
     use yuyib_game_2d::Game2dSceneConfig;
-    use yuyib_physics::TopDownMoveStatus2d;
+    use yuyib_physics::{CollisionGroups2d, TopDownMoveStatus2d};
     use yuyib_profile_2d::{Game2dProfile, TopDownPlayableDesc2d};
+
+    const PAIRS: u32 = 32;
 
     let mut profile = Game2dProfile::new(Game2dSceneConfig::default());
     let actor = profile.world_mut().spawn_empty().id();
     let mut player = profile.spawn_top_down(TopDownPlayableDesc2d::new(actor, [0.0; 2], shape))?;
     let world = player.dynamics_mut();
-    world.insert_fixed_cuboid([1.0, 0.0], [0.25, 8.0])?;
+    let wall = world.insert_fixed_cuboid([1.0, 0.0], [0.25, 8.0])?;
     for y in 0..64_u16 {
         for x in 0..64_u16 {
             world.insert_fixed_cuboid(
@@ -112,6 +168,33 @@ fn measure(shape: yuyib_physics::CastShape2d) -> Result<(), Box<dyn std::error::
     samples.sort_unstable();
     println!(
         "4097 fixed, 128 warmup, {} ticks, step median {:?}, p95 {:?}, max candidates {max_candidates}",
+        samples.len(),
+        samples[samples.len() / 2],
+        samples[samples.len() * 95 / 100]
+    );
+
+    let body = player.body();
+    let a = CollisionGroups2d::new(1, 1);
+    let b = CollisionGroups2d::new(2, 2);
+    player.dynamics_mut().set_collision_groups(wall, a)?;
+    samples.clear();
+    for i in 0..(128 + 1024) {
+        let start = Instant::now();
+        for _ in 0..PAIRS {
+            player.relocate(&mut profile, [1.0, 0.0], b)?;
+            player.relocate(&mut profile, [0.0; 2], a)?;
+        }
+        let elapsed = start.elapsed() / PAIRS;
+        if i >= 128 {
+            samples.push(elapsed);
+        }
+    }
+    assert_eq!(player.body(), body);
+    assert_eq!(player.dynamics().body_count(), 4098);
+    assert_eq!(player.dynamics().collider_count(), 4098);
+    samples.sort_unstable();
+    println!(
+        "4097 fixed, 128 warmup, {} batches of {PAIRS}, mean time per round trip median {:?}, p95 {:?}",
         samples.len(),
         samples[samples.len() / 2],
         samples[samples.len() * 95 / 100]

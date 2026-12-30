@@ -33,6 +33,8 @@ pub enum TopDownPlayableError2d {
     },
     /// Недопустимая форма или начальные координаты.
     InvalidSpawn(TopDownMoveError2d),
+    /// Перенос отклонён. Поза, группа, камера и накопленное время сохранены.
+    Relocation(TopDownMoveError2d),
     /// Запрос движения отклонён до интеграции этого такта.
     Motion {
         /// Ошибка формы, контакта или бюджета.
@@ -67,6 +69,7 @@ impl fmt::Display for TopDownPlayableError2d {
                 max,
             } => write!(f, "{setting} = {value} outside 1..={max}"),
             Self::InvalidSpawn(error) => write!(f, "invalid top-down spawn ({error})"),
+            Self::Relocation(error) => write!(f, "top-down relocation failed ({error})"),
             Self::Motion { source, completed } => write!(
                 f,
                 "top-down motion failed after {} ticks ({source})",
@@ -81,7 +84,9 @@ impl fmt::Display for TopDownPlayableError2d {
 impl Error for TopDownPlayableError2d {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidSpawn(error) | Self::Motion { source: error, .. } => Some(error),
+            Self::InvalidSpawn(error)
+            | Self::Relocation(error)
+            | Self::Motion { source: error, .. } => Some(error),
             Self::Dynamics(error) => Some(error),
             Self::Render(error) => Some(error),
             _ => None,

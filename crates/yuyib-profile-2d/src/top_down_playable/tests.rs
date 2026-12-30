@@ -1,3 +1,5 @@
+mod relocate;
+
 use std::time::Duration;
 
 use yuyib_game_2d::Game2dSceneConfig;
@@ -59,15 +61,24 @@ fn replay(shape: CastShape2d, fps: u32, mut target: Option<&mut OffscreenRendere
     let mut player = profile.spawn_top_down(desc).unwrap();
     let world = player.dynamics_mut();
     let wall = world.insert_fixed_cuboid([0.0, 0.0], [0.25, 10.0]).unwrap();
+    let lower = CollisionGroups2d::new(1, 1);
+    let upper = CollisionGroups2d::new(2, 2);
+    world.set_collision_groups(wall, lower).unwrap();
     let marker = world.insert_dynamic_ball([40.0, -30.0], 0.2).unwrap();
     world.set_linear_velocity(marker, [3.0, 0.0]).unwrap();
     let delta = Duration::from_secs_f64(1.0 / f64::from(fps));
     let mut ticks = Vec::new();
+    let mut return_point = desc.spawn;
     for (phase, axis) in [[1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0], [0.0, -1.0]]
         .into_iter()
         .enumerate()
     {
-        if phase == 3 {
+        if phase == 2 {
+            return_point = player.pose(&profile).unwrap().position;
+            assert!(player.relocate(&mut profile, [0.0; 2], lower).is_err());
+            player.relocate(&mut profile, [0.0; 2], upper).unwrap();
+        } else if phase == 3 {
+            player.relocate(&mut profile, return_point, lower).unwrap();
             player
                 .dynamics_mut()
                 .set_translation(wall, [0.0, 30.0])
@@ -109,6 +120,7 @@ fn replay(shape: CastShape2d, fps: u32, mut target: Option<&mut OffscreenRendere
             }
             2 => {
                 assert_eq!(last.status, TopDownMoveStatus2d::Idle);
+                assert_eq!(pose.position, [0.0; 2]);
                 assert_eq!(pose.velocity, [0.0; 2]);
                 assert!((pose.rotation_radians - std::f32::consts::FRAC_PI_2).abs() < 0.001);
             }

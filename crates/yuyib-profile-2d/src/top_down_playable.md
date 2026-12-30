@@ -57,6 +57,55 @@ assert_eq!(player.pose(&profile)?.velocity, [0.0, 0.0]);
 Границы камеры учитывают размер текущей области рисования. Повторный
 рендер не продвигает время и не сбрасывает сглаживание.
 
+## Перенос между этажами
+
+Передайте в [`Self::relocate`] новую позицию центра актёра в мировых единицах и
+[`CollisionGroups2d`] целевого этажа. Препятствия обоих этажей могут находиться
+в одном мире. У каждого коллайдера задайте группы явно. Значение `all()`
+по умолчанию подходит для общей стены. Карту, выбранный слой и видимость
+переключайте в вызывающем коде только после успешного переноса.
+
+```rust
+use yuyib_game_2d::Game2dSceneConfig;
+use yuyib_physics::{CastShape2d, CollisionGroups2d, TopDownMoveError2d};
+use yuyib_profile_2d::{Game2dProfile, TopDownPlayableDesc2d, TopDownPlayableError2d};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut profile = Game2dProfile::new(Game2dSceneConfig::default());
+let actor = profile.world_mut().spawn_empty().id();
+let mut desc = TopDownPlayableDesc2d::new(actor, [0.0; 2], CastShape2d::Circle { radius: 0.25 });
+desc.groups = CollisionGroups2d::new(1, 1);
+let mut player = profile.spawn_top_down(desc)?;
+let upper = CollisionGroups2d::new(2, 2);
+let destination = [4.0, -3.0];
+let obstacle = player.dynamics_mut().insert_dynamic_ball(destination, 0.25)?;
+player.dynamics_mut().set_collision_groups(obstacle, upper)?;
+assert!(matches!(
+    player.relocate(&mut profile, destination, upper),
+    Err(TopDownPlayableError2d::Relocation(TopDownMoveError2d::DestinationBlocked {
+        body, ..
+    })) if body == obstacle
+));
+player.dynamics_mut().set_translation(obstacle, [6.0, -3.0])?;
+let pose = player.relocate(&mut profile, destination, upper)?;
+assert_eq!(pose.position, destination);
+# Ok(())
+# }
+```
+
+- Проверяется только место прибытия. Касание или пересечение с любым
+  подходящим препятствием блокирует переход. Динамические тела учитываются
+  в текущей позиции, датчики при `motion.include_sensors`. Сам актёр исключён.
+- Запрос расходует одну итерацию с лимитами `motion.max_nodes` и
+  `motion.max_candidates`. При неполной проверке возвращается ошибка бюджета.
+  При нескольких пересечениях возвращается тело с наименьшей парой
+  `(index, generation)`.
+- При отказе сохраняются группа, позиция, ввод, скорость, остаток времени и
+  состояние камеры. При успехе сохраняются сущность, тело, угол и удерживаемый
+  ввод. Скорость и остаток такта сбрасываются. Поза, спрайт и включённая
+  камера обновляются сразу, без сглаживания перехода, шага мира или анимации.
+  Следующий вызов `step` должен получить только время после перехода.
+
 ## Владение и отказы
 
 Один живой цикл на профиль. После его удаления можно создать следующий,
@@ -90,9 +139,13 @@ cargo test --locked -p yuyib-profile-2d --features character-2d --lib top_down
 cargo test --locked -p yuyib-profile-2d --features character-2d --lib top_down -- --ignored --nocapture
 ```
 
-Пример сравнивает траектории и контакты при 30 и 120 fps, затем измеряет
-медиану и p95 одного `step` на 4 097 неподвижных препятствиях. После 128
-прогревочных тактов учитываются 1 024 такта скольжения. Замер включает запрос
-движения, шаг Rapier, обновление ECS и камеры. Подготовка мира, ввод и GPU
-исключены. Результат зависит от машины и нагрузки. Тест с `--ignored`
+Пример сравнивает траектории и контакты при 30 и 120 fps. Для круга и капсулы
+он проверяет отказ на занятой точке, перенос после её освобождения и возврат.
+В мире с 4 097 неподвижными препятствиями каждый замер даёт 1 024 отсчёта
+после 128 итераций прогрева. Для `step` один отсчёт включает скольжение,
+шаг Rapier, обновление ECS и камеры. Для `relocate` один отсчёт равен
+среднему времени перехода туда и обратно в серии из 32 таких пар. В точке
+прибытия стоит стена другого этажа. Время включает проверку
+обеих точек и обновление позы, групп и камеры. Подготовка мира, ввод и GPU
+исключены. Медиана и p95 зависят от машины и нагрузки. Тест с `--ignored`
 требует адаптер WGPU с Vulkan или DX12.

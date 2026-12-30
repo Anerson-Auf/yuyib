@@ -254,6 +254,12 @@ impl Sweep {
     }
 
     fn entry(&self, bounds: Aabb) -> Option<f32> {
+        if self.distance == 0.0 {
+            let center = self.ray.origin;
+            return (bounds.mins.cmple(center + self.extent).all()
+                && bounds.maxs.cmpge(center - self.extent).all())
+            .then_some(0.0);
+        }
         Aabb::new(bounds.mins - self.extent, bounds.maxs + self.extent).cast_local_ray(
             &self.ray,
             self.distance,
@@ -513,6 +519,46 @@ impl RapierDynamicsWorld2d {
         options: ShapeCastOptions2d,
         result: &mut ShapeCastResult2d,
     ) -> Result<bool, ShapeCastError2d> {
+        let mut nearest = None;
+        let mut best = None;
+        let mut starts_inside = false;
+        self.visit_shape_candidates(
+            sweep,
+            shape,
+            options,
+            result,
+            |probe, collider, body, entry, leaf| {
+                if let Some(Impact { hit, overlap }) =
+                    sweep.against(probe, collider, body, entry)?
+                {
+                    let key = (
+                        !overlap,
+                        hit.distance,
+                        body.index(),
+                        body.generation(),
+                        leaf,
+                    );
+                    if nearest.is_none_or(|old| key < old) {
+                        nearest = Some(key);
+                        starts_inside = overlap;
+                        best = Some(hit);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        result.hit = best;
+        Ok(starts_inside)
+    }
+
+    fn visit_shape_candidates(
+        &self,
+        sweep: &Sweep,
+        shape: CastShape2d,
+        options: ShapeCastOptions2d,
+        result: &mut ShapeCastResult2d,
+        mut visit: impl FnMut(&dyn Shape, &Collider, BodyId2d, f32, u32) -> Result<(), ShapeCastError2d>,
+    ) -> Result<(), ShapeCastError2d> {
         let probe: &dyn Shape = match shape {
             CastShape2d::Circle { radius } => &Ball::new(radius),
             CastShape2d::CapsuleY {
@@ -526,9 +572,6 @@ impl RapierDynamicsWorld2d {
         let max_candidates = options
             .max_candidates
             .min(ShapeCastOptions2d::MAX_CANDIDATES);
-        result.hit = None;
-        let mut nearest = None;
-        let mut starts_inside = false;
         let mut error = None;
         queries.bvh.traverse(|node| {
             if result.visited_nodes == max_nodes {
@@ -561,29 +604,12 @@ impl RapierDynamicsWorld2d {
             };
             let body = body_id_from_handle(parent);
             result.tested += 1;
-            match sweep.against(probe, collider, body, entry) {
-                Ok(Some(Impact { hit, overlap })) => {
-                    let key = (
-                        !overlap,
-                        hit.distance,
-                        body.index(),
-                        body.generation(),
-                        leaf,
-                    );
-                    if nearest.is_none_or(|old| key < old) {
-                        nearest = Some(key);
-                        starts_inside = overlap;
-                        result.hit = Some(hit);
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    error = Some(err);
-                    return TraversalAction::EarlyExit;
-                }
+            if let Err(err) = visit(probe, collider, body, entry, leaf) {
+                error = Some(err);
+                return TraversalAction::EarlyExit;
             }
             TraversalAction::Prune
         });
-        error.map_or(Ok(starts_inside), Err)
+        error.map_or(Ok(()), Err)
     }
 }

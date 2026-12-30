@@ -279,23 +279,65 @@ impl TopDownPlayable2d {
         self.controls.clear_external_move_axis();
     }
 
+    fn check_owner(&self, profile: &Game2dProfile) -> Result<(), TopDownPlayableError2d> {
+        if !profile
+            .world()
+            .get_resource::<ActiveLoop>()
+            .is_some_and(|active| std::ptr::eq(active.0.as_ptr(), Arc::as_ptr(&self.owner)))
+        {
+            return Err(TopDownPlayableError2d::WrongProfile);
+        }
+        Ok(())
+    }
+
     /// Последняя поза именно этого цикла.
     ///
     /// # Errors
     ///
     /// Возвращает ошибку для чужого профиля, удалённой сущности или компонента.
     pub fn pose(&self, profile: &Game2dProfile) -> Result<TopDownPose2d, TopDownPlayableError2d> {
-        let world = profile.world();
-        if !world
-            .get_resource::<ActiveLoop>()
-            .is_some_and(|active| std::ptr::eq(active.0.as_ptr(), Arc::as_ptr(&self.owner)))
-        {
-            return Err(TopDownPlayableError2d::WrongProfile);
-        }
-        world
+        self.check_owner(profile)?;
+        profile
+            .world()
             .get::<TopDownPose2d>(self.actor())
             .copied()
             .ok_or(TopDownPlayableError2d::MissingActor(self.actor()))
+    }
+
+    /// Переносит существующее тело в свободную точку выбранной группы.
+    /// Сразу обновляет позу, спрайт и включённую камеру без шага симуляции.
+    /// Сохраняет угол и удерживаемый ввод, сбрасывает скорость и остаток такта.
+    /// Видимость слоёв определяет вызывающий код после успешного переноса.
+    ///
+    /// # Errors
+    ///
+    /// Чужой профиль, отсутствие актёра или его позы, занятая точка и ошибки
+    /// [`RapierDynamicsWorld2d::relocate_kinematic_top_down`] не меняют состояние.
+    pub fn relocate(
+        &mut self,
+        profile: &mut Game2dProfile,
+        destination: [f32; 2],
+        groups: CollisionGroups2d,
+    ) -> Result<TopDownPose2d, TopDownPlayableError2d> {
+        self.check_owner(profile)?;
+        let clock = DynamicsFixedStepper2d::new(1.0, MAX_TICKS)?;
+        let pose = {
+            let mut target = profile
+                .world_mut()
+                .get_mut::<TopDownPose2d>(self.actor())
+                .ok_or(TopDownPlayableError2d::MissingActor(self.actor()))?;
+            self.dynamics
+                .relocate_kinematic_top_down(self.body, destination, groups, self.motion)
+                .map_err(TopDownPlayableError2d::Relocation)?;
+            target.position = destination;
+            target.velocity = [0.0; 2];
+            *target
+        };
+        self.clock = clock;
+        self.rounding = NANOS_PER_SECOND / 2;
+        self.camera_runtime.reset();
+        self.sync_view(profile, pose, 0.0);
+        Ok(pose)
     }
 
     /// Выполняет до восьми тактов по 1/60 секунды с одним снимком ввода.
