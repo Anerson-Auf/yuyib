@@ -7,7 +7,7 @@ use crate::{ApplicationError, ApplicationUiError};
 
 type HiddenCallback = Box<dyn FnMut(&Window) -> ControlFlow<(), Duration>>;
 
-/// Windows UI Automation for the one named field of an [`Application`](crate::Application).
+/// Windows UI Automation for one named field or group of an [`Application`](crate::Application).
 ///
 /// The normal window is shown after provider installation. The name and the
 /// displayed value, including any IME preview, are readable by UI Automation.
@@ -19,7 +19,7 @@ pub struct WindowsTextAccess {
 }
 
 impl WindowsTextAccess {
-    /// Names the editable control. Empty, whitespace-only or NUL-containing
+    /// Names the editable control or the group window. Empty, whitespace-only or NUL-containing
     /// names are rejected before the event loop starts.
     #[must_use]
     pub fn new(label: impl Into<String>) -> Self {
@@ -66,7 +66,7 @@ pub enum WindowsTextError {
     Snapshot(AccessError),
     /// A native or assistive edit was rejected without changing the value.
     Action(AccessError),
-    /// Number of oversized or excess requests since the previous notification.
+    /// Number of missing targets, oversized values or excess requests.
     Dropped(usize),
     /// The isolated window became visible or received native keyboard focus.
     Activated,
@@ -80,7 +80,7 @@ impl fmt::Display for WindowsTextError {
             Self::Action(error) => write!(f, "UI Automation action rejected: {error}"),
             Self::Dropped(count) => write!(
                 f,
-                "UI Automation dropped {count} oversized or excess requests"
+                "UI Automation dropped {count} invalid or excess requests"
             ),
             Self::Activated => {
                 f.write_str("the hidden UI Automation window became visible or focused")

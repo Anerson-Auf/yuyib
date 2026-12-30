@@ -29,6 +29,120 @@ pub(super) fn request(action: Action, data: Option<ActionData>) -> ActionRequest
     }
 }
 
+pub(super) fn named(
+    field: &TextEditor,
+    instance: u32,
+    key: &str,
+    enabled: bool,
+) -> Result<Arc<TextSnapshot>, AccessError> {
+    let row: Vec<_> = field
+        .display_stops()
+        .windows(2)
+        .map(|w| (w[0]..w[1], 10.0, false))
+        .collect();
+    let shaped = measured(&[&row]);
+    field
+        .access_field(
+            FieldIdentity {
+                instance: instance.try_into().unwrap(),
+                key,
+                enabled,
+            },
+            "Слой",
+            field.layout_at(&shaped, 4.0, 3.0).unwrap(),
+            Rect::new(0.0, 0.0, 300.0, 30.0),
+            1.5,
+        )
+        .map(Arc::new)
+}
+
+#[test]
+fn window_rejects_duplicate_instances_keys_and_focus_and_foreign_positions() {
+    let mut active = editor("🚀е\u{301}");
+    let mut other = editor("тень");
+    let mut view = WindowSnapshot::new("Слои").unwrap();
+    let a = named(&active, 1, "layer.name", true).unwrap();
+    view.push(a.clone()).unwrap();
+    assert!(matches!(
+        named(&active, 4, "locked", false),
+        Err(AccessError::WrongTarget)
+    ));
+    assert_eq!(
+        view.push(named(&other, 2, "layer.note", true).unwrap()),
+        Err(AccessError::WrongTarget)
+    );
+    other.set_focused(false);
+    for (instance, key) in [(1, "layer.note"), (2, "layer.name")] {
+        assert_eq!(
+            view.push(named(&other, instance, key, true).unwrap()),
+            Err(AccessError::WrongTarget)
+        );
+    }
+    let b = named(&other, u32::MAX, "layer.note", false).unwrap();
+    view.push(b.clone()).unwrap();
+    let tree = Tree::new(view.tree(), true);
+    let focus = tree.state().focus().unwrap();
+    assert_eq!(focus.author_id(), Some("layer.name"));
+    assert_eq!(focus.document_range().text(), active.text());
+    assert_eq!(a.caret().unwrap().x0, 36.0);
+    let mut select = b.select_utf16(0, 1, TextAffinity::Before).unwrap();
+    assert_eq!(a.apply(&mut active, &select), Err(AccessError::WrongTarget));
+    select.target_node = a.field_node();
+    assert_eq!(
+        a.apply(&mut active, &select),
+        Err(AccessError::InvalidPosition)
+    );
+    assert_eq!(active.selection().range(), 8..8);
+    let mut focus = request(Action::Focus, None);
+    focus.target_node = b.field_node();
+    assert_eq!(
+        b.apply(&mut other, &focus),
+        Err(AccessError::Edit(TextEditError::Unfocused))
+    );
+    assert!(!other.is_focused());
+}
+
+#[test]
+fn window_delta_keeps_unchanged_siblings_and_removes_all_old_ranges() {
+    use accesskit_consumer::{NodeRef, TreeChangeHandler};
+    #[derive(Default)]
+    struct Removed(usize);
+    impl TreeChangeHandler for Removed {
+        fn node_added(&mut self, _: &NodeRef) {}
+        fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+        fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+        fn node_removed(&mut self, _: &NodeRef) {
+            self.0 += 1;
+        }
+    }
+    let mut old = WindowSnapshot::new("Слои").unwrap();
+    let a = named(&editor(&"я".repeat(300)), 3, "name", true).unwrap();
+    let mut note = editor("日本語");
+    note.set_focused(false);
+    let b = named(&note, 2, "note", true).unwrap();
+    old.push(a.clone()).unwrap();
+    old.push(b.clone()).unwrap();
+    let mut tree = Tree::new(old.tree(), true);
+    let mut next = WindowSnapshot::new("Слои").unwrap();
+    next.push(b.clone()).unwrap();
+    let delta = next.update_from(&old);
+    assert_eq!(delta.nodes.len(), 1);
+    let mut removed = Removed::default();
+    tree.update_and_process_changes(delta, &mut removed);
+    assert_eq!(removed.0, a.tree().nodes.len() - 1);
+    assert_eq!(tree.state().focus().unwrap().role(), Role::Window);
+    let mut last = WindowSnapshot::new("Слои").unwrap();
+    let replacement = named(&editor(""), 4, "name", true).unwrap();
+    last.push(b).unwrap();
+    last.push(replacement.clone()).unwrap();
+    tree.update_and_process_changes(last.update_from(&next), &mut removed);
+    let focus = tree.state().focus().unwrap();
+    assert_eq!(focus.author_id(), Some("name"));
+    assert_eq!(focus.document_range().text(), "");
+    assert!(last.field(a.field_node()).is_none());
+    assert!(last.field(replacement.field_node()).is_some());
+}
+
 #[test]
 fn utf16_positions_respect_graphemes_surrogates_and_backward_selection() {
     let mut field = editor("🚀е\u{301}漢");

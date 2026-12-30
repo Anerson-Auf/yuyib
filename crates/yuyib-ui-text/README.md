@@ -34,8 +34,8 @@ fn run(field: NativeTextInput) -> Result<(), ApplicationError> {
 обрезка заданы в физических пикселях клиентской области. При смене DPI
 повторно применять коэффициент масштаба к ним не нужно.
 
-На Windows доступны `TextPattern` и `ValuePattern` для одного именованного
-поля. Клиент может читать текст, перемещать каретку, выделять графемы
+Для каждого поля Windows предоставляет `TextPattern` и `ValuePattern`.
+Клиент может читать текст, перемещать каретку, выделять графемы
 и менять всё значение. `ReplaceSelectedText` доступен в API AccessKit.
 Остальные виджеты и дочерние окна в это дерево не входят. UI Automation
 видит отображаемое значение вместе с предварительным вводом IME.
@@ -44,6 +44,68 @@ fn run(field: NativeTextInput) -> Result<(), ApplicationError> {
 В обычном окне действия требуют системного фокуса. Во время композиции
 IME изменения текста и выделения отклоняются. Потеря фокуса отменяет
 предварительный ввод. Приостановка приложения завершает сеанс редактирования.
+Позицию каретки можно читать как пустое выделение через `GetSelection`.
+Адаптер не предоставляет `GetCaretRange`, `GetVisibleRanges`, `FindText`
+и отдельные события композиции `TextEditPattern`.
+
+## Группа полей в одном окне
+
+Для свойств слоя зарегистрируйте по одному `NativeTextInput` на значение.
+Ключ становится `AutomationId`. Название можно переводить и повторять.
+Перед запуском можно вызвать `focus`, чтобы выбрать первое поле.
+
+```rust
+use yuyib_app::{Application, NativeTextGroup, NativeTextInput, WindowsTextAccess};
+use yuyib_ui::{Point, Rect, Size};
+
+fn properties(name: NativeTextInput, note: NativeTextInput) -> Result<(), Box<dyn std::error::Error>> {
+    let mut group = NativeTextGroup::new();
+    group.insert("layer.name", "Имя слоя", name)?;
+    group.insert("layer.note", "Заметка", note)?;
+    group.focus("layer.name")?;
+    Application::new().run_with_accessible_text_group(
+        group,
+        WindowsTextAccess::new("Слои").on_rejected(|e| eprintln!("{e}")),
+        |key, size, scale| {
+            let height = (64.0 * scale).round() as u32;
+            let y = if key == "layer.name" { 0 } else { height as i32 };
+            Rect { origin: Point::new(0, y), size: Size::new(size.width, height) }
+        },
+        |fields, key, response| {
+            if let Some(field) = fields.get(key) {
+                println!("{key} {response:?} {:?}", field.editor().selection().range());
+            }
+        },
+    )?;
+    Ok(())
+}
+```
+
+При изменении DPI или размера окна функция раскладки получает физический
+размер окна и текущий масштаб. Возвращайте границы в физических пикселях.
+Полностью обрезанное поле покидает дерево и теряет фокус. Щелчок выбирает
+верхнее поле. Tab и Shift+Tab обходят поля в порядке регистрации и обратно.
+`set_state` с `TextFieldState::Disabled` оставляет текст доступным для чтения,
+`Hidden` исключает поле из отрисовки и дерева. `remove` возвращает редактор.
+Повторная регистрация с тем же ключом получает новый идентификатор узла.
+
+За раз редактируется одно поле. У каждого свои выделение, прокрутка и история.
+Запрос `Focus` от UI Automation работает только в активном окне. Смена поля
+отменяет композицию. До нового `Ime::Enabled` поздний `Commit` игнорируется.
+Оба конца диапазона должны принадлежать этому полю и лежать на границах
+графем. `select_utf16` принимает смещения UTF-16, `editor().selection()`
+возвращает байтовые смещения UTF-8.
+
+Для своего цикла Winit создайте `WindowSnapshot::new` и добавьте через `push`
+снимки `Arc::new(editor.access_field(identity, label, layout, clip, scale)?)`.
+В `FieldIdentity` сохраняйте `key` и ненулевой `instance` до удаления поля.
+При новой регистрации выделите новый номер. Передайте снимок окна в
+`WindowsTextAdapter::attach`. Разбирайте `next_checked_request` на потоке окна,
+проверяйте фокус, обновляйте нужный редактор и вызывайте `publish` до следующей
+команды. Повторно используйте `Arc` неизменённых полей для частичного обновления.
+
+Группу задаёт приложение в коде. Встроенный Inspector пока не создаёт
+такие поля. Статус `yuyib.application` в Editor остаётся `Unavailable`.
 
 ## Ошибки и ограничения
 
@@ -57,9 +119,17 @@ IME изменения текста и выделения отклоняются
 - По умолчанию `TextEditLimits` разрешает 16 КиБ UTF-8, 256 логических строк
   и 64 состояния истории. Переполнение при измерении даёт `LayoutRejected`
   с сохранением прежнего значения.
-- Очередь вмещает 16 запросов. За одно пробуждение хост разбирает до 16.
-  `on_rejected` получает `Dropped(n)` для переполнения или слишком большого
-  значения, `Action(error)` для отклонённой команды. Ответ UIA асинхронный.
+- Группа вмещает 8 полей, включая скрытые. Ключ содержит от 1 до 64
+  латинских букв, цифр или знаков `.`, `_`, `-`. Метка поля занимает до
+  256 байт UTF-8. Лимиты редактора не должны превышать значения по умолчанию.
+  `TextGroupError` различает `InvalidId`, `DuplicateId`, `UnknownId`, `FieldLimit`,
+  `BudgetExceeded`, `FocusConflict`, `Unavailable` и `Snapshot(error)`.
+- На все поля окна приходится 16 мест в очереди. За одно пробуждение хост
+  разбирает до 16 запросов. `on_rejected` получает `Dropped(n)` при переполнении,
+  отсутствии цели или слишком большом значении. `Action(StaleSnapshot)` означает
+  смену снимка поля, а для запроса фокуса ещё и смену снимка окна.
+  `Action(InvalidPosition)` сообщает о неверной границе, `Action(Composing)`
+  о занятом IME выделении. Ответ UIA асинхронный.
   Подтверждайте результат повторным чтением.
 - Для собственного цикла Winit передайте в `WindowsTextAdapter::attach`
   ещё не показанное и не активированное окно или его `Arc`, первый снимок
@@ -72,8 +142,12 @@ IME изменения текста и выделения отклоняются
 ```powershell
 cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_text_access -j 1
 cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_text_access -j 1 -- --ime
+cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_text_group -j 1
+cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_text_group -j 1 -- --ime
 cargo +1.101.0 run --locked -p yuyib-ui-text --features windows-accessibility --example windows_text_access -j 1
+cargo +1.101.0 test --locked -p yuyib-app --features windows-accessibility --lib -j 1 selection_paints_only_its_field -- --ignored
 cargo +1.101.0 test --locked --release -p yuyib-app --features windows-accessibility --lib -j 1 selection_snapshot_cost -- --ignored --nocapture
+cargo +1.101.0 test --locked --release -p yuyib-app --features windows-accessibility --lib -j 1 group_update_cost -- --ignored --nocapture
 ```
 
 `native_text_access` использует `with_hidden_window` и проверяет окно
@@ -90,3 +164,15 @@ cargo +1.101.0 test --locked --release -p yuyib-app --features windows-accessibi
 синтетической композицией. Клиент проверяет режим чтения и сохранение
 выделения после отклонённой команды и изменения размера окна. Системный
 IME в скрытом окне не включается. На клиент отводится 20 секунд.
+
+`native_text_group` находит два поля с одинаковой меткой по `AutomationId`.
+Клиент проверяет отклонение выделения в неактивном поле, геометрию после
+изменения ширины, выделение и замену в каждом поле. Старые ссылки на скрытое
+и удалённое поля возвращают `ElementNotAvailableException`. После повторной
+регистрации ключа клиент сверяет новый `RuntimeId` и неизменный `RuntimeId`
+соседнего поля. Между правками приложение явно переключает сеанс.
+`--ime` проверяет защиту предварительного ввода в первом поле.
+`selection_paints_only_its_field` сверяет пиксели на отдельной текстуре WGPU
+после выделения, смены фокуса, скрытия и удаления полей.
+`group_update_cost` измеряет выделение и переходы по Tab вместе с обновлением
+дерева на восьми полях по 64 байта и по 16 КиБ без вызовов COM и отрисовки.

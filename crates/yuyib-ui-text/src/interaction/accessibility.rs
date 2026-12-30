@@ -1,4 +1,4 @@
-//! One editable field for AccessKit consumers. The editor owns the text.
+//! Editable fields for AccessKit consumers. Each editor owns its text.
 //!
 //! Build a [`TextSnapshot`] on the UI thread after focus, layout, scroll or text
 //! changes. Resolve an action against the snapshot that produced it. A snapshot
@@ -17,6 +17,8 @@ use super::{TextAffinity, TextLayout};
 use crate::{TextEditError, TextEditor, TextSelection};
 
 mod runs;
+mod window;
+pub use window::{FieldIdentity, MAX_WINDOW_FIELDS, WindowSnapshot};
 #[cfg(test)]
 mod tests;
 #[cfg(all(windows, feature = "windows-accessibility"))]
@@ -25,7 +27,8 @@ pub mod windows;
 const ROOT: NodeId = NodeId(1);
 /// Stable identifier of the editable node in this single-field tree.
 pub const FIELD: NodeId = NodeId(2);
-const FIRST_RUN: u64 = 3;
+#[cfg(test)]
+const FIRST_RUN: u64 = FIELD.0 + 1;
 
 /// Reasons why a field cannot be exposed or an external request cannot be applied.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,6 +130,17 @@ impl TextEditor {
         clip: Rect,
         scale: f64,
     ) -> Result<TextSnapshot, AccessError> {
+        self.build_snapshot(label, layout, clip, scale, None)
+    }
+
+    fn build_snapshot(
+        &self,
+        label: &str,
+        layout: TextLayout<'_>,
+        clip: Rect,
+        scale: f64,
+        identity: Option<FieldIdentity<'_>>,
+    ) -> Result<TextSnapshot, AccessError> {
         if label.trim().is_empty() || label.contains('\0') {
             return Err(AccessError::InvalidLabel);
         }
@@ -161,11 +175,15 @@ impl TextEditor {
             field.add_action(Action::SetTextSelection);
             field.add_action(Action::ReplaceSelectedText);
         }
+        let id = match identity {
+            Some(identity) => identity.identify(&mut field, self.is_focused(), stops.len())?,
+            None => FIELD,
+        };
         let mut root = Node::new(Role::Window);
-        root.set_children([FIELD]);
-        let mut nodes = vec![(ROOT, root), (FIELD, field)];
+        root.set_children([id]);
+        let mut nodes = vec![(ROOT, root), (id, field)];
         let runs = geometry.append_runs(text, stops, layout, &mut nodes)?;
-        let focus = if self.is_focused() { FIELD } else { ROOT };
+        let focus = if self.is_focused() { id } else { ROOT };
         let mut snapshot = TextSnapshot {
             tree: TreeUpdate {
                 nodes,
@@ -193,6 +211,12 @@ impl TextEditor {
 }
 
 impl TextSnapshot {
+    /// The editable node, distinct from its window root and text runs.
+    #[must_use]
+    pub fn field_node(&self) -> NodeId {
+        self.tree.nodes[1].0
+    }
+
     /// The full tree for activation or a subsequent update.
     #[must_use]
     pub const fn tree(&self) -> &TreeUpdate {
@@ -271,7 +295,7 @@ impl TextSnapshot {
             run -= 1;
         }
         Ok(TextPosition {
-            node: NodeId(FIRST_RUN + run as u64),
+            node: NodeId(self.field_node().0 + 1 + run as u64),
             character_index: i - self.runs[run].start,
         })
     }
@@ -290,7 +314,7 @@ impl TextSnapshot {
         let run = p
             .node
             .0
-            .checked_sub(FIRST_RUN)
+            .checked_sub(self.field_node().0 + 1)
             .and_then(|i| usize::try_from(i).ok())
             .and_then(|i| self.runs.get(i))
             .ok_or(AccessError::InvalidPosition)?;
@@ -319,7 +343,7 @@ impl TextSnapshot {
         Ok(ActionRequest {
             action: Action::SetTextSelection,
             target_tree: TreeId::ROOT,
-            target_node: FIELD,
+            target_node: self.field_node(),
             data: Some(ActionData::SetTextSelection(selection)),
         })
     }
@@ -350,13 +374,16 @@ impl TextSnapshot {
         editor: &TextEditor,
         request: &ActionRequest,
     ) -> Result<TextEditor, AccessError> {
-        if request.target_tree != TreeId::ROOT || request.target_node != FIELD {
+        if request.target_tree != TreeId::ROOT || request.target_node != self.field_node() {
             return Err(AccessError::WrongTarget);
+        }
+        if self.tree.nodes[1].1.is_disabled() {
+            return Err(AccessError::Edit(TextEditError::Unfocused));
         }
         if !Arc::ptr_eq(&self.stops, editor.display_stops())
             || self.input_epoch != editor.input_epoch
             || self.selection != editor.display_selection()
-            || (self.tree.focus == FIELD) != editor.is_focused()
+            || (self.tree.focus == self.field_node()) != editor.is_focused()
         {
             return Err(AccessError::StaleSnapshot);
         }

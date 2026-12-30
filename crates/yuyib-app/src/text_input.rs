@@ -1,4 +1,4 @@
-//! Optional Winit bridge for one native text field, in physical client pixels.
+//! Optional Winit bridge for native text fields, in physical client pixels.
 
 use std::mem;
 
@@ -18,6 +18,8 @@ use super::{ApplicationUiText, NativeUiTextConfig, NativeUiTextInitError, to_f32
 
 mod accessibility;
 mod host;
+#[cfg(all(windows, feature = "windows-accessibility"))]
+pub use host::{NativeTextGroup, TextFieldState, TextGroupError};
 mod paint;
 #[cfg(all(test, windows))]
 mod tests;

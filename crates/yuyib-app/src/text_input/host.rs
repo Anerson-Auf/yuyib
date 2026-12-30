@@ -18,6 +18,8 @@ use crate::{
 
 #[cfg(all(windows, feature = "windows-accessibility"))]
 mod access;
+#[cfg(all(windows, feature = "windows-accessibility"))]
+pub use access::group::{NativeTextGroup, TextFieldState, TextGroupError};
 
 impl Application {
     /// Runs one field in the application's existing event and presentation lifecycle.
@@ -31,7 +33,8 @@ impl Application {
     /// gain in `on_response`. For a retained `ViewState` route events through
     /// [`yuyib_input::WinitProfileAdapter::route_keyboard_event`] directly.
     /// For Windows UI Automation use `run_with_accessible_text_input` with
-    /// the `windows-accessibility` feature.
+    /// the `windows-accessibility` feature, or `run_with_accessible_text_group`
+    /// for several editors on one HWND.
     ///
     /// # Errors
     /// Returns the same lifecycle failures as [`Self::run`], plus field
@@ -72,7 +75,7 @@ impl Application {
     }
 
     fn run_field(
-        mut self,
+        self,
         input: NativeTextInput,
         bounds: impl Fn(Size) -> Rect,
         on_response: impl FnMut(&TextEditor, TextInputResponse),
@@ -86,13 +89,35 @@ impl Application {
             keys: TextKeyFilter::default(),
         }));
         let paint = Rc::clone(&field);
+        self.run_text(
+            Single {
+                field,
+                bounds,
+                on_response,
+            },
+            move |frame| {
+                let mut field = paint.borrow_mut();
+                field.failure = field.input.draw(frame).err();
+            },
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            access,
+        )
+    }
+
+    fn run_text(
+        mut self,
+        surface: impl TextSurface,
+        mut paint: impl FnMut(&mut yuyib_render::RenderFrame<'_>) + 'static,
+        #[cfg(all(windows, feature = "windows-accessibility"))] access: Option<
+            crate::WindowsTextAccess,
+        >,
+    ) -> Result<(), ApplicationError> {
         let mut previous = self.on_render.take();
         self.on_render = Some(Box::new(move |frame| {
             if let Some(callback) = &mut previous {
                 callback(frame);
             }
-            let mut field = paint.borrow_mut();
-            field.failure = field.input.draw(frame).err();
+            paint(frame);
         }));
 
         let event_loop = EventLoop::new().map_err(ApplicationError::EventLoop)?;
@@ -104,10 +129,8 @@ impl Application {
             #[cfg(all(windows, feature = "windows-accessibility"))]
             access: access.map(|config| access::Provider::new(config, event_loop.create_proxy())),
             app: ApplicationHost::new(self),
-            field,
-            bounds,
+            surface,
             clip: client_clip(PhysicalSize::new(0, 0)),
-            on_response,
         };
         let result = event_loop.run_app(&mut host);
         #[cfg(feature = "webview")]
@@ -185,14 +208,18 @@ impl Field {
 
 // ApplicationHost owns window creation, presentation and the runtime.
 // The restricted public event callback intentionally has no native window handle.
-struct TextHost<B, F> {
+struct TextHost<S> {
     // Drop the subclass before the application releases the HWND.
     #[cfg(all(windows, feature = "windows-accessibility"))]
     access: Option<access::Provider>,
     app: ApplicationHost,
+    surface: S,
+    clip: Rect,
+}
+
+struct Single<B, F> {
     field: Rc<RefCell<Field>>,
     bounds: B,
-    clip: Rect,
     on_response: F,
 }
 
@@ -203,13 +230,47 @@ fn client_clip(size: PhysicalSize<u32>) -> Rect {
     }
 }
 
-impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextHost<B, F> {
-    fn resize(&mut self, size: PhysicalSize<u32>) {
-        self.clip = client_clip(size);
-        if size.width == 0 || size.height == 0 {
+trait TextSurface {
+    fn resize(&mut self, clip: Rect, scale: f64);
+    // Returns (needs redraw and a new snapshot, consumed by the editors).
+    fn route(
+        &mut self,
+        event: &WindowEvent,
+        #[cfg(all(windows, feature = "windows-accessibility"))] access: Option<
+            &mut access::Provider,
+        >,
+    ) -> (bool, bool);
+    fn sync_ime(&mut self, window: &Window, clip: Rect);
+    fn take_failure(&mut self) -> Option<NativeUiTextError>;
+
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn resume(&mut self, focused: bool);
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn snapshot(
+        &mut self,
+        label: &str,
+        clip: Rect,
+    ) -> Result<access::WindowSnapshot, access::AccessError>;
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn action(&mut self, request: access::Request<'_>) -> Result<bool, access::AccessError>;
+}
+
+impl<B, F: FnMut(&TextEditor, TextInputResponse)> Single<B, F> {
+    fn respond(&mut self, response: TextInputResponse) -> bool {
+        if matches!(response, TextInputResponse::Ignored) {
+            return false;
+        }
+        (self.on_response)(self.field.borrow().input.editor(), response);
+        true
+    }
+}
+
+impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextSurface for Single<B, F> {
+    fn resize(&mut self, clip: Rect, _: f64) {
+        if clip.size.width == 0 || clip.size.height == 0 {
             return;
         }
-        let bounds = (self.bounds)(Size::new(size.width, size.height));
+        let bounds = (self.bounds)(clip.size);
         let mut field = self.field.borrow_mut();
         if let Err(error) = field.input.set_bounds(bounds) {
             (self.on_response)(
@@ -219,41 +280,85 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextHost<B, 
         }
     }
 
+    fn route(
+        &mut self,
+        event: &WindowEvent,
+        #[cfg(all(windows, feature = "windows-accessibility"))] access: Option<
+            &mut access::Provider,
+        >,
+    ) -> (bool, bool) {
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        if let Some(provider) = access {
+            let (response, consumed) = provider.route_native(&self.field, event);
+            return (self.respond(response), consumed);
+        }
+        let (response, consumed) = self.field.borrow_mut().route(event);
+        (self.respond(response), consumed)
+    }
+
+    fn sync_ime(&mut self, window: &Window, clip: Rect) {
+        self.field.borrow_mut().input.sync_ime(window, clip);
+    }
+
+    fn take_failure(&mut self) -> Option<NativeUiTextError> {
+        self.field.borrow_mut().failure.take()
+    }
+
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn resume(&mut self, focused: bool) {
+        self.field.borrow_mut().input.window_focused = focused;
+    }
+
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn snapshot(
+        &mut self,
+        label: &str,
+        clip: Rect,
+    ) -> Result<access::WindowSnapshot, access::AccessError> {
+        self.field
+            .borrow()
+            .input
+            .access_snapshot(label, clip)
+            .map(Into::into)
+    }
+
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn action(&mut self, request: access::Request<'_>) -> Result<bool, access::AccessError> {
+        let response = request.apply(&mut self.field.borrow_mut())?;
+        Ok(self.respond(response))
+    }
+}
+
+impl<S: TextSurface> TextHost<S> {
+    fn resize(&mut self, size: PhysicalSize<u32>, scale: f64) {
+        self.clip = client_clip(size);
+        self.surface.resize(self.clip, scale);
+    }
+
     fn sync_field(&mut self, _events: &ActiveEventLoop) {
         let Some(window) = &self.app.window else {
             return;
         };
-        self.field
-            .borrow_mut()
-            .input
-            .sync_ime(window.raw(), self.clip);
+        self.surface.sync_ime(window.raw(), self.clip);
         #[cfg(all(windows, feature = "windows-accessibility"))]
         if let Some(access) = &mut self.access
-            && let Err(error) = access.publish(&self.field, self.clip)
+            && let Err(error) = access.publish(&mut self.surface, self.clip)
         {
             self.app.fail(_events, error.into());
         }
     }
 
-    fn respond(&mut self, response: TextInputResponse) {
-        (self.on_response)(self.field.borrow().input.editor(), response);
+    fn redraw(&self) {
         if let Some(window) = &self.app.window {
             window.request_redraw();
         }
-    }
-
-    fn route_field(&mut self, event: &WindowEvent) -> (TextInputResponse, bool) {
-        #[cfg(all(windows, feature = "windows-accessibility"))]
-        if let Some(provider) = &mut self.access {
-            return provider.route_native(&self.field, event);
-        }
-        self.field.borrow_mut().route(event)
     }
 }
 
 impl NativeTextInput {
     /// Synchronizes the field's focus, cancellation and candidate position
-    /// with its Winit window. Use one field per window. Low-level hosts call
+    /// with its Winit window. Only one editor may drive the window IME at
+    /// a time. Disable IME on the old owner before switching. Low-level hosts call
     /// this after routing input, assistive actions, IME events and resizes.
     /// The clip is in physical client pixels.
     pub fn sync_ime(&mut self, window: &Window, clip: Rect) {
@@ -277,9 +382,7 @@ impl NativeTextInput {
     }
 }
 
-impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationHandler
-    for TextHost<B, F>
-{
+impl<S: TextSurface> ApplicationHandler for TextHost<S> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if events.exiting() {
             return;
@@ -291,7 +394,7 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationH
         }
         self.app.resumed(events);
         if let Some(window) = &self.app.window {
-            self.resize(window.physical_size());
+            self.resize(window.physical_size(), window.raw().scale_factor());
             self.sync_field(events);
         }
     }
@@ -301,16 +404,12 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationH
         if self.access.is_none() || self.app.window.is_none() || events.exiting() {
             return;
         }
-        let response = {
-            let mut field = self.field.borrow_mut();
-            field.keys.reset();
-            field.input.window_focused = false;
-            field.input.pointer = None;
-            field.input.modifiers = Default::default();
-            field.input.set_focused(false)
-        };
-        if !matches!(response, TextInputResponse::Ignored) {
-            self.respond(response);
+        if self
+            .surface
+            .route(&WindowEvent::Focused(false), self.access.as_mut())
+            .0
+        {
+            self.redraw();
         }
         self.sync_field(events);
     }
@@ -336,24 +435,23 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationH
             return;
         }
         match &event {
-            WindowEvent::Resized(size) => self.resize(*size),
-            WindowEvent::ScaleFactorChanged { .. } => self.resize(window.physical_size()),
+            WindowEvent::Resized(size) => self.resize(*size, window.raw().scale_factor()),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.resize(window.physical_size(), *scale_factor)
+            }
             WindowEvent::Destroyed => {
                 events.exit();
                 return;
             }
             _ => {}
         }
-        let (response, consumed) = self.route_field(&event);
-        let updated = matches!(
-            response,
-            TextInputResponse::Updated
-                | TextInputResponse::Blurred
-                | TextInputResponse::Submitted
-                | TextInputResponse::Cancelled
+        let (updated, consumed) = self.surface.route(
+            &event,
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            self.access.as_mut(),
         );
-        if !matches!(response, TextInputResponse::Ignored) {
-            self.respond(response);
+        if updated {
+            self.redraw();
         }
         if updated
             || matches!(
@@ -369,7 +467,7 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationH
         if !consumed && !events.exiting() {
             self.app.window_event(events, id, event);
         }
-        if let Some(error) = self.field.borrow_mut().failure.take() {
+        if let Some(error) = self.surface.take_failure() {
             self.app.fail(
                 events,
                 ApplicationError::Ui(ApplicationUiError::TextRender(error)),

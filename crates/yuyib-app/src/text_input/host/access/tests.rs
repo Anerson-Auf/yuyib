@@ -11,8 +11,10 @@ use yuyib_platform::{
         window::WindowId,
     },
 };
-use yuyib_ui_text::TextAffinity;
+use yuyib_ui::Size;
+use yuyib_ui_text::{TextAffinity, TextEditor};
 
+use super::super::Single;
 use super::*;
 use crate::{
     Application, ApplicationError, ApplicationHost, ApplicationUiError,
@@ -225,15 +227,17 @@ fn one_provider_survives_repeated_resume_minimize_and_suspend() {
             field.handle_window_event(&WindowEvent::Ime(Ime::Preedit("東".into(), None)));
             let mut host = TextHost {
                 app: ApplicationHost::new(Application::new().window(config)),
-                field: Rc::new(RefCell::new(Field {
-                    input: field,
-                    failure: None,
-                    keys: Default::default(),
-                })),
-                bounds: |_: Size| bounds(),
+                surface: Single {
+                    field: Rc::new(RefCell::new(Field {
+                        input: field,
+                        failure: None,
+                        keys: Default::default(),
+                    })),
+                    bounds: |_: Size| bounds(),
+                    on_response: |_: &TextEditor, _: TextInputResponse| {},
+                },
                 clip: Rect::default(),
                 access: Some(self.0.take().unwrap()),
-                on_response: |_: &TextEditor, _: TextInputResponse| {},
             };
             host.resumed(events);
             assert!(host.app.failure.is_none(), "{:?}", host.app.failure);
@@ -244,20 +248,24 @@ fn one_provider_survives_repeated_resume_minimize_and_suspend() {
             let adapter = host.access.as_ref().unwrap().adapter.as_ref().unwrap();
             assert!(Arc::ptr_eq(window.raw(), adapter.window()));
             assert!(!window.raw().has_focus() && window.raw().is_visible() == Some(false));
-            assert!(!host.field.borrow().input.ime_requested);
+            assert!(!host.surface.field.borrow().input.ime_requested);
             let minimized = WindowEvent::Resized(PhysicalSize::new(0, 0));
             host.window_event(events, id, minimized);
             assert_eq!(host.clip.size, Size::new(0, 0));
             host.suspended(events);
-            assert_eq!(host.field.borrow().input.editor().display_text(), "ёж");
+            assert_eq!(
+                host.surface.field.borrow().input.editor().display_text(),
+                "ёж"
+            );
             host.resumed(events);
             assert_ne!(host.clip.size, Size::new(0, 0));
-            assert!(!host.field.borrow().input.editor().is_focused());
+            assert!(!host.surface.field.borrow().input.editor().is_focused());
             assert!(host.app.failure.is_none());
             host.exiting(events);
             assert!(host.access.is_none());
             // The same still-hidden window can accept a new adapter only after teardown.
             let view = host
+                .surface
                 .field
                 .borrow()
                 .input

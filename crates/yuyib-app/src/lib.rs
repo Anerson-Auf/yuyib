@@ -74,6 +74,8 @@ pub use yuyib_ui_render::{UiDrawList, UiImageDrawList, UiVisualStyle};
 
 #[cfg(feature = "ui-text")]
 mod text_input;
+#[cfg(all(windows, feature = "windows-accessibility"))]
+pub use text_input::{NativeTextGroup, TextFieldState, TextGroupError};
 #[cfg(feature = "ui-text")]
 pub use text_input::{NativeTextInput, TextInputResponse};
 #[cfg(all(windows, feature = "windows-accessibility"))]

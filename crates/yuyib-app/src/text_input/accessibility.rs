@@ -6,7 +6,7 @@ use yuyib_ui_text::accessibility::{
 
 use super::{NativeTextInput, TextEditError, TextInputResponse};
 
-fn physical(rect: Rect) -> AccessRect {
+pub(super) fn physical(rect: Rect) -> AccessRect {
     let x = f64::from(rect.origin.x);
     let y = f64::from(rect.origin.y);
     AccessRect::new(

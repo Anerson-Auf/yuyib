@@ -1,7 +1,7 @@
 use accesskit::{Node, NodeId, Rect, Role, TextDirection};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{AccessError, FIRST_RUN, Range, TextLayout, TextSelection};
+use super::{AccessError, Range, TextLayout, TextSelection};
 
 pub(super) struct Geometry {
     pub(super) clip: Rect,
@@ -14,10 +14,6 @@ struct Cell {
     rtl: bool,
     left: f64,
     right: f64,
-}
-
-fn run_id(index: usize) -> NodeId {
-    NodeId(FIRST_RUN + index as u64)
 }
 
 fn valid(rect: Rect) -> bool {
@@ -161,6 +157,8 @@ impl Geometry {
         layout: TextLayout<'_>,
         nodes: &mut Vec<(NodeId, Node)>,
     ) -> Result<Vec<Range<usize>>, AccessError> {
+        let NodeId(field) = nodes[1].0;
+        let run_id = |index: usize| NodeId(field + 1 + index as u64);
         let cells = self.cells(layout, stops)?;
         let mut words = text.unicode_word_indices().map(|(i, _)| i).peekable();
         let mut ranges = Vec::new();
