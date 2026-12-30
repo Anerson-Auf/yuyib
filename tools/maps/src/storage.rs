@@ -54,7 +54,7 @@ fn tmx_target(path: &Path) -> Result<PathBuf> {
     }
     Ok(directory(path)?.join(path.file_name().ok_or("Укажите имя карты")?))
 }
-fn stage(path: &Path, content: &[u8]) -> Result<NamedTempFile> {
+pub(crate) fn stage(path: &Path, content: &[u8]) -> Result<NamedTempFile> {
     let mut file = NamedTempFile::new_in(directory(path)?).map_err(|e| e.to_string())?;
     file.write_all(content)
         .and_then(|_| file.as_file().sync_all())

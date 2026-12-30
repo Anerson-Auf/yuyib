@@ -10,6 +10,7 @@ mod inspect;
 mod route;
 mod schema;
 mod storage;
+pub mod world;
 
 pub use assets::{AssetIssue, AssetReport, check_assets};
 pub use atlas::{Atlas, encode_rgba, valid_name as validate_png_name};

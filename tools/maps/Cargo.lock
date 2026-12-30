@@ -4628,6 +4628,7 @@ dependencies = [
  "yuyib-game-2d",
  "yuyib-gltf",
  "yuyib-model",
+ "yuyib-profile-2d",
  "yuyib-tiled",
  "zip",
 ]
@@ -4667,6 +4668,24 @@ version = "0.1.0"
 dependencies = [
  "windows-sys 0.59.0",
  "winit",
+]
+
+[[package]]
+name = "yuyib-profile-2d"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "serde",
+ "serde_json",
+ "yuyib-2d",
+ "yuyib-assets",
+ "yuyib-ecs",
+ "yuyib-game-2d",
+ "yuyib-image",
+ "yuyib-platform",
+ "yuyib-render",
+ "yuyib-render-2d",
+ "yuyib-tiled",
 ]
 
 [[package]]

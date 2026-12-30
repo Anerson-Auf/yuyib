@@ -1,0 +1,225 @@
+use mapkit::{
+    Cell, Document, Layer,
+    world::{Address, Manifest, Tile, WorldDocument, WorldError},
+};
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::{TempDir, tempdir};
+
+fn fixture() -> (TempDir, PathBuf) {
+    let dir = tempdir().unwrap();
+    for file in ["survey.tmx", "upper.tmx", "post07.png", "levels.yworld"] {
+        fs::copy(Path::new("examples").join(file), dir.path().join(file)).unwrap();
+    }
+    let project = dir.path().join("levels.yworld");
+    (dir, project)
+}
+
+fn cli(input: &Path, code: i32) -> Value {
+    let result = Command::new(env!("CARGO_BIN_EXE_mapcheck"))
+        .args(["world", "--json"])
+        .arg(input)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(code), "{result:?}");
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn build_rename_reorder_reopen_and_remove_only_the_reference() {
+    let (dir, sample) = fixture();
+    let mut doc = WorldDocument::from_map(&dir.path().join("survey.tmx")).unwrap();
+    assert!(doc.changed());
+    assert!(doc.save().is_err());
+    let archive = doc.manifest().clone();
+    assert!(doc.add_map(&dir.path().join("absent.tmx"), "Верх").is_err());
+    assert!(doc.add_map(&dir.path().join("upper.tmx"), "Этаж1").is_err());
+    assert!(
+        doc.add_map(Path::new("examples/upper.tmx"), "Верх")
+            .is_err()
+    );
+    assert_eq!(doc.manifest(), &archive);
+    doc.rename_level(0, "Тоннель").unwrap();
+    doc.add_map(&dir.path().join("upper.tmx"), "Верх").unwrap();
+    let upper = doc.sheet(1).unwrap();
+    assert_eq!(upper.grid(), [17, 11]);
+    assert_eq!(upper.tile([8, 5]), Some(Tile::Wall));
+    assert!(!upper.walkable([8, 5]));
+    assert_eq!(upper.tile([u32::MAX, 0]), None);
+    let links = Manifest::parse(&fs::read(&sample).unwrap()).unwrap();
+    doc.replace(links).unwrap();
+    doc.rename_level(1, "Мост").unwrap();
+    assert!(doc.rename_level(0, "Мост").is_err());
+    let mut current = doc.manifest().clone();
+    assert_eq!(current.portals[0].from.level, "Мост");
+    assert_eq!(current.portals[1].to.level, "Мост");
+    let trip = current.route.as_ref().unwrap();
+    assert_eq!(
+        (trip.goal.level.as_str(), trip.start.level.as_str()),
+        ("Мост", "Мост")
+    );
+    current.levels.reverse();
+    doc.replace(current).unwrap();
+    assert_eq!(doc.plan().unwrap().floors[0].exits[&[6, 5]], (1, [4, 14]));
+    assert!(doc.save_as(&sample).is_err());
+    let path = dir.path().join("Север 1.yworld");
+    doc.save_as(&path).unwrap();
+    assert!(!doc.changed());
+    let mut doc = WorldDocument::open(&path).unwrap();
+    assert_eq!(doc.plan().unwrap().steps(), Some(35));
+    doc.remove_level(0).unwrap();
+    assert!(doc.changed());
+    assert!(doc.manifest().route.is_none());
+    assert!(doc.manifest().portals.is_empty());
+    assert!(doc.remove_level(0).is_err());
+    doc.save().unwrap();
+    assert!(!doc.changed());
+    assert_eq!(cli(&path, 0)["status"], "ready");
+    assert_eq!(
+        fs::read(dir.path().join("upper.tmx")).unwrap(),
+        include_bytes!("../examples/upper.tmx").as_slice()
+    );
+}
+
+#[test]
+fn cli_distinguishes_a_blocked_link_an_impossible_trip_and_an_invalid_file() {
+    let (_dir, path) = fixture();
+    let report = cli(&path, 0);
+    assert_eq!(report["status"], "found");
+    assert_eq!(report["steps"], 35);
+    let visits = report["visits"].as_array().unwrap();
+    assert_eq!(visits.len(), 3);
+    assert_eq!(visits[0]["level"], "Верх");
+    assert_eq!(visits[1]["level"], "Тоннель");
+    assert_eq!(visits[2]["level"], "Верх");
+    assert_eq!(
+        visits
+            .iter()
+            .map(|v| v["cells"].as_array().unwrap().len())
+            .sum::<usize>(),
+        36
+    );
+    let mut invalid = Manifest::parse(&fs::read(&path).unwrap()).unwrap();
+    let route = invalid.route.as_mut().unwrap();
+    std::mem::swap(&mut route.start, &mut route.goal);
+    fs::write(&path, invalid.encode().unwrap()).unwrap();
+    assert_eq!(cli(&path, 1)["status"], "unreachable");
+    invalid.portals[0].from.cell = [8, 5];
+    fs::write(&path, invalid.encode().unwrap()).unwrap();
+    assert_eq!(cli(&path, 1)["status"], "blocked_portal");
+    let mut doc = WorldDocument::open(&path).unwrap();
+    assert!(matches!(doc.plan(), Err(WorldError::BlockedPortal(0))));
+    let bytes = fs::read(&path).unwrap();
+    assert!(doc.save().is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let mut fixed = doc.manifest().clone();
+    fixed.portals[0].from.cell = [6, 5];
+    fixed.portals[1].two_way = true;
+    doc.replace(fixed).unwrap();
+    doc.save().unwrap();
+    assert_eq!(cli(&path, 0)["steps"], 35);
+    fs::write(&path, b"{}").unwrap();
+    assert_eq!(cli(&path, 2)["status"], "invalid");
+}
+
+#[test]
+fn rejects_stale_map_atlas_or_project_without_throwing_away_edits() {
+    let (dir, path) = fixture();
+    let mut doc = WorldDocument::open(&path).unwrap();
+    doc.rename_level(0, "Подвал").unwrap();
+    let mut map = Document::open(&dir.path().join("upper.tmx")).unwrap();
+    assert!(map.map.paint(Layer::Walls, Cell::new(8, 5), false));
+    map.save().unwrap();
+    assert!(doc.save().is_err());
+    assert!(doc.changed());
+    let zip = dir.path().join("stale.zip");
+    assert!(doc.export_zip(&zip).is_err());
+    assert!(!zip.exists());
+    doc.reload_maps().unwrap();
+    assert_eq!(doc.plan().unwrap().steps(), Some(10));
+    assert_eq!(doc.manifest().levels[0].id, "Подвал");
+    doc.save().unwrap();
+    let atlas = dir.path().join("post07.png");
+    let original = fs::read(&atlas).unwrap();
+    fs::write(&atlas, b"broken image").unwrap();
+    assert!(doc.save().is_err());
+    assert!(doc.reload_maps().is_err());
+    assert_eq!(doc.plan().unwrap().steps(), Some(10));
+    fs::write(&atlas, original).unwrap();
+    fs::write(&path, b"external edits").unwrap();
+    assert!(doc.save().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"external edits");
+    let copy = dir.path().join("copy.yworld");
+    doc.save_as(&copy).unwrap();
+    assert_eq!(cli(&copy, 0)["steps"], 10);
+}
+
+#[test]
+fn bundles_shared_sources_once_and_runs_without_sidecars() {
+    let (dir, path) = fixture();
+    let mut doc = WorldDocument::open(&path).unwrap();
+    doc.add_map(&dir.path().join("upper.tmx"), "Балкон")
+        .unwrap();
+    let archive = dir.path().join("world.zip");
+    doc.export_zip(&archive).unwrap();
+    let bytes = fs::read(&archive).unwrap();
+    assert!(doc.export_zip(&archive).is_err());
+    assert_eq!(fs::read(&archive).unwrap(), bytes);
+    assert!(doc.export_zip(&dir.path().join("bad.tmx")).is_err());
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(zip.len(), 3);
+    let extracted = tempdir().unwrap();
+    for file in ["world.yworld", "level-1.ypack", "level-2.ypack"] {
+        let mut reader = zip.by_name(file).unwrap();
+        let mut output = fs::File::create_new(extracted.path().join(file)).unwrap();
+        std::io::copy(&mut reader, &mut output).unwrap();
+    }
+    let packaged = extracted.path().join("world.yworld");
+    let loaded = WorldDocument::open(&packaged).unwrap();
+    assert_eq!(loaded.plan().unwrap(), doc.plan().unwrap());
+    assert_eq!(
+        loaded.manifest().levels[1].map,
+        loaded.manifest().levels[2].map
+    );
+    assert_eq!(cli(&packaged, 0)["steps"], 35);
+    let target = tempdir().unwrap();
+    let shot = loaded.snapshot(target.path()).unwrap();
+    assert_eq!(fs::read(&packaged).unwrap(), fs::read(&shot).unwrap());
+    assert!(loaded.snapshot(target.path()).is_err());
+    let broken = extracted.path().join("level-1.ypack");
+    fs::write(&broken, b"bad").unwrap();
+    assert!(WorldDocument::open(&packaged).is_err());
+    assert!(
+        loaded
+            .export_zip(&extracted.path().join("bad.zip"))
+            .is_err()
+    );
+    assert_eq!(cli(&shot, 0)["steps"], 35);
+}
+
+#[test]
+fn a_new_invalid_exit_does_not_replace_the_active_project() {
+    let (dir, path) = fixture();
+    let mut doc = WorldDocument::open(&path).unwrap();
+    let before = doc.manifest().clone();
+    let mut ambiguous = before.clone();
+    ambiguous.portals[1].from = Address {
+        level: "Тоннель".into(),
+        cell: [4, 14],
+    };
+    assert!(doc.replace(ambiguous).is_err());
+    let mut outside = before.clone();
+    outside.levels[0].map = "../other.tmx".into();
+    assert!(doc.replace(outside).is_err());
+    assert_eq!(doc.manifest(), &before);
+    assert!(!doc.changed());
+    let folder = tempdir().unwrap();
+    assert!(doc.save_as(&folder.path().join("move.yworld")).is_err());
+    assert!(doc.save_as(&dir.path().join("overwrite.tmx")).is_err());
+    assert!(doc.save_as(&dir.path().join("NUL.yworld")).is_err());
+    assert!(!doc.changed());
+}
