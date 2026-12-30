@@ -1,8 +1,9 @@
-//! Bounded encoded-audio sources and explicit default-device playback.
+//! Bounded encoded clips, prepared spatial voices and explicit device playback.
 //!
-//! `AudioClip` owns encoded bytes and opens no device. Its decode method creates
-//! a one-use `DecodedAudio` stream without output lifecycle effects. `AudioEngine`
-//! then owns one explicit default output device and mixes decoded sources.
+//! Use [`AudioMixer::headless`] for deterministic stereo output and
+//! [`AudioEngine::mixer`] for the same mix on the default device.
+//! Encoded clips and preparation need no device. Streaming playback shares
+//! master gain but retains its independent decoder and handle lifecycle.
 //!
 //! Rodio 0.22.2 is compiled with playback plus WAV PCM, MP3, Ogg Vorbis and
 //! FLAC decoding only. MP4/AAC, recording, dithering/noise and other optional
@@ -12,6 +13,7 @@
 //! policy.
 
 #![forbid(unsafe_code)]
+#![doc = include_str!("../README.md")]
 
 use std::{
     error::Error,
@@ -22,6 +24,22 @@ use std::{
 };
 
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
+
+mod buffer;
+mod error;
+mod mixer;
+mod output;
+mod spatial;
+
+pub use buffer::PreparedAudio;
+pub use error::MixError;
+pub use mixer::{
+    AudioMixer, AudioVoice, MASTER_BUS, MAX_BLOCK_FRAMES, MAX_BUS_NAME_BYTES, MixerLimits,
+    MixerOutput, MixerStats, VoiceOptions,
+};
+pub use spatial::{AudioListener, SpatialSource};
+
+use output::EngineMix;
 
 type RodioDecoder = Decoder<Cursor<Arc<[u8]>>>;
 
@@ -250,6 +268,8 @@ impl DecodedAudio {
 pub enum AudioOutputError {
     /// Rodio/CPAL could not find or open a usable output stream.
     Backend(rodio::DeviceSinkError),
+    /// Invalid mixer limits or an unsupported output rate.
+    Mixer(MixError),
 }
 
 impl fmt::Display for AudioOutputError {
@@ -258,6 +278,7 @@ impl fmt::Display for AudioOutputError {
             Self::Backend(error) => {
                 write!(formatter, "audio output initialisation failed: {error}")
             }
+            Self::Mixer(error) => write!(formatter, "audio mixer initialisation failed: {error}"),
         }
     }
 }
@@ -266,6 +287,7 @@ impl Error for AudioOutputError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Backend(error) => Some(error),
+            Self::Mixer(error) => Some(error),
         }
     }
 }
@@ -274,7 +296,8 @@ impl Error for AudioOutputError {
 ///
 /// Dropping this value stops attached playback. No global singleton is used.
 pub struct AudioEngine {
-    output: MixerDeviceSink,
+    _output: MixerDeviceSink,
+    mix: EngineMix,
 }
 
 impl AudioEngine {
@@ -284,18 +307,44 @@ impl AudioEngine {
     ///
     /// Returns `AudioOutputError` if no usable output device or stream exists.
     pub fn open_default() -> Result<Self, AudioOutputError> {
+        Self::open_default_with_limits(MixerLimits::default())
+    }
+
+    /// Opens the default device after validating the prepared voice budgets.
+    ///
+    /// # Errors
+    ///
+    /// Returns an output error for invalid limits, backend failure or
+    /// an unsupported device sample rate.
+    pub fn open_default_with_limits(limits: MixerLimits) -> Result<Self, AudioOutputError> {
+        limits.validate().map_err(AudioOutputError::Mixer)?;
         let mut output =
             DeviceSinkBuilder::open_default_sink().map_err(AudioOutputError::Backend)?;
         output.log_on_drop(false);
-        Ok(Self { output })
+        let mix = EngineMix::attach(
+            output.mixer(),
+            output.config().channel_count(),
+            output.config().sample_rate(),
+            limits,
+        )
+        .map_err(AudioOutputError::Mixer)?;
+        Ok(Self {
+            _output: output,
+            mix,
+        })
     }
 
-    /// Attaches one decoded source and returns a controlled playback handle.
+    /// Controls prepared voices and the master bus for this device.
+    #[must_use]
+    pub fn mixer(&self) -> &AudioMixer {
+        &self.mix.controller
+    }
+
+    /// Streams a decoded source through master, outside the prepared voice budgets.
+    /// Use [`AudioMixer::prepare`] and [`AudioMixer::play`] for bounded playback.
     #[must_use]
     pub fn play(&self, source: DecodedAudio) -> AudioPlaybackHandle {
-        let player = Player::connect_new(self.output.mixer());
-        player.append(source.decoder);
-        AudioPlaybackHandle { player }
+        self.mix.play(source)
     }
 
     /// Decodes a clip and starts one controlled playback instance.
