@@ -46,6 +46,31 @@ Ctrl+O или перетащите файл на `yuyib-viewer.exe`. Первы�
 Enter переводят на другой этаж. Формат и ограничения описаны в
 [руководстве](../../docs/site/src/guides/scene-views.md#маршрут-между-этажами).
 
+## Редактор этажей
+
+Нажмите Ctrl+Shift+L или запустите
+`yuyib-map-studio.exe --world examples/levels.yworld`. В этом режиме Ctrl+O
+открывает проект, Ctrl+N начинает новый с одной карты. Выберите первый TMX
+или YPACK, добавьте второй из той же папки. Нажмите B для двусторонней связи
+или D для односторонней. Укажите по клетке на двух этажах. С помощью P
+задайте начало и конец пути. F5 откроет снимок с активного этажа.
+
+Ctrl+S сохраняет описание проекта рядом с картами. Ctrl+R обновляет карты
+с диска. Ctrl+E собирает ZIP из YWORLD и встроенных атласов в отдельных
+пакетах YPACK. Распакуйте архив целиком. В [руководстве](../../docs/site/src/guides/map-studio.md#связать-этажи)
+показаны выбор, отмена и повторная проверка пути.
+
+```powershell
+mapcheck world examples/levels.yworld
+mapcheck world --json examples/levels.yworld
+mapcheck bundle examples/levels.yworld two-floors.zip
+```
+
+Команда `world` возвращает код 0 для корректного проекта со статусом
+`ready` или `found`, 1 для `blocked_portal` или `unreachable`, 2 для
+ошибки чтения или проверки данных. В массиве `visits` каждое посещение
+этажа записано отдельно. Для `bundle` выберите новое имя файла.
+
 ## Просмотр без исходников
 
 В редакторе нажмите Ctrl+E и выберите YPACK. Для сохранённого плана используйте
@@ -85,6 +110,8 @@ mapcheck route --json examples/survey.tmx "3,14" "22,14"
 | --- | --- |
 | `mapcheck demo sample.tmx` | План 26 × 18 с восемью точками и ссылкой |
 | `mapcheck route sample.tmx origin target` | Кратчайший путь по четырём направлениям |
+| `mapcheck world --json levels.yworld` | Переходы, путь и последовательность этажей |
+| `mapcheck bundle levels.yworld delivery.zip` | Переносимый проект с картами YPACK |
 | `mapcheck new plan.tmx 8 6` | План с заполненным полом |
 | `mapcheck check a.tmx b.tmx` | Проверка нескольких файлов за один запуск |
 | `mapcheck check --strict --json a.tmx` | Машиночитаемый отчёт с учётом предупреждений |
@@ -169,7 +196,7 @@ cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 cargo test --locked -p yuyib-map-studio map_layout_and_sprite_editors -- --ignored --test-threads=1
 ```
 
-Для сквозного теста F5 соберите `scene_views` в корне, как указано выше. Из `tools/maps` выполните `cargo test --locked -p yuyib-map-studio --no-run` и скопируйте собранный `scene_views.exe` рядом с тестовым файлом из строки `Executable`. Запустите `cargo test --locked -p yuyib-map-studio --bin yuyib-map-studio app::preview::tests -- --ignored`. Тест передаёт несохранённую карту дочернему процессу и получает PNG на GPU без открытия окна.
+Для сквозного теста F5 соберите `scene_views` в корне, как указано выше. Из `tools/maps` выполните `cargo test --locked -p yuyib-map-studio --no-run` и скопируйте собранный `scene_views.exe` рядом с тестовым файлом из строки `Executable`. Запустите `cargo test --locked -p yuyib-map-studio --bin yuyib-map-studio app::preview::tests -- --ignored`. Тесты передают несохранённую карту и проект этажей дочернему процессу и проверяют PNG с обеих камер на GPU без открытия окна.
 
 Для отдельной проверки импорта выполните `cargo test --locked -p yuyib-map-tools --test yuyib`. Для проверки интерфейса используйте [сценарий редактора](studio/docs/ACCEPTANCE.md).
 

@@ -69,6 +69,10 @@
    проходит через тоннель за 35 шагов. В обеих камерах маршрут обрывается
    у стены. Нажатие Enter следует выбранной связи. Поиск по сеткам без
    окна показан в [level_route](../../crates/yuyib-profile-2d/examples/level_route.rs).
+6. [Изменить связи](../site/src/guides/map-studio.md#связать-этажи) через
+   Ctrl+Shift+L. После удаления второго выхода обход пропадает. Отменить
+   удаление, собрать ZIP и распаковать в чистую папку. Для обоих проектов
+   `mapcheck world --json` должен вернуть 35 шагов и те же три участка пути.
 
 В [Windows CI](../../.github/workflows/map-tools.yml) отдельно проверяется
 workspace `tools/maps`. Проверки окна просмотра, рендера интерфейса и теней
@@ -210,7 +214,7 @@ visual regression, resize/resource lifecycle tests и согласованный
 | Направление | Проверка | Граница |
 | --- | --- | --- |
 | [2D и текстуры](https://github.com/Anerson-Auf/yuyib/pull/16) | `visual_regression_2d`, `tile_array_2d`, `sprite_array_2d` | Свет после изменения размера, выбор слоя и уровня детализации, объединение тайлов и спрайтов |
-| [Сцены и таймеры](https://github.com/Anerson-Auf/yuyib/pull/18) | `render_reference_3d`, `gpu_timings`, `ssao_bilateral` | Улица, интерьер, стекло, свечение и границы затенения на DX12 и Vulkan |
+| [Сцены и таймеры](https://github.com/Anerson-Auf/yuyib/pull/18) | `render_reference_3d`, `gpu_timings`, `ssao_bilateral`, `color_lut`, `hdr_bloom`, `fxaa_views` | Улица, интерьер, стекло, границы затенения, свечение и сглаживание соседних камер на DX12 и Vulkan |
 | [Геометрия и тени](https://github.com/Anerson-Auf/yuyib/pull/19) | `mesh_instancing`, `pbr_instancing`, `skinned_shadows`, `shadow_cascades` | Сравнение с одиночными вызовами, анимированные меши, движение камеры между каскадами на тестовой улице |
 
 Эти проверки дополняют M2. Для приёмки нужны повторяемые замеры на выбранной
@@ -240,7 +244,7 @@ Evidence:
 
 - full reverse dependency graph + editor hot-reload UI / file watchers;
 - shipping build without source importers (cooked-only feature);
-- persist `ImportReport` in cook blob (`gltf::mesh::Mode` serde);
+- [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19) проверяет сохранение `ImportReport` через `cook_report write` и `cook_report read` в двух процессах.
 - cook-time oversized primitive split + camera/zone residency budgets;
 - validated CSM, TAA/SMAA, GTAO, cooked 3D LUT, true GPU mesh instancing,
   GPU timestamp queries, broader UBO rings;
@@ -284,6 +288,10 @@ Rapier KCC — separate from top-down `KinematicSpriteController2d`).
 В [PR №16](https://github.com/Anerson-Auf/yuyib/pull/16) пример `convex_tiles_2d`
 проверяет выпуклые препятствия, датчик и точный луч на наклонной поверхности.
 Для этого примера включите `rapier2d` в пакете `yuyib-physics`.
+В том же PR `shape_cast_2d` проверяет прохождение круга и капсулы через
+проём, его расширение, отмену и повтор. В [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19)
+пример `physics_3d_lowlevel --query-bench` измеряет перемещение капсул.
+Для управления через `RapierCharacter3d` включите `rapier` в `yuyib-profile-3d`.
 
 **v2.0 polish (do not block):** editor physics UI, replacing character mesh
 queries with backend mesh queries.
@@ -384,7 +392,9 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
 
 В [PR №17](https://github.com/Anerson-Auf/yuyib/pull/17) примеры
 `input_profile` и `keyboard_routing` проверяют сохранение раскладки и приоритеты
-ввода. Остаются проверка физического геймпада и работа системной IME.
+ввода. В `atlas_updates` сравниваются попиксельно кадры после полной
+и частичной загрузки глифов. Остаются проверка физического геймпада
+и работа системной IME.
 В [PR №18](https://github.com/Anerson-Auf/yuyib/pull/18) пример `spatial_mixer`
 проверяет слушателя, источники и шины в памяти. Для приёмки остаётся вывод на
 устройство. У WebView открыты передача фокуса, ввод, доступность и выбор API.
@@ -400,7 +410,10 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
    [Проверка ломаных и объектов с GID](https://github.com/Anerson-Auf/yuyib/pull/15)
    охватывает JSON и TMX. В том же PR примеры `pack_chunks` и `load_chunks`
    проверяют чтение видимых областей из YPACK с ограничением памяти кэша.
-   Загрузчик работает синхронно и собирается без импортёров исходных карт.
+   Вместе с `pack_chunks --atlas` пример `stream_chunks` загружает окна
+   в фоне без исходных карт и соседнего PNG. Оба читателя собираются без
+   импортёров исходных карт. Пример `tiled_contours` проверяет координаты
+   контуров и разбиение вогнутого препятствия на треугольники.
    В LDtk используется квадратная сетка.
 2. Source 1 VMF material/UV/entity completion;
 3. BSP/VPK/lightmaps/displacements/props;

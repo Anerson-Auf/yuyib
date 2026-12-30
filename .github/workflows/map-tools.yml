@@ -11,6 +11,10 @@ on:
       - "crates/yuyib-profile-2d/src/map_camera.rs"
       - "crates/yuyib-profile-2d/src/level_nav*"
       - "crates/yuyib-profile-2d/src/level_nav/**"
+      - "crates/yuyib-profile-2d/src/world_*"
+      - "crates/yuyib-profile-2d/src/world_*/**"
+      - "crates/yuyib-profile-2d/Cargo.toml"
+      - "crates/yuyib/Cargo.toml"
       - "crates/yuyib-app/src/lib.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
       - "crates/yuyib-render-3d/src/picking.rs"
@@ -27,6 +31,10 @@ on:
       - "crates/yuyib-profile-2d/src/map_camera.rs"
       - "crates/yuyib-profile-2d/src/level_nav*"
       - "crates/yuyib-profile-2d/src/level_nav/**"
+      - "crates/yuyib-profile-2d/src/world_*"
+      - "crates/yuyib-profile-2d/src/world_*/**"
+      - "crates/yuyib-profile-2d/Cargo.toml"
+      - "crates/yuyib/Cargo.toml"
       - "crates/yuyib-app/src/lib.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
       - "crates/yuyib-render-3d/src/picking.rs"
@@ -74,6 +82,29 @@ jobs:
             cargo run --locked -p yuyib-map-tools --bin mapcheck -- check --strict --schema examples/survey.schema.json (Join-Path examples $map)
             if ($LASTEXITCODE) { throw "Invalid floor $map" }
           }
+      - name: Validate an isolated world bundle
+        shell: pwsh
+        run: |
+          $bin = 'target/debug/mapcheck.exe'
+          $world = 'examples/levels.yworld'
+          $before = & $bin world --json $world | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$before.ready -or $before.steps -ne 35 -or $before.visits.Count -ne 3 -or $before.portals -ne 2) {
+            throw 'Unexpected route in the source world'
+          }
+          $bundle = Join-Path $env:RUNNER_TEMP 'two-floors.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'two-floors'
+          & $bin bundle $world $bundle
+          if ($LASTEXITCODE) { throw 'World export failed' }
+          Expand-Archive -LiteralPath $bundle -DestinationPath $dest
+          $files = (Get-ChildItem -LiteralPath $dest -Recurse -File | Sort-Object Name).Name
+          if (($files -join ',') -ne 'level-1.ypack,level-2.ypack,world.yworld') {
+            throw 'Unexpected bundle contents'
+          }
+          $after = & $bin world --json (Join-Path $dest 'world.yworld') | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$after.ready -or $after.steps -ne $before.steps -or
+              ($before.visits | ConvertTo-Json -Compress -Depth 6) -cne ($after.visits | ConvertTo-Json -Compress -Depth 6)) {
+            throw 'Route changed after extracting the archive'
+          }
       - name: Load the layout and advance the sprite animation
         run: cargo run --locked -p yuyib-map-studio --example load_design -- examples/panel.yui examples/rotor.ysprite
       - name: Check the paired 2D and 3D views without a GPU
@@ -81,7 +112,7 @@ jobs:
         run: cargo test --locked -p yuyib --no-default-features --features game,two-d,three-d --example scene_views --target-dir tools/maps/target
       - name: Check cameras and inter-floor paths
         working-directory: .
-        run: cargo test --locked -p yuyib-profile-2d --lib --target-dir tools/maps/target
+        run: cargo test --locked -p yuyib-profile-2d --features world-maps --lib --target-dir tools/maps/target
       - name: Check transformed normals and 3D picking
         working-directory: .
         run: 'cargo test --locked -p yuyib-render-3d --lib --target-dir tools/maps/target -- normal_matrix_ picking::'

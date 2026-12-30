@@ -102,6 +102,13 @@ cargo run -p yuyib --no-default-features --features game,two-d,three-d --example
 просмотр начинается с точки отправления или с первой карты при отсутствии
 маршрута. Список этажей идёт снизу вверх.
 
+Для [правки без кода](map-studio.md#связать-этажи) нажмите Ctrl+Shift+L в
+Yuyib Maps и откройте нужный проект. Для проверки пути без окна используйте
+`mapcheck world --json examples/levels.yworld` из каталога инструментов.
+Модуль `world_file`
+доступен в `yuyib-profile-2d` с возможностью `world-file`. Для чтения
+планов и подготовки сеток включите `world-maps`.
+
 В файле `tools/maps/examples/levels.yworld`
 можно изменить карты, концы переходов и маршрут. Формат файла YWORLD версии 1
 представляет собой JSON в UTF-8. Минимальный пример с двусторонним переходом
