@@ -204,9 +204,9 @@ visual regression, resize/resource lifecycle tests и согласованный
 
 | Направление | Проверка | Граница |
 | --- | --- | --- |
-| [2D и текстуры](https://github.com/Anerson-Auf/yuyib/pull/16) | `visual_regression_2d`, `tile_array_2d` | Свет после изменения размера, выбор слоя и уровня детализации |
-| [Сцены и таймеры](https://github.com/Anerson-Auf/yuyib/pull/18) | `render_reference_3d`, `gpu_timings` | Улица, интерьер, стекло и свечение на DX12 и Vulkan |
-| [Повторяющиеся меши](https://github.com/Anerson-Auf/yuyib/pull/19) | `mesh_instancing`, `pbr_instancing` | Сравнение пикселей с одиночными вызовами, две камеры, два каскада теней |
+| [2D и текстуры](https://github.com/Anerson-Auf/yuyib/pull/16) | `visual_regression_2d`, `tile_array_2d`, `sprite_array_2d` | Свет после изменения размера, выбор слоя и уровня детализации, объединение тайлов и спрайтов |
+| [Сцены и таймеры](https://github.com/Anerson-Auf/yuyib/pull/18) | `render_reference_3d`, `gpu_timings`, `ssao_bilateral` | Улица, интерьер, стекло, свечение и границы затенения на DX12 и Vulkan |
+| [Геометрия и тени](https://github.com/Anerson-Auf/yuyib/pull/19) | `mesh_instancing`, `pbr_instancing`, `skinned_shadows`, `shadow_cascades` | Сравнение с одиночными вызовами, анимированные меши, движение камеры между каскадами на тестовой улице |
 
 Эти проверки дополняют M2. Для приёмки нужны повторяемые замеры на выбранной
 конфигурации и согласованные пороги.
@@ -275,6 +275,10 @@ queries, collision groups / contacts).
 (platformer settle + top-down kinematic/trigger) and `physics_platformer2d_smoke`
 (`PlatformerController2d`: gravity/jump/coyote/buffer, walls, one-way platforms via
 Rapier KCC — separate from top-down `KinematicSpriteController2d`).
+
+В [PR №16](https://github.com/Anerson-Auf/yuyib/pull/16) пример `convex_tiles_2d`
+проверяет выпуклые препятствия, датчик и точный луч на наклонной поверхности.
+Для этого примера включите `rapier2d` в пакете `yuyib-physics`.
 
 **v2.0 polish (do not block):** editor physics UI, replacing character mesh
 queries with backend mesh queries.
@@ -389,7 +393,10 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
    **ellipse/polygon**, **tile animation**, **TileNavGrid2d**, virtual sticks,
    `InteractionPrompt2d`, **gilrs** via feature `gamepad`).
    [Проверка ломаных и объектов с GID](https://github.com/Anerson-Auf/yuyib/pull/15)
-   охватывает JSON и TMX. В LDtk используется квадратная сетка.
+   охватывает JSON и TMX. В том же PR примеры `pack_chunks` и `load_chunks`
+   проверяют чтение видимых областей из YPACK с ограничением памяти кэша.
+   Загрузчик работает синхронно и собирается без импортёров исходных карт.
+   В LDtk используется квадратная сетка.
 2. Source 1 VMF material/UV/entity completion;
 3. BSP/VPK/lightmaps/displacements/props;
 4. TrenchBroom MAP;
