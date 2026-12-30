@@ -102,7 +102,8 @@ pub use pbr::{
 pub use scene::{
     Game3dLighting, Game3dScene, Game3dSceneConfig, Game3dSceneConfigError, Game3dSceneError,
     Game3dSceneStats, Game3dShading, PbrBlendPolicy3d, PbrBlendPolicyError3d, PbrSceneRenderError,
-    SceneSnapshot3d, UnboundMaterialPolicy3d,
+    SceneSnapshot3d, SnapshotUploadBudget3d, SnapshotUploadError3d, SnapshotUploadReport3d,
+    UnboundMaterialPolicy3d,
 };
 pub use shadow::{
     DIRECTIONAL_SHADOW_MAX_CASCADES, DirectionalShadowCaster3d, DirectionalShadowConfig,

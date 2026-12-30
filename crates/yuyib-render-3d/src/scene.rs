@@ -1,5 +1,9 @@
 //! High-level ECS 3D scene composition over the explicit renderer slices.
 
+mod residency;
+
+pub use residency::{SnapshotUploadBudget3d, SnapshotUploadError3d, SnapshotUploadReport3d};
+
 use std::{collections::HashMap, error::Error, fmt, path::Path};
 
 use yuyib_2d::Texture;
@@ -343,6 +347,7 @@ pub struct Game3dScene {
     pbr: Option<PbrSceneRenderer>,
     skin_gpu: Option<crate::skin::Gpu>,
     pending_prepared_models: HashMap<ModelHandle, PreparedModelTextures>,
+    publication: residency::Publication,
     model_bounds: ModelBoundsRegistry3d,
     /// CPU-prefiltered specular environment applied on the next PBR GPU upload.
     pending_specular_environment: Option<crate::PreparedSpecularIbl3d>,
@@ -439,6 +444,7 @@ impl Game3dScene {
             pbr: None,
             skin_gpu: None,
             pending_prepared_models: HashMap::new(),
+            publication: residency::Publication::default(),
             model_bounds: ModelBoundsRegistry3d::new(),
             pending_specular_environment: None,
             pending_skybox: None,
@@ -670,6 +676,17 @@ impl Game3dScene {
         model: ModelHandle,
         budget: ModelUploadBudget3d,
     ) -> Result<ModelUploadProgress3d, Game3dSceneError> {
+        self.publication.manual(frame.frame_serial())?;
+        self.publish_model(frame, models, model, budget)
+    }
+
+    fn publish_model(
+        &mut self,
+        frame: &RenderFrame<'_>,
+        models: &Assets<Model>,
+        model: ModelHandle,
+        budget: ModelUploadBudget3d,
+    ) -> Result<ModelUploadProgress3d, Game3dSceneError> {
         match self.config.shading {
             Game3dShading::Lambert => {
                 let renderer = self.lambert.get_or_insert_with(|| {
@@ -864,11 +881,9 @@ impl Game3dScene {
         skins: &[crate::SkinnedSceneDraw3d<'_>],
     ) -> Result<Game3dSceneStats, Game3dSceneError> {
         let camera = snapshot.camera();
-        if snapshot.size != frame.draw_size()
-            || self.config.with_camera(camera)
-                != snapshot.config.with_instancing(self.config.instancing)
-            || self.shadow_policy() != snapshot.casters.as_ref().map(|(policy, _)| *policy)
-        {
+        if snapshot.size == frame.draw_size() && self.accepts_snapshot(snapshot) {
+            self.check_draw_residency(frame.frame_serial(), models, snapshot)?;
+        } else {
             return Err(Game3dSceneError::IncompatibleSnapshot);
         }
         if self.config.shading == Game3dShading::Pbr
@@ -1207,6 +1222,8 @@ pub enum Game3dSceneError {
     Pbr(PbrSceneRenderError),
     /// Ошибка привязки позы, материала или бюджета до записи команд.
     Skin(crate::SkinnedSceneError3d),
+    /// Нарушены условия общей подготовки моделей для снимков.
+    SnapshotUpload(SnapshotUploadError3d),
 }
 
 impl fmt::Display for Game3dSceneError {
@@ -1243,6 +1260,7 @@ impl fmt::Display for Game3dSceneError {
             Self::Lambert(error) => write!(formatter, "Lambert 3D scene failed: {error}"),
             Self::Pbr(error) => write!(formatter, "PBR 3D scene failed: {error}"),
             Self::Skin(error) => error.fmt(formatter),
+            Self::SnapshotUpload(error) => error.fmt(formatter),
         }
     }
 }
@@ -1253,6 +1271,7 @@ impl Error for Game3dSceneError {
             Self::Hierarchy(error) => Some(error),
             Self::Lod(error) => Some(error),
             Self::Bounds(error) => Some(error),
+            Self::SnapshotUpload(error) => Some(error),
             Self::Frustum(error) => Some(error),
             Self::FrustumCulling(error) => Some(error),
             Self::MeshFrustumCulling(error) => Some(error),
