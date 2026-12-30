@@ -1,6 +1,6 @@
 //! Compare every output pixel with analytic coverage and independent PBR depth.
 
-use super::{BANDS, Band, CLEAR, Face, RAMP, Result, Scene, grid};
+use super::{BANDS, Band, CLEAR, COLUMNS, COPIES, Face, RAMP, ROWS, Result, Scene, copies, mask};
 use yuyib_model::AlphaMode;
 use yuyib_render::{
     CapturedFrameRgba8, OffscreenRenderer, RenderViewport, TextureReadbackFormat,
@@ -166,7 +166,9 @@ fn compare(views: &[View], lambert: &Shot, pbr: &Shot, prepared: bool) -> Result
             || stats.draw.draw_calls != 32
             || stats.draw.primitive_draws != 32
             || stats.draw.triangles != 64
-            || stats.draw.render_passes != 17
+            // Each model keeps its textured strip ahead of its eight solid draws.
+            || stats.draw.render_passes != 18
+            || stats.draw.instanced_draw_calls != 0
             || stats.draw.cache_misses != first
             || stats.draw.material_bind_group_creations != first
             || stats.draw.transient_uniform_buffer_allocations != 0
@@ -235,7 +237,8 @@ pub(super) fn batches(gpu: &mut OffscreenRenderer) -> Result<()> {
     for side in [16_u16, 17] {
         let size = u32::from(side) * 16;
         gpu.resize(size, size)?;
-        let mut scene = grid(true, side, 1.0)?;
+        let mut scene = Scene::empty(Game3dShading::Lambert, &BANDS[..2], true)?;
+        scene.fill_grid([side, side], 1.0, &[scene.handle], false);
         scene.prepare(gpu)?;
         let view = View {
             area: RenderViewport::new(0, 0, size, size)?,
@@ -261,6 +264,142 @@ pub(super) fn batches(gpu: &mut OffscreenRenderer) -> Result<()> {
             }
         }
         println!("Пакет  {}", draw.summary_line());
+    }
+    Ok(())
+}
+
+// The first item is opaque with alpha zero. Subsequent instances sharing
+// that draw must still evaluate their own cutoff, including equality.
+const SOLIDS: [Band; 8] = [
+    BANDS[15],
+    mask(false, 0.5, 0.5_f32.next_up()),
+    mask(false, 0.5, 0.5),
+    mask(false, 0.5, 0.5_f32.next_down()),
+    BANDS[11],
+    BANDS[12],
+    BANDS[13],
+    BANDS[8],
+];
+
+fn check_instances(
+    view: View,
+    index: usize,
+    bands: &[Band],
+    single: &Shot,
+    batch: &Shot,
+) -> Result<usize> {
+    let count = u64::from(if view.shifted { COPIES - ROWS } else { COPIES });
+    let calls = count.div_ceil(512);
+    let reference = single.stats[index].draw;
+    let draw = batch.stats[index].draw;
+    if reference.draw_calls != count
+        || reference.instanced_draw_calls != 0
+        || reference.instance_page_writes != 0
+        || draw.primitive_draws != count
+        || draw.model_instances != count
+        || draw.triangles != count * 2
+        || draw.draw_calls != calls
+        || draw.render_passes != calls
+        || draw.instanced_draw_calls != 1
+        || draw.instanced_instances != count.min(512)
+        || draw.instance_page_writes != 1
+        || draw.instance_fallback_draws != 0
+        || draw.transient_uniform_buffer_allocations != 0
+    {
+        return Err(format!("Одиночные {reference:?}, пакет {draw:?}").into());
+    }
+    let area = view.area;
+    let pixels = batch.color.pixels().as_chunks::<4>().0;
+    let depth = batch.depth[index].as_chunks::<4>().0;
+    let mut holes = 0;
+    for y in 0..area.height() {
+        for x in 0..area.width() {
+            let i = ((area.y() + y) * batch.color.width() + area.x() + x) as usize;
+            // Each cell is 16 by 8 pixels. The shifted camera drops one column.
+            let source = x + if view.shifted { area.height() / 8 } else { 0 };
+            let wanted = if source < area.width() {
+                let cell = (y / 8) * u32::from(COLUMNS) + source / 16;
+                let band = bands[cell as usize % bands.len()];
+                let texel = (source % 16 / 2) as usize;
+                expected(
+                    band,
+                    if band.face == Face::Back {
+                        7 - texel
+                    } else {
+                        texel
+                    },
+                )
+            } else {
+                None
+            };
+            check_pixel(pixels[i], depth[i], wanted, x, y)?;
+            holes += usize::from(wanted.is_none());
+        }
+    }
+    Ok(holes)
+}
+
+pub(super) fn instances(gpu: &mut OffscreenRenderer) -> Result<()> {
+    let width = COLUMNS * 16;
+    let height = ROWS * 8;
+    let aspect = f32::from(width) / f32::from(height);
+    let (w, h) = (u32::from(width), u32::from(height));
+    gpu.resize(w * 2 + 7, h + 9)?;
+    let copy = pixels::pipeline(gpu, "copy_z", wgpu::TextureFormat::Rgba8Unorm);
+    let a = View {
+        area: RenderViewport::new(3, 5, w, h)?,
+        shifted: false,
+    };
+    let b = View {
+        area: RenderViewport::new(3 + w, 5, w, h)?,
+        shifted: true,
+    };
+    for (name, bands) in [
+        ("UV0", &BANDS[1..2]),
+        ("UV0, порог 0", &BANDS[4..5]),
+        ("UV0, порог 1", &BANDS[3..4]),
+        ("UV0, обратная сторона", &BANDS[6..7]),
+        ("UV0, без маски", &BANDS[7..8]),
+        ("Однотонные", &SOLIDS[..]),
+    ] {
+        let mut single = copies(bands, aspect, false)?;
+        let mut batch = copies(bands, aspect, true)?;
+        if bands[0].textured {
+            single.prepare(gpu)?;
+            batch.prepare(gpu)?;
+        }
+        let mut original = None;
+        for views in [[a, b], [b, a]] {
+            let reference = capture(gpu, &mut single, &views, &copy)?;
+            let shot = capture(gpu, &mut batch, &views, &copy)?;
+            let mut holes = 0;
+            for (index, &view) in views.iter().enumerate() {
+                holes += check_instances(view, index, bands, &reference, &shot)?;
+            }
+            if shot.color != reference.color || shot.depth != reference.depth {
+                return Err(format!(
+                    "{name}, цвет или глубина не совпадают с одиночными командами"
+                )
+                .into());
+            }
+            if let Some(first) = &original {
+                if first != &shot.color
+                    || shot.stats.iter().any(|s| {
+                        s.draw.instance_buffer_allocations != 0
+                            || s.draw.cache_misses != 0
+                            || s.draw.material_bind_group_creations != 0
+                    })
+                {
+                    return Err(format!("{name}, перестановка камер изменила кадр или кэш").into());
+                }
+            } else {
+                println!(
+                    "{name}  пикселей фона {holes}  RGBA8 и глубина совпали  {}",
+                    shot.stats[0].draw.summary_line()
+                );
+            }
+            original = Some(shot.color);
+        }
     }
     Ok(())
 }

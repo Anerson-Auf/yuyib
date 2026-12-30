@@ -29,6 +29,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const CLEAR: ClearColor = ClearColor::linear(0.0, 0.0, 0.0, 0.0);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const RAMP: [u8; 8] = [0, 1, 64, 127, 128, 191, 254, 255];
+const COLUMNS: u16 = 27;
+const ROWS: u16 = 19;
+const COPIES: u16 = COLUMNS * ROWS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Face {
@@ -166,25 +169,53 @@ struct Scene {
 
 impl Scene {
     fn new(shading: Game3dShading, bands: &[Band]) -> Result<Self> {
+        let mut scene = Self::empty(shading, bands, true)?;
+        for sign in [1.0, -1.0] {
+            let transform =
+                Transform3d::from_translation([0.0, sign * 0.5, 0.0]).with_scale([sign, 1.0, 1.0]);
+            scene.world.spawn((Model3d::new(scene.handle), transform));
+        }
+        Ok(scene)
+    }
+
+    fn empty(shading: Game3dShading, bands: &[Band], instanced: bool) -> Result<Self> {
         let lighting = LambertLighting3d::artistic([0., 0., -1.], [1.; 3], 0.75, [0.25; 3])?;
-        let config = Game3dSceneConfig::new(512)?
+        let config = Game3dSceneConfig::new(usize::from(COPIES))?
+            .with_instancing(instanced)
             .with_camera(camera(0.0))
             .with_shading(shading)
             .with_lighting(Game3dLighting::Fixed(lighting));
         let mut models = Assets::new();
         let handle = models.insert(model(bands)?);
-        let mut world = World::new();
-        for sign in [1.0, -1.0] {
-            let transform =
-                Transform3d::from_translation([0.0, sign * 0.5, 0.0]).with_scale([sign, 1.0, 1.0]);
-            world.spawn((Model3d::new(handle), transform));
-        }
         Ok(Self {
             renderer: Game3dScene::new(".", config)?,
-            world,
+            world: World::new(),
             models,
             handle,
         })
+    }
+
+    fn fill_grid(
+        &mut self,
+        [columns, rows]: [u16; 2],
+        aspect: f32,
+        handles: &[ModelHandle],
+        mirrored: bool,
+    ) {
+        let height = 2.0 / f32::from(rows);
+        let half_width = aspect / f32::from(columns);
+        let scale_x = if mirrored { -half_width } else { half_width };
+        for row in 0..rows {
+            for column in 0..columns {
+                let i = usize::from(row) * usize::from(columns) + usize::from(column);
+                let x = (2.0 * f32::from(column) + 1.0) * half_width - aspect;
+                let y = 1.0 - (f32::from(row) + 0.5) * height;
+                let transform =
+                    Transform3d::from_translation([x, y, 0.0]).with_scale([scale_x, height, 1.0]);
+                self.world
+                    .spawn((Model3d::new(handles[i % handles.len()]), transform));
+            }
+        }
     }
 
     fn prepare(&mut self, gpu: &mut OffscreenRenderer) -> Result<()> {
@@ -278,37 +309,32 @@ fn renderer(backend: OffscreenBackend) -> Result<OffscreenRenderer> {
     }
 }
 
-fn grid(masked: bool, side: u16, aspect: f32) -> Result<Scene> {
-    let mut bands = [BANDS[0], BANDS[1]];
-    if !masked {
-        for band in &mut bands {
-            band.mode = AlphaMode::Opaque;
-        }
+// One primitive per entity. Solid models share vertex/index bytes even when
+// their factors and cutoffs differ. Textured copies reuse the same GPU mesh.
+fn copies(bands: &[Band], aspect: f32, instanced: bool) -> Result<Scene> {
+    let mut scene = Scene::empty(Game3dShading::Lambert, &bands[..1], instanced)?;
+    let mut handles = vec![scene.handle];
+    for band in &bands[1..] {
+        handles.push(scene.models.insert(model(&[*band])?));
     }
-    let mut scene = Scene::new(Game3dShading::Lambert, &bands)?;
-    scene.world = World::new();
-    let height = 2.0 / f32::from(side);
-    let half_width = aspect / f32::from(side);
-    for row in 0..side {
-        for column in 0..side {
-            let x = (2.0 * f32::from(column) + 1.0) * half_width - aspect;
-            let y = 1.0 - (f32::from(row) + 0.5) * height;
-            let transform =
-                Transform3d::from_translation([x, y, 0.0]).with_scale([half_width, height, 1.0]);
-            scene.world.spawn((Model3d::new(scene.handle), transform));
-        }
-    }
+    scene.fill_grid(
+        [COLUMNS, ROWS],
+        aspect,
+        &handles,
+        bands[0].face == Face::Back,
+    );
     Ok(scene)
 }
 
-fn measure(gpu: &mut OffscreenRenderer, masked: bool) -> Result<()> {
+fn measure(gpu: &mut OffscreenRenderer, mode: AlphaMode, instanced: bool) -> Result<()> {
     use yuyib_render::{FrameTimePercentiles, GpuTimingStatus};
 
     const WARMUP: usize = 24;
     const SAMPLES: usize = 120;
-    let mode = if masked { "Mask" } else { "Opaque" };
     gpu.resize(1920, 1080)?;
-    let mut scene = grid(masked, 17, 16.0 / 9.0)?;
+    let band = Band { mode, ..BANDS[2] };
+    let mut scene = copies(&[band], 16.0 / 9.0, instanced)?;
+    let calls = if instanced { 2 } else { u64::from(COPIES) };
     scene.prepare(gpu)?;
     gpu.reset_gpu_timings();
     gpu.with_raw_gpu(|device, _| {
@@ -334,7 +360,13 @@ fn measure(gpu: &mut OffscreenRenderer, masked: bool) -> Result<()> {
         let elapsed = start.elapsed();
         let (serial, stats) = result.ok_or("Кадр пропущен")?;
         let stats = stats?;
-        if stats.draw.draw_calls != 578
+        if stats.draw.draw_calls != calls
+            || stats.draw.primitive_draws != u64::from(COPIES)
+            || stats.draw.instanced_draw_calls != u64::from(instanced)
+            || stats.draw.instanced_instances != if instanced { 512 } else { 0 }
+            || stats.draw.instance_page_writes != u64::from(instanced)
+            || stats.draw.instance_buffer_allocations != u64::from(instanced && i == 0)
+            || stats.draw.instance_fallback_draws != 0
             || stats.draw.render_passes != 2
             || stats.draw.cache_misses != 0
             || stats.draw.material_bind_group_creations != 0
@@ -370,8 +402,13 @@ fn measure(gpu: &mut OffscreenRenderer, masked: bool) -> Result<()> {
     if stats.invalid_frames != 0 || stats.skipped_frames != 0 || stats.pending_frames != 0 {
         return Err(format!("Неполная серия {stats:?}").into());
     }
+    let surface = if mode == AlphaMode::Opaque {
+        "Opaque"
+    } else {
+        "Mask"
+    };
     println!(
-        "{mode}  1920 × 1080  289 экземпляров  578 вызовов  2 прохода  прогрев {WARMUP}  кадров {SAMPLES}"
+        "{surface}  1920 × 1080  экземпляров {COPIES}  команд {calls}  проходов 2  прогрев {WARMUP}  кадров {SAMPLES}"
     );
     for (name, values) in [("CPU", &mut cpu), ("GPU", &mut hardware)] {
         if let Some(p) = FrameTimePercentiles::from_samples(values) {
@@ -403,8 +440,12 @@ fn main() -> Result<()> {
     let mut gpu = renderer(backend)?;
     verify::cameras(&mut gpu)?;
     verify::batches(&mut gpu)?;
-    measure(&mut gpu, false)?;
-    measure(&mut gpu, true)
+    verify::instances(&mut gpu)?;
+    for mode in [AlphaMode::Opaque, BANDS[2].mode] {
+        measure(&mut gpu, mode, false)?;
+        measure(&mut gpu, mode, true)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -536,6 +577,7 @@ mod tests {
         let mut gpu = renderer(backend)?;
         verify::cameras(&mut gpu)?;
         verify::batches(&mut gpu)?;
+        verify::instances(&mut gpu)?;
         preparation_errors(&mut gpu)?;
         single_texture(&mut gpu)
     }
