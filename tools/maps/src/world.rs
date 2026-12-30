@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 pub use yuyib_profile_2d::world_file::{
-    Address, Level, MAX_LEVELS, MAX_PORTALS, Manifest, Plan, Portal, Trip, WorldError,
+    Address, Level, MAX_BLOCKS, MAX_LEVELS, MAX_PORTALS, Manifest, Plan, Portal, Trip, WorldError,
 };
 use yuyib_profile_2d::{
     world_bundle::{MAX_BUNDLE_BYTES, WorldBundle},

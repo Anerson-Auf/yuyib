@@ -30,6 +30,7 @@ struct Pages {
     floors: Vec<Page>,
     current: usize,
     route: Vec<Location>,
+    blocked_route: bool,
     step: Option<usize>,
 }
 
@@ -46,6 +47,7 @@ impl Pages {
                 format!("    Шаг {i} / {last}  ({x}, {y})    Пробел и Backspace")
             }
             (Some(last), None) => format!("    Шагов  {last}    Пробел   маршрут"),
+            _ if self.blocked_route => "    Маршрут перекрыт".to_owned(),
             _ => String::new(),
         };
         let action = self.selected_exit().map_or_else(
@@ -227,6 +229,7 @@ impl WorldPreview {
             floors,
             current: building.current,
             route: building.route,
+            blocked_route: building.blocked_route,
             step: None,
         };
         let mut layers = ViewLayers::default();
@@ -244,6 +247,12 @@ impl WorldPreview {
     pub fn start(&mut self, step: Option<usize>) -> Result<()> {
         let p = &mut self.pages;
         let last = p.route.len().checked_sub(1);
+        if p.blocked_route {
+            if step.is_some() {
+                return Err("--step is unavailable while the route is blocked".into());
+            }
+            println!("Route blocked by temporary obstacles");
+        }
         if let Some(i) = step {
             let end = last.ok_or("--step requires a world route")?;
             if !p.seek(i, RenderViewport::new(0, 0, WIDTH, HEIGHT)?) {

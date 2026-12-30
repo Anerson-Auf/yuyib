@@ -35,7 +35,10 @@ use yuyib::{
             keyboard::KeyCode,
         },
     },
-    profile_2d::{MapCamera2d, WorldBounds2d},
+    profile_2d::{
+        MapCamera2d, WorldBounds2d,
+        world_file::{Address, MAX_BLOCKS},
+    },
     render::{ClearColor, OffscreenRenderer, RenderViewport},
     render_3d::{Camera3d, Game3dScene, Game3dSceneConfig},
     views::{SceneView2d, SceneView3d},
@@ -48,12 +51,13 @@ const CLEAR: ClearColor = ClearColor::linear(0.009, 0.016, 0.027, 1.0);
 const HELP: &str =
     "scene_views [map.tmx|map.ypack] [--mode split|2d|3d] [--route x,y x,y] [--headless] [--output new.png]
 scene_views [map.tmx] --pack new.ypack
-scene_views <levels.yworld|world.zip> [--level id|--step n] [--mode split|2d|3d] [--headless] [--output new.png]
+scene_views <levels.yworld|world.zip> [--level id|--step n] [--block id x,y]... [--mode split|2d|3d] [--headless] [--output new.png]
 ZIP support requires the world-bundle feature.
 Without a path, use bundled examples/levels.yworld when present.
 --pack and --route use examples/survey.tmx by default.
 PageUp/PageDown change floors. Click a blue exit in either view and press Enter.
 Purple tiles mark arrivals without a return link.
+--block temporarily closes a walkable cell. A red marker shows the closure in both views.
 Space/Backspace inspect route steps in either direction. --step 0 starts at the first cell.
 Tab cycles views, Home resets both cameras, Esc exits. Scroll over a view to zoom.
 2D: right-drag or WASD to pan, +/- to zoom, left-click a point to focus 3D.
@@ -377,6 +381,26 @@ fn display_pixels(pixels: &mut [u8]) {
     }
 }
 
+fn block_address(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Result<Address> {
+    let level = args.next().ok_or(HELP)?;
+    let cell = args.next().ok_or(HELP)?;
+    Ok(Address::parse(
+        level.to_str().ok_or(HELP)?,
+        cell.to_str().ok_or(HELP)?,
+    )?)
+}
+
+fn output_png(path: PathBuf) -> Result<PathBuf> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        Ok(path)
+    } else {
+        Err("output must be a new PNG file".into())
+    }
+}
+
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let mut input = None;
@@ -387,12 +411,18 @@ fn main() -> Result<()> {
     let mut route = None;
     let mut level = None;
     let mut step = None;
+    let mut blocked = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
             return Ok(());
         } else if arg == "--route" && route.is_none() {
             route = Some(route::Query::parse(&mut args)?);
+        } else if arg == "--block" {
+            if blocked.len() == MAX_BLOCKS {
+                return Err("at most 256 temporary obstacles are supported".into());
+            }
+            blocked.push(block_address(&mut args)?);
         } else if arg == "--step" && step.is_none() && level.is_none() {
             step = Some(
                 args.next()
@@ -412,14 +442,7 @@ fn main() -> Result<()> {
                 _ => return Err(HELP.into()),
             });
         } else if arg == "--output" && output.is_none() {
-            let path = PathBuf::from(args.next().ok_or(HELP)?);
-            if !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-            {
-                return Err("output must be a new PNG file".into());
-            }
-            output = Some(path);
+            output = Some(output_png(args.next().ok_or(HELP)?.into())?);
             headless = true;
         } else if arg == "--headless" {
             headless = true;
@@ -434,7 +457,13 @@ fn main() -> Result<()> {
         None => sample(package.is_none() && route.is_none())?,
     };
     if let Some(output) = package {
-        if headless || mode.is_some() || route.is_some() || level.is_some() || step.is_some() {
+        if headless
+            || mode.is_some()
+            || route.is_some()
+            || level.is_some()
+            || step.is_some()
+            || !blocked.is_empty()
+        {
             return Err(HELP.into());
         }
         let length = pack::publish(&path, &output)?;
@@ -449,7 +478,7 @@ fn main() -> Result<()> {
         if route.is_some() {
             return Err("set route in the world manifest".into());
         }
-        let building = world_file::load(&path, level.as_deref())?;
+        let building = world_file::load(&path, level.as_deref(), &blocked)?;
         let mut preview = world_views::WorldPreview::new(building, mode)?;
         preview.start(step)?;
         if !headless {
@@ -457,8 +486,10 @@ fn main() -> Result<()> {
         }
         preview.capture(&mut OffscreenRenderer::new(WIDTH, HEIGHT)?)?
     } else {
-        if level.is_some() || step.is_some() {
-            return Err("--level and --step require a .yworld manifest or world ZIP".into());
+        if level.is_some() || step.is_some() || !blocked.is_empty() {
+            return Err(
+                "--level, --step and --block require a .yworld manifest or world ZIP".into(),
+            );
         }
         let mut preview = Preview::new(map::Map::load(&path, route)?, mode)?;
         if !headless {

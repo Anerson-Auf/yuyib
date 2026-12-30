@@ -1,5 +1,5 @@
 //! Reachability diagnostics share the route planner with the runtime.
-use super::{Address, WorldDocument, WorldError};
+use super::{Address, MAX_BLOCKS, WorldDocument, WorldError};
 use serde::Serialize;
 use yuyib_profile_2d::{
     LevelCell2d,
@@ -39,6 +39,9 @@ impl FloorReach {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WorldReach {
     pub goal: Address,
+    /// Temporary closures used by this query, in the order supplied.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<Address>,
     pub goal_open: bool,
     pub walkable: usize,
     pub reachable: usize,
@@ -56,6 +59,20 @@ impl WorldDocument {
     /// Build one reverse field for all floors, even when the authored trip
     /// itself is unreachable. Invalid portals and out-of-bounds goals fail.
     pub fn reach(&self, goal: &Address) -> std::result::Result<WorldReach, WorldError> {
+        self.reach_with_obstacles(goal, &[])
+    }
+
+    /// Probe closed doors without modifying the project or the collision grids.
+    /// Temporary closures are excluded from the walkable count. Closing either
+    /// end of a portal disables it without invalidating the authored link.
+    pub fn reach_with_obstacles(
+        &self,
+        goal: &Address,
+        blocked: &[Address],
+    ) -> std::result::Result<WorldReach, WorldError> {
+        if blocked.len() > MAX_BLOCKS {
+            return Err(WorldError::Invalid("too many temporary obstacles"));
+        }
         let world = self.manifest();
         let grids = world
             .levels
@@ -63,9 +80,15 @@ impl WorldDocument {
             .map(|l| (l.id.as_str(), &self.state.sheets[&l.map].nav))
             .collect::<Vec<_>>();
         let nav = world.navigation(&grids)?;
-        let flow = nav.flow_to(goal.point(), MAX_CELLS)?;
+        let mut flow = nav.flow_to(goal.point(), MAX_CELLS)?;
+        let changes = blocked
+            .iter()
+            .map(|p| (p.point(), true))
+            .collect::<Vec<_>>();
+        flow.update_obstacles(&changes, MAX_CELLS)?;
         let mut report = WorldReach {
             goal: goal.clone(),
+            blocked: blocked.to_vec(),
             goal_open: flow.distance(goal.point())?.is_some(),
             walkable: 0,
             reachable: flow.reachable_cells(),
@@ -86,10 +109,11 @@ impl WorldDocument {
             for y in 0..h {
                 for x in 0..w {
                     let cell = [x, y];
-                    let step = flow.distance(LevelCell2d::new(id, cell))?;
+                    let at = LevelCell2d::new(id, cell);
+                    let step = flow.distance(at)?;
                     // At most MAX_CELLS cells are included in a valid project.
                     floor.distances.push(step.map(|n| n as u32));
-                    if !grid.is_walkable(cell) {
+                    if !grid.is_walkable(cell) || (!blocked.is_empty() && flow.is_blocked(at)?) {
                         continue;
                     }
                     floor.walkable += 1;

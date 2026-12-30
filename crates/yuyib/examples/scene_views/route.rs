@@ -42,6 +42,8 @@ pub(super) enum Mark {
     Path,
     Exit,
     Arrival,
+    Closed,
+    Stripe,
 }
 
 /// A box on the 3D floor and a flat sprite share one footprint. Adjacent runs
@@ -53,6 +55,22 @@ pub(super) struct Strip {
 }
 
 impl Strip {
+    pub fn closed([x, y]: [u32; 2]) -> Result<[Self; 2]> {
+        let center = [u16::try_from(x)?, u16::try_from(y)?].map(|v| f32::from(v) + 0.5);
+        Ok([
+            Self {
+                center,
+                size: [0.94; 2],
+                mark: Mark::Closed,
+            },
+            Self {
+                center,
+                size: [0.64, 0.18],
+                mark: Mark::Stripe,
+            },
+        ])
+    }
+
     pub fn portal(cell: [u32; 2], exit: bool) -> Self {
         Self {
             center: cell.map(|v| v as f32 + 0.5),

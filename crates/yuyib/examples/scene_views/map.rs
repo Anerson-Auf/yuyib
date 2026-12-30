@@ -193,6 +193,34 @@ fn block(world: &mut World, model: ModelHandle, center: [f32; 3], size: [f32; 3]
     ));
 }
 
+fn visible_markers(map: &ImportedTiledMap, route: &[Strip]) -> Result<Vec<[f32; 2]>> {
+    let [w, d] = map.grid().map(|n| n as f32);
+    let [tw, th] = map.tile_pixel_size().map(|n| n as f32);
+    let closed = route
+        .iter()
+        .filter(|s| s.mark == route::Mark::Closed)
+        .map(|s| s.center.map(f32::to_bits))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut markers = Vec::new();
+    for layer in map.object_layers().iter().filter(|l| l.visible()) {
+        if layer.parallax() != [1.0; 2] {
+            return Err("object layers must be aligned with the map grid".into());
+        }
+        for object in layer.objects() {
+            let [x, y] = object.position_px();
+            let [dx, dy] = object.size_px();
+            let (x, z) = ((x + dx / 2.0) / tw, (y + dy / 2.0) / th);
+            if (0.0..=w).contains(&x)
+                && (0.0..=d).contains(&z)
+                && !closed.contains(&[x.floor() + 0.5, z.floor() + 0.5].map(f32::to_bits))
+            {
+                markers.push([x, z]);
+            }
+        }
+    }
+    Ok(markers)
+}
+
 fn blockout(
     map: &ImportedTiledMap,
     terrain: Terrain,
@@ -203,24 +231,9 @@ fn blockout(
     scene: &mut Game2dScene,
 ) -> Result<TextureRegion> {
     let [width, _] = map.grid();
-    let [w, d] = map.grid().map(|n| n as f32);
     let (walls, coverage) = terrain.into_parts();
     let walls = rectangles(walls, width as usize);
-    let [tw, th] = map.tile_pixel_size().map(|n| n as f32);
-    let mut markers = Vec::new();
-    for layer in map.object_layers().iter().filter(|l| l.visible()) {
-        if layer.parallax() != [1.0; 2] {
-            return Err("object layers must be aligned with the map grid".into());
-        }
-        for object in layer.objects() {
-            let [x, y] = object.position_px();
-            let [dx, dy] = object.size_px();
-            let (x, z) = ((x + dx / 2.0) / tw, (y + dy / 2.0) / th);
-            if (0.0..=w).contains(&x) && (0.0..=d).contains(&z) {
-                markers.push([x, z]);
-            }
-        }
-    }
+    let markers = visible_markers(map, &route)?;
     let used = 2 * walls.len() + 3 * markers.len() + route.len();
     if markers.len() > MAX_MARKERS || used > MAX_MODELS {
         return Err("the map exceeds the 3D preview budget".into());
@@ -252,7 +265,7 @@ fn blockout(
     let region = TextureRegion::new(handle, size, PixelPoint::default(), size)?;
     scene.queue_texture(handle, white)?;
     if !route.is_empty() {
-        let mut materials = [None; 3];
+        let mut materials = [None; 5];
         for strip in route {
             let [x, z] = strip.center;
             let [w, d] = strip.size;
@@ -260,6 +273,8 @@ fn blockout(
                 route::Mark::Path => (0, 0.035, 90, [0.015, 0.99, 0.39]),
                 route::Mark::Exit => (1, 0.085, 91, [0.015, 0.5, 1.0]),
                 route::Mark::Arrival => (2, 0.085, 91, [0.58, 0.14, 1.0]),
+                route::Mark::Closed => (3, 0.19, 102, [0.96, 0.025, 0.012]),
+                route::Mark::Stripe => (4, 0.39, 103, [1.0, 0.98, 0.94]),
             };
             let model = match materials[index] {
                 Some(model) => model,
@@ -270,7 +285,12 @@ fn blockout(
                 }
             };
             let tint = [rgb[0], rgb[1], rgb[2], 1.0];
-            block(world, model, [x, elevation, z], [w, 0.04, d]);
+            let height = if strip.mark == route::Mark::Closed {
+                0.36
+            } else {
+                0.04
+            };
+            block(world, model, [x, elevation, z], [w, height, d]);
             world.spawn((
                 Sprite2d::new(region)
                     .with_position(strip.center)

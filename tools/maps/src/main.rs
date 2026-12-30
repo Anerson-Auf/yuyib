@@ -10,7 +10,8 @@ const HELP: &str = r#"Yuyib Maps / mapcheck
   mapcheck scan <папка> [--json] [--strict] [--schema <правила.json>]
   mapcheck route [--json] <план.tmx> <начало> <конец>   Имя точки или x,y
   mapcheck world [--json] <этажи.yworld|.zip>   Проверить переходы и маршрут
-  mapcheck reach [--json] <этажи.yworld|.zip> <этаж> <x,y>   Откуда можно дойти до цели
+  mapcheck reach [--json] <этажи.yworld|.zip> <этаж> <x,y> [--block <этаж> <x,y>]...
+                                                 Откуда можно дойти до цели
   mapcheck bundle <этажи.yworld|.zip> <набор.zip> Упаковать проект с картами
   mapcheck assets <каталог.json> [--json]       Проверить описания ресурсов
   mapcheck atlas <плитки.png>                   Проверить набор плиток
@@ -187,11 +188,11 @@ fn command(args: &[OsString]) -> Result<u8> {
         ("world", [flag, path]) if flag == "--json" => {
             return report::world::run(path.as_ref(), true);
         }
-        ("reach", [path, level, cell]) if path != "--json" => {
-            return report::reach::run(path.as_ref(), level, cell, false);
+        ("reach", [path, level, cell, extra @ ..]) if path != "--json" => {
+            return report::reach::run(path.as_ref(), level, cell, extra, false);
         }
-        ("reach", [flag, path, level, cell]) if flag == "--json" => {
-            return report::reach::run(path.as_ref(), level, cell, true);
+        ("reach", [flag, path, level, cell, extra @ ..]) if flag == "--json" => {
+            return report::reach::run(path.as_ref(), level, cell, extra, true);
         }
         ("bundle", [path, out]) => {
             mapkit::world::WorldDocument::open(path.as_ref())?.export_zip(out.as_ref())?

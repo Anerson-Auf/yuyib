@@ -34,7 +34,7 @@ fn volume_point(c: &Controls, view: RenderViewport, cell: [u32; 2]) -> Result<[f
 fn the_cursor_preserves_the_mode_and_rewinds_one_way_transfers_for_inspection() -> Result<()> {
     let vp = RenderViewport::new(73, 9, 1001, 641)?;
     for mode in [Mode::Split, Mode::Volume, Mode::Plan] {
-        let mut scene = WorldPreview::new(load(example(), None)?, mode)?;
+        let mut scene = WorldPreview::new(load(example(), None, &[])?, mode)?;
         assert!(scene.start(Some(36)).is_err());
         let p = &mut scene.pages;
         assert!(!p.change(KeyCode::Space, None));
@@ -79,7 +79,7 @@ fn the_cursor_preserves_the_mode_and_rewinds_one_way_transfers_for_inspection() 
 #[test]
 fn no_trip_and_a_zero_step_trip_are_distinct() -> Result<()> {
     let vp = RenderViewport::new(0, 0, 600, 400)?;
-    let mut scene = WorldPreview::new(load(example(), None)?, Mode::Split)?;
+    let mut scene = WorldPreview::new(load(example(), None, &[])?, Mode::Split)?;
     scene.pages.route.clear();
     assert!(scene.start(Some(0)).is_err());
     assert!(!scene.pages.change(KeyCode::Space, Some(vp)));
@@ -95,7 +95,7 @@ fn no_trip_and_a_zero_step_trip_are_distinct() -> Result<()> {
 #[test]
 #[ignore = "requires a Vulkan or DX12 adapter"]
 fn both_cameras_mark_the_same_step_and_return_to_identical_pixels() -> Result<()> {
-    let mut scene = WorldPreview::new(load(example(), None)?, Mode::Split)?;
+    let mut scene = WorldPreview::new(load(example(), None, &[])?, Mode::Split)?;
     let (w, h) = (1001, 641);
     let vp = RenderViewport::new(0, 0, w, h)?;
     let mut gpu = OffscreenRenderer::new(w, h)?;
@@ -128,8 +128,8 @@ fn both_cameras_mark_the_same_step_and_return_to_identical_pixels() -> Result<()
 
 #[test]
 fn choose_initial_level_and_keep_each_floors_cameras_on_its_page() -> Result<()> {
-    assert!(load(example(), Some("Missing")).is_err());
-    let mut scene = WorldPreview::new(load(example(), Some("Тоннель"))?, Mode::Volume)?;
+    assert!(load(example(), Some("Missing"), &[]).is_err());
+    let mut scene = WorldPreview::new(load(example(), Some("Тоннель"), &[])?, Mode::Volume)?;
     let vp = RenderViewport::new(73, 5, 1001, 641)?;
     let p = &mut scene.pages;
     assert_eq!(p.current, 0);
@@ -171,7 +171,7 @@ fn choose_initial_level_and_keep_each_floors_cameras_on_its_page() -> Result<()>
 
 #[test]
 fn plan_clicks_follow_links_in_the_declared_direction_only() -> Result<()> {
-    let mut scene = WorldPreview::new(load(example(), None)?, Mode::Plan)?;
+    let mut scene = WorldPreview::new(load(example(), None, &[])?, Mode::Plan)?;
     let p = &mut scene.pages;
     let vp = RenderViewport::new(81, 27, 1001, 641)?;
     assert_eq!(p.current, 1);
@@ -212,7 +212,7 @@ fn plan_clicks_follow_links_in_the_declared_direction_only() -> Result<()> {
 #[test]
 #[ignore = "requires a Vulkan or DX12 adapter"]
 fn both_cameras_draw_the_active_route_and_follow_a_visible_exit() -> Result<()> {
-    let mut scene = WorldPreview::new(load(example(), None)?, Mode::Split)?;
+    let mut scene = WorldPreview::new(load(example(), None, &[])?, Mode::Split)?;
     let (w, h) = (1001, 641);
     let vp = RenderViewport::new(0, 0, w, h)?;
     let mut target = OffscreenRenderer::new(w, h)?;
@@ -260,5 +260,82 @@ fn both_cameras_draw_the_active_route_and_follow_a_visible_exit() -> Result<()> 
     assert!(scene.pages.change(KeyCode::Enter, Some(vp)));
     assert!(scene.pages.floors[1].controls.key(KeyCode::Home));
     assert!(scene.capture(&mut target)? == upper);
+    Ok(())
+}
+
+#[test]
+fn closing_an_exit_prevents_manual_transfer_and_does_not_change_the_source() -> Result<()> {
+    use yuyib::profile_2d::world_file::Address;
+    let vp = RenderViewport::new(0, 0, 1001, 641)?;
+    let blocked = [Address::parse("Тоннель", "4,14")?];
+    let mut scene = WorldPreview::new(load(example(), None, &blocked)?, Mode::Split)?;
+    assert!(scene.pages.title().contains("Маршрут перекрыт"));
+    assert!(scene.start(Some(0)).is_err());
+    assert!(!scene.pages.change(KeyCode::Space, Some(vp)));
+    scene.pages.floors[1].controls.selected.set(Some([6, 5]));
+    assert!(!scene.pages.change(KeyCode::Enter, Some(vp)));
+    assert!(scene.pages.change(KeyCode::PageDown, Some(vp)));
+    scene.pages.floors[0].controls.selected.set(Some([4, 14]));
+    assert!(!scene.pages.change(KeyCode::Enter, Some(vp)));
+    scene.pages.floors[0].controls.selected.set(Some([21, 14]));
+    assert!(scene.pages.change(KeyCode::Enter, Some(vp)));
+    assert_eq!(scene.pages.current, 1);
+
+    let detour = [Address::parse("Верх", "4,5")?];
+    let mut other = WorldPreview::new(load(example(), None, &detour)?, Mode::Plan)?;
+    assert!(!other.pages.blocked_route);
+    assert_eq!(other.pages.route.len(), 38);
+    assert!(!other.pages.route.contains(&(1, [4, 5])));
+    assert!(other.pages.seek(6, vp));
+    assert_eq!(other.pages.current, 0);
+    assert_eq!(other.pages.floors[0].controls.selected.get(), Some([4, 14]));
+    assert_eq!(load(example(), None, &[])?.route.len(), 36);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn both_views_render_the_closed_exit_and_drop_the_stale_route() -> Result<()> {
+    use yuyib::profile_2d::world_file::Address;
+    let blocked = [Address::parse("Верх", "6,5")?];
+    let mut scene = WorldPreview::new(load(example(), None, &blocked)?, Mode::Split)?;
+    let (w, h) = (1001, 641);
+    let vp = RenderViewport::new(0, 0, w, h)?;
+    let mut gpu = OffscreenRenderer::new(w, h)?;
+    let image = scene.capture(&mut gpu)?;
+    let c = &scene.pages.floors[1].controls;
+    let plan = plan_point(c, vp, [6, 5])?;
+    let v = c.volume.viewport(vp).unwrap();
+    let volume = c
+        .orbit
+        .get()
+        .camera(c.size, v)
+        .world_to_viewport(v, [6.5, 0.41, 5.5])?
+        .ok_or("closure outside view")?;
+    let mut red = [0; 2];
+    let mut green = 0;
+    for (i, &[r, g, b, _]) in image.as_chunks::<4>().0.iter().enumerate() {
+        let x = (i % w as usize) as f64;
+        let y = (i / w as usize) as f64;
+        if r > 130 && g < 55 && b < 55 {
+            for (counter, [cx, cy]) in red.iter_mut().zip([volume, plan]) {
+                if (x - cx).abs() <= 20.0 && (y - cy).abs() <= 20.0 {
+                    *counter += 1;
+                }
+            }
+        }
+        green += usize::from(g > 120 && g > b && r < 32);
+    }
+    for [x, y] in [volume, plan] {
+        let stripe = image.as_chunks::<4>().0[y as usize * w as usize + x as usize];
+        assert!(stripe[..3].iter().all(|&v| v > 140), "{stripe:?}");
+    }
+    assert!(red.iter().all(|&n| n > 30), "{red:?}");
+    assert_eq!(green, 0);
+    eprintln!("Closed exit pixels {red:?}, obsolete route pixels {green}");
+    assert!(scene.pages.change(KeyCode::PageDown, Some(vp)));
+    assert!(scene.capture(&mut gpu)? != image);
+    assert!(scene.pages.change(KeyCode::PageUp, Some(vp)));
+    assert!(scene.capture(&mut gpu)? == image);
     Ok(())
 }

@@ -11,6 +11,7 @@ on:
       - "crates/yuyib-profile-2d/src/map_camera.rs"
       - "crates/yuyib-profile-2d/src/level_nav*"
       - "crates/yuyib-profile-2d/src/level_nav/**"
+      - "crates/yuyib-profile-2d/examples/level_flow.rs"
       - "crates/yuyib-profile-2d/src/world_*"
       - "crates/yuyib-profile-2d/src/world_*/**"
       - "crates/yuyib-profile-2d/Cargo.toml"
@@ -38,6 +39,7 @@ on:
       - "crates/yuyib-profile-2d/src/map_camera.rs"
       - "crates/yuyib-profile-2d/src/level_nav*"
       - "crates/yuyib-profile-2d/src/level_nav/**"
+      - "crates/yuyib-profile-2d/examples/level_flow.rs"
       - "crates/yuyib-profile-2d/src/world_*"
       - "crates/yuyib-profile-2d/src/world_*/**"
       - "crates/yuyib-profile-2d/Cargo.toml"
@@ -119,6 +121,12 @@ jobs:
               $reach.reachable -ne 430 -or $reach.levels[1].max_steps -ne 41) {
             throw 'Unexpected reverse distance field in ZIP'
           }
+          $detour = cargo @check reach --json $bundle 'Верх' '13,5' --block 'Верх' '4,5' | ConvertFrom-Json
+          if ($LASTEXITCODE -or $detour.status -cne 'complete' -or $detour.walkable -ne 429 -or
+              $detour.reachable -ne 429 -or $detour.blocked.Count -ne 1 -or
+              $detour.blocked[0].level -cne 'Верх' -or ($detour.blocked[0].cell -join ',') -ne '4,5') {
+            throw 'Temporary closure did not preserve the detour'
+          }
           if (Test-Path -LiteralPath $dest) { throw 'Unexpected extracted directory' }
           Expand-Archive -LiteralPath $bundle -DestinationPath $dest
           $files = (Get-ChildItem -LiteralPath $dest -Recurse -File | Sort-Object Name).Name
@@ -170,7 +178,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Dialogue interaction failed' }
       - name: Check cameras and inter-floor paths
         working-directory: .
-        run: cargo test --locked -p yuyib-profile-2d --features world-bundle --lib --target-dir tools/maps/target
+        run: cargo test --locked -p yuyib-profile-2d --features world-bundle --lib --example level_flow --target-dir tools/maps/target
       - name: Check transformed normals and 3D picking
         working-directory: .
         run: 'cargo test --locked -p yuyib-render-3d --lib --target-dir tools/maps/target -- normal_matrix_ picking::'

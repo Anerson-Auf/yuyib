@@ -22,6 +22,8 @@ pub const MAX_FILE: usize = 64 * 1024;
 pub const MAX_LEVELS: usize = 8;
 /// Maximum number of portal records, whether one-way or two-way.
 pub const MAX_PORTALS: usize = 256;
+/// Maximum number of temporary cell closures in one authoring preview.
+pub const MAX_BLOCKS: usize = 256;
 /// Maximum combined area of the navigation grids.
 pub const MAX_CELLS: usize = 128 * 1024;
 
@@ -52,7 +54,33 @@ pub struct Address {
     pub cell: Cell,
 }
 
+fn valid_level_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+}
+
 impl Address {
+    /// Parse a named level and an unsigned `x,y` cell. Bounds are checked by the grid.
+    ///
+    /// # Errors
+    /// Rejects invalid level IDs, signs, separators other than a comma and overflow.
+    pub fn parse(level: &str, cell: &str) -> Result<Self> {
+        if !valid_level_id(level) {
+            return Err(WorldError::Invalid("invalid world level ID"));
+        }
+        let bad = || WorldError::Invalid("expected unsigned cell coordinates x,y");
+        let (x, y) = cell.split_once(',').ok_or_else(bad)?;
+        if !x.bytes().chain(y.bytes()).all(|byte| byte.is_ascii_digit()) {
+            return Err(bad());
+        }
+        Ok(Self {
+            level: level.to_owned(),
+            cell: [x.parse().map_err(|_| bad())?, y.parse().map_err(|_| bad())?],
+        })
+    }
     /// Borrow this address for a query in a runtime navigation graph.
     #[must_use]
     pub fn point(&self) -> LevelCell2d<'_> {
@@ -298,14 +326,7 @@ impl Manifest {
         }
         let mut ids = BTreeSet::new();
         for level in &self.levels {
-            if level.id.is_empty()
-                || level.id.len() > 48
-                || !level
-                    .id
-                    .chars()
-                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
-                || !ids.insert(&level.id)
-            {
+            if !valid_level_id(&level.id) || !ids.insert(&level.id) {
                 return Err(WorldError::Invalid(
                     "world level IDs must be unique letters, digits, '-' or '_' up to 48 bytes",
                 ));
@@ -339,16 +360,49 @@ impl Manifest {
     /// Rejects missing or extra grids, excessive total area, blocked portals,
     /// invalid endpoints and unreachable routes.
     pub fn plan(&self, grids: &[(&str, &TileNavGrid2d)]) -> Result<Plan> {
-        let (nav, floors) = self.bind(grids)?;
+        let plan = self.preview_plan(grids, &[])?;
+        if self.route.is_some() && plan.route.is_none() {
+            return Err(WorldError::NoPath);
+        }
+        Ok(plan)
+    }
+
+    /// Preview a route and usable crossings with temporary cells closed.
+    /// This leaves the manifest and the borrowed grids unchanged. Both pins
+    /// and directions of a closed portal are omitted. Pins shared with an
+    /// active portal remain visible. If a trip was requested but no path
+    /// remains, the returned plan has no route and can still be displayed.
+    ///
+    /// # Errors
+    /// Rejects invalid grids, declarations and static portal endpoints, over
+    /// [`MAX_BLOCKS`] closures, duplicate cells and edits outside walkable space.
+    pub fn preview_plan(
+        &self,
+        grids: &[(&str, &TileNavGrid2d)],
+        blocked: &[Address],
+    ) -> Result<Plan> {
+        let (nav, floors) = self.bind(grids, blocked)?;
         let route = if let Some(trip) = &self.route {
-            let path = nav
-                .find_path(trip.start.point(), trip.goal.point(), MAX_CELLS)?
-                .ok_or(WorldError::NoPath)?;
-            Some(
-                path.into_iter()
+            let start = trip.start.point();
+            let goal = trip.goal.point();
+            let path = if blocked.is_empty() {
+                nav.find_path(start, goal, MAX_CELLS)?
+            } else {
+                let mut field = nav.flow_to(goal, MAX_CELLS)?;
+                let changes = blocked
+                    .iter()
+                    .map(|p| (p.point(), true))
+                    .collect::<Vec<_>>();
+                field.update_obstacles(&changes, MAX_CELLS)?;
+                field.path_from(start)?
+            };
+            path.map(|cells| {
+                cells
+                    .into_iter()
                     .map(|p| self.index(p.level).map(|id| (id, p.cell)))
-                    .collect::<Result<Vec<_>>>()?,
-            )
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
         } else {
             None
         };
@@ -362,14 +416,18 @@ impl Manifest {
     /// # Errors
     /// Rejects invalid manifests, grid sets, budgets and blocked portals.
     pub fn navigation<'a>(&'a self, grids: &[(&str, &'a TileNavGrid2d)]) -> Result<LevelNav2d<'a>> {
-        Ok(self.bind(grids)?.0)
+        Ok(self.bind(grids, &[])?.0)
     }
 
     fn bind<'a>(
         &'a self,
         grids: &[(&str, &'a TileNavGrid2d)],
+        blocked: &[Address],
     ) -> Result<(LevelNav2d<'a>, Vec<FloorPlan>)> {
         self.validate()?;
+        if blocked.len() > MAX_BLOCKS {
+            return Err(WorldError::Invalid("too many temporary obstacles"));
+        }
         if grids.len() != self.levels.len() {
             return Err(WorldError::Invalid("expected one grid per level"));
         }
@@ -388,6 +446,21 @@ impl Manifest {
             nav.add_level(&level.id, grid)?;
             ordered.push(*grid);
         }
+        let mut closed = BTreeSet::new();
+        for address in blocked {
+            let level = self.index(&address.level)?;
+            let [x, y] = address.cell;
+            let [w, h] = ordered[level].grid();
+            if x >= w || y >= h {
+                return Err(LevelNavError2d::OutsideMap.into());
+            }
+            if !ordered[level].is_walkable(address.cell) {
+                return Err(LevelNavError2d::StaticObstacle.into());
+            }
+            if !closed.insert((level, address.cell)) {
+                return Err(LevelNavError2d::DuplicateChange.into());
+            }
+        }
         let mut floors = vec![FloorPlan::default(); grids.len()];
         for (i, portal) in self.portals.iter().enumerate() {
             let from = portal.from.point();
@@ -395,6 +468,9 @@ impl Manifest {
             let (a, b) = (self.index(from.level)?, self.index(to.level)?);
             if !ordered[a].is_walkable(from.cell) || !ordered[b].is_walkable(to.cell) {
                 return Err(WorldError::BlockedPortal(i));
+            }
+            if closed.contains(&(a, from.cell)) || closed.contains(&(b, to.cell)) {
+                continue;
             }
             if portal.two_way {
                 nav.connect_both(from, to)?;

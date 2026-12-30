@@ -91,6 +91,13 @@ yuyib-map-studio.exe --world two-floors.zip
 значения равны `null`. Команда проверяет переданную цель независимо от маршрута
 в YWORLD.
 
+Повторите `--block этаж x,y` для каждой временно закрытой клетки, до 256
+раз за один запуск. Клетки должны быть проходимыми и различными. Они
+попадут в список `blocked` и будут исключены из `walkable`. Если закрыть
+любой конец перехода, пройти по этой связи будет нельзя. Файлы останутся
+без изменений. Тот же список можно передать в `scene_views` для
+[просмотра в 2D и 3D](../../docs/site/src/guides/scene-views.md#временные-препятствия).
+
 ## Просмотр без исходников
 
 В редакторе нажмите Ctrl+E и выберите YPACK. Для сохранённого плана используйте
@@ -132,6 +139,7 @@ mapcheck route --json examples/survey.tmx "3,14" "22,14"
 | `mapcheck route sample.tmx origin target` | Кратчайший путь по четырём направлениям |
 | `mapcheck world --json levels.yworld` | Переходы, путь и последовательность этажей |
 | `mapcheck reach --json levels.yworld Верх "13,5"` | Из каких клеток можно попасть в цель |
+| `mapcheck reach examples/levels.yworld Верх "13,5" --block Тоннель "21,14"` | Доступность цели при закрытом выходе |
 | `mapcheck bundle levels.yworld delivery.zip` | Переносимый проект с картами YPACK |
 | `mapcheck new plan.tmx 8 6` | План с заполненным полом |
 | `mapcheck check a.tmx b.tmx` | Проверка нескольких файлов за один запуск |

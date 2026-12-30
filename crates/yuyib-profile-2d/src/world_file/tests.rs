@@ -191,3 +191,89 @@ fn untrusted_json_and_oversized_output_are_rejected() {
     });
     assert!(world.encode().is_err());
 }
+
+#[test]
+fn temporary_cells_reroute_or_hide_only_the_affected_crossings() {
+    let mut world = building();
+    let floor = grid(&[false; 5]);
+    let tunnel = grid(&[false; 3]);
+    let grids = [("B", &tunnel), ("Верх", &floor)];
+    let close = address("Верх", 2);
+    assert_eq!(world.plan(&grids).unwrap().steps(), Some(4));
+    let preview = |blocks: &[Address]| world.preview_plan(&grids, blocks).unwrap();
+    assert_eq!(preview(std::slice::from_ref(&close)).steps(), Some(6));
+    let blocked = preview(&[close, address("B", 0)]);
+    assert_eq!(blocked.route, None);
+    assert!(!blocked.floors[0].exits.contains_key(&[1, 0]));
+    assert!(!blocked.floors[1].exits.contains_key(&[0, 0]));
+    assert!(!blocked.floors[0].pins.contains(&[1, 0]));
+    assert_eq!(blocked.floors[1].exits[&[2, 0]], (0, [3, 0]));
+    assert_eq!(preview(&[address("Верх", 0)]).steps(), None);
+    assert_eq!(preview(&[address("Верх", 4)]).steps(), None);
+    assert_eq!(world.plan(&grids).unwrap().steps(), Some(4));
+
+    world.route = None;
+    world.portals.push(Portal {
+        from: address("B", 1),
+        to: address("Верх", 3),
+        two_way: false,
+    });
+    let shared = world.preview_plan(&grids, &[address("B", 2)]).unwrap();
+    assert!(shared.floors[0].pins.contains(&[3, 0]));
+    assert_eq!(shared.floors[1].exits[&[1, 0]], (0, [3, 0]));
+    let shut = world.preview_plan(&grids, &[address("Верх", 3)]).unwrap();
+    assert!(!shut.floors[0].pins.contains(&[3, 0]));
+    assert_eq!(shut.floors[1].exits.len(), 1);
+}
+
+#[test]
+fn preview_checks_each_cell_even_without_an_authored_trip() {
+    let mut world = building();
+    world.route = None;
+    let floor = grid(&[false, false, true, false, false]);
+    let tunnel = grid(&[false; 3]);
+    let grids = [("Верх", &floor), ("B", &tunnel)];
+    let first = address("Верх", 0);
+    for last in [
+        first.clone(),
+        address("B", 3),
+        address("A", 0),
+        address("Верх", 2),
+    ] {
+        assert!(world.preview_plan(&grids, &[first.clone(), last]).is_err());
+    }
+    assert!(matches!(
+        world.preview_plan(&grids, &vec![first; MAX_BLOCKS + 1]),
+        Err(WorldError::Invalid(_))
+    ));
+    let mut world = building();
+    world.portals[0].to.cell[0] = 4;
+    assert!(matches!(
+        world.preview_plan(&grids, &[address("Верх", 1)]),
+        Err(WorldError::BlockedPortal(0))
+    ));
+}
+
+#[test]
+fn addresses_use_the_same_level_and_cell_syntax_in_both_tools() {
+    assert_eq!(Address::parse("Верх", "3,0").unwrap(), address("Верх", 3));
+    assert_eq!(
+        Address::parse("B-1_0", "0,4294967295").unwrap().cell,
+        [0, u32::MAX]
+    );
+    for name in ["", "A B", "B/", "b.c", &"в".repeat(25)] {
+        assert!(Address::parse(name, "0,0").is_err());
+    }
+    for xy in [
+        "1",
+        "3,0,1",
+        "-0,1",
+        "+0,1",
+        "1,",
+        ",1",
+        " 1,2",
+        "4294967296,1",
+    ] {
+        assert!(Address::parse("B", xy).is_err());
+    }
+}

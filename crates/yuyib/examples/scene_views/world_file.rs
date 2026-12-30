@@ -7,7 +7,7 @@ use super::{
 
 use std::{collections::BTreeSet, path::Path};
 use yuyib::profile_2d::{
-    world_file::{Cell, Location, MAX_FILE, Manifest, Plan},
+    world_file::{Address, Cell, Location, MAX_FILE, Manifest, Plan},
     world_maps::LoadedWorld,
 };
 
@@ -33,6 +33,7 @@ pub(super) struct Building {
     pub levels: Vec<Floor>,
     pub current: usize,
     pub route: Vec<Location>,
+    pub blocked_route: bool,
 }
 
 fn overlays(plan: Plan) -> Result<(Vec<Overlay>, Vec<Location>)> {
@@ -78,7 +79,7 @@ fn read_input(path: &Path) -> Result<LoadedWorld> {
     })
 }
 
-pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
+pub(super) fn load(path: &Path, initial: Option<&str>, blocked: &[Address]) -> Result<Building> {
     let LoadedWorld {
         manifest,
         levels: inputs,
@@ -86,7 +87,24 @@ pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
     } = read_input(path)?;
     let first = initial.or_else(|| manifest.route.as_ref().map(|r| r.start.level.as_str()));
     let current = first.map_or(Ok(0), |id| manifest.index(id))?;
-    let (overlays, route) = overlays(plan)?;
+    let plan = if blocked.is_empty() {
+        plan
+    } else {
+        let grids = manifest
+            .levels
+            .iter()
+            .zip(&inputs)
+            .map(|(level, data)| (level.id.as_str(), &data.nav))
+            .collect::<Vec<_>>();
+        manifest.preview_plan(&grids, blocked)?
+    };
+    let blocked_route = manifest.route.is_some() && plan.route.is_none();
+    let (mut overlays, route) = overlays(plan)?;
+    for at in blocked {
+        overlays[manifest.index(&at.level)?]
+            .path
+            .extend(Strip::closed(at.cell)?);
+    }
     let mut levels = Vec::new();
     let mut entities = 0;
     for ((level, src), mut overlay) in manifest.levels.into_iter().zip(inputs).zip(overlays) {
@@ -111,5 +129,6 @@ pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
         levels,
         current,
         route,
+        blocked_route,
     })
 }

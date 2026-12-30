@@ -1,10 +1,10 @@
 use mapkit::{
     Result,
-    world::{Address, WorldDocument, WorldError, WorldReach},
+    world::{Address, MAX_BLOCKS, WorldDocument, WorldError, WorldReach},
 };
 use serde::Serialize;
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::{self, Write},
     path::Path,
 };
@@ -18,28 +18,27 @@ struct Report {
 }
 
 fn address(level: &OsStr, xy: &OsStr) -> Result<Address> {
-    let bad = "Укажите клетку двумя целыми числами через запятую";
-    let level = level
-        .to_str()
-        .filter(|s| !s.is_empty() && s.len() <= 48)
-        .ok_or("Проверьте имя этажа")?;
-    let (x, y) = xy.to_str().and_then(|s| s.split_once(',')).ok_or(bad)?;
-    let parse = |s: &str| {
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad);
-        }
-        s.parse::<u32>().map_err(|_| bad)
-    };
-    Ok(Address {
-        level: level.into(),
-        cell: [parse(x)?, parse(y)?],
-    })
+    let bad = "Укажите имя этажа и клетку двумя целыми числами через запятую";
+    Address::parse(level.to_str().ok_or(bad)?, xy.to_str().ok_or(bad)?).map_err(|_| bad.to_string())
 }
 
-fn measure(path: &Path, level: &OsStr, xy: &OsStr) -> Result<(u8, Report)> {
+fn measure(path: &Path, level: &OsStr, xy: &OsStr, extra: &[OsString]) -> Result<(u8, Report)> {
     let goal = address(level, xy)?;
+    if extra.len() > MAX_BLOCKS * 3 {
+        return Err(format!("За один раз можно закрыть до {MAX_BLOCKS} клеток"));
+    }
+    let mut closed = Vec::new();
+    for group in extra.chunks(3) {
+        let [flag, id, cell] = group else {
+            return Err("После --block укажите этаж и клетку x,y".into());
+        };
+        if flag != "--block" {
+            return Err("Для закрытия клетки используйте --block".into());
+        }
+        closed.push(address(id, cell)?);
+    }
     let world = WorldDocument::open(path)?;
-    let coverage = match world.reach(&goal) {
+    let coverage = match world.reach_with_obstacles(&goal, &closed) {
         Ok(coverage) => coverage,
         Err(WorldError::BlockedPortal(i)) => {
             return Ok((
@@ -78,8 +77,8 @@ fn measure(path: &Path, level: &OsStr, xy: &OsStr) -> Result<(u8, Report)> {
     ))
 }
 
-pub fn run(path: &Path, level: &OsStr, xy: &OsStr, json: bool) -> Result<u8> {
-    let (code, report) = match measure(path, level, xy) {
+pub fn run(path: &Path, level: &OsStr, xy: &OsStr, extra: &[OsString], json: bool) -> Result<u8> {
+    let (code, report) = match measure(path, level, xy, extra) {
         Ok(pair) => pair,
         Err(message) if json => (
             2,
@@ -98,6 +97,9 @@ pub fn run(path: &Path, level: &OsStr, xy: &OsStr, json: bool) -> Result<u8> {
     } else {
         println!("{}", report.message);
         if let Some(data) = report.details {
+            if !data.blocked.is_empty() {
+                println!("Временно закрыто клеток    {}", data.blocked.len());
+            }
             for floor in data.levels {
                 let missing = floor
                     .first_unreachable

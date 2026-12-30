@@ -379,3 +379,83 @@ fn a_new_invalid_exit_does_not_replace_the_active_project() {
     assert!(doc.save_as(&dir.path().join("NUL.yworld")).is_err());
     assert!(!doc.changed());
 }
+
+#[test]
+fn closing_the_tunnel_only_affects_this_request() {
+    let (dir, path) = fixture();
+    let doc = WorldDocument::open(&path).unwrap();
+    let zip = dir.path().join("Закрытый проход.zip");
+    doc.export_zip(&zip).unwrap();
+    let goal = doc.manifest().route.as_ref().unwrap().goal.clone();
+    let closed = [Address::parse("Тоннель", "21,14").unwrap()];
+    let report = doc.reach_with_obstacles(&goal, &closed).unwrap();
+    assert_eq!(report.blocked, closed);
+    assert_eq!(report.levels[1].distance([3, 5]), None);
+    assert_eq!(report.levels[1].distance(goal.cell), Some(0));
+    assert_eq!(
+        report.levels[0].walkable + 1,
+        doc.reach(&goal).unwrap().levels[0].walkable
+    );
+    assert_eq!(doc.plan().unwrap().steps(), Some(35));
+    assert!(!doc.changed());
+    for input in [&path, &zip] {
+        let before = fs::read(input).unwrap();
+        let probe = |args: &[&str], code| {
+            let output = Command::new(env!("CARGO_BIN_EXE_mapcheck"))
+                .args(["reach", "--json"])
+                .arg(input)
+                .args(["Верх", "13,5"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        let single = probe(&["--block", "Тоннель", "21,14"], 1);
+        assert_eq!(single["status"], "partial");
+        assert_eq!(single["walkable"], 429);
+        assert_eq!(single["reachable"], 53);
+        assert_eq!(single["blocked"], serde_json::json!(closed));
+        let pair = probe(
+            &["--block", "Верх", "10,5", "--block", "Тоннель", "21,14"],
+            1,
+        );
+        assert_eq!(pair["walkable"], 428);
+        assert_eq!(pair["reachable"], 52);
+        let goal = probe(&["--block", "Верх", "13,5"], 1);
+        assert_eq!(goal["status"], "blocked_goal");
+        assert_eq!(goal["reachable"], 0);
+        let clean = probe(&[], 0);
+        assert_eq!(clean["reachable"], 430);
+        assert!(clean.get("blocked").is_none());
+        assert_eq!(fs::read(input).unwrap(), before);
+    }
+}
+
+#[test]
+fn invalid_preview_arguments_are_reported_as_input_errors() {
+    let (_dir, path) = fixture();
+    for args in [
+        &["--block"][..],
+        &["--block", "Верх"],
+        &["--other", "Верх", "1,5"],
+        &["--block", "Верх", "8,5"],
+        &["--block", "Верх", "1,5", "--block", "Верх", "1,5"],
+        &["--block", "Верх", "17,5"],
+        &["--block", "Другой", "3,5"],
+        &["--block", "Верх", "-1,1"],
+        &["--block", "Верх", "1,1", "extra"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mapcheck"))
+            .args(["reach", "--json"])
+            .arg(&path)
+            .args(["Верх", "13,5"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["status"], "invalid");
+        assert!(report.get("reachable").is_none());
+    }
+}
