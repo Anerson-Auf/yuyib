@@ -11,20 +11,20 @@
 use std::{error::Error, path::PathBuf};
 
 use yuyib::render_3d::{
-    GgxCookConfig, Game3dLighting, Game3dScene, Game3dSceneConfig, Game3dShading,
+    Game3dLighting, Game3dScene, Game3dSceneConfig, Game3dShading, GgxCookConfig,
     LambertLighting3d, PbrLighting3d, PreparedEquirectEnvironment3d, cook_ggx_specular_ibl,
 };
 
-fn face_mean_luma(pixels: &[u8]) -> f32 {
-    let mut sum = 0.0_f32;
+fn face_mean_luma(pixels: &[u8]) -> f64 {
+    let mut sum = 0.0_f64;
     let mut count = 0_u32;
-    for texel in pixels.chunks_exact(4) {
-        sum += 0.2126 * f32::from(texel[0])
-            + 0.7152 * f32::from(texel[1])
-            + 0.0722 * f32::from(texel[2]);
+    for texel in pixels.as_chunks::<4>().0 {
+        sum += 0.2126 * f64::from(texel[0])
+            + 0.7152 * f64::from(texel[1])
+            + 0.0722 * f64::from(texel[2]);
         count += 1;
     }
-    sum / count.max(1) as f32
+    sum / f64::from(count.max(1))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -44,10 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let up = face_mean_luma(plus_y);
     let down = face_mean_luma(minus_y);
     if up <= down {
-        return Err(format!(
-            "ggx_ibl_cook_smoke: expected +Y luma {up} > -Y luma {down}"
-        )
-        .into());
+        return Err(format!("ggx_ibl_cook_smoke: expected +Y luma {up} > -Y luma {down}").into());
     }
 
     let face_size = prepared.face_size();
@@ -56,7 +53,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let lod_half = prepared.roughness_to_lod(0.5);
 
     // Same attachment contract as street-city `create_renderer`.
-    let asset_root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../for_tests"));
+    let asset_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let direct = LambertLighting3d::artistic(
         [-0.15, -1.0, -0.35],
         [1.0, 0.98, 0.94],
