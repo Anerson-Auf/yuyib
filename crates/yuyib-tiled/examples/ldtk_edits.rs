@@ -8,7 +8,8 @@ use yuyib_2d::{Texture, TextureSize};
 use yuyib_assets::{Assets, write_ypack};
 use yuyib_game_2d::TileFlip2d;
 use yuyib_tiled::cook::world::stream::{
-    LdtkWorldEdits, LdtkWorldReader, LdtkWorldStream, LevelEdit, WorldEditLimits, WorldStreamLimits,
+    LdtkAutosave, LdtkWorldEdits, LdtkWorldReader, LdtkWorldStream, LevelEdit, Recovery,
+    WorldEditLimits, WorldStreamLimits,
 };
 
 fn show(
@@ -20,6 +21,10 @@ fn show(
 ) -> Result<()> {
     let request = stream.request_with_edits(iids, edits)?;
     demo::wait(stream, textures, host, request)?;
+    verify(stream, edits, iids)
+}
+
+fn verify(stream: &LdtkWorldStream<File>, edits: &LdtkWorldEdits, iids: &[&str]) -> Result<()> {
     let Some(&iid) = iids.first() else {
         if stream.active().is_some() || stream.stats().resident_bytes != 0 {
             return Err("unload retained a floor or PNG".into());
@@ -53,12 +58,87 @@ fn show(
     Ok(())
 }
 
+fn commands() -> [LevelEdit; 4] {
+    [
+        LevelEdit::Paint {
+            layer: 0,
+            cell: [0, 0],
+            region: 0,
+            flip: TileFlip2d::from_tiled_gid_flags(0x6000_0000),
+        },
+        LevelEdit::Erase {
+            layer: 0,
+            cell: [3, 2],
+        },
+        LevelEdit::Solid {
+            cell: [1, 0],
+            solid: false,
+        },
+        LevelEdit::Solid {
+            cell: [2, 0],
+            solid: false,
+        },
+    ]
+}
+
+fn autosave(
+    mut session: LdtkAutosave<File>,
+    textures: &Assets<Texture>,
+    host: &mut Host,
+    resume: bool,
+) -> Result<()> {
+    let fresh = session.recovery() == Recovery::New;
+    if fresh == resume {
+        return Err("use auto for a new profile and resume for an existing profile".into());
+    }
+    for (step, ids) in [&[LOWER][..], &[UPPER], &[LOWER], &[]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut ticket = Some(session.request(ids)?);
+        while !session.is_idle() {
+            let mut event = None;
+            let ready = session.poll(textures, |job| demo::submit(host, &mut event, job))?;
+            if let Some(wait) = event {
+                wait.recv()?;
+            }
+            if ready.is_some() && ticket.take() != ready {
+                return Err("wrong autosave ticket".into());
+            }
+        }
+        if ticket.is_some() {
+            return Err("missing autosave transition".into());
+        }
+        verify(session.stream(), session.edits(), ids)?;
+        if fresh && step == 0 {
+            session.apply_batch(LOWER, &commands())?;
+        }
+        if session.edits().len() != 4 || (step != 0 && session.is_dirty()) {
+            return Err("unexpected autosave state".into());
+        }
+    }
+    let stats = session.stream().stats();
+    if stats.atlas_reads != 2 {
+        return Err("unexpected PNG reload".into());
+    }
+    println!(
+        "recovery={:?} edits={} peak={} resident={}",
+        session.recovery(),
+        session.edits().len(),
+        stats.peak_bytes,
+        stats.resident_bytes
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let (Some(action), Some(world), Some(save), None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        return Err("usage: ldtk_edits save|load atlas-floors.ypack changes.ypack".into());
+        return Err(
+            "usage: ldtk_edits save|load|auto|resume atlas-floors.ypack file-or-profile".into(),
+        );
     };
     let save = PathBuf::from(save);
     let mut reader = LdtkWorldReader::open(File::open(world)?)?;
@@ -66,6 +146,25 @@ fn main() -> Result<()> {
         max_edits: 32,
         max_batch: 8,
     };
+    let mut textures = Assets::new();
+    let mut handles = Vec::new();
+    for info in reader.atlases() {
+        let [w, h] = info.image_pixel_size;
+        handles.push(textures.insert(Texture::new(TextureSize::new(w, h)?)));
+    }
+    let budget = WorldStreamLimits {
+        max_bytes: 32 * 1024,
+        max_idle_atlas_bytes: 1024,
+    };
+    #[expect(
+        clippy::default_trait_access,
+        reason = "TaskPoolConfig belongs to the host"
+    )]
+    let mut host = Host::new(Default::default())?;
+    if action == "auto" || action == "resume" {
+        let session = reader.into_autosave(&textures, &handles, [1.; 2], budget, limits, &save)?;
+        return autosave(session, &textures, &mut host, action == "resume");
+    }
     let restored = if action == "load" {
         Some(reader.read_edits(File::open(&save)?, limits)?)
     } else if action == "save" && !save.try_exists()? {
@@ -73,56 +172,13 @@ fn main() -> Result<()> {
     } else {
         return Err("use load or save to a new file".into());
     };
-
-    let mut textures = Assets::new();
-    let mut handles = Vec::new();
-    for info in reader.atlases() {
-        let [w, h] = info.image_pixel_size;
-        handles.push(textures.insert(Texture::new(TextureSize::new(w, h)?)));
-    }
-    let mut stream = reader.into_stream(
-        &textures,
-        &handles,
-        [1.; 2],
-        WorldStreamLimits {
-            max_bytes: 32 * 1024,
-            max_idle_atlas_bytes: 1024,
-        },
-    )?;
-    #[expect(
-        clippy::default_trait_access,
-        reason = "TaskPoolConfig belongs to the host"
-    )]
-    let mut host = Host::new(Default::default())?;
+    let mut stream = reader.into_stream(&textures, &handles, [1.; 2], budget)?;
     let mut edits = if let Some(edits) = restored {
         edits
     } else {
         let mut edits = stream.edits(limits)?;
         show(&mut stream, &edits, &textures, &mut host, &[LOWER])?;
-        edits.apply_batch(
-            &stream,
-            LOWER,
-            &[
-                LevelEdit::Paint {
-                    layer: 0,
-                    cell: [0, 0],
-                    region: 0,
-                    flip: TileFlip2d::from_tiled_gid_flags(0x6000_0000),
-                },
-                LevelEdit::Erase {
-                    layer: 0,
-                    cell: [3, 2],
-                },
-                LevelEdit::Solid {
-                    cell: [1, 0],
-                    solid: false,
-                },
-                LevelEdit::Solid {
-                    cell: [2, 0],
-                    solid: false,
-                },
-            ],
-        )?;
+        edits.apply_batch(&stream, LOWER, &commands())?;
         edits
     };
     if edits.len() != 4 {

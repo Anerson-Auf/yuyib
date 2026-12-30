@@ -94,6 +94,16 @@ cargo run --locked -p yuyib-tiled --no-default-features --example stream_chunks 
 окна с синхронным чтением и показывает объём чтения и попадания в кэш.
 См. [`cook::chunks::stream`] для опроса из кадра и отмены запросов.
 
+Для фоновой записи используйте [`cook::world::stream::LdtkWorldReader::into_autosave`].
+Команда `auto` открывает новый каталог профиля и сохраняет правки при уходе
+с нижнего этажа. Команда `resume` в другом процессе проверяет маршрут,
+плитки и полную выгрузку. Для обоих запусков достаточно готового мира.
+
+```sh
+cargo run --locked -p yuyib-tiled --no-default-features --example ldtk_edits -- auto crates/yuyib-tiled/tests/fixtures/cooked-v1/atlas-floors.ypack target/ldtk-profile
+cargo run --locked -p yuyib-tiled --no-default-features --example ldtk_edits -- resume crates/yuyib-tiled/tests/fixtures/cooked-v1/atlas-floors.ypack target/ldtk-profile
+```
+
 ## Чтение в приложении
 
 - [`cook::decode_map`] читает YMAP версии 1. Для записи с манифестом из

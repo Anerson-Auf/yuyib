@@ -71,6 +71,7 @@ impl Error for WorldEditError {
 
 /// Правки одного открытия мира. Не удерживают читатель, этажи и атласы.
 /// Для переноса в другой процесс используйте [`Self::entry`] или [`Self::encode`].
+#[derive(Clone)]
 pub struct LdtkWorldEdits {
     catalog: Arc<Catalog>,
     limits: WorldEditLimits,
@@ -135,6 +136,15 @@ impl LdtkWorldEdits {
         iid: &str,
         commands: &[LevelEdit],
     ) -> Result<()> {
+        self.update(stream, iid, commands).map(drop)
+    }
+
+    pub(super) fn update<R: Read + Seek + Send + 'static>(
+        &mut self,
+        stream: &LdtkWorldStream<R>,
+        iid: &str,
+        commands: &[LevelEdit],
+    ) -> Result<bool> {
         self.check(&stream.catalog)?;
         if stream.worker.is_none() {
             return Err(WorldStreamError::Closed.into());
@@ -147,7 +157,7 @@ impl LdtkWorldEdits {
         let level = loaded.levels.active().ok_or(WorldEditError::NotResident)?;
         let layers = loaded.layers(iid).ok_or(WorldEditError::NotResident)?;
         if commands.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let empty;
         let old = match &self.floors[index] {
@@ -164,11 +174,12 @@ impl LdtkWorldEdits {
         };
         let other = self.count - old.len();
         let next = old.edited_level(commands, self.limits.max_edits - other)?;
-        if !next.same_rows(old) {
+        let changed = !next.same_rows(old);
+        if changed {
             self.count = other + next.len();
             self.floors[index] = (!next.is_empty()).then(|| Arc::new(next));
         }
-        Ok(())
+        Ok(changed)
     }
 }
 

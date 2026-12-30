@@ -110,9 +110,16 @@ impl<R: Read + Seek> LdtkWorldReader<R> {
     /// Ошибки чтения, размера или [`Self::restore_edits`].
     pub fn read_edits(
         &mut self,
-        mut save: impl Read + Seek,
+        save: impl Read + Seek,
         limits: WorldEditLimits,
     ) -> Result<LdtkWorldEdits> {
+        self.restore_edits(&Self::read_edit_bytes(save, limits)?, limits)
+    }
+
+    pub(in super::super) fn read_edit_bytes(
+        mut save: impl Read + Seek,
+        limits: WorldEditLimits,
+    ) -> Result<Vec<u8>> {
         limits.validate()?;
         let size = save.seek(SeekFrom::End(0)).map_err(WorldStreamError::Io)?;
         if size > bound(limits) as u64 {
@@ -125,7 +132,7 @@ impl<R: Read + Seek> LdtkWorldReader<R> {
         if save.read(&mut [0]).map_err(WorldStreamError::Io)? != 0 {
             return Err(Invalid("save grew while reading"));
         }
-        self.restore_edits(&bytes, limits)
+        Ok(bytes)
     }
 
     /// Проверяет сохранение и возвращает набор только целиком. Читает по одному
@@ -138,25 +145,40 @@ impl<R: Read + Seek> LdtkWorldReader<R> {
         bytes: &[u8],
         limits: WorldEditLimits,
     ) -> Result<LdtkWorldEdits> {
-        let mut edits = LdtkWorldEdits::new(&self.catalog, limits)?;
-        if bytes.len() > edits.max_encoded_bytes() {
+        limits.validate()?;
+        if bytes.len() > bound(limits) {
             return Err(Invalid("save exceeds byte budget"));
         }
-        let records =
+        self.restore_record(Self::edit_record(bytes)?, limits)
+    }
+
+    // Keep physical damage distinct from semantic failures. Only the former
+    // permits falling back to an older copy of the user's edits.
+    pub(in super::super) fn edit_record(bytes: &[u8]) -> Result<pack::Record<'_>> {
+        let mut records =
             pack::records::<1>(bytes, MAX_EDIT_INDEX_BYTES).map_err(WorldStreamError::from)?;
-        let [record] = records.as_slice() else {
-            return Err(Invalid("expected a single LDtk edits record"));
-        };
-        let mut data = record.data;
-        if content_hash_blake3(data) != record.hash {
+        let record = records
+            .pop()
+            .ok_or(Invalid("expected a single LDtk edits record"))?;
+        if content_hash_blake3(record.data) != record.hash {
             return Err(Invalid("edit payload checksum mismatch"));
         }
+        Ok(record)
+    }
+
+    pub(in super::super) fn restore_record(
+        &mut self,
+        record: pack::Record<'_>,
+        limits: WorldEditLimits,
+    ) -> Result<LdtkWorldEdits> {
+        let mut edits = LdtkWorldEdits::new(&self.catalog, limits)?;
+        let mut data = record.data;
         if record.manifest.key.options_hash != edits.world_id()
             || take(&mut data, HASH_LEN)? != edits.world_id().as_bytes()
         {
             return Err(WorldEditError::WrongWorld);
         }
-        if record.manifest != manifest(edits.world_id(), record.hash.clone()) {
+        if record.manifest != manifest(edits.world_id(), record.hash) {
             return Err(Invalid("unexpected edit schema or manifest"));
         }
 

@@ -8,7 +8,7 @@ use yuyib_tiled::cook::world::stream::{
     WorldEditError, WorldEditLimits,
 };
 
-fn lower_commands() -> [LevelEdit; 4] {
+pub(super) fn lower_commands() -> [LevelEdit; 4] {
     [
         Paint {
             layer: 0,
@@ -31,7 +31,7 @@ fn lower_commands() -> [LevelEdit; 4] {
     ]
 }
 
-fn route(active: &LoadedLdtkLevels2d) -> usize {
+pub(super) fn route(active: &LoadedLdtkLevels2d) -> usize {
     active
         .navigation(LOWER)
         .unwrap()

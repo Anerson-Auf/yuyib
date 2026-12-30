@@ -1,10 +1,12 @@
 #![doc = include_str!("stream/README.md")]
+mod autosave;
 mod catalog;
 mod edits;
 mod error;
 mod floor;
 mod worker;
 
+pub use autosave::{AutosaveError, LdtkAutosave, Recovery};
 pub use catalog::{LdtkAtlasInfo, LdtkWorldReader};
 pub use edits::{LdtkWorldEdits, LevelEdit, WorldEditError, WorldEditLimits};
 pub use error::WorldStreamError;
@@ -27,7 +29,7 @@ use yuyib_assets::Assets;
 
 type Result<T> = std::result::Result<T, WorldStreamError>;
 
-/// Одна задача пула хоста. За вызов загружает не более одной записи.
+/// Одна задача пула хоста. Чтение одной записи, выгрузка или сохранение снимка.
 pub type WorldJob = Box<dyn FnOnce() + Send + 'static>;
 
 /// Номер запроса в пределах одного потока.
