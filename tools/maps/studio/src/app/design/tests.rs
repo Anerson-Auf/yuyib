@@ -317,12 +317,16 @@ fn map_layout_and_sprite_editors_draw_meaningful_frames_offscreen() {
             (Some(Page::Motion), "sprites"),
             (None, "map"),
             (None, "route"),
+            (None, "world"),
         ] {
             let ctx = Context::default();
             let mut studio = Studio::new(&ctx, None);
             if let Some(page) = page {
                 studio.open_design(&ctx, None);
                 studio.designer.as_mut().unwrap().select(page);
+            } else if name == "world" {
+                studio.open_levels(&ctx, Some(PathBuf::from("../examples/levels.yworld")));
+                assert!(studio.levels.as_ref().unwrap().error.is_none());
             } else if name == "route" {
                 studio.ed.set_tool(crate::features::edits::Tool::Route);
                 for x in [3, 22] {
@@ -378,6 +382,26 @@ fn map_layout_and_sprite_editors_draw_meaningful_frames_offscreen() {
             .filter(|(a, b)| a != b)
             .count();
         assert!(changed > (w * h) as usize / 3);
+        let world_ink = frames[4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                let x = *index as u32 % w;
+                let y = *index as u32 / w;
+                x > 215 && x < w - 285 && y > 110 && y < h - 38
+            })
+            .fold([0usize; 3], |mut n, (_, p)| {
+                n[0] += usize::from(p[1] > 170 && p[0] < 145 && p[2] > 130);
+                n[1] += usize::from(p[2] > 230 && p[0] < 130 && p[1] > 160);
+                n[2] += usize::from(p[2] > 230 && p[0] > 160 && p[1] < 180);
+                n
+            });
+        assert!(
+            world_ink[0] > 200 && world_ink[1] > 30 && world_ink[2] > 30,
+            "world route and portals {world_ink:?} at {w} × {h}"
+        );
         let route_ink = frames[3]
             .as_chunks::<4>()
             .0

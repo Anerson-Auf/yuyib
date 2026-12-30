@@ -47,6 +47,15 @@ impl Preview {
         Self::spawn(snapshot, command)
     }
 
+    pub(super) fn world(doc: &mapkit::world::WorldDocument, level: &str) -> Result<Self> {
+        let exe = viewer(&env::current_exe().map_err(|e| e.to_string())?)?;
+        let snapshot = Snapshot::empty()?;
+        let project = doc.snapshot(snapshot.0.path())?;
+        let mut command = snapshot.command(&exe, Some(&project))?;
+        command.arg("--level").arg(level);
+        Self::spawn(snapshot, command)
+    }
+
     fn from_file(path: &Path) -> Result<Self> {
         let exe = viewer(&env::current_exe().map_err(|e| e.to_string())?)?;
         let snapshot = Snapshot::empty()?;
@@ -121,6 +130,12 @@ impl Studio {
         match view.finished() {
             Ok(false) => ctx.request_repaint_after(Duration::from_millis(300)),
             Ok(true) => self.preview = None,
+            Err(why) if self.levels.is_some() => {
+                self.preview = None;
+                if let Some(desk) = &mut self.levels {
+                    desk.error = Some(why);
+                }
+            }
             Err(e) if self.popup.is_none() && self.designer.is_none() => {
                 self.preview = None;
                 self.popup = Some(super::Popup::Error(e));
@@ -251,6 +266,44 @@ mod tests {
         assert!(images[0] != images[1]);
         assert_eq!(fs::read(pack).unwrap(), before);
         assert_eq!(fs::read(bad).unwrap(), b"{}");
+    }
+
+    #[test]
+    #[ignore = "requires scene_views next to the test executable and a GPU"]
+    fn world_f5_starts_on_active_floor_and_keeps_unsaved_links() {
+        use mapkit::world::WorldDocument;
+        let path = Path::new("../examples/levels.yworld");
+        let original = fs::read(path).unwrap();
+        let mut doc = WorldDocument::open(path).unwrap();
+        let mut world = doc.manifest().clone();
+        world.portals.remove(1);
+        world.route.as_mut().unwrap().goal.cell = [5, 5];
+        doc.replace(world).unwrap();
+        assert_eq!(doc.plan().unwrap().steps(), Some(2));
+        let mut preview = Preview::world(&doc, "Верх").unwrap();
+        let dir = preview.snapshot.0.path().to_owned();
+        let status = preview.child.wait().unwrap();
+        assert!(status.success(), "{}", preview.snapshot.failure());
+        let snapshot = WorldDocument::open(&dir.join("world.yworld")).unwrap();
+        assert_eq!(snapshot.manifest().portals, doc.manifest().portals);
+        assert_eq!(snapshot.plan().unwrap().steps(), Some(2));
+        let png = fs::read(dir.join("split.png")).unwrap();
+        let frame = yuyib_image::decode_bytes(&png, yuyib_image::DecodePolicy::default()).unwrap();
+        let width = frame.texture().size().width() as usize;
+        let mut ink = [0usize; 2];
+        for (index, pixel) in frame.pixels().as_chunks::<4>().0.iter().enumerate() {
+            if pixel[0] < 90 && pixel[1] > 165 && pixel[2] < pixel[1] {
+                ink[usize::from(index % width >= width * 63 / 100)] += 1;
+            }
+        }
+        // Only the upper floor has a route in this snapshot.
+        assert!(ink[0] > 100 && ink[1] > 100, "Route pixels {ink:?}");
+        if let Some(folder) = env::var_os("YUYIB_FRAME_DIR") {
+            mapkit::write_new(&PathBuf::from(folder).join("f5-world.png"), &png).unwrap();
+        }
+        drop(preview);
+        assert!(!dir.exists() && doc.changed());
+        assert_eq!(fs::read(path).unwrap(), original);
     }
 
     #[test]

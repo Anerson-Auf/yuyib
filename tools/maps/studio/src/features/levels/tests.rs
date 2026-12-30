@@ -1,0 +1,114 @@
+use super::*;
+use mapkit::world::WorldError;
+
+fn sample() -> Session {
+    Session::new(WorldDocument::open(Path::new("../examples/levels.yworld")).unwrap())
+}
+
+#[test]
+fn edit_links_across_floors_and_recover_a_blocked_route() {
+    let mut s = sample();
+    let original = s.world().clone();
+    assert_eq!(s.doc.plan().unwrap().steps(), Some(35));
+    s.change_tool(Tool::Erase);
+    s.click([21, 14]).unwrap();
+    assert!(matches!(s.doc.plan(), Err(WorldError::NoPath)));
+    assert_eq!(s.world().portals.len(), 1);
+    s.change_tool(Tool::Forward);
+    s.click([21, 14]).unwrap();
+    assert_eq!(s.floor, 1);
+    assert!(s.click([8, 5]).is_err());
+    assert_eq!(s.start.as_ref().unwrap().level, "Тоннель");
+    s.click([10, 5]).unwrap();
+    assert_eq!(s.world(), &original);
+    assert!(!s.doc.changed());
+    s.reverse(1).unwrap();
+    assert!(matches!(s.doc.plan(), Err(WorldError::NoPath)));
+    s.toggle(1).unwrap();
+    assert_eq!(s.doc.plan().unwrap().steps(), Some(35));
+    for _ in 0..4 {
+        s.history(true).unwrap();
+    }
+    assert_eq!(s.world(), &original);
+    assert!(!s.can_undo());
+    for _ in 0..4 {
+        s.history(false).unwrap();
+    }
+    assert_eq!(s.world().portals[1].from.level, "Верх");
+    assert!(s.world().portals[1].two_way);
+    assert!(!s.can_redo());
+}
+
+#[test]
+fn one_history_entry_per_pair_and_disabled_reverse_departure_is_atomic() {
+    let mut s = sample();
+    s.change_tool(Tool::Both);
+    assert!(s.click([4, 14]).is_err());
+    assert!(!s.can_undo());
+    s.click([3, 14]).unwrap();
+    assert!(s.click([6, 5]).is_err());
+    assert!(!s.can_undo());
+    s.click([3, 5]).unwrap();
+    assert_eq!(s.world().portals.len(), 3);
+    s.history(true).unwrap();
+    assert!(!s.can_undo());
+    assert!(!s.doc.changed());
+    s.switch(0);
+    s.change_tool(Tool::Forward);
+    s.click([3, 14]).unwrap();
+    s.click([6, 5]).unwrap();
+    assert!(!s.can_redo());
+    let before = s.world().clone();
+    assert!(s.toggle(2).is_err());
+    assert!(s.reverse(2).is_err());
+    assert_eq!(s.world(), &before);
+    s.focus(2, false);
+    assert_eq!(s.floor, 0);
+    assert_eq!(s.cursor, Some([3, 14]));
+    s.focus(2, true);
+    assert_eq!(s.floor, 1);
+    assert_eq!(s.cursor, Some([6, 5]));
+}
+
+#[test]
+fn route_changes_rename_and_delete_restore_named_visits() {
+    let mut s = sample();
+    s.change_tool(Tool::Route);
+    s.click([3, 14]).unwrap();
+    s.cycle(false);
+    s.click([5, 5]).unwrap();
+    assert_eq!(s.doc.plan().unwrap().steps(), Some(3));
+    s.rename("Балкон").unwrap();
+    s.reorder(0).unwrap();
+    assert_eq!(s.world().route.as_ref().unwrap().goal.level, "Балкон");
+    assert_eq!(s.doc.plan().unwrap().steps(), Some(3));
+    s.remove().unwrap();
+    assert!(s.world().portals.is_empty());
+    assert!(s.world().route.is_none());
+    assert!(s.remove().is_err());
+    s.history(true).unwrap();
+    assert_eq!(s.id(), "Балкон");
+    assert_eq!(s.doc.plan().unwrap().steps(), Some(3));
+    s.clear_route().unwrap();
+    assert!(!s.can_redo());
+    assert_eq!(s.doc.plan().unwrap().steps(), None);
+}
+
+#[test]
+fn history_is_bounded_and_incomplete_selection_is_discarded() {
+    let mut s = sample();
+    s.change_tool(Tool::Both);
+    s.click([3, 14]).unwrap();
+    s.change_tool(Tool::Select);
+    assert!(s.start.is_none());
+    assert!(!s.doc.changed());
+    for _ in 0..60 {
+        s.toggle(1).unwrap();
+    }
+    assert_eq!(s.undo.len(), 48);
+    for _ in 0..50 {
+        s.history(true).unwrap();
+    }
+    assert!(!s.can_undo());
+    assert_eq!(s.redo.len(), 48);
+}

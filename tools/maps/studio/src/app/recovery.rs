@@ -24,6 +24,12 @@ impl Autosave {
 }
 
 impl Studio {
+    pub fn desktop_world(ctx: &Context, source: Option<PathBuf>) -> Self {
+        let mut studio = Self::new(ctx, None);
+        studio.configure_data(app_data(), false);
+        studio.open_levels(ctx, source);
+        studio
+    }
     pub fn desktop(ctx: &Context, source: Option<PathBuf>) -> Self {
         if let Some(path) = source.as_deref()
             && (path == std::path::Path::new("--design")

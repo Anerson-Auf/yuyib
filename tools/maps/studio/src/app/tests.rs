@@ -2,14 +2,14 @@ use super::*;
 use mapkit::{Cell, Layer};
 use std::fs;
 
-struct Harness {
-    ctx: Context,
-    studio: Studio,
-    size: Vec2,
+pub(super) struct Harness {
+    pub(super) ctx: Context,
+    pub(super) studio: Studio,
+    pub(super) size: Vec2,
     time: f64,
 }
 impl Harness {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let ctx = Context::default();
         let studio = Studio::new(&ctx, None);
         let mut h = Self {
@@ -22,7 +22,7 @@ impl Harness {
         h.frame(vec![]);
         h
     }
-    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+    pub(super) fn frame(&mut self, events: Vec<Event>) -> FullOutput {
         self.time += 0.018;
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -35,7 +35,7 @@ impl Harness {
         frame.textures_delta.clear();
         frame
     }
-    fn key(&mut self, key: Key, mods: Modifiers) {
+    pub(super) fn key(&mut self, key: Key, mods: Modifiers) {
         for pressed in [true, false] {
             self.frame(vec![Event::Key {
                 key,
@@ -57,14 +57,14 @@ impl Harness {
             },
         ]);
     }
-    fn click(&mut self, pos: Pos2) {
+    pub(super) fn click(&mut self, pos: Pos2) {
         self.frame(vec![Event::PointerMoved(pos)]);
         self.pointer(pos, PointerButton::Primary, true);
         self.pointer(pos, PointerButton::Primary, false);
         self.frame(vec![]);
     }
 
-    fn text_center(&mut self, label: &str) -> Pos2 {
+    pub(super) fn text_center(&mut self, label: &str) -> Pos2 {
         self.frame(vec![])
             .shapes
             .iter()

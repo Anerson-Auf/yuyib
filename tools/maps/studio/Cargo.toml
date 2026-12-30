@@ -27,13 +27,14 @@ serde_json = "1"
 yuyib-2d = { path = "../../../crates/yuyib-2d" }
 yuyib-assets = { path = "../../../crates/yuyib-assets" }
 yuyib-image = { path = "../../../crates/yuyib-image" }
+yuyib-profile-2d = { path = "../../../crates/yuyib-profile-2d" }
+yuyib-render = { path = "../../../crates/yuyib-render" }
 yuyib-ui = { path = "../../../crates/yuyib-ui" }
 yuyib-ui-render = { path = "../../../crates/yuyib-ui-render" }
 yuyib-ui-layout = { path = "../layout" }
 
 [dev-dependencies]
 egui-wgpu = { version = "0.38.1", default-features = false }
-yuyib-render = { path = "../../../crates/yuyib-render" }
 yuyib-render-3d = { path = "../../../crates/yuyib-render-3d" }
 yuyib-profile-3d = { path = "../../../crates/yuyib-profile-3d" }
 yuyib-physics = { path = "../../../crates/yuyib-physics" }

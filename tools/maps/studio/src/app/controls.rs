@@ -56,10 +56,13 @@ impl Studio {
             {
                 self.save(&ctx, false);
             }
-            if button(ui, Icon::Copy, "Сохранить как", 139., false, true)
-                .on_hover_text("Сохранить в новый TMX   Ctrl+Shift+S")
-                .clicked()
-            {
+            let copy = if narrow {
+                icon_button(ui, Icon::Copy, "Сохранить в новый TMX   Ctrl+Shift+S", true)
+            } else {
+                button(ui, Icon::Copy, "Сохранить как", 139., false, true)
+                    .on_hover_text("Сохранить в новый TMX   Ctrl+Shift+S")
+            };
+            if copy.clicked() {
                 self.save(&ctx, true);
             }
             bar_divider(ui);
@@ -100,6 +103,15 @@ impl Studio {
                 };
                 if preview.clicked() {
                     self.preview_scene(&ctx);
+                }
+                let hint = "Редактировать этажи и переходы   Ctrl+Shift+L";
+                let levels = if ui.available_width() >= 95. {
+                    button(ui, Icon::Stairs, "Этажи", 92., false, true).on_hover_text(hint)
+                } else {
+                    icon_button(ui, Icon::Stairs, hint, true)
+                };
+                if levels.clicked() {
+                    self.open_levels(&ctx, None);
                 }
             });
         });

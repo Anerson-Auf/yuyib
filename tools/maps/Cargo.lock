@@ -4605,6 +4605,7 @@ dependencies = [
  "yuyib-image",
  "yuyib-map-tools",
  "yuyib-physics",
+ "yuyib-profile-2d",
  "yuyib-profile-3d",
  "yuyib-render",
  "yuyib-render-3d",

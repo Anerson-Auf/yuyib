@@ -1,0 +1,176 @@
+use super::super::tests::Harness;
+use super::*;
+use eframe::egui::Event as Input;
+use mapkit::{
+    Cell, Document, Layer, Map,
+    world::{Address, MAX_PORTALS, Portal, WorldError},
+};
+
+impl Harness {
+    fn open_world(&mut self, size: Vec2, path: &Path) {
+        self.size = size;
+        self.studio.open_levels(&self.ctx, Some(path.to_owned()));
+        self.frame(vec![]);
+        self.frame(vec![]);
+    }
+
+    fn desk(&self) -> &Desk {
+        let desk = self.studio.levels.as_deref().unwrap();
+        assert_eq!(desk.error, None);
+        desk
+    }
+
+    fn session(&self) -> &Session {
+        self.desk().session.as_ref().unwrap()
+    }
+
+    fn choose_cell(&mut self, x: u32, y: u32) {
+        let [w, h] = self.session().active().grid();
+        let rect = self.desk().workspace.bounds();
+        let pos = rect.min
+            + vec2(
+                (x as f32 + 0.5) * rect.width() / w as f32,
+                (y as f32 + 0.5) * rect.height() / h as f32,
+            );
+        assert!(Rect::from_min_size(Pos2::ZERO, self.size).contains(pos));
+        self.click(pos);
+    }
+
+    fn choose_label(&mut self, name: &str) {
+        let pos = self.text_center(name);
+        assert!(Rect::from_min_size(Pos2::ZERO, self.size).contains(pos));
+        self.click(pos);
+    }
+
+    fn tap(&mut self, key: Key) {
+        self.frame(
+            [true, false]
+                .into_iter()
+                .map(|pressed| Input::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect(),
+        );
+        self.frame(vec![]);
+    }
+}
+
+#[test]
+fn edit_links_by_clicks_and_leave_without_losing_the_map() {
+    for size in [vec2(1000., 650.), vec2(1360., 864.)] {
+        let mut h = Harness::new();
+        let original = h.studio.ed.map().clone();
+        h.open_world(size, Path::new("../examples/levels.yworld"));
+        assert_eq!(h.session().doc.plan().unwrap().steps(), Some(35));
+        h.key(Key::E, Modifiers::NONE);
+        h.choose_cell(21, 14);
+        assert!(matches!(h.session().doc.plan(), Err(WorldError::NoPath)));
+        h.key(Key::Z, Modifiers::COMMAND);
+        assert!(!h.desk().dirty());
+        h.key(Key::Y, Modifiers::COMMAND);
+        assert_eq!(h.session().world().portals.len(), 1);
+        h.key(Key::D, Modifiers::NONE);
+        h.choose_cell(21, 14);
+        assert_eq!(h.session().id(), "Верх");
+        h.choose_cell(10, 5);
+        assert!(!h.desk().dirty());
+        assert_eq!(h.session().doc.plan().unwrap().steps(), Some(35));
+        h.key(Key::PageUp, Modifiers::NONE);
+        assert_eq!(h.session().id(), "Тоннель");
+        h.key(Key::PageDown, Modifiers::NONE);
+        h.key(Key::P, Modifiers::NONE);
+        h.choose_cell(3, 5);
+        h.choose_cell(5, 5);
+        assert_eq!(h.session().doc.plan().unwrap().steps(), Some(2));
+        h.key(Key::L, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(matches!(h.desk().pending, Some(Intent::Back)));
+        h.choose_label("Отмена");
+        assert!(h.desk().dirty() && h.desk().pending.is_none());
+        h.choose_label("Карта");
+        h.choose_label("Не сохранять");
+        assert!(h.studio.levels.is_none());
+        assert_eq!(h.studio.ed.map(), &original);
+    }
+}
+
+#[test]
+fn minimized_dirty_world_cancels_the_os_close_request() {
+    let mut h = Harness::new();
+    h.open_world(h.size, Path::new("../examples/levels.yworld"));
+    h.tap(Key::ArrowDown);
+    h.tap(Key::Delete);
+    assert_eq!(h.session().world().portals.len(), 1);
+    let mut input = RawInput::default();
+    let root = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+    root.minimized = Some(true);
+    root.events.push(ViewportEvent::Close);
+    let output = h.ctx.run_logic(&input, |ctx| h.studio.guard_close(ctx));
+    let commands = &output.viewport_commands[&ViewportId::ROOT];
+    assert!(commands.contains(&ViewportCommand::CancelClose));
+    assert!(commands.contains(&ViewportCommand::Minimized(false)));
+    assert!(matches!(h.desk().pending, Some(Intent::Quit)));
+    assert!(h.desk().dirty() && !h.studio.closing);
+}
+
+#[test]
+fn virtual_links_reveal_selected_endpoints_after_navigation_and_resize() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut map = Map::new(32, 32).unwrap();
+    for x in 0..32 {
+        for y in 0..32 {
+            map.paint(Layer::Floor, Cell::new(x, y), true);
+        }
+    }
+    let path = tmp.path().join("room.tmx");
+    Document::new(map).save_as(&path).unwrap();
+    let mut h = Harness::new();
+    h.open_world(vec2(1000., 650.), &path);
+    let s = h.studio.levels.as_mut().unwrap().session.as_mut().unwrap();
+    let mut world = s.world().clone();
+    let floor = world.levels[0].id.clone();
+    let mut second = world.levels[0].clone();
+    second.id = "Второй".into();
+    world.levels.push(second);
+    for n in 0..MAX_PORTALS as u32 {
+        let cell = [1 + n % 16, 1 + n / 16];
+        world.portals.push(Portal {
+            from: Address {
+                level: floor.clone(),
+                cell,
+            },
+            to: Address {
+                level: "Второй".into(),
+                cell,
+            },
+            two_way: false,
+        });
+    }
+    s.doc.replace(world).unwrap();
+    s.revision += 1;
+    h.tap(Key::ArrowUp);
+    assert_eq!(h.session().selected, Some(MAX_PORTALS - 1));
+    let pos = h.text_center("Второй   16,16");
+    assert!(pos.x > h.size.x - 290. && pos.y < h.size.y - 185.);
+    let visible = h
+        .frame(vec![])
+        .shapes
+        .iter()
+        .filter(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().starts_with("Второй   ")))
+        .count();
+    assert!((1..=12).contains(&visible), "{visible} rendered links");
+    h.click(pos);
+    assert_eq!(h.session().id(), "Второй");
+    h.size = vec2(1360., 864.);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.tap(Key::ArrowDown);
+    assert_eq!(h.session().selected, Some(0));
+    assert_eq!(h.session().id(), floor);
+    h.tap(Key::ArrowDown);
+    assert_eq!(h.session().selected, Some(1));
+    let pos = h.text_center("Второй   2,1");
+    assert!(pos.x > h.size.x - 300. && pos.y < 300.);
+}

@@ -1,6 +1,7 @@
 pub mod canvas;
 pub mod inspector;
 pub mod interface;
+pub mod levels;
 pub mod palette;
 pub mod timeline;
 

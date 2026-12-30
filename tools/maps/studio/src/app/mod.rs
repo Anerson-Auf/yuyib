@@ -1,6 +1,7 @@
 mod controls;
 mod design;
 mod dialogs;
+mod levels;
 mod preview;
 mod recovery;
 #[cfg(test)]
@@ -49,6 +50,7 @@ pub struct Studio {
     file_title: String,
     drafts: recovery::Autosave,
     designer: Option<Box<design::Workbench>>,
+    levels: Option<Box<levels::Desk>>,
     preview: Option<preview::Preview>,
 }
 
@@ -82,6 +84,7 @@ impl Studio {
             file_title: String::new(),
             drafts: recovery::Autosave::default(),
             designer: None,
+            levels: None,
             preview: None,
         };
         if !result.ed.issues.is_empty() {
@@ -274,14 +277,19 @@ impl Studio {
         if self.closing || !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if !self.needs_save() && !self.designer.as_ref().is_some_and(|desk| desk.has_edits()) {
+        if !self.needs_save()
+            && !self.designer.as_ref().is_some_and(|desk| desk.has_edits())
+            && !self.levels.as_ref().is_some_and(|desk| desk.dirty())
+        {
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         }
-        if let Some(designer) = &mut self.designer {
+        if let Some(desk) = &mut self.levels {
+            desk.request_close();
+        } else if let Some(designer) = &mut self.designer {
             designer.request_close(ctx);
         } else {
             self.request(ctx, Action::Quit);
@@ -292,6 +300,10 @@ impl Studio {
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_preview(&ctx);
+        if self.levels.is_some() {
+            self.draw_levels(ui);
+            return;
+        }
         if let Some(designer) = self.designer.as_mut() {
             let exit = designer.draw(ui);
             self.sync_draft(&ctx);
@@ -309,6 +321,12 @@ impl Studio {
             Self::text_clipboard(&ctx);
         }
         if self.popup.is_none() && !self.inspector.picking() {
+            if !ctx.text_edit_focused()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::L))
+            {
+                self.open_levels(&ctx, None);
+                return;
+            }
             if !ctx.text_edit_focused()
                 && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::D))
             {
