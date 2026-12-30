@@ -204,6 +204,7 @@ fn debug_unbound_material() -> &'static Material {
 /// Policies for high-level 3D extraction and rendering.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Game3dSceneConfig {
+    instancing: bool,
     camera: Camera3d,
     shading: Game3dShading,
     lighting: Game3dLighting,
@@ -226,6 +227,7 @@ impl Game3dSceneConfig {
             return Err(Game3dSceneConfigError::ZeroVisibleModelLimit);
         }
         Ok(Self {
+            instancing: true,
             camera: Camera3d::default(),
             shading: Game3dShading::default(),
             lighting: Game3dLighting::default(),
@@ -236,6 +238,14 @@ impl Game3dSceneConfig {
             frustum_culling: true,
             unbound_material_policy: UnboundMaterialPolicy3d::Error,
         })
+    }
+
+    /// Включает пакетную отрисовку совместимых непрозрачных мешей Lambert.
+    /// По умолчанию включена. Отключите для сравнения с одиночными командами.
+    #[must_use]
+    pub const fn with_instancing(mut self, enabled: bool) -> Self {
+        self.instancing = enabled;
+        self
     }
 
     /// Replaces the initial camera.
@@ -654,6 +664,7 @@ impl Game3dScene {
             Game3dShading::Lambert => {
                 let renderer = self.lambert.get_or_insert_with(|| {
                     LitSceneRenderer3d::new_for_frame(frame, self.texture_loader.clone())
+                        .with_instancing(self.config.instancing)
                         .with_unbound_material_policy(self.config.unbound_material_policy)
                 });
                 if let Some(prepared) = self.pending_prepared_models.remove(&model) {
@@ -807,8 +818,9 @@ impl Game3dScene {
         })
     }
 
-    /// Draw one CPU snapshot using the same model store, without borrowing ECS.
-    /// The snapshot retains its own camera even if a later view moved the camera.
+    /// Рисует снимок из того же хранилища моделей без обращения к ECS.
+    /// Камера берётся из снимка. Один снимок можно сравнить с инстансингом
+    /// и без него, поскольку этот параметр влияет только на запись команд.
     ///
     /// # Errors
     /// Rejects mismatched viewport dimensions or policies before GPU work.
@@ -823,7 +835,8 @@ impl Game3dScene {
     ) -> Result<Game3dSceneStats, Game3dSceneError> {
         let camera = snapshot.camera();
         if snapshot.size != frame.draw_size()
-            || self.config.with_camera(camera) != snapshot.config
+            || self.config.with_camera(camera)
+                != snapshot.config.with_instancing(self.config.instancing)
             || self.shadow_policy() != snapshot.casters.as_ref().map(|(policy, _)| *policy)
         {
             return Err(Game3dSceneError::IncompatibleSnapshot);
@@ -858,6 +871,7 @@ impl Game3dScene {
             SnapshotLighting::Lambert(lighting) => {
                 let renderer = self.lambert.get_or_insert_with(|| {
                     LitSceneRenderer3d::new_for_frame(frame, self.texture_loader.clone())
+                        .with_instancing(self.config.instancing)
                         .with_unbound_material_policy(self.config.unbound_material_policy)
                 });
                 let mut draw =
@@ -998,6 +1012,11 @@ fn accumulate_scene_draw_stats(into: &mut SceneDrawStats, extra: SceneDrawStats)
     into.primitive_draws += extra.primitive_draws;
     into.triangles += extra.triangles;
     into.draw_calls += extra.draw_calls;
+    into.instanced_draw_calls += extra.instanced_draw_calls;
+    into.instanced_instances += extra.instanced_instances;
+    into.instance_page_writes += extra.instance_page_writes;
+    into.instance_buffer_allocations += extra.instance_buffer_allocations;
+    into.instance_fallback_draws += extra.instance_fallback_draws;
     into.cache_misses += extra.cache_misses;
     into.render_passes += extra.render_passes;
     into.material_bind_group_creations += extra.material_bind_group_creations;
