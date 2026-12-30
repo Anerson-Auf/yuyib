@@ -1121,6 +1121,55 @@ mod tests {
     }
 
     #[test]
+    fn winit_wheel_can_reach_the_panel_beyond_the_last_swatch() -> Result<(), Failure> {
+        use yuyib_ui::{components::Component, layout_with_input_state};
+
+        let panel = LIST.child("panel");
+        let viewport = Size::new(240, 2 * SWATCH_HEIGHT);
+        let mut input = UiInputState::default();
+        let mut scene = Scene::default();
+        scene.update(Edit::Palette(true));
+        let list = UniformList::new(LIST, PALETTE_LEN, scene.row_height, viewport.height)?;
+        let mut adapter = WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels)?;
+        adapter.handle_window_event(&WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(16.0, 8.0),
+        })?;
+        let last = u32::try_from(PALETTE_LEN - 2)? * SWATCH_HEIGHT;
+        for (vertical, target, inside, outside) in [
+            (-4_400_000.0, LIST, last, 0),
+            (-16.0, panel, last, 16),
+            (4_400_000.0, LIST, 0, 16),
+            (16.0, panel, 0, 0),
+        ] {
+            let rows = list.keyed_rows(&mut input, &scene.swatches.keys, |index, id| {
+                button(id, index.to_string(), id)
+            })?;
+            let content = column(panel.child("body"))
+                .with_constraints(size(Fill, Points(3 * SWATCH_HEIGHT)))
+                .child(rows)
+                .child(
+                    button(SETTINGS, "Параметры", SETTINGS)
+                        .with_constraints(size(Fill, Points(SWATCH_HEIGHT))),
+                );
+            let (tree, _) = Widget::scroll_view(panel).render().child(content).build()?;
+            let layout = layout_with_input_state(&tree, viewport, &input)?;
+            adapter.handle_window_event(&WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, vertical)),
+                phase: TouchPhase::Moved,
+            })?;
+            let replies = adapter.emit_frame(&tree, &layout, &mut input)?;
+            let wheel = replies.last().unwrap();
+            assert_eq!(wheel.target(), Some(target));
+            assert_eq!(wheel.actions(), &[UiAction::Scrolled(target)]);
+            assert_eq!(input.scroll_offset(LIST), inside);
+            assert_eq!(input.scroll_offset(panel), outside);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn winit_scroll_keeps_the_focused_record_through_reflow_and_tab_changes() {
         let mut demo = Demo::new(Size::new(1400, 980)).unwrap();
         click(&mut demo, PALETTE);

@@ -204,12 +204,12 @@ fn resized_or_removed_content_stops_before_a_stale_target_can_move() {
     assert_eq!(state.scroll_inertia_target(), None);
 }
 
-#[test]
-fn nested_viewport_owns_its_impulse_until_another_target_accepts_the_wheel() {
+fn nested(inner_height: u32) -> UiTree {
     let inner = Widget::scroll_view(INNER)
         .with_constraints(height(48))
         .with_children(vec![
-            Widget::container(WidgetId::new(5), LayoutKind::Column).with_constraints(height(256)),
+            Widget::container(WidgetId::new(5), LayoutKind::Column)
+                .with_constraints(height(inner_height)),
         ]);
     let outer = Widget::scroll_view(SCROLL)
         .with_constraints(height(64))
@@ -218,10 +218,168 @@ fn nested_viewport_owns_its_impulse_until_another_target_accepts_the_wheel() {
                 .with_constraints(height(256))
                 .with_children(vec![inner]),
         ]);
-    let tree = UiBuilder::new(WidgetId::new(3), LayoutKind::Column)
+    UiBuilder::new(WidgetId::new(3), LayoutKind::Column)
         .child(outer)
         .build()
+        .unwrap()
+}
+
+#[test]
+fn nested_wheel_yields_at_either_edge_without_splitting_an_impulse() {
+    let tree = nested(64);
+    let mut state = UiInputState::default();
+    for (delta, target, inner, outer) in [
+        (i32::MIN, INNER, 16, 0),
+        (-10, SCROLL, 16, 10),
+        (i32::MAX, INNER, 0, 10),
+        (5, SCROLL, 0, 5),
+        (i32::MAX, SCROLL, 0, 0),
+    ] {
+        let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+        let response = handle_scroll_input(&tree, &layout, &mut state, POINT, delta).unwrap();
+        assert_eq!(response.target(), Some(target), "delta {delta}");
+        assert_eq!(response.actions(), &[UiAction::Scrolled(target)]);
+        assert_eq!(state.scroll_offset(INNER), inner);
+        assert_eq!(state.scroll_offset(SCROLL), outer);
+    }
+    let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+    for delta in [0, 1] {
+        let blocked = handle_scroll_input(&tree, &layout, &mut state, POINT, delta).unwrap();
+        assert_eq!(blocked.target(), Some(INNER));
+        assert_eq!(blocked.actions(), &[]);
+    }
+}
+
+#[test]
+fn fitting_list_yields_to_its_parent_and_momentum_stays_with_the_receiver() {
+    let tree = nested(48);
+    let mut state = enabled(80);
+    let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+    wheel(&tree, &layout, &mut state, -8);
+    assert_eq!(state.scroll_inertia_target(), Some(SCROLL));
+    assert_eq!(state.scroll_offset(INNER), 0);
+    assert_eq!(state.scroll_offset(SCROLL), 8);
+    let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+    advance_scroll(&tree, &layout, &mut state, TOTAL).unwrap();
+    assert_eq!(state.scroll_offset(SCROLL), 16);
+    assert_eq!(state.scroll_inertia_target(), None);
+}
+
+#[test]
+fn touching_an_edge_by_inertia_never_starts_an_ancestor() {
+    let tree = nested(60);
+    let mut state = enabled(80);
+    let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+    wheel(&tree, &layout, &mut state, -8);
+    assert_eq!(state.scroll_inertia_target(), Some(INNER));
+    advance_scroll(&tree, &layout, &mut state, TOTAL).unwrap();
+    assert_eq!(state.scroll_offset(INNER), 12);
+    assert_eq!(state.scroll_offset(SCROLL), 0);
+    assert_eq!(state.scroll_inertia_target(), None);
+    let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+    wheel(&tree, &layout, &mut state, -5);
+    assert_eq!(state.scroll_inertia_target(), Some(SCROLL));
+    wheel(&tree, &layout, &mut state, 4);
+    assert_eq!(state.scroll_inertia_target(), Some(INNER));
+    advance_scroll(&tree, &layout, &mut state, TOTAL).unwrap();
+    assert_eq!(state.scroll_offset(INNER), 4);
+    assert_eq!(state.scroll_offset(SCROLL), 5);
+}
+
+#[test]
+fn stationary_scroll_view_blocks_wheel_and_thumb_capture_in_a_sibling_behind_it() {
+    let panel = |id: WidgetId, content| {
+        Widget::scroll_view(id)
+            .with_constraints(height(48).with_absolute_position(Point::new(0, 0)))
+            .with_children(vec![
+                Widget::container(id.child("body"), LayoutKind::Column)
+                    .with_constraints(height(content)),
+            ])
+    };
+    let tree = UiBuilder::new(WidgetId::new(3), LayoutKind::Absolute)
+        .child(panel(SCROLL, 256))
+        .child(panel(INNER, 48))
+        .build()
         .unwrap();
+    let mut state = enabled(80);
+    let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+    let reply = handle_scroll_input(&tree, &layout, &mut state, POINT, -16).unwrap();
+    assert_eq!(reply.target(), Some(INNER));
+    assert_eq!(reply.actions(), &[]);
+    assert_eq!(state.scroll_offset(SCROLL), 0);
+    assert_eq!(state.scroll_inertia_target(), None);
+    let press = PointerInput::PrimaryDown(Point::new(79, 2));
+    handle_input(&tree, &layout, &mut state, press).unwrap();
+    assert_eq!(state.scroll_dragging(), None);
+}
+
+#[test]
+fn wheel_skips_stationary_and_disabled_ancestors_in_order() {
+    let panel = WidgetId::new(8);
+    for enabled in [true, false] {
+        let inner = Widget::scroll_view(INNER)
+            .with_constraints(height(48))
+            .with_children(vec![
+                Widget::container(INNER.child("body"), LayoutKind::Column)
+                    .with_constraints(height(48)),
+            ]);
+        let middle = Widget::scroll_view(panel)
+            .with_enabled(enabled)
+            .with_constraints(height(56))
+            .with_children(vec![
+                Widget::container(panel.child("body"), LayoutKind::Column)
+                    .with_constraints(height(64))
+                    .with_children(vec![inner]),
+            ]);
+        let outer = Widget::scroll_view(SCROLL)
+            .with_constraints(height(64))
+            .with_children(vec![
+                Widget::container(SCROLL.child("body"), LayoutKind::Column)
+                    .with_constraints(height(100))
+                    .with_children(vec![middle]),
+            ]);
+        let tree = UiBuilder::new(WidgetId::new(3), LayoutKind::Column)
+            .child(outer)
+            .build()
+            .unwrap();
+        let mut state = UiInputState::default();
+        let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+        let response = handle_scroll_input(&tree, &layout, &mut state, POINT, -10).unwrap();
+        assert_eq!(
+            response.target(),
+            Some(if enabled { panel } else { SCROLL })
+        );
+        assert_eq!(state.scroll_offset(panel), if enabled { 8 } else { 0 });
+        assert_eq!(state.scroll_offset(SCROLL), if enabled { 0 } else { 10 });
+        let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+        let next = handle_scroll_input(&tree, &layout, &mut state, POINT, -2).unwrap();
+        assert_eq!(next.actions(), &[UiAction::Scrolled(SCROLL)]);
+        assert_eq!(state.scroll_offset(INNER), 0);
+    }
+}
+
+#[test]
+fn nested_thumb_capture_blocks_the_wheel_and_prefers_the_front_track() {
+    let tree = nested(256);
+    let mut state = enabled(80);
+    let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+    let down = PointerInput::PrimaryDown(Point::new(79, 2));
+    let reply = handle_input(&tree, &layout, &mut state, down).unwrap();
+    assert_eq!(reply.target(), Some(INNER));
+    assert_eq!(state.scroll_dragging(), Some(INNER));
+    let held = state.clone();
+    wheel(&tree, &layout, &mut state, -24);
+    assert_eq!(state, held);
+    let up = PointerInput::PrimaryUp(Point::new(79, 100));
+    handle_input(&tree, &layout, &mut state, up).unwrap();
+    assert_eq!(state.scroll_dragging(), None);
+    assert_eq!(state.scroll_offset(INNER), 208);
+    assert_eq!(state.scroll_offset(SCROLL), 0);
+}
+
+#[test]
+fn nested_viewport_owns_its_impulse_until_another_target_accepts_the_wheel() {
+    let tree = nested(256);
     let mut state = enabled(80);
     let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
     wheel(&tree, &layout, &mut state, -16);
@@ -257,6 +415,11 @@ fn invalid_layout_is_reported_without_consuming_time_or_mutating_scroll() {
     let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
     wheel(&tree, &layout, &mut state, -32);
     let before = state.clone();
+    assert_eq!(
+        handle_scroll_input(&tree, &UiLayout::default(), &mut state, POINT, -32),
+        Err(UiError::UnknownLayoutWidget(tree.root().id()))
+    );
+    assert_eq!(state, before);
     assert_eq!(
         advance_scroll(&tree, &UiLayout::default(), &mut state, TOTAL),
         Err(UiError::UnknownLayoutWidget(SCROLL))

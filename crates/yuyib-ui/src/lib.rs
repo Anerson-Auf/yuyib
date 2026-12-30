@@ -1663,9 +1663,16 @@ pub fn handle_input(
 /// Applies one semantic vertical wheel delta to the scroll viewport at `point`.
 ///
 /// Positive deltas move content towards the top; negative deltas move it
-/// towards the bottom. The offset always remains within content overflow.
+/// towards the bottom. The innermost enabled viewport that can move accepts
+/// the whole event, clamping at its edge. At the edge the next event can move
+/// an ancestor, never a sibling behind the hit viewport. With no movement the
+/// innermost hit remains the target and no scroll action is emitted.
 /// Use [`UiInputState::set_scroll_inertia`] and [`advance_scroll`] to opt into
 /// a bounded continuation of the accepted movement.
+///
+/// # Errors
+///
+/// Returns an error before changing input if the layout omits a widget.
 pub fn handle_scroll_input(
     tree: &UiTree,
     layout: &UiLayout,
@@ -1680,31 +1687,49 @@ pub fn handle_scroll_input(
         state.stop_scroll();
         return Ok(UiResponse::default());
     }
-    let target = layout.paint_order.iter().rev().copied().find(|id| {
-        layout.bounds(*id).is_some_and(|rect| rect.contains(point))
-            && layout.clip(*id).is_none_or(|clip| clip.contains(point))
-            && scroll_view_by_id(tree.root(), *id).is_some_and(Widget::enabled)
-    });
-    let Some(id) = target else {
+    let mut target: Option<WheelStep> = None;
+    visit_scroll_path(tree.root(), layout, point, &mut |id, metrics| {
+        if target
+            .as_ref()
+            .is_some_and(|step| step.current != step.next)
+        {
+            return;
+        }
+        let maximum = metrics
+            .content_height
+            .saturating_sub(metrics.viewport.size.height);
+        let current = state.scroll_offset(id).min(maximum);
+        let next = if vertical_delta.is_positive() {
+            current.saturating_sub(vertical_delta.unsigned_abs())
+        } else {
+            current
+                .saturating_add(vertical_delta.unsigned_abs())
+                .min(maximum)
+        };
+        if current != next || target.is_none() {
+            target = Some(WheelStep {
+                id,
+                current,
+                next,
+                maximum,
+            });
+        }
+    })?;
+    let Some(step) = target else {
         state.stop_scroll();
         return Ok(UiResponse::default());
     };
-    let metrics = scroll_view_metrics(tree, layout, id)?.ok_or(UiError::UnknownLayoutWidget(id))?;
-    let maximum = metrics
-        .content_height
-        .saturating_sub(metrics.viewport.size.height);
-    let current = state.scroll_offset(id).min(maximum);
-    let next = if vertical_delta.is_positive() {
-        current.saturating_sub(vertical_delta.unsigned_abs())
-    } else {
-        current
-            .saturating_add(vertical_delta.unsigned_abs())
-            .min(maximum)
-    };
     if vertical_delta != 0 {
-        state.wheel_moved(id, current, next, maximum);
+        state.wheel_moved(step.id, step.current, step.next, step.maximum);
     }
-    set_scroll_offset(state, id, next)
+    set_scroll_offset(state, step.id, step.next)
+}
+
+struct WheelStep {
+    id: WidgetId,
+    current: u32,
+    next: u32,
+    maximum: u32,
 }
 
 /// Computes the vertical scrollbar thumb inside a scroll viewport.
@@ -1766,20 +1791,51 @@ enum ScrollbarHit {
     },
 }
 
+// Visit the frontmost enabled scroll view and its ancestors, inner first.
+// The return value indicates a viewport hit even if no thumb or movement
+// was possible. A sibling behind it must never capture that input.
+fn visit_scroll_path(
+    widget: &Widget,
+    layout: &UiLayout,
+    point: Point,
+    visit: &mut impl FnMut(WidgetId, ScrollViewMetrics),
+) -> Result<bool, UiError> {
+    let is_scroll = matches!(widget.kind, WidgetKind::ScrollView);
+    if is_scroll
+        && (!layout
+            .bounds(widget.id)
+            .is_some_and(|rect| rect.contains(point))
+            || layout
+                .clip(widget.id)
+                .is_some_and(|clip| !clip.contains(point)))
+    {
+        return Ok(false);
+    }
+    // Both layout paths paint parents before children, in tree order.
+    let mut hit = false;
+    for child in widget.children.iter().rev() {
+        if visit_scroll_path(child, layout, point, visit)? {
+            hit = true;
+            break;
+        }
+    }
+    if is_scroll && widget.enabled() {
+        visit(widget.id, scroll_metrics(widget, layout)?);
+        hit = true;
+    }
+    Ok(hit)
+}
+
 fn hit_scrollbar(
     tree: &UiTree,
     layout: &UiLayout,
     state: &UiInputState,
     point: Point,
 ) -> Result<Option<ScrollbarHit>, UiError> {
-    for id in layout.paint_order.iter().rev().copied() {
-        let Some(metrics) = scroll_view_metrics(tree, layout, id)? else {
-            continue;
-        };
-        if !metrics.viewport.contains(point)
-            || layout.clip(id).is_some_and(|clip| !clip.contains(point))
-        {
-            continue;
+    let mut hit = None;
+    visit_scroll_path(tree.root(), layout, point, &mut |id, metrics| {
+        if hit.is_some() {
+            return;
         }
         let Some(thumb) = vertical_scroll_thumb_bounds(
             metrics.viewport,
@@ -1787,20 +1843,19 @@ fn hit_scrollbar(
             state.scroll_offset(id),
             SCROLL_THUMB_THICKNESS,
         ) else {
-            continue;
+            return;
         };
         let hit_thumb = thumb_hit_bounds(thumb, metrics.viewport);
         if hit_thumb.contains(point) {
-            return Ok(Some(ScrollbarHit::Thumb {
+            hit = Some(ScrollbarHit::Thumb {
                 scroll_view: id,
                 grab_offset_y: point.y.saturating_sub(thumb.origin.y),
-            }));
+            });
+        } else if track_hit_bounds(metrics.viewport).contains(point) {
+            hit = Some(ScrollbarHit::Track { scroll_view: id });
         }
-        if track_hit_bounds(metrics.viewport).contains(point) {
-            return Ok(Some(ScrollbarHit::Track { scroll_view: id }));
-        }
-    }
-    Ok(None)
+    })?;
+    Ok(hit)
 }
 
 fn thumb_hit_bounds(thumb: Rect, viewport: Rect) -> Rect {
@@ -1848,16 +1903,21 @@ fn scroll_view_metrics(
     let Some(widget) = scroll_view_by_id(tree.root(), id).filter(|widget| widget.enabled()) else {
         return Ok(None);
     };
+    scroll_metrics(widget, layout).map(Some)
+}
+
+fn scroll_metrics(widget: &Widget, layout: &UiLayout) -> Result<ScrollViewMetrics, UiError> {
+    let id = widget.id;
     let viewport = layout.bounds(id).ok_or(UiError::UnknownLayoutWidget(id))?;
     let content = widget
         .children
         .first()
         .and_then(|child| layout.bounds(child.id))
         .ok_or(UiError::UnknownLayoutWidget(id))?;
-    Ok(Some(ScrollViewMetrics {
+    Ok(ScrollViewMetrics {
         viewport,
         content_height: content.size.height,
-    }))
+    })
 }
 
 fn scroll_thumb_bounds(
