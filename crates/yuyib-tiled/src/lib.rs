@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod bounds;
+mod chunk_cache;
 #[cfg(feature = "source-import")]
 mod chunks;
 mod collision;
@@ -17,6 +18,7 @@ mod ldtk;
 #[cfg(all(doctest, not(feature = "source-import")))]
 mod no_importers;
 mod objects;
+mod region;
 #[cfg(feature = "source-import")]
 mod stream;
 #[cfg(feature = "source-import")]
@@ -24,8 +26,6 @@ mod tileset;
 #[cfg(feature = "source-import")]
 mod xml;
 
-#[cfg(feature = "source-import")]
-pub use chunks::TiledRegion;
 pub use collision::{TiledCollisionLayerError, TiledCollisionStats2d};
 pub use layout::{LdtkLevelNeighbour2d, LdtkLevelPlacement2d, LdtkWorld2d, LdtkWorldLayoutKind2d};
 #[cfg(feature = "source-import")]
@@ -38,6 +38,7 @@ pub use objects::{
     MAX_TILED_LAYER_OBJECTS, TiledObjectAlignment2d, TiledObjectShape2d, TiledPropertyValue,
     world_from_tiled_px,
 };
+pub use region::TiledRegion;
 #[cfg(feature = "source-import")]
 pub use stream::{
     TiledMapStream, TiledStreamConfig, TiledStreamError, TiledStreamFrame, TiledStreamStats,
@@ -1613,7 +1614,10 @@ fn convert_map(
     let (visual_layers, solid) = plan.build_grid(limits, region.is_some())?;
     let object_layers = match region {
         None => plan.objects.into_finite()?,
-        Some(window) => plan.objects.project(window, plan.tile_size)?,
+        Some(window) => plan
+            .objects
+            .project(window, plan.tile_size)
+            .map_err(TiledImportError::Unsupported)?,
     };
     Ok((
         ImportedTiledMap {
@@ -1698,13 +1702,8 @@ impl MapPlan {
             let (cells, flips) = decode_layer_cells(layer, width, height, resolved)?;
             for (dst, cell) in solid.iter_mut().zip(cells.iter()) {
                 if let Some(index) = cell
-                    && global_region_is_solid(resolved, *index)
+                    && layer_region_is_solid(layer, resolved, *index)?
                 {
-                    if [layer.offsetx, layer.offsety] != [0.0; 2] {
-                        return Err(TiledImportError::Unsupported(
-                            "offset solid tiles cannot share the map collision grid",
-                        ));
-                    }
                     *dst = true;
                 }
             }
@@ -1754,15 +1753,25 @@ fn validate_tileset_gid_ranges(tilesets: &[ResolvedTileset]) -> Result<(), Tiled
 }
 
 #[cfg(feature = "source-import")]
-fn global_region_is_solid(tilesets: &[ResolvedTileset], global: u32) -> bool {
+fn layer_region_is_solid(
+    layer: &RawLayer,
+    tilesets: &[ResolvedTileset],
+    global: u32,
+) -> Result<bool, TiledImportError> {
     for tileset in tilesets {
         let end = tileset.region_base.saturating_add(tileset.tilecount);
         if global >= tileset.region_base && global < end {
             let local = (global - tileset.region_base) as usize;
-            return tileset.solid_by_local.get(local).copied().unwrap_or(false);
+            let solid = tileset.solid_by_local.get(local).copied().unwrap_or(false);
+            if solid && (layer.offsetx != 0.0 || layer.offsety != 0.0) {
+                return Err(TiledImportError::Unsupported(
+                    "offset solid tiles cannot share the map collision grid",
+                ));
+            }
+            return Ok(solid);
         }
     }
-    false
+    Ok(false)
 }
 
 #[cfg(feature = "source-import")]

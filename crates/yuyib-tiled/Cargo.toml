@@ -52,6 +52,10 @@ path = "tests/object_import/main.rs"
 required-features = ["source-import"]
 
 [[example]]
+name = "pack_chunks"
+required-features = ["source-import"]
+
+[[example]]
 name = "pack_maps"
 required-features = ["source-import"]
 

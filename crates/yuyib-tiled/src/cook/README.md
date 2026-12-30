@@ -5,7 +5,24 @@
 Сохраняются атласы, порядок слоёв, смещения, параллакс, отражения, коллизии,
 анимации и объекты, включая открытые линии, привязки тайлов и свойства.
 Для нескольких этажей и раскладки LDtk используйте [world].
+Для чтения произвольных окон бесконечной карты используйте [chunks].
 Состояние камеры хранит хост.
+
+```rust
+use yuyib_assets::ImportSource;
+use yuyib_tiled::{TiledImportLimits, cook::chunks::{ChunkError, cook_chunk_pack}};
+
+fn build(map: &[u8], atlas: &[u8]) -> Result<Vec<u8>, ChunkError> {
+    cook_chunk_pack(
+        ImportSource::new("window.tmj", map),
+        &[ImportSource::new("atlas.png", atlas)],
+        TiledImportLimits::default(),
+    )
+}
+# let map = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cook/window.tmj"));
+# let pack = build(map, &[0; 512]).unwrap();
+# yuyib_tiled::cook::chunks::ChunkMap::open(std::io::Cursor::new(pack)).unwrap().verify_all().unwrap();
+```
 
 ## Карта в памяти
 

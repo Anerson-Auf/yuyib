@@ -16,6 +16,13 @@ use super::{
 };
 use MapCookError::{Invalid, Truncated};
 
+pub(super) fn unpack_cell(code: u32) -> (Option<u32>, TileFlip2d) {
+    (
+        (code >> 3).checked_sub(1),
+        TileFlip2d::from_tiled_gid_flags(code << 29),
+    )
+}
+
 pub(super) struct MapHeader {
     pub tile_origin: [i32; 2],
     pub grid: [u32; 2],
@@ -86,16 +93,18 @@ pub(super) fn header<'a>(
 }
 
 pub(super) fn map(bytes: &[u8], manifest_hash: Option<&str>) -> Result<ImportedTiledMap> {
-    let (
-        MapHeader {
-            tile_origin,
-            grid,
-            tile_pixel_size,
-            visuals,
-            area,
-        },
-        mut input,
-    ) = header(bytes, manifest_hash)?;
+    let (meta, input) = header(bytes, manifest_hash)?;
+    body(&meta, input)
+}
+
+pub(super) fn body(meta: &MapHeader, mut input: Reader<'_>) -> Result<ImportedTiledMap> {
+    let MapHeader {
+        tile_origin,
+        grid,
+        tile_pixel_size,
+        visuals,
+        area,
+    } = *meta;
     let atlases = input.count()?;
     limit("tilesets", atlases, MAX_TILESETS)?;
     let mut region_base = 0;
@@ -244,8 +253,9 @@ impl<'a> Reader<'a> {
         let mut cells = Vec::with_capacity(area);
         let mut flips = Vec::with_capacity(area);
         let mut push = |code: u32| {
-            cells.push((code >> 3).checked_sub(1));
-            flips.push(TileFlip2d::from_tiled_gid_flags(code << 29));
+            let (cell, flip) = unpack_cell(code);
+            cells.push(cell);
+            flips.push(flip);
         };
         match width {
             1 => {

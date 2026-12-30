@@ -9,29 +9,14 @@ use serde::{
 
 use super::{
     GID_MASK, HEX_ROTATION, RawLayer, ResolvedTileset, TiledImportError, TiledImportLimits,
-    bounds::MAX_CELLS, resolve_gid,
+    TiledRegion, bounds::MAX_CELLS, resolve_gid,
 };
 use TiledImportError::Unsupported;
 
 pub(super) const MAX_CHUNKS: usize = 16_384;
 const MAX_CHUNK_CELLS: usize = 1024 * 1024;
 
-/// Half-open rectangle in signed Tiled tile coordinates, increasing right and down.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TiledRegion {
-    /// Top-left tile, included.
-    pub origin: [i32; 2],
-    /// Width and height in tiles.
-    pub size: [u32; 2],
-}
-
 impl TiledRegion {
-    /// Defines a window. The importer validates dimensions against its limits.
-    #[must_use]
-    pub const fn new(origin: [i32; 2], size: [u32; 2]) -> Self {
-        Self { origin, size }
-    }
-
     pub(super) fn validate(self, limits: &TiledImportLimits) -> Result<(), TiledImportError> {
         if self.size.contains(&0)
             || self.size[0] > limits.max_width
@@ -55,12 +40,10 @@ fn area([w, h]: [u32; 2]) -> u64 {
 }
 
 fn check_bounds(origin: [i32; 2], size: [u32; 2]) -> Result<(), TiledImportError> {
-    for axis in 0..2 {
-        if size[axis] == 0 || origin[axis].checked_add_unsigned(size[axis] - 1).is_none() {
-            return Err(Unsupported("empty or overflowing chunk/region bounds"));
-        }
-    }
-    Ok(())
+    TiledRegion::new(origin, size)
+        .last_tile()
+        .map(|_| ())
+        .ok_or(Unsupported("empty or overflowing chunk/region bounds"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +93,20 @@ impl<'de> Deserialize<'de> for ChunkData {
 }
 
 impl RawChunk {
+    pub(crate) fn into_gids(
+        self,
+        compression: &str,
+        tilesets: &[ResolvedTileset],
+    ) -> Result<Vec<u32>, TiledImportError> {
+        let count = self.cells()?;
+        let mut data = match self.data {
+            ChunkData::Gids(gids) => gids,
+            ChunkData::Base64(text) => super::parse_base64_gids(&text, compression, count)?,
+        };
+        validate_gids(&mut data, count, tilesets)?;
+        Ok(data)
+    }
+
     pub(super) fn cells(&self) -> Result<usize, TiledImportError> {
         check_bounds([self.x, self.y], [self.width, self.height])?;
         let cells = area([self.width, self.height]);
@@ -302,14 +299,9 @@ pub(super) fn project(
         let compression = layer.compression.as_deref().unwrap_or_default();
         let mut output = keep_layer(layer).then(|| vec![0; output_len]);
         for chunk in chunks {
-            let count = chunk.cells()?;
             let origin = [chunk.x, chunk.y];
             let size = [chunk.width, chunk.height];
-            let mut data = match chunk.data {
-                ChunkData::Gids(gids) => gids,
-                ChunkData::Base64(text) => super::parse_base64_gids(&text, compression, count)?,
-            };
-            validate_gids(&mut data, count, tilesets)?;
+            let data = chunk.into_gids(compression, tilesets)?;
             if let Some(dst) = &mut output {
                 copy_intersection(window, dst, origin, size, &data);
             }

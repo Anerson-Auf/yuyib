@@ -35,3 +35,7 @@
 //! ```compile_fail,E0432
 //! use yuyib_tiled::cook::world::cook_ldtk_world;
 //! ```
+//!
+//! ```compile_fail,E0432
+//! use yuyib_tiled::cook::chunks::cook_chunk_pack;
+//! ```

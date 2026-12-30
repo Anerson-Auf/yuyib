@@ -229,24 +229,7 @@ impl TiledMapStream {
         viewport: [f64; 2],
         tile_size: [f64; 2],
     ) -> Result<bool, TiledStreamError> {
-        let mut view = TiledRegion::new([0; 2], [0; 2]);
-        for axis in 0..2 {
-            let (c, v, t) = (center[axis], viewport[axis], tile_size[axis]);
-            if !c.is_finite() || !v.is_finite() || !t.is_finite() || v <= 0.0 || t <= 0.0 {
-                return Err(Unsupported("invalid Tiled camera geometry").into());
-            }
-            let start = ((c - v * 0.5) / t).floor();
-            let end = ((c + v * 0.5) / t).ceil();
-            if start < f64::from(i32::MIN)
-                || end > f64::from(i32::MAX) + 1.0
-                || end <= start
-                || end - start > f64::from(u32::MAX)
-            {
-                return Err(Unsupported("Tiled camera exceeds tile coordinates").into());
-            }
-            view.origin[axis] = start as i32;
-            view.size[axis] = (end - start) as u32;
-        }
+        let view = TiledRegion::from_camera(center, viewport, tile_size).map_err(Unsupported)?;
         self.request(view)
     }
 

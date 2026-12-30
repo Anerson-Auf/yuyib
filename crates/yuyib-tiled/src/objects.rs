@@ -4,7 +4,7 @@ mod tile;
 
 pub use tile::TiledObjectAlignment2d;
 
-use crate::BoundTiledMap2d;
+use crate::{BoundTiledMap2d, TiledRegion};
 use std::fmt;
 
 #[cfg(feature = "source-import")]
@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer};
 use yuyib_game_2d::TileFlip2d;
 
 #[cfg(feature = "source-import")]
-use super::{RawProperty, ResolvedTileset, TiledImportError, TiledImportLimits, TiledRegion};
+use super::{RawProperty, ResolvedTileset, TiledImportError, TiledImportLimits};
 #[cfg(feature = "source-import")]
 use TiledImportError::Unsupported;
 
@@ -477,18 +477,16 @@ pub(super) fn deserialize_objects<'de, D: Deserializer<'de>>(
     )
 }
 
-#[cfg(feature = "source-import")]
 pub(super) struct ObjectIndex(Vec<IndexedLayer>);
 
-#[cfg(feature = "source-import")]
 struct IndexedLayer {
     metadata: ImportedTiledObjectLayer2d,
     offset: [f64; 2],
     entries: Vec<([f64; 2], ImportedTiledObject2d)>,
 }
 
-#[cfg(feature = "source-import")]
 impl ObjectIndex {
+    #[cfg(feature = "source-import")]
     pub(super) fn new(
         layers: &[super::RawLayer],
         limits: &TiledImportLimits,
@@ -537,11 +535,70 @@ impl ObjectIndex {
         Ok(Self(out))
     }
 
+    // A regular YMAP uses local f32 pixel positions. Store the original f64
+    // positions separately until the host chooses a window, once per object.
+    #[cfg(feature = "source-import")]
+    pub(super) fn into_templates(self) -> (Vec<ImportedTiledObjectLayer2d>, Vec<[f64; 2]>) {
+        let mut layers = Vec::with_capacity(self.0.len());
+        let mut positions = Vec::new();
+        for mut layer in self.0 {
+            positions.push(layer.offset);
+            for (position, mut object) in layer.entries {
+                positions.push(position);
+                object.position_px = [0.; 2];
+                layer.metadata.objects.push(object);
+            }
+            layers.push(layer.metadata);
+        }
+        (layers, positions)
+    }
+
+    pub(super) fn from_templates(
+        layers: Vec<ImportedTiledObjectLayer2d>,
+        mut positions: impl Iterator<Item = [f64; 2]>,
+    ) -> Result<Self, &'static str> {
+        let mut next = || {
+            positions
+                .next()
+                .filter(|p| p.iter().all(|v| v.is_finite()))
+                .ok_or("missing or non-finite world object coordinates")
+        };
+        let mut out = Vec::with_capacity(layers.len());
+        for mut metadata in layers {
+            let offset = next()?;
+            // Apply the same transform bound as the source layer flattener.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "check the target precision"
+            )]
+            if !offset.into_iter().all(|value| (value as f32).is_finite()) {
+                return Err("unrepresentable object layer offset");
+            }
+            let objects = std::mem::take(&mut metadata.objects);
+            let mut entries = Vec::with_capacity(objects.len());
+            for object in objects {
+                if object.position_px.map(f32::to_bits) != [0; 2] {
+                    return Err("nonzero object template position");
+                }
+                entries.push((next()?, object));
+            }
+            out.push(IndexedLayer {
+                metadata,
+                offset,
+                entries,
+            });
+        }
+        if positions.next().is_some() {
+            return Err("extra object coordinates");
+        }
+        Ok(Self(out))
+    }
+
     pub(super) fn project(
         &self,
         window: TiledRegion,
         tile_size: [u32; 2],
-    ) -> Result<Vec<ImportedTiledObjectLayer2d>, TiledImportError> {
+    ) -> Result<Vec<ImportedTiledObjectLayer2d>, &'static str> {
         let start = [
             f64::from(window.origin[0]) * f64::from(tile_size[0]),
             f64::from(window.origin[1]) * f64::from(tile_size[1]),
@@ -567,13 +624,14 @@ impl ObjectIndex {
         Ok(out)
     }
 
+    #[cfg(feature = "source-import")]
     pub(super) fn into_finite(self) -> Result<Vec<ImportedTiledObjectLayer2d>, TiledImportError> {
         let mut out = Vec::with_capacity(self.0.len());
         for mut layer in self.0 {
             for (position, mut object) in layer.entries {
                 object.position_px =
                     std::array::from_fn(|axis| (position[axis] + layer.offset[axis]) as f32);
-                check_position(&object)?;
+                check_position(&object).map_err(Unsupported)?;
                 layer.metadata.objects.push(object);
             }
             out.push(layer.metadata);
@@ -582,26 +640,24 @@ impl ObjectIndex {
     }
 }
 
-#[cfg(feature = "source-import")]
-fn check_position(object: &ImportedTiledObject2d) -> Result<(), TiledImportError> {
+fn check_position(object: &ImportedTiledObject2d) -> Result<(), &'static str> {
     let (min, size) = object.bounds_px();
     if (0..2)
         .any(|axis| !object.position_px[axis].is_finite() || !(min[axis] + size[axis]).is_finite())
     {
-        return Err(Unsupported("object bounds overflow after layer offset"));
+        return Err("object bounds overflow after layer offset");
     }
     Ok(())
 }
 
-#[cfg(feature = "source-import")]
 fn intersects_window(
     object: &ImportedTiledObject2d,
     local: [f64; 2],
     window: TiledRegion,
     tile_size: [u32; 2],
-) -> Result<bool, TiledImportError> {
+) -> Result<bool, &'static str> {
     if !local.into_iter().all(f64::is_finite) || !object.size_px.into_iter().all(f32::is_finite) {
-        return Err(TiledImportError::Unsupported("object bounds overflow"));
+        return Err("object bounds overflow");
     }
     let limit = [
         f64::from(window.size[0]) * f64::from(tile_size[0]),
@@ -637,7 +693,6 @@ fn intersects_window(
 
 // Intersect the segment's parameter interval with each half-open axis.
 // A single point of contact counts only on the left and top edges.
-#[cfg(feature = "source-import")]
 fn segment_intersects(a: [f64; 2], b: [f64; 2], limit: [f64; 2]) -> bool {
     let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
     for axis in 0..2 {

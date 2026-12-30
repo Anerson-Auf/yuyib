@@ -1,12 +1,13 @@
 #![cfg_attr(feature = "source-import", doc = include_str!("cook/README.md"))]
 #![cfg_attr(
     not(feature = "source-import"),
-    doc = "Чтение YMAP и проверка манифестов без исходников. См. [atlas] и [world]."
+    doc = "Чтение YMAP и проверка манифестов без исходников. См. [atlas], [chunks] и [world]."
 )]
 
 pub mod atlas;
 #[cfg(feature = "source-import")]
 mod cache;
+pub mod chunks;
 mod decode;
 mod encode;
 mod manifest;

@@ -40,7 +40,7 @@ pub(super) fn map(map: &ImportedTiledMap, manifest_hash: Option<&str>) -> Result
         out.point(layer.parallax);
         out.0.reserve(layer.cells.len() * width);
         for (cell, flip) in layer.cells.iter().zip(&layer.flips) {
-            let code = (cell.map_or(0, |index| index + 1) << 3) | (flags(*flip) >> 29);
+            let code = cell_code(*cell, *flip);
             out.0.extend_from_slice(&code.to_le_bytes()[..width]);
         }
     }
@@ -77,6 +77,10 @@ pub(super) fn map(map: &ImportedTiledMap, manifest_hash: Option<&str>) -> Result
     header[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     header[12..].copy_from_slice(content_hash_blake3(payload).as_bytes());
     Ok(out.0)
+}
+
+pub(super) fn cell_code(cell: Option<u32>, flip: TileFlip2d) -> u32 {
+    (cell.map_or(0, |index| index + 1) << 3) | (flags(flip) >> 29)
 }
 
 fn flags(flip: TileFlip2d) -> u32 {

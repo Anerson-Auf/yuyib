@@ -1,6 +1,7 @@
 //! Worker-owned spatial index and byte-bounded decoded chunk cache.
 
-use std::{collections::BTreeMap, io::Write, mem::size_of_val, sync::Arc};
+use crate::chunk_cache::ChunkCache;
+use std::{io::Write, sync::Arc};
 
 use super::{Completion, Request, Shared, TiledStreamError, TiledStreamFrame, TiledStreamStats};
 use crate::{
@@ -19,7 +20,7 @@ pub(super) struct World {
     chunks: Vec<SourceChunk>,
     tree: Option<Node>,
     source_bytes: usize,
-    cache: Cache,
+    cache: ChunkCache<u32>,
 }
 
 struct SourceChunk {
@@ -141,7 +142,7 @@ impl World {
             chunks,
             tree,
             source_bytes,
-            cache: Cache::new(budget),
+            cache: ChunkCache::new(budget),
         })
     }
 
@@ -193,11 +194,10 @@ impl World {
         }
         // Touch all reusable entries before loading misses. Otherwise a backward
         // scroll can evict a still-visible neighbor before its turn.
-        let (hits, misses): (Vec<_>, Vec<_>) = active.iter().copied().partition(|&id| {
-            self.cache
-                .entries
-                .contains_key(&(self.chunks[id].last_used, id))
-        });
+        let (hits, misses): (Vec<_>, Vec<_>) = active
+            .iter()
+            .copied()
+            .partition(|&id| self.cache.contains(id, self.chunks[id].last_used));
         for id in hits.into_iter().chain(misses) {
             if !current() {
                 return Err(Unsupported("superseded Tiled window").into());
@@ -208,28 +208,37 @@ impl World {
                 .data
                 .as_mut()
                 .expect("only visible or collision chunks are indexed");
-            let data = self
-                .cache
-                .take(
-                    id,
-                    chunk,
-                    layer.compression.as_deref().unwrap_or_default(),
-                    &self.plan.resolved,
-                    &mut stats,
-                )
-                .map_err(|source| TiledStreamError::Chunk {
-                    layer: layer.name.clone(),
-                    origin: chunk.rect.origin,
-                    source,
-                })?;
+            let data = if let Some(data) = self.cache.take(id, chunk.last_used) {
+                stats.cache_hits += 1;
+                data
+            } else {
+                stats.decoded_chunks += 1;
+                let cells = chunk.rect.size[0] as usize * chunk.rect.size[1] as usize;
+                chunk
+                    .data
+                    .decode(
+                        layer.compression.as_deref().unwrap_or_default(),
+                        cells,
+                        &self.plan.resolved,
+                    )
+                    .map_err(|source| TiledStreamError::Chunk {
+                        layer: layer.name.clone(),
+                        origin: chunk.rect.origin,
+                        source,
+                    })?
+            };
             chunks::copy_intersection(window, dst, chunk.rect.origin, chunk.rect.size, &data);
-            self.cache.retain(id, chunk, data, &mut stats);
+            stats.evictions += self.cache.retain(id, &mut chunk.last_used, data);
         }
         if !current() {
             return Err(Unsupported("superseded Tiled window").into());
         }
         let (visual_layers, solid) = self.plan.build_grid(&self.limits, true)?;
-        let object_layers = self.plan.objects.project(window, self.plan.tile_size)?;
+        let object_layers = self
+            .plan
+            .objects
+            .project(window, self.plan.tile_size)
+            .map_err(Unsupported)?;
         let map = ImportedTiledMap {
             tile_origin: window.origin,
             grid: window.size,
@@ -243,67 +252,9 @@ impl World {
         let mut output = ImporterOutput::new(map);
         output.cpu_bytes = Some(estimate_cpu_bytes(&output.asset) as u64);
         output.dependencies.clone_from(&self.plan.dependencies);
-        stats.cached_chunks = self.cache.entries.len();
-        stats.cache_bytes = self.cache.used;
+        stats.cached_chunks = self.cache.len();
+        stats.cache_bytes = self.cache.bytes();
         Ok((TiledStreamFrame { output, stats }, Arc::from(active)))
-    }
-}
-
-struct Cache {
-    entries: BTreeMap<(u64, usize), Box<[u32]>>,
-    budget: usize,
-    used: usize,
-    tick: u64,
-}
-
-impl Cache {
-    fn new(budget: usize) -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            budget,
-            used: 0,
-            tick: 0,
-        }
-    }
-
-    fn take(
-        &mut self,
-        id: usize,
-        chunk: &SourceChunk,
-        compression: &str,
-        tilesets: &[ResolvedTileset],
-        stats: &mut TiledStreamStats,
-    ) -> Result<Box<[u32]>, TiledImportError> {
-        if let Some(data) = self.entries.remove(&(chunk.last_used, id)) {
-            self.used -= size_of_val(&*data);
-            stats.cache_hits += 1;
-            return Ok(data);
-        }
-        let cells = chunk.rect.size[0] as usize * chunk.rect.size[1] as usize;
-        stats.decoded_chunks += 1;
-        chunk.data.decode(compression, cells, tilesets)
-    }
-
-    fn retain(
-        &mut self,
-        id: usize,
-        chunk: &mut SourceChunk,
-        data: Box<[u32]>,
-        stats: &mut TiledStreamStats,
-    ) {
-        let cost = size_of_val(&*data);
-        if cost > self.budget {
-            return;
-        }
-        while self.used > self.budget - cost {
-            let (_, old) = self.entries.pop_first().expect("non-empty byte budget");
-            self.used -= size_of_val(&*old);
-            stats.evictions += 1;
-        }
-        self.tick += 1;
-        chunk.last_used = self.tick;
-        self.entries.insert((self.tick, id), data);
-        self.used += cost;
     }
 }
 
