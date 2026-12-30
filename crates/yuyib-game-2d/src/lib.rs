@@ -52,7 +52,10 @@ pub use batch::{
     SpriteBatch2dStats, SpriteInstance2d,
 };
 pub use composer::{TileMapComposer2d, TileMapComposerError2d, TileStamp2d};
-pub use levels::{TileLevel2d, TileLevelError2d, TileLevelHit2d, TileLevels2d};
+pub use levels::{
+    TileCellChange2d, TileChanges2d, TileEdit2d, TileEditError2d, TileEditLimits2d, TileLevel2d,
+    TileLevelError2d, TileLevelHit2d, TileLevels2d,
+};
 pub use nav::{TileNavError2d, TileNavGrid2d};
 pub use scene::{
     DrawBudget2d, Game2dScene, Game2dSceneConfig, Game2dSceneConfigError, Game2dSceneError,
@@ -1226,37 +1229,68 @@ impl std::fmt::Display for TileChunkExtractError {
 }
 impl std::error::Error for TileChunkExtractError {}
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss
-)] // Viewport values are clamped to non-negative map dimensions before integer indexing.
-fn visible_tile_range(map: &TileMap2d, viewport: TileViewport2d) -> Option<([u32; 2], [u32; 2])> {
-    let draw_origin = map.draw_origin_for_camera(viewport.origin);
-    let viewport_end = [
-        viewport.origin[0] + viewport.size[0],
-        viewport.origin[1] + viewport.size[1],
-    ];
-    let first = [
-        ((viewport.origin[0] - draw_origin[0]) / map.tile_size[0])
-            .floor()
-            .max(0.0) as u32,
-        ((viewport.origin[1] - draw_origin[1]) / map.tile_size[1])
-            .floor()
-            .max(0.0) as u32,
-    ];
-    let end_exclusive = [
-        ((viewport_end[0] - draw_origin[0]) / map.tile_size[0])
-            .ceil()
-            .clamp(0.0, map.grid[0] as f32) as u32,
-        ((viewport_end[1] - draw_origin[1]) / map.tile_size[1])
-            .ceil()
-            .clamp(0.0, map.grid[1] as f32) as u32,
-    ];
-    if first[0] >= end_exclusive[0] || first[1] >= end_exclusive[1] {
-        return None;
+impl TileMap2d {
+    #[allow(clippy::cast_precision_loss)]
+    fn edge(&self, axis: usize, origin: f32, index: u32) -> f32 {
+        origin + index as f32 * self.tile_size[axis]
     }
-    Some((first, [end_exclusive[0] - 1, end_exclusive[1] - 1]))
+
+    // Вычитание начала карты из координаты камеры может округлить точку
+    // до соседней клетки. Кисть и камера сравнивают сами границы в мире.
+    fn partition_axis(&self, axis: usize, before: impl Fn(u32) -> bool) -> u32 {
+        let (mut lo, mut hi) = (0, self.grid[axis]);
+        while lo < hi {
+            let mid = hi.midpoint(lo);
+            if before(mid) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn visible_range(
+        &self,
+        viewport: TileViewport2d,
+        origin: [f32; 2],
+    ) -> Option<([u32; 2], [u32; 2])> {
+        let mut first = [0; 2];
+        let mut last = [0; 2];
+        for i in 0..2 {
+            let start = viewport.origin[i];
+            let end = start + viewport.size[i];
+            let edge = |n| self.edge(i, origin[i], n);
+            first[i] = self.partition_axis(i, |n| edge(n + 1) <= start);
+            let exclusive = self.partition_axis(i, |n| edge(n) < end);
+            if end <= start || first[i] >= exclusive {
+                return None;
+            }
+            last[i] = exclusive - 1;
+        }
+        Some((first, last))
+    }
+}
+
+// Выбор карты общий для отрисовки и физики. При снятии выбора не возвращаем
+// старую пару компонентов, даже если она осталась на той же сущности.
+type TileSource<'a> = (
+    Entity,
+    Option<&'a TileMap2d>,
+    Option<&'a TileCollision2d>,
+    Option<&'a TileLevels2d>,
+);
+type TileSourceFilter = Or<(With<TileMap2d>, With<TileLevels2d>)>;
+
+fn tile_source(
+    (entity, map, collision, levels): TileSource<'_>,
+) -> Option<(Entity, &TileMap2d, Option<&TileCollision2d>)> {
+    if let Some(levels) = levels {
+        let level = levels.active()?;
+        Some((entity, &level.map, Some(&level.collision)))
+    } else {
+        Some((entity, map?, collision))
+    }
 }
 
 /// Extracts visible tiles by traversing only map chunks that intersect `viewport`.
@@ -1276,13 +1310,13 @@ pub fn extract_tiles_chunked_2d(
     config: TileChunkConfig2d,
 ) -> Result<ExtractedTiles2d, TileChunkExtractError> {
     let mut ordered = Vec::new();
-    let mut query = world.query::<(Entity, &TileMap2d)>();
-    for (entity, map) in query.iter(world) {
+    let mut query = world.query_filtered::<TileSource, TileSourceFilter>();
+    for (entity, map, _) in query.iter(world).filter_map(tile_source) {
         if !map.visible {
             continue;
         }
         let draw_origin = map.draw_origin_for_camera(viewport.origin);
-        let Some((first, last)) = visible_tile_range(map, viewport) else {
+        let Some((first, last)) = map.visible_range(viewport, draw_origin) else {
             continue;
         };
         let first_chunk = [first[0] / config.size[0], first[1] / config.size[1]];
@@ -1320,26 +1354,19 @@ pub fn extract_tiles_chunked_2d(
 /// This performs CPU rectangle culling only. It does not batch GPU calls,
 /// load images, cull sprites, or merge maps across transparent painter order.
 #[must_use]
-#[allow(clippy::cast_precision_loss)] // Tile-grid dimensions are practical renderer coordinates below f32 precision limits.
 pub fn extract_tiles_2d(world: &mut World, viewport: TileViewport2d) -> ExtractedTiles2d {
     let mut ordered = Vec::new();
-    let mut query = world.query::<(Entity, &TileMap2d)>();
-    for (entity, map) in query.iter(world) {
+    let mut query = world.query_filtered::<TileSource, TileSourceFilter>();
+    for (entity, map, _) in query.iter(world).filter_map(tile_source) {
         if !map.visible {
             continue;
         }
         let draw_origin = map.draw_origin_for_camera(viewport.origin);
-        for row in 0..map.grid[1] {
-            for column in 0..map.grid[0] {
-                let left = draw_origin[0] + column as f32 * map.tile_size[0];
-                let top = draw_origin[1] + row as f32 * map.tile_size[1];
-                if left + map.tile_size[0] <= viewport.origin[0]
-                    || left >= viewport.origin[0] + viewport.size[0]
-                    || top + map.tile_size[1] <= viewport.origin[1]
-                    || top >= viewport.origin[1] + viewport.size[1]
-                {
-                    continue;
-                }
+        let Some((first, last)) = map.visible_range(viewport, draw_origin) else {
+            continue;
+        };
+        for row in first[1]..=last[1] {
+            for column in first[0]..=last[0] {
                 if let Some(draw) = map.draw_at(column, row, draw_origin) {
                     ordered.push((draw.layer, entity.to_bits(), row, column, draw));
                 }
@@ -1358,15 +1385,27 @@ pub fn extract_tiles_2d(world: &mut World, viewport: TileViewport2d) -> Extracte
 /// [`TileRegionAnimation2d`] entries. Call before extract so culling sees
 /// current regions.
 pub fn step_tile_map_animations_2d(world: &mut World, delta: Duration) {
-    let mut query = world.query::<&mut TileMap2d>();
+    let mut query = world.query_filtered::<&mut TileMap2d, Without<TileLevels2d>>();
     for mut map in query.iter_mut(world) {
-        if let Some(animation) = &mut map.animation {
+        map.advance_animations(delta);
+    }
+    let mut levels = world.query::<&mut TileLevels2d>();
+    for mut set in levels.iter_mut(world) {
+        if let Some(map) = set.active_map_mut() {
+            map.advance_animations(delta);
+        }
+    }
+}
+
+impl TileMap2d {
+    fn advance_animations(&mut self, delta: Duration) {
+        if let Some(animation) = &mut self.animation {
             let source = animation.animation.clone();
             if animation.playing {
                 let _ = animation.state.advance(&source, delta);
             }
         }
-        for animation in &mut map.region_animations {
+        for animation in &mut self.region_animations {
             animation.advance(delta);
         }
     }
@@ -1478,14 +1517,16 @@ impl std::error::Error for TileCollisionExtractError {}
 ///
 /// Returns [`TileCollisionExtractError::LimitExceeded`] when the configured
 /// rectangle budget would be exceeded.
-#[allow(clippy::cast_precision_loss)] // Tile-grid dimensions are practical renderer coordinates below f32 precision limits.
 pub fn extract_tile_collisions_2d(
     world: &mut World,
     limits: TileCollisionLimits,
 ) -> Result<Vec<TileCollisionRect2d>, TileCollisionExtractError> {
     let mut rectangles = Vec::new();
-    let mut query = world.query::<(Entity, &TileMap2d, &TileCollision2d)>();
-    for (entity, map, collision) in query.iter(world) {
+    let mut query = world.query_filtered::<TileSource, TileSourceFilter>();
+    for (entity, map, collision) in query.iter(world).filter_map(tile_source) {
+        let Some(collision) = collision else {
+            continue;
+        };
         for row in 0..map.grid[1] {
             for column in 0..map.grid[0] {
                 let index =
@@ -1502,8 +1543,8 @@ pub fn extract_tile_collisions_2d(
                         column,
                         row,
                         origin: [
-                            map.position[0] + column as f32 * map.tile_size[0],
-                            map.position[1] + row as f32 * map.tile_size[1],
+                            map.edge(0, map.position[0], column),
+                            map.edge(1, map.position[1], row),
                         ],
                         size: map.tile_size,
                     });
