@@ -341,6 +341,7 @@ pub struct Game3dScene {
     unlit: Option<BaseColorSceneRenderer3d>,
     lambert: Option<LitSceneRenderer3d>,
     pbr: Option<PbrSceneRenderer>,
+    skin_gpu: Option<crate::skin::Gpu>,
     pending_prepared_models: HashMap<ModelHandle, PreparedModelTextures>,
     model_bounds: ModelBoundsRegistry3d,
     /// CPU-prefiltered specular environment applied on the next PBR GPU upload.
@@ -365,6 +366,7 @@ enum SnapshotLighting {
 /// Model handles are resolved against the same asset store at draw time.
 pub struct SceneSnapshot3d {
     config: Game3dSceneConfig,
+    mask: ViewMask,
     size: [u32; 2],
     world: yuyib_game_3d::ExtractedModels,
     overlays: yuyib_game_3d::ExtractedModels,
@@ -435,6 +437,7 @@ impl Game3dScene {
             unlit: None,
             lambert: None,
             pbr: None,
+            skin_gpu: None,
             pending_prepared_models: HashMap::new(),
             model_bounds: ModelBoundsRegistry3d::new(),
             pending_specular_environment: None,
@@ -536,6 +539,14 @@ impl Game3dScene {
             renderer.shadow_policy = Some(policy);
             renderer.directional_shadow = None;
         }
+    }
+
+    /// Карта последнего нарисованного вида PBR для дополнительных получателей тени.
+    /// Записывайте их команды до перехода к другой камере. Следующий вид
+    /// использует те же слои глубины и собственные матрицы света.
+    #[must_use]
+    pub fn directional_shadow(&self) -> Option<&crate::GpuDirectionalShadow> {
+        self.pbr.as_ref()?.directional_shadow.as_ref()
     }
 
     fn shadow_policy(&self) -> Option<crate::DirectionalShadowPolicy> {
@@ -806,6 +817,7 @@ impl Game3dScene {
         };
         Ok(SceneSnapshot3d {
             config: self.config,
+            mask: self.mask,
             size,
             world: scene_extracted,
             overlays: overlay_extracted,
@@ -832,6 +844,25 @@ impl Game3dScene {
         models: &Assets<Model>,
         snapshot: &SceneSnapshot3d,
     ) -> Result<Game3dSceneStats, Game3dSceneError> {
+        self.draw_snapshot_with_skins(frame, models, snapshot, &[])
+    }
+
+    /// Рисует мир PBR и переданные позы. Маска камеры берётся из снимка.
+    /// Позы записываются до отрисовки получателей тени, без повторного
+    /// вычисления костей для каждого каскада. Непрозрачные части участвуют в
+    /// общей проверке глубины, прозрачные сортируются с материалами мира.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибки [`Self::draw_snapshot`], несовместимой позы,
+    /// неподдерживаемого режима, отсутствующей текстуры или превышения лимита.
+    pub fn draw_snapshot_with_skins(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        models: &Assets<Model>,
+        snapshot: &SceneSnapshot3d,
+        skins: &[crate::SkinnedSceneDraw3d<'_>],
+    ) -> Result<Game3dSceneStats, Game3dSceneError> {
         let camera = snapshot.camera();
         if snapshot.size != frame.draw_size()
             || self.config.with_camera(camera)
@@ -849,6 +880,12 @@ impl Game3dScene {
         let scene_extracted = &snapshot.world;
         let overlay_extracted = &snapshot.overlays;
         let mut shadow = SceneDrawStats::default();
+        let mut skinned = crate::SkinnedSceneStats3d::default();
+        if !skins.is_empty() && !matches!(snapshot.lighting, SnapshotLighting::Pbr(_)) {
+            return Err(Game3dSceneError::Skin(
+                crate::SkinnedSceneError3d::UnsupportedShading(self.config.shading),
+            ));
+        }
         let draw = match snapshot.lighting {
             SnapshotLighting::Unlit => {
                 let renderer = self.unlit.get_or_insert_with(|| {
@@ -883,6 +920,38 @@ impl Game3dScene {
                 draw
             }
             SnapshotLighting::Pbr(lighting) => {
+                let plan = crate::skin::Plan::collect(
+                    skins,
+                    snapshot.mask,
+                    camera,
+                    lighting.direct(),
+                    snapshot.casters.is_some(),
+                )
+                .map_err(Game3dSceneError::Skin)?;
+                let skin_pass = if plan.instances == 0 {
+                    None
+                } else {
+                    let actual = snapshot.frustum.input_draws
+                        + overlay_extracted.model_count()
+                        + plan.instances;
+                    if actual > self.config.visible_model_limit {
+                        return Err(Game3dSceneError::VisibleModelLimitExceeded {
+                            maximum: self.config.visible_model_limit,
+                            actual,
+                        });
+                    }
+                    let gpu = self.skin_gpu.get_or_insert_with(|| {
+                        crate::skin::Gpu::new(
+                            frame.device(),
+                            frame.surface_format(),
+                            frame.depth_format(),
+                        )
+                    });
+                    gpu.check_scene(frame, &plan).map_err(|error| {
+                        Game3dSceneError::Skin(crate::SkinnedSceneError3d::Data(error))
+                    })?;
+                    Some((&*gpu, &plan))
+                };
                 let pending_env = self.pending_specular_environment.take();
                 let pending_sky = self.pending_skybox.take();
                 let pending_shadow = self.pending_shadow_policy.take();
@@ -907,7 +976,7 @@ impl Game3dScene {
                     renderer.shadow_policy = Some(policy);
                     renderer.directional_shadow = None;
                 }
-                let (mut draw, shadow_stats) = renderer.draw_for_frame(
+                let (mut draw, shadow_stats, skin_stats) = renderer.draw_for_frame(
                     frame,
                     camera,
                     lighting,
@@ -915,11 +984,13 @@ impl Game3dScene {
                     PbrLayer::World {
                         scene: scene_extracted,
                         casters: snapshot.casters.as_ref().map(|(_, geometry)| geometry),
+                        skins: skin_pass,
                     },
                 )?;
                 shadow = shadow_stats;
+                skinned = skin_stats;
                 if !overlay_extracted.is_empty() {
-                    let (overlay, _) = renderer.draw_for_frame(
+                    let (overlay, _, _) = renderer.draw_for_frame(
                         frame,
                         camera,
                         lighting,
@@ -958,6 +1029,7 @@ impl Game3dScene {
             mesh_frustum: snapshot.mesh_frustum,
             draw,
             shadow,
+            skinned,
         })
     }
 
@@ -1058,6 +1130,8 @@ pub struct Game3dSceneStats {
     pub draw: SceneDrawStats,
     /// Проходы глубины направленного света по всем каскадам. Считаются отдельно от цвета.
     pub shadow: SceneDrawStats,
+    /// Вклад скелетных мешей в команды цвета и глубины.
+    pub skinned: crate::SkinnedSceneStats3d,
 }
 
 impl Game3dSceneStats {
@@ -1065,7 +1139,7 @@ impl Game3dSceneStats {
     #[must_use]
     pub fn summary_line(&self) -> String {
         format!(
-            "shading={:?} visible={}/{} culled={} lights={} {} mesh_visible={} shadow_draws={} shadow_passes={} shadow_instances={}",
+            "shading={:?} visible={}/{} culled={} lights={} {} mesh_visible={} shadow_draws={} shadow_passes={} shadow_instances={} skin_draws={} skin_shadow_draws={} palettes={}",
             self.shading,
             self.frustum.visible_draws,
             self.frustum.input_draws,
@@ -1076,6 +1150,9 @@ impl Game3dSceneStats {
             self.shadow.draw_calls,
             self.shadow.render_passes,
             self.shadow.instanced_instances,
+            self.skinned.draw_calls,
+            self.skinned.shadow_draw_calls,
+            self.skinned.palette_writes,
         )
     }
 }
@@ -1128,6 +1205,8 @@ pub enum Game3dSceneError {
     Lambert(LitSceneRenderError),
     /// Factor-only PBR scene rendering failed.
     Pbr(PbrSceneRenderError),
+    /// Ошибка привязки позы, материала или бюджета до записи команд.
+    Skin(crate::SkinnedSceneError3d),
 }
 
 impl fmt::Display for Game3dSceneError {
@@ -1163,6 +1242,7 @@ impl fmt::Display for Game3dSceneError {
             Self::Unlit(error) => write!(formatter, "unlit 3D scene failed: {error}"),
             Self::Lambert(error) => write!(formatter, "Lambert 3D scene failed: {error}"),
             Self::Pbr(error) => write!(formatter, "PBR 3D scene failed: {error}"),
+            Self::Skin(error) => error.fmt(formatter),
         }
     }
 }
@@ -1181,6 +1261,7 @@ impl Error for Game3dSceneError {
             Self::Unlit(error) => Some(error),
             Self::Lambert(error) => Some(error),
             Self::Pbr(error) => Some(error),
+            Self::Skin(error) => Some(error),
             Self::IncompatibleSnapshot
             | Self::SsaoNeedsFullTarget
             | Self::VisibleModelLimitExceeded { .. }
@@ -1260,6 +1341,7 @@ enum PbrLayer<'a> {
     World {
         scene: &'a yuyib_game_3d::ExtractedModels,
         casters: Option<&'a yuyib_game_3d::ExtractedModels>,
+        skins: Option<(&'a crate::skin::Gpu, &'a crate::skin::Plan<'a>)>,
     },
     Overlay(&'a yuyib_game_3d::ExtractedModels),
 }
@@ -1619,11 +1701,16 @@ impl PbrSceneRenderer {
         lighting: PbrLighting3d,
         models: &Assets<Model>,
         layer: PbrLayer<'_>,
-    ) -> Result<(SceneDrawStats, SceneDrawStats), PbrSceneRenderError> {
+    ) -> Result<(SceneDrawStats, SceneDrawStats, crate::SkinnedSceneStats3d), PbrSceneRenderError>
+    {
         // Наложение очищает глубину, но сохраняет цвет уже нарисованного мира.
-        let (scene, shadow_casters, overlay) = match layer {
-            PbrLayer::World { scene, casters } => (scene, casters, false),
-            PbrLayer::Overlay(scene) => (scene, None, true),
+        let (scene, shadow_casters, skins, overlay) = match layer {
+            PbrLayer::World {
+                scene,
+                casters,
+                skins,
+            } => (scene, casters, skins, false),
+            PbrLayer::Overlay(scene) => (scene, None, None, true),
         };
         let mut stats = SceneDrawStats::default();
         self.ensure_models_uploaded(frame, models, scene, &mut stats)?;
@@ -1671,6 +1758,23 @@ impl PbrSceneRenderer {
             )?;
         }
         let shadow = self.directional_shadow.as_ref().filter(|_| !overlay);
+        let mut skin_stats = crate::SkinnedSceneStats3d::default();
+        let skin = if let Some((gpu, plan)) = skins {
+            let prepared = gpu
+                .scene(frame, camera, plan, shadow)
+                .map_err(PbrMeshRenderError::Mesh)?;
+            if let Some(shadow) = shadow {
+                prepared.shadows(frame, shadow, &mut shadow_stats);
+            }
+            skin_stats = prepared.stats(
+                plan.instances,
+                shadow.map_or(0, crate::GpuDirectionalShadow::cascade_count),
+            );
+            stats.model_instances += plan.instances as u64;
+            Some(prepared)
+        } else {
+            None
+        };
 
         let mut pass = crate::pbr::OpaquePass {
             camera,
@@ -1710,6 +1814,9 @@ impl PbrSceneRenderer {
             )?;
             pass.depth = crate::DepthLoad::Load;
         }
+        let mut next_skin = skin
+            .as_ref()
+            .map_or(0, |skin| skin.opaque(frame, pass.depth, &mut stats));
         let mut depth_started = stats.render_passes != 0;
         if let Some(skybox) = self.skybox.as_ref().filter(|_| !overlay) {
             let depth_load = if depth_started {
@@ -1728,7 +1835,40 @@ impl PbrSceneRenderer {
                 .camera_distance_squared
                 .total_cmp(&left.camera_distance_squared)
         });
-        for chunk in transparent_requests.chunks(crate::pbr::PBR_BATCH_CAPACITY) {
+        let mut remaining = transparent_requests.as_slice();
+        loop {
+            let capacity = remaining.len().min(crate::pbr::PBR_BATCH_CAPACITY);
+            let mut count = capacity;
+            if let Some(skin) = &skin
+                && let Some(distance) = skin.distance(next_skin)
+            {
+                // Два стабильных ряда. При равной глубине сначала рисуется мир.
+                count = remaining[..capacity]
+                    .partition_point(|r| r.camera_distance_squared.total_cmp(&distance).is_ge());
+                if count == 0 {
+                    let start = next_skin;
+                    while let Some(d) = skin.distance(next_skin)
+                        && remaining
+                            .first()
+                            .is_none_or(|r| d.total_cmp(&r.camera_distance_squared).is_gt())
+                    {
+                        next_skin += 1;
+                    }
+                    let depth = if depth_started {
+                        crate::DepthLoad::Load
+                    } else {
+                        crate::DepthLoad::Clear
+                    };
+                    skin.color(frame, start..next_skin, depth, &mut stats);
+                    depth_started = true;
+                    continue;
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            let (chunk, tail) = remaining.split_at(count);
+            remaining = tail;
             let mut draws = Vec::with_capacity(chunk.len());
             for request in chunk {
                 let draw = &request.draw;
@@ -1767,7 +1907,7 @@ impl PbrSceneRenderer {
                 u64::from(draw_stats.transient_uniform_buffer_allocations);
             stats.render_passes += 1;
         }
-        Ok((stats, shadow_stats))
+        Ok((stats, shadow_stats, skin_stats))
     }
 
     fn ensure_models_uploaded(

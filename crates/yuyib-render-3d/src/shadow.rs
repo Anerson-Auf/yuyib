@@ -4,10 +4,10 @@
 //! comparison sampler and 3×3 PCF in PBR. Up to two cascades
 //! (`texture_depth_2d_array`): a tight near slab for street density and an
 //! optional far slab for coverage. Focus XZ snaps to the near-cascade texel
-//! grid (Valient/Bevy-style). Skinned casters remain a later slice. Alpha-mask
-//! materials discard in the caster fragment stage so cutouts do not cast solid
-//! blobs. The shadow target is a caller-owned `Depth32Float` texture — it never
-//! touches the surface depth attachment.
+//! grid (Valient/Bevy-style). [Skinned casters](crate::SkinnedSceneDraw3d)
+//! append the current pose to the same layers as static meshes. Alpha masks
+//! discard fragments in the depth pass. The caller-owned `Depth32Float`
+//! texture is independent of the surface depth attachment.
 
 use crate::{
     GpuPbrMesh, GpuTexturedPbrMaterial, GpuTexturedPbrMesh, LIT_VERTEX_LAYOUT, all_finite,

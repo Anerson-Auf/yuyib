@@ -25,6 +25,8 @@
 //! ([`SkyboxRenderer3d`]) samples mip0 of the same probe.
 //! [`Game3dScene`] объединяет соседние совместимые меши Lambert и PBR в команды GPU.
 //! Тени PBR учитывают маски текстур и используют до двух каскадов.
+//! Для анимированных мешей передавайте текущие позы через
+//! [`Game3dScene::draw_snapshot_with_skins`]. Пример есть у [`SkinnedSceneDraw3d`].
 //! Для собственного меша и массива матриц используйте
 //! [`LitMeshRenderer3d::draw_instances_with_depth_load`].
 //!
@@ -70,6 +72,7 @@ mod loading;
 mod pbr;
 mod scene;
 mod shadow;
+mod skin;
 mod skybox;
 mod source1_water;
 mod ssao;
@@ -105,6 +108,10 @@ pub use shadow::{
     DIRECTIONAL_SHADOW_MAX_CASCADES, DirectionalShadowCaster3d, DirectionalShadowConfig,
     DirectionalShadowError, DirectionalShadowPolicy, FactorShadowCasterDraw, GpuDirectionalShadow,
     TexturedShadowCasterDraw, shadow_coverage_contains, shadow_texel_world_size,
+};
+pub use skin::{
+    MAX_SKIN_DRAWS_PER_FRAME, MAX_SKIN_PALETTES_PER_FRAME, SkinnedSceneDraw3d, SkinnedSceneError3d,
+    SkinnedSceneStats3d,
 };
 pub use skybox::{GpuSkybox3d, PreparedSkybox3d, SkyboxError, SkyboxRenderError, SkyboxRenderer3d};
 pub use source1_water::{
@@ -1301,16 +1308,7 @@ impl Error for SkinnedMeshRenderError {
 /// regular opaque depth phase. A future high-level character renderer can own
 /// those policies without hiding this API.
 pub struct SkinnedMeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
-    transparent_double_sided_pipeline: wgpu::RenderPipeline,
-    camera_buffer: wgpu::Buffer,
-    instance_buffer: wgpu::Buffer,
-    palette_buffer: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
-    instance_bind_group: wgpu::BindGroup,
-    palette_bind_group: wgpu::BindGroup,
+    gpu: skin::Gpu,
 }
 
 /// Explicit factor-only material for [`SkinnedMeshRenderer3d`].
@@ -1609,189 +1607,31 @@ impl SkinnedMeshRenderer3d {
         depth_load: DepthLoad,
     ) -> Result<MeshDrawStats, SkinnedMeshRenderError> {
         validate_skin_palette(palette.matrices(), mesh.required_joint_count)?;
-        frame
-            .queue()
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&view_projection));
-        frame
-            .queue()
-            .write_buffer(&self.instance_buffer, 0, bytemuck::bytes_of(&uniform));
-        frame.queue().write_buffer(
-            &self.palette_buffer,
-            0,
-            bytemuck::cast_slice(palette.matrices()),
+        let item = skin::Item::new(
+            skin::Geometry::Factor(mesh),
+            uniform.into(),
+            double_sided,
+            transparent,
         );
-        frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(match (transparent, double_sided) {
-                (false, false) => &self.pipeline,
-                (false, true) => &self.double_sided_pipeline,
-                (true, false) => &self.transparent_pipeline,
-                (true, true) => &self.transparent_double_sided_pipeline,
-            });
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_bind_group(1, &self.instance_bind_group, &[]);
-            pass.set_bind_group(2, &self.palette_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-        });
-        Ok(MeshDrawStats {
-            triangles: mesh.index_count / 3,
-            draw_calls: 1,
-            transient_uniform_buffer_allocations: 0,
-        })
+        self.gpu
+            .single(
+                frame,
+                view_projection,
+                item,
+                palette.matrices(),
+                depth_load,
+                None,
+            )
+            .map_err(SkinnedMeshRenderError::Mesh)
     }
 
-    #[allow(clippy::too_many_lines)] // GPU resource ownership and pipeline state need adjacent review.
     fn create(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
-        let camera_layout = uniform_layout(
-            device,
-            "yuyib skinned camera layout",
-            wgpu::ShaderStages::VERTEX,
-        );
-        let instance_layout = uniform_layout(
-            device,
-            "yuyib skinned instance layout",
-            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-        );
-        let palette_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yuyib skinned palette layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib skinned camera"),
-            size: size_of::<[f32; 16]>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib skinned instance"),
-            size: size_of::<MeshUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let palette_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib skinned palette"),
-            size: (MAX_SKIN_JOINTS * size_of::<[f32; 16]>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib skinned camera bind group"),
-            layout: &camera_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
-        let instance_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib skinned instance bind group"),
-            layout: &instance_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: instance_buffer.as_entire_binding(),
-            }],
-        });
-        let palette_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib skinned palette bind group"),
-            layout: &palette_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: palette_buffer.as_entire_binding(),
-            }],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib skinned mesh WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SKINNED_MESH_WGSL.into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuyib skinned mesh pipeline layout"),
-            bind_group_layouts: &[
-                Some(&camera_layout),
-                Some(&instance_layout),
-                Some(&palette_layout),
-            ],
-            immediate_size: 0,
-        });
-        let make_pipeline =
-            |label: &'static str, cull_mode: Option<wgpu::Face>, transparent: bool| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &[Some(SKINNED_VERTEX_LAYOUT)],
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode,
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: depth_format,
-                        depth_write_enabled: Some(!transparent),
-                        depth_compare: Some(wgpu::CompareFunction::Less),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(if transparent {
-                                wgpu::BlendState::ALPHA_BLENDING
-                            } else {
-                                wgpu::BlendState::REPLACE
-                            }),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        let pipeline = make_pipeline("yuyib skinned mesh pipeline", Some(wgpu::Face::Back), false);
-        let double_sided_pipeline =
-            make_pipeline("yuyib skinned mesh double-sided pipeline", None, false);
-        let transparent_pipeline = make_pipeline(
-            "yuyib skinned mesh transparent pipeline",
-            Some(wgpu::Face::Back),
-            true,
-        );
-        let transparent_double_sided_pipeline = make_pipeline(
-            "yuyib skinned mesh transparent double-sided pipeline",
-            None,
-            true,
-        );
         Self {
-            pipeline,
-            double_sided_pipeline,
-            transparent_pipeline,
-            transparent_double_sided_pipeline,
-            camera_buffer,
-            instance_buffer,
-            palette_buffer,
-            camera_bind_group,
-            instance_bind_group,
-            palette_bind_group,
+            gpu: skin::Gpu::new(device, format, depth_format),
         }
     }
 
@@ -2114,40 +1954,26 @@ impl SkinVertex3d {
 /// [`AlphaMode::Blend`] are explicit material modes; blended calls must be
 /// submitted back to front through [`Self::draw_transparent_with_depth_load`].
 pub struct TexturedSkinnedMeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
-    transparent_double_sided_pipeline: wgpu::RenderPipeline,
-    camera_buffer: wgpu::Buffer,
-    instance_buffer: wgpu::Buffer,
-    palette_buffer: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
-    instance_bind_group: wgpu::BindGroup,
-    palette_bind_group: wgpu::BindGroup,
-    texture_layout: wgpu::BindGroupLayout,
-    neutral_shadow: GpuDirectionalShadow,
+    gpu: skin::Gpu,
 }
 
 impl TexturedSkinnedMeshRenderer3d {
-    /// Creates the renderer from the persistent application GPU device.
+    /// Создаёт рендерер для формата целевого окна.
     #[must_use]
     pub fn new(renderer: &Renderer) -> Self {
         let depth_format = renderer.depth_format();
         let color_format = renderer.color_target_format();
-        renderer.with_raw_gpu(|device, queue, _configuration| {
-            Self::create(device, queue, color_format, depth_format)
+        renderer.with_raw_gpu(|device, _, _| Self {
+            gpu: skin::Gpu::new(device, color_format, depth_format),
         })
     }
 
-    /// Creates the renderer during lazy initialisation in a render callback.
+    /// Создаёт рендерер в текущем кадре.
     #[must_use]
     pub fn new_for_frame(frame: &RenderFrame<'_>) -> Self {
-        Self::create(
-            frame.device(),
-            frame.queue(),
-            frame.surface_format(),
-            frame.depth_format(),
-        )
+        Self {
+            gpu: skin::Gpu::new(frame.device(), frame.surface_format(), frame.depth_format()),
+        }
     }
 
     /// Uploads a primitive and its matching glTF skin stream.
@@ -2404,225 +2230,24 @@ impl TexturedSkinnedMeshRenderer3d {
         .map_err(|error| {
             TexturedSkinnedMeshRenderError::Skin(SkinnedMeshRenderError::Mesh(error))
         })?;
-        let texture_bind_group = frame
-            .device()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("yuyib textured skinned material bind group"),
-                layout: &self.texture_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(texture.view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(texture.sampler()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            material
-                                .shadow
-                                .map_or_else(|| self.neutral_shadow.depth_view(), GpuDirectionalShadow::depth_view),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(
-                            material.shadow.map_or_else(
-                                || self.neutral_shadow.compare_sampler(),
-                                GpuDirectionalShadow::compare_sampler,
-                            ),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: material.shadow.map_or_else(
-                            || self.neutral_shadow.params_buffer(),
-                            GpuDirectionalShadow::params_buffer,
-                        ).as_entire_binding(),
-                    },
-                ],
-            });
-        frame
-            .queue()
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&view_projection));
-        frame
-            .queue()
-            .write_buffer(&self.instance_buffer, 0, bytemuck::bytes_of(&uniform));
-        frame
-            .queue()
-            .write_buffer(&self.palette_buffer, 0, bytemuck::cast_slice(palette));
-        frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(match (transparent, material.double_sided) {
-                (false, false) => &self.pipeline,
-                (false, true) => &self.double_sided_pipeline,
-                (true, false) => &self.transparent_pipeline,
-                (true, true) => &self.transparent_double_sided_pipeline,
-            });
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_bind_group(1, &self.instance_bind_group, &[]);
-            pass.set_bind_group(2, &self.palette_bind_group, &[]);
-            pass.set_bind_group(3, &texture_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-        });
-        Ok(MeshDrawStats {
-            triangles: mesh.index_count / 3,
-            draw_calls: 1,
-            transient_uniform_buffer_allocations: 0,
-        })
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn create(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        format: wgpu::TextureFormat,
-        depth_format: wgpu::TextureFormat,
-    ) -> Self {
-        let camera_layout = uniform_layout(
-            device,
-            "yuyib textured skinned camera layout",
-            wgpu::ShaderStages::VERTEX,
+        let item = skin::Item::new(
+            skin::Geometry::Textured(mesh, texture),
+            uniform,
+            material.double_sided,
+            transparent,
         );
-        let instance_layout = uniform_layout(
-            device,
-            "yuyib textured skinned instance layout",
-            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-        );
-        let palette_layout = skin_palette_layout(device, "yuyib textured skinned palette layout");
-        let texture_layout =
-            textured_skinned_material_layout(device, "yuyib textured skinned material layout");
-        let neutral_shadow = GpuDirectionalShadow::neutral_lit(device, queue);
-        let camera_buffer = uniform_buffer(
-            device,
-            "yuyib textured skinned camera",
-            size_of::<[f32; 16]>() as u64,
-        );
-        let instance_buffer = uniform_buffer(
-            device,
-            "yuyib textured skinned instance",
-            size_of::<TexturedSkinnedUniform>() as u64,
-        );
-        let palette_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib textured skinned palette"),
-            size: (MAX_SKIN_JOINTS * size_of::<[f32; 16]>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let camera_bind_group = uniform_bind_group(
-            device,
-            "yuyib textured skinned camera bind group",
-            &camera_layout,
-            &camera_buffer,
-        );
-        let instance_bind_group = uniform_bind_group(
-            device,
-            "yuyib textured skinned instance bind group",
-            &instance_layout,
-            &instance_buffer,
-        );
-        let palette_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib textured skinned palette bind group"),
-            layout: &palette_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: palette_buffer.as_entire_binding(),
-            }],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib textured skinned mesh WGSL"),
-            source: wgpu::ShaderSource::Wgsl(TEXTURED_SKINNED_MESH_WGSL.into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuyib textured skinned mesh pipeline layout"),
-            bind_group_layouts: &[
-                Some(&camera_layout),
-                Some(&instance_layout),
-                Some(&palette_layout),
-                Some(&texture_layout),
-            ],
-            immediate_size: 0,
-        });
-        let make_pipeline =
-            |label: &'static str, cull_mode: Option<wgpu::Face>, transparent: bool| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &[Some(TEXTURED_SKINNED_VERTEX_LAYOUT)],
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode,
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: depth_format,
-                        depth_write_enabled: Some(!transparent),
-                        depth_compare: Some(if transparent {
-                            wgpu::CompareFunction::LessEqual
-                        } else {
-                            wgpu::CompareFunction::Less
-                        }),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(if transparent {
-                                wgpu::BlendState::ALPHA_BLENDING
-                            } else {
-                                wgpu::BlendState::REPLACE
-                            }),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        Self {
-            pipeline: make_pipeline(
-                "yuyib textured skinned mesh pipeline",
-                Some(wgpu::Face::Back),
-                false,
-            ),
-            double_sided_pipeline: make_pipeline(
-                "yuyib textured skinned mesh double-sided pipeline",
-                None,
-                false,
-            ),
-            transparent_pipeline: make_pipeline(
-                "yuyib textured skinned transparent pipeline",
-                Some(wgpu::Face::Back),
-                true,
-            ),
-            transparent_double_sided_pipeline: make_pipeline(
-                "yuyib textured skinned transparent double-sided pipeline",
-                None,
-                true,
-            ),
-            camera_buffer,
-            instance_buffer,
-            palette_buffer,
-            camera_bind_group,
-            instance_bind_group,
-            palette_bind_group,
-            texture_layout,
-            neutral_shadow,
-        }
+        self.gpu
+            .single(
+                frame,
+                view_projection,
+                item,
+                palette,
+                depth_load,
+                material.shadow,
+            )
+            .map_err(|error| {
+                TexturedSkinnedMeshRenderError::Skin(SkinnedMeshRenderError::Mesh(error))
+            })
     }
 
     fn upload_skin_stream_with(
@@ -3025,7 +2650,7 @@ struct TexturedSkeletalGpuPrimitive {
     color: [f32; 4],
     double_sided: bool,
     alpha_mode: AlphaMode,
-    local_center: [f32; 3],
+    blend_center: skin::BlendCenter,
 }
 
 struct TexturedMorphGpuPrimitive {
@@ -3152,6 +2777,7 @@ enum TexturedSkeletalGpuMesh {
 /// specular does not paint black silhouettes. This does not invent a white
 /// texture. Its count is exposed by [`Self::factor_only_primitive_count`].
 pub struct TexturedSkeletalSceneRenderer3d {
+    rig: skin::Rig,
     renderer: TexturedSkinnedMeshRenderer3d,
     factor_renderer: SkinnedMeshRenderer3d,
     morph_renderer: TexturedMeshRenderer3d,
@@ -3450,11 +3076,26 @@ impl TexturedSkeletalSceneRenderer3d {
                 color,
                 double_sided,
                 alpha_mode,
-                local_center: primitive_local_center(primitive),
+                blend_center: if alpha_mode == AlphaMode::Blend {
+                    skin::BlendCenter::new(primitive, skin)
+                } else {
+                    skin::BlendCenter::default()
+                },
             });
         }
         let mut morph_primitives = Vec::new();
         for morph in scene.morph_primitives() {
+            // Only independent morph nodes use this texture path. Skinned nodes
+            // validate active weights against their sampled pose instead.
+            let mut nodes = scene
+                .nodes()
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.mesh() == Some(morph.mesh()) && node.skin().is_none())
+                .peekable();
+            if nodes.peek().is_none() {
+                continue;
+            }
             let mesh = model
                 .meshes()
                 .get(morph.mesh())
@@ -3493,10 +3134,7 @@ impl TexturedSkeletalSceneRenderer3d {
                     actual: 0,
                 },
             )?;
-            for (node_index, node) in scene.nodes().iter().enumerate() {
-                if node.mesh() != Some(morph.mesh()) || node.skin().is_some() {
-                    continue;
-                }
+            for (node_index, _) in nodes {
                 morph_primitives.push(TexturedMorphGpuPrimitive {
                     node: NodeIndex::new(node_index),
                     mesh: morph.mesh(),
@@ -3519,6 +3157,7 @@ impl TexturedSkeletalSceneRenderer3d {
             }
         }
         Ok(Self {
+            rig: skin::Rig::new(scene, &primitives),
             renderer,
             factor_renderer,
             morph_renderer,
@@ -3567,20 +3206,19 @@ impl TexturedSkeletalSceneRenderer3d {
         })
     }
 
-    /// Flat RGB multiplier shared by skinned and morph character draws.
-    fn draw_exposure(&self) -> [f32; 3] {
-        let lighting = self.draw_lighting();
+    fn exposed_color(&self, color: [f32; 4]) -> [f32; 4] {
+        Self::lit_factor(self.draw_lighting(), color)
+    }
+
+    /// Flat RGB multiplier shared by skinned and morph draws.
+    fn lit_factor(lighting: LambertLighting3d, color: [f32; 4]) -> [f32; 4] {
         let light = lighting.light();
         let ambient = lighting.ambient();
-        [
+        let exposure = [
             ambient[0] + light.color[0] * light.illuminance_lux,
             ambient[1] + light.color[1] * light.illuminance_lux,
             ambient[2] + light.color[2] * light.illuminance_lux,
-        ]
-    }
-
-    fn exposed_color(&self, color: [f32; 4]) -> [f32; 4] {
-        let exposure = self.draw_exposure();
+        ];
         [
             color[0] * exposure[0],
             color[1] * exposure[1],
@@ -3838,7 +3476,16 @@ impl TexturedSkeletalSceneRenderer3d {
                     continue;
                 }
                 if primitive.alpha_mode == AlphaMode::Blend {
-                    let center = transform_point(matrix, primitive.local_center);
+                    let local =
+                        primitive
+                            .blend_center
+                            .posed(palette.matrices())
+                            .map_err(|error| {
+                                TexturedSkeletalSceneRenderError::Draw(
+                                    TexturedSkinnedMeshRenderError::Skin(error),
+                                )
+                            })?;
+                    let center = transform_point(matrix, local);
                     transparent.push(TexturedCharacterTransparent::Skin {
                         primitive,
                         palette,
@@ -6561,13 +6208,8 @@ impl MeshUniform {
     }
 }
 
-/// Uniform layout used only by the textured skin pipeline.
-///
-/// Keeping the mask cutoff here rather than in a global renderer setting lets
-/// one character draw opaque, masked and blended primitives in one frame.
-///
-/// Layout must match WGSL uniform alignment: `vec3` after a scalar is aligned
-/// to 16 bytes, and the whole struct rounds up to 16 → 144 bytes.
+/// Общий блок примитива. Однотонный шейдер читает первые 80 байт.
+/// После порога есть 12 байт выравнивания WGSL, весь блок занимает 160 байт.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TexturedSkinnedUniform {
@@ -6783,9 +6425,13 @@ fn sample_shadow(world_position: vec3<f32>) -> f32 {
     }
     return visibility;
 }
-@fragment fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let base = textureSample(base_color_texture, base_color_sampler, input.tex_coord) * instance.color;
+fn skin_base(uv: vec2<f32>) -> vec4<f32> {
+    let base = textureSample(base_color_texture, base_color_sampler, uv) * instance.color;
     if instance.alpha_cutoff >= 0.0 && base.a < instance.alpha_cutoff { discard; }
+    return base;
+}
+@fragment fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let base = skin_base(input.tex_coord);
     var direct = instance.light_radiance;
     if (instance.cel.x >= 2.0) {
         let n_dot_l = max(dot(normalize(input.world_normal), normalize(-instance.light_direction)), 0.0);
@@ -6802,6 +6448,9 @@ fn sample_shadow(world_position: vec3<f32>) -> f32 {
     }
     let light = instance.ambient + direct;
     return vec4<f32>(base.rgb * light, base.a);
+}
+@fragment fn fs_shadow(input: VertexOutput) {
+    _ = skin_base(input.tex_coord);
 }
 ";
 

@@ -380,6 +380,21 @@ impl AnimatedCharacter3d {
         Ok(focus)
     }
 
+    /// Передаёт текущую позу в `Game3dScene::draw_snapshot_with_skins`.
+    /// Для нескольких камер один вызов можно повторить с разными масками видимости.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`AnimatedCharacterError::Gpu`] до завершения подготовки модели.
+    pub fn skin_draw(
+        &self,
+        root_transform: [f32; 16],
+    ) -> Result<yuyib_render_3d::SkinnedSceneDraw3d<'_>, AnimatedCharacterError> {
+        self.gpu
+            .skin_draw(&self.pose, root_transform)
+            .map_err(AnimatedCharacterError::Gpu)
+    }
+
     /// Draws the current pose under `root_transform`.
     ///
     /// # Errors

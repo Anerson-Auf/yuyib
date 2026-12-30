@@ -1428,6 +1428,8 @@ impl GltfAnimationPreviewGpu {
 
     /// Draws the sampled skeletal / morph pose.
     ///
+    /// Для общей карты теней с миром используйте [`Self::skin_draw`].
+    ///
     /// # Errors
     ///
     /// Returns when GPU residency is incomplete or a draw fails.
@@ -1449,6 +1451,36 @@ impl GltfAnimationPreviewGpu {
             ],
             depth_load,
         )
+    }
+
+    /// Связывает текущую позу с загруженными мешами и текстурами.
+    /// Передайте результат в [`Game3dScene::draw_snapshot_with_skins`].
+    ///
+    /// # Errors
+    ///
+    /// До завершения загрузки возвращает [`GltfAnimationPreviewGpuError::NotReady`].
+    pub fn skin_draw<'a>(
+        &'a self,
+        pose: &'a AnimationSnapshot,
+        root_transform: [f32; 16],
+    ) -> Result<crate::SkinnedSceneDraw3d<'a>, GltfAnimationPreviewGpuError> {
+        let renderer = self
+            .renderer
+            .as_ref()
+            .ok_or(GltfAnimationPreviewGpuError::NotReady)?;
+        let bindings = self
+            .bindings
+            .as_ref()
+            .ok_or(GltfAnimationPreviewGpuError::NotReady)?;
+        Ok(crate::SkinnedSceneDraw3d::new(
+            renderer,
+            pose,
+            SkeletalTextureResources {
+                bindings,
+                textures: &self.texture_cache,
+            },
+            root_transform,
+        ))
     }
 
     /// Draws the sampled pose under an explicit model-to-world root transform.
