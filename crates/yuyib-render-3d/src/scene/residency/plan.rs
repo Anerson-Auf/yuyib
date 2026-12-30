@@ -21,12 +21,14 @@ pub(super) const MAX_MODEL_PRIMITIVES: usize = 65_536;
 pub(super) struct Plan {
     pub draw_records: usize,
     pub required: HashSet<ModelHandle>,
+    pub demand: usize,
     pub resources: usize,
     pub pending: Vec<Request>,
 }
 
 pub(super) struct Request {
     pub model: ModelHandle,
+    pub fresh: bool,
     pub slots_left: usize,
     pub previous_primitives: usize,
     pub previous_bytes: u64,
@@ -144,6 +146,7 @@ impl Stage<'_> {
         };
         Request {
             model,
+            fresh: matches!(self, Self::Cold | Self::Decoded(_)),
             slots_left: self.slots().map_or(0, PreparedModelTextures::remaining),
             previous_primitives,
             previous_bytes,
@@ -240,10 +243,20 @@ impl Game3dScene {
         views: &[SceneSnapshot3d],
         capacity: usize,
     ) -> Result<Plan, Game3dSceneError> {
+        self.collect_plan(models, views, Some(capacity))
+    }
+
+    // В управляемом режиме свободные места считаем после отбора всех камер.
+    pub(super) fn collect_plan(
+        &self,
+        models: &Assets<Model>,
+        views: &[SceneSnapshot3d],
+        strict_capacity: Option<usize>,
+    ) -> Result<Plan, Game3dSceneError> {
         self.check_views(views)?;
-        let maximum = capacity.min(MAX_MODELS);
+        let maximum = strict_capacity.unwrap_or(MAX_MODELS).min(MAX_MODELS);
         let mut required = self.occupied_models();
-        if required > maximum {
+        if strict_capacity.is_some() && required > maximum {
             return Err(Fault::ResidencyLimit { maximum, required }.into());
         }
         let mut draw_records = 0_usize;
@@ -268,6 +281,13 @@ impl Game3dScene {
                 return Err(Fault::MissingMesh { model, mesh }.into());
             }
             let first = seen.insert(model);
+            if seen.len() > MAX_MODELS {
+                return Err(Fault::ResidencyLimit {
+                    maximum,
+                    required: seen.len(),
+                }
+                .into());
+            }
             let cached = first && self.cached(model);
             if first {
                 count_geometry(&mut resources, model, source, cached)?;
@@ -282,18 +302,19 @@ impl Game3dScene {
             if matches!(stage, Stage::Cold | Stage::Decoded(_)) {
                 required += 1;
             }
-            if required > MAX_MODELS {
+            if strict_capacity.is_some() && required > MAX_MODELS {
                 return Err(Fault::ResidencyLimit { maximum, required }.into());
             }
             count_resources(&mut resources, check_slots(&stage, model, source)?)?;
             pending.push(stage.request(model));
         }
-        if required > maximum {
+        if strict_capacity.is_some() && required > maximum {
             return Err(Fault::ResidencyLimit { maximum, required }.into());
         }
         Ok(Plan {
             draw_records,
             required: seen,
+            demand: required,
             resources,
             pending,
         })
@@ -318,21 +339,22 @@ impl Game3dScene {
         }
         count_geometry(resources, model, source, false)?;
         count_resources(resources, check_slots(&stage, model, source)?)?;
-        self.check_zone_materials(model, source)?;
+        self.check_bindings(model, source, true)?;
         check_buffers(model, source, self.shading(), max_buffer_size)?;
         Ok(stage.request(model))
     }
 
-    // У фоновой модели ошибка привязки не должна занять место в кэше
-    // или прервать кадр уже готовых камер.
-    fn check_zone_materials(
+    // У камеры потоки выбранных мешей проверены при обходе снимка.
+    // Для фоновой модели любой меш может понадобиться следующим.
+    pub(super) fn check_bindings(
         &self,
         model: ModelHandle,
         source: &Model,
+        all_streams: bool,
     ) -> Result<(), Game3dSceneError> {
         let policy = self.config.unbound_material_policy;
         for (mesh_index, mesh) in source.meshes().iter().enumerate() {
-            if self.shading() == Game3dShading::Lambert {
+            if all_streams && self.shading() == Game3dShading::Lambert {
                 check_mesh(source, mesh)?;
             }
             for (primitive_index, part) in mesh.primitives().iter().enumerate() {

@@ -133,7 +133,7 @@ fn cube(rgb: [f32; 3]) -> Result<Model> {
     Ok(model)
 }
 
-fn panel(color: [u8; 4]) -> Result<Model> {
+pub(super) fn panel(color: [u8; 4]) -> Result<Model> {
     let mut meshes = Vec::new();
     let mut materials = Vec::new();
     let image = ModelTexture::decoded_rgba8(1, 1, color)?;

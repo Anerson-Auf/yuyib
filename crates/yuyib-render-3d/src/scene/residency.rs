@@ -1,9 +1,13 @@
 //! Публикация моделей всех камер одного кадра.
 
 mod budget;
+mod managed;
 mod plan;
 mod zones;
 
+pub use managed::{
+    ManagedUploadError3d, ManagedUploadReport3d, ModelReclaimPolicy3d, ReclaimedModel3d,
+};
 pub use zones::{ModelPrefetchZone3d, ZoneUploadReport3d};
 
 #[cfg(test)]
@@ -225,7 +229,10 @@ impl From<SnapshotUploadError3d> for Game3dSceneError {
 pub(super) struct Publication {
     scheduled: Option<u64>,
     manual: Option<u64>,
+    drawn: Option<u64>,
     resident_only: bool,
+    managed: bool,
+    owners: managed::Owners,
 }
 
 impl Publication {
@@ -237,12 +244,18 @@ impl Publication {
         Ok(())
     }
 
-    fn begin(&mut self, serial: u64) -> Result<(), SnapshotUploadError3d> {
+    fn check(&self, serial: u64) -> Result<(), SnapshotUploadError3d> {
         if self.manual == Some(serial) || self.scheduled == Some(serial) {
             return Err(SnapshotUploadError3d::FrameInUse(serial));
         }
+        Ok(())
+    }
+
+    fn begin(&mut self, serial: u64) -> Result<(), SnapshotUploadError3d> {
+        self.check(serial)?;
         self.scheduled = Some(serial);
         self.resident_only = true;
+        self.managed = false;
         Ok(())
     }
 }
@@ -295,6 +308,7 @@ impl Game3dScene {
     /// Разрешает автоматическую загрузку при отрисовке со следующего кадра.
     /// Не удаляет модели и не возвращает бюджет уже начатого кадра.
     pub fn resume_eager_model_uploads(&mut self) {
+        self.publication.forget_models();
         self.publication.resident_only = false;
     }
 
@@ -309,9 +323,11 @@ impl Game3dScene {
     /// Сохраняет границы, очередь на CPU и незавершённую публикацию.
     /// Перед повторным использованием текстур их нужно снова поставить в очередь.
     pub fn evict_resident_model(&mut self, model: ModelHandle) -> bool {
-        if !self.cached(model) {
-            return false;
-        }
+        self.cached(model) && self.release_gpu_model(model)
+    }
+
+    fn release_gpu_model(&mut self, model: ModelHandle) -> bool {
+        self.pin_upload(model);
         match self.shading() {
             Game3dShading::Lambert => self
                 .lambert
@@ -374,6 +390,7 @@ impl Game3dScene {
                 }
             }
         }
+        self.publication.drawn = Some(serial);
         Ok(())
     }
 

@@ -19,6 +19,11 @@ use super::{
 pub(super) const MAX_ZONES: usize = 256;
 pub(super) const MAX_ENTRIES: usize = 65_536;
 
+pub(super) struct ZonePlan {
+    pub visible: plan::Plan,
+    pub ranked: Vec<usize>,
+}
+
 /// Группа моделей для предзагрузки по положению и маске камеры.
 /// Границы и расстояние заданы в мировых координатах. Список принадлежит приложению.
 #[derive(Clone, Copy, Debug)]
@@ -26,7 +31,7 @@ pub struct ModelPrefetchZone3d<'a> {
     bounds: LocalAabb3d,
     distance: f32,
     mask: ViewMask,
-    models: &'a [ModelHandle],
+    pub(super) models: &'a [ModelHandle],
 }
 
 impl<'a> ModelPrefetchZone3d<'a> {
@@ -108,7 +113,7 @@ impl ZoneUploadReport3d {
     }
 }
 
-fn ranked_zones(
+pub(super) fn ranked_zones(
     views: &[SceneSnapshot3d],
     zones: &[ModelPrefetchZone3d<'_>],
 ) -> Result<Vec<usize>, Fault> {
@@ -157,8 +162,26 @@ impl Game3dScene {
         budget: SnapshotUploadBudget3d,
         reserve_models: usize,
     ) -> Result<ZoneUploadReport3d, Game3dSceneError> {
-        let mut plan = self.frame_plan(frame, models, views, budget)?;
-        let ranked = ranked_zones(views, zones)?;
+        let work = ZonePlan {
+            visible: self.frame_plan(frame, models, views, budget)?,
+            ranked: ranked_zones(views, zones)?,
+        };
+        self.publish_zones(frame, models, zones, work, budget, reserve_models)
+    }
+
+    pub(super) fn publish_zones(
+        &mut self,
+        frame: &RenderFrame<'_>,
+        models: &Assets<Model>,
+        zones: &[ModelPrefetchZone3d<'_>],
+        work: ZonePlan,
+        budget: SnapshotUploadBudget3d,
+        reserve_models: usize,
+    ) -> Result<ZoneUploadReport3d, Game3dSceneError> {
+        let ZonePlan {
+            visible: mut plan,
+            ranked,
+        } = work;
         let total = self.publish_plan(frame, models, &plan, budget)?;
         let mut report = ZoneUploadReport3d {
             active_zones: ranked.len(),

@@ -9,7 +9,7 @@ use yuyib_render_3d::{
 
 use super::{Result, Sample, budget, differences, new_scene, step, viewport};
 
-fn right_image(
+pub(super) fn right_image(
     gpu: &mut OffscreenRenderer,
     scene: &mut Game3dScene,
     models: &Assets<Model>,

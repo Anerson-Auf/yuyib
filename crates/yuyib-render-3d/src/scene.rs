@@ -3,7 +3,8 @@
 mod residency;
 
 pub use residency::{
-    ModelPrefetchZone3d, SnapshotUploadBudget3d, SnapshotUploadError3d, SnapshotUploadReport3d,
+    ManagedUploadError3d, ManagedUploadReport3d, ModelPrefetchZone3d, ModelReclaimPolicy3d,
+    ReclaimedModel3d, SnapshotUploadBudget3d, SnapshotUploadError3d, SnapshotUploadReport3d,
     ZoneUploadReport3d,
 };
 
@@ -598,6 +599,7 @@ impl Game3dScene {
     /// [`Self::prepare_model_for_frame`]. Re-queueing replaces the previous
     /// not-yet-published value deterministically.
     pub fn queue_prepared_model(&mut self, model: ModelHandle, prepared: PreparedModelTextures) {
+        self.publication.forget_model(model);
         if let Some(renderer) = &mut self.lambert {
             renderer.invalidate_model(model);
         }
@@ -680,6 +682,7 @@ impl Game3dScene {
         budget: ModelUploadBudget3d,
     ) -> Result<ModelUploadProgress3d, Game3dSceneError> {
         self.publication.manual(frame.frame_serial())?;
+        self.pin_upload(model);
         self.publish_model(frame, models, model, budget)
     }
 
@@ -729,6 +732,7 @@ impl Game3dScene {
 
     /// Invalidates one model in every initialized shading cache.
     pub fn invalidate_model(&mut self, model: yuyib_model::ModelHandle) -> bool {
+        self.publication.forget_model(model);
         let bounds = self.model_bounds.remove_model(model) != 0;
         let pending = self.pending_prepared_models.remove(&model).is_some();
         let unlit = self
@@ -748,6 +752,7 @@ impl Game3dScene {
 
     /// Releases every standard model/texture cache owned by this scene.
     pub fn clear_model_caches(&mut self) {
+        self.publication.forget_models();
         self.pending_prepared_models.clear();
         self.model_bounds = ModelBoundsRegistry3d::new();
         if let Some(renderer) = &mut self.unlit {

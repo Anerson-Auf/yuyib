@@ -2,6 +2,7 @@
 //! `cargo run --release -p yuyib-render-3d --example snapshot_residency`
 
 mod fixture;
+mod pressure;
 mod scale;
 mod zones;
 
@@ -262,25 +263,23 @@ fn verify(target: &mut OffscreenRenderer, route: Game3dShading) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let (measure, zones) = match (args.next(), args.next()) {
-        (None, None) => (false, false),
-        (Some(flag), None) if flag == "--bench" => (true, true),
-        (Some(flag), None) if flag == "--zones" => (false, true),
-        _ => return Err("usage: snapshot_residency [--bench | --zones]".into()),
-    };
+    let run: fn(&mut OffscreenRenderer, Game3dShading) -> Result<()> =
+        match (args.next(), args.next()) {
+            (None, None) => verify,
+            (Some(flag), None) if flag == "--zones" => zones::verify,
+            (Some(flag), None) if flag == "--pressure" => pressure::verify,
+            (Some(flag), None) if flag == "--bench" => |gpu, route| {
+                verify(gpu, route)?;
+                zones::verify(gpu, route)?;
+                scale::measure(gpu, route)
+            },
+            _ => return Err("usage: snapshot_residency [--bench | --zones | --pressure]".into()),
+        };
     let mut target = OffscreenRenderer::new(WIDTHS.iter().sum(), HEIGHT)?;
     let info = target.with_raw_gpu(|device, _| device.adapter_info());
     println!("backend={:?} type={:?}", info.backend, info.device_type);
     for route in [Game3dShading::Lambert, Game3dShading::Pbr] {
-        if !zones || measure {
-            verify(&mut target, route)?;
-        }
-        if zones {
-            zones::verify(&mut target, route)?;
-        }
-        if measure {
-            scale::measure(&mut target, route)?;
-        }
+        run(&mut target, route)?;
     }
     Ok(())
 }

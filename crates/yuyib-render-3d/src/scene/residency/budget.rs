@@ -127,6 +127,29 @@ impl Game3dScene {
         budget: SnapshotUploadBudget3d,
         report: &mut SnapshotUploadReport3d,
     ) -> Result<bool, Game3dSceneError> {
+        let before = (report.touched_models, report.uploaded_bytes());
+        let result = self.advance_request(frame, models, request, budget, report);
+        match &result {
+            Ok(ready) if report.touched_models != before.0 => self.track_upload(
+                request,
+                (frame.frame_serial(), before.0),
+                report.uploaded_bytes() - before.1,
+                *ready,
+            ),
+            Err(_) => self.pin_upload(request.model),
+            Ok(_) => {}
+        }
+        result
+    }
+
+    fn advance_request(
+        &mut self,
+        frame: &RenderFrame<'_>,
+        models: &Assets<Model>,
+        request: &Request,
+        budget: SnapshotUploadBudget3d,
+        report: &mut SnapshotUploadReport3d,
+    ) -> Result<bool, Game3dSceneError> {
         let model = request.model;
         if request.slots_left != 0 {
             let Some(textures) = budget.texture_budget(report) else {
