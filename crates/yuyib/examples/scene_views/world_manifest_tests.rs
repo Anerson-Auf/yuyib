@@ -14,7 +14,7 @@ fn plan(value: &Value) -> Result<(Vec<Overlay>, Option<usize>)> {
     for level in &manifest.levels {
         let path = Path::new("../../tools/maps/examples").join(&level.map);
         let (map, _) = map::read_parts(&path)?;
-        grids.push(Terrain::new(&map, true)?.nav(map.grid())?);
+        grids.push(Terrain::new(&map, true)?.nav()?);
     }
     overlays(
         &manifest,
@@ -58,7 +58,10 @@ fn accepts_only_local_bounded_maps_and_unambiguous_ids() -> Result<()> {
     }
     let valid = json!({"version":1,"levels":[{"id":"а_1-А","map":"Блок 1.v2.YPACK"}]});
     let ok = parse(&valid)?;
-    let empty = route::navigation([1, 1], &[false], None)?;
+    let empty = TileNavGrid2d::from_collision(
+        [1, 1],
+        &yuyib::game_2d::TileCollision2d::new([1, 1], vec![false])?,
+    )?;
     let (levels, steps) = overlays(&ok, &[("а_1-А", &empty)])?;
     assert_eq!(steps, None);
     assert!(levels[0].pins.is_empty() && levels[0].path.is_empty());
@@ -141,35 +144,14 @@ fn incomplete_routes_and_invalid_transfers_fail_before_drawing() -> Result<()> {
 }
 
 #[test]
-fn limits_count_all_loaded_levels_including_repeated_maps() -> Result<()> {
-    let (sample, png) = map::read_parts(Path::new("../../tools/maps/examples/survey.tmx"))?;
-    let cells = 26 * 18;
-    let mut budget = Budget {
-        cells: MAX_CELLS - cells,
-        layer_cells: 512 * 1024 - cells * sample.visual_layers().len(),
-        pixels: 32 * 1024 * 1024 - 64 * 32,
-        encoded: 32 * 1024 * 1024 - png.len(),
-    };
-    budget.include(&sample, png.len())?;
-    for mut full in [
-        Budget {
-            cells: budget.cells,
-            ..Budget::default()
-        },
-        Budget {
-            layer_cells: budget.layer_cells,
-            ..Budget::default()
-        },
-        Budget {
-            pixels: budget.pixels,
-            ..Budget::default()
-        },
-        Budget {
-            encoded: budget.encoded,
-            ..Budget::default()
-        },
-    ] {
-        assert!(full.include(&sample, png.len()).is_err());
+fn repeated_levels_count_toward_the_compressed_atlas_budget() -> Result<()> {
+    let (sample, _) = map::read_parts(Path::new("../../tools/maps/examples/survey.tmx"))?;
+    let mut budget = Budget::default();
+    for _ in 0..2 {
+        budget.include(&sample, 16 * 1024 * 1024)?;
     }
+    let full = budget;
+    assert!(budget.include(&sample, 1).is_err());
+    assert_eq!(budget, full);
     Ok(())
 }

@@ -3,10 +3,7 @@ use super::{Result, map};
 use std::{fs::File, io::Write, path::Path};
 use yuyib::{
     assets::ImportSource,
-    tiled::{
-        ImportedTiledMap,
-        cook::atlas::{AtlasMap, cook_atlas_pack, decode_atlas_pack},
-    },
+    tiled::{ImportedTiledMap, cook::atlas::cook_atlas_pack},
 };
 
 pub(super) fn is_pack(path: &Path) -> bool {
@@ -46,22 +43,7 @@ pub(super) fn publish(path: &Path, output: &Path) -> Result<usize> {
 }
 
 pub(super) fn read(bytes: &[u8]) -> Result<(ImportedTiledMap, Vec<u8>)> {
-    let AtlasMap { map, png } = decode_atlas_pack(bytes)?;
-    let limits = map::limits();
-    let [width, height] = map.grid();
-    if width > limits.max_width
-        || height > limits.max_height
-        || map.tile_origin() != [0, 0]
-        || map.visual_layers().len() > limits.max_visual_tile_layers
-        || map.object_layers().len() > limits.max_object_layers
-        || map
-            .object_layers()
-            .iter()
-            .any(|layer| layer.objects().len() > limits.max_objects_per_layer)
-    {
-        return Err("cooked map exceeds the scene preview limits".into());
-    }
-    Ok((map, png))
+    Ok(yuyib::profile_2d::world_maps::packed_map(bytes)?)
 }
 
 #[cfg(test)]

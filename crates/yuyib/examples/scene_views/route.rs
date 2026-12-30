@@ -1,7 +1,7 @@
 //! Draw the same four-connected path in both cameras. Coordinates are tile indices.
 use super::Result;
 use std::ffi::OsString;
-use yuyib::game_2d::{TileCollision2d, TileNavGrid2d};
+use yuyib::game_2d::TileNavGrid2d;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Query {
@@ -35,21 +35,6 @@ impl Query {
             .ok_or("route blocked or outside map")?;
         strips(&path, budget)
     }
-}
-
-pub(super) fn navigation(
-    grid: [u32; 2],
-    walls: &[bool],
-    floor: Option<&[bool]>,
-) -> Result<TileNavGrid2d> {
-    let mut solid = walls.to_vec();
-    if let Some(floor) = floor {
-        for (blocked, occupied) in solid.iter_mut().zip(floor) {
-            *blocked |= !occupied;
-        }
-    }
-    let collision = TileCollision2d::new(grid, solid)?;
-    Ok(TileNavGrid2d::from_collision(grid, &collision)?)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,8 +138,7 @@ mod tests {
             let map = TiledMapImporter::default()
                 .import_map(ImportSource::new("probe.tmx", xml.as_bytes()))?
                 .asset;
-            let floor = super::super::floor::coverage(&map, true)?;
-            let nav = navigation(map.grid(), map.solid(), floor.as_deref())?;
+            let nav = yuyib::profile_2d::world_maps::Terrain::new(&map, true)?.nav()?;
             query.plan(&nav, 3)
         };
         assert_eq!(plan("floor", "", "1")?.len(), 3);

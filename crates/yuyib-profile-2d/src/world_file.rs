@@ -138,6 +138,9 @@ impl Plan {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum WorldError {
+    /// A source map, image, package or grid failed validation.
+    #[cfg(feature = "world-maps")]
+    Asset(Box<dyn Error + Send + Sync>),
     /// Malformed JSON or an unknown field.
     Json(serde_json::Error),
     /// Unsupported input or a resource limit.
@@ -155,6 +158,8 @@ pub enum WorldError {
 impl fmt::Display for WorldError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "world-maps")]
+            Self::Asset(err) => err.fmt(out),
             Self::Json(err) => err.fmt(out),
             Self::Invalid(msg) => out.write_str(msg),
             Self::UnknownLevel(id) => write!(out, "unknown level {id:?}"),
@@ -172,6 +177,8 @@ impl fmt::Display for WorldError {
 impl Error for WorldError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            #[cfg(feature = "world-maps")]
+            Self::Asset(err) => Some(err.as_ref()),
             Self::Json(err) => Some(err),
             Self::Navigation(err) => Some(err),
             _ => None,

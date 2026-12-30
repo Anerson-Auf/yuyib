@@ -10,23 +10,21 @@ use std::{
     path::Path,
 };
 use yuyib::{
-    assets::{Assets, ImportSource},
+    assets::Assets,
     ecs::prelude::{ViewMask, World},
-    game_2d::{
-        DrawBudget2d, Game2dScene, Game2dSceneConfig, Sprite2d, TextureCacheConfig2d, TileNavGrid2d,
-    },
+    game_2d::{DrawBudget2d, Game2dScene, Game2dSceneConfig, Sprite2d, TextureCacheConfig2d},
     game_3d::{DirectionalLight3d, Model3d, Transform3d},
     image::{DecodePolicy, decode_bytes, encode_png_rgba8},
     model::{Material, Model, ModelHandle},
     tiled::{
-        ImportedTiledMap, TiledImportLimits, TiledMapImporter,
+        ImportedTiledMap,
         cook::atlas::{MAX_PACK_BYTES, MAX_PNG_BYTES},
     },
     two_d::{PixelPoint, Texture, TextureRegion},
 };
 
-const MAX_RGBA: usize = 4096 * 4096 * 4;
-const MAX_MARKERS: usize = 512;
+use yuyib::profile_2d::world_maps::{MAX_MARKERS, MAX_RGBA, decode_atlas, source_map};
+pub(super) use yuyib::profile_2d::world_maps::{Terrain, limits};
 // At 128² a wall consumes two boxes. A path visits only non-wall cells
 // and needs at most one more strip than visited cells, including both pins.
 // The base, slab and grid use width + height boxes, each marker another three.
@@ -65,22 +63,6 @@ pub(super) fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn atlas_name(name: &str) -> Result<&str> {
-    yuyib::profile_2d::world_file::sibling_name(name, &["png"])
-        .map_err(|_| "use a local PNG filename next to the map".into())
-}
-
-pub(super) fn limits() -> TiledImportLimits {
-    TiledImportLimits {
-        max_width: 256,
-        max_height: 256,
-        max_tilesets: 1,
-        max_objects_per_layer: MAX_MARKERS,
-        max_object_layers: 8,
-        ..Default::default()
-    }
-}
-
 pub(super) struct Source {
     pub tmx: Vec<u8>,
     pub map: ImportedTiledMap,
@@ -89,13 +71,8 @@ pub(super) struct Source {
 
 pub(super) fn source(path: &Path) -> Result<Source> {
     let tmx = read_file(path, limits().max_manifest_bytes)?;
-    let map = TiledMapImporter::new(limits())?
-        .import_map(ImportSource::new("preview.tmx", &tmx))?
-        .asset;
-    let png = read_file(
-        &path.with_file_name(atlas_name(map.image_uri())?),
-        MAX_PNG_BYTES,
-    )?;
+    let map = source_map(&tmx)?;
+    let png = read_file(&path.with_file_name(map.image_uri()), MAX_PNG_BYTES)?;
     Ok(Source { tmx, map, png })
 }
 
@@ -105,38 +82,6 @@ pub(super) fn read_parts(path: &Path) -> Result<(ImportedTiledMap, Vec<u8>)> {
     } else {
         let Source { map, png, .. } = source(path)?;
         Ok((map, png))
-    }
-}
-
-/// Single source for wall drawing, floor gaps and route blockers.
-pub(super) struct Terrain {
-    walls: Vec<bool>,
-    coverage: Option<Vec<bool>>,
-}
-
-impl Terrain {
-    pub fn new(map: &ImportedTiledMap, routing: bool) -> Result<Self> {
-        let mut solid = map.solid().to_vec();
-        for layer in map
-            .visual_layers()
-            .iter()
-            .filter(|l| l.name().eq_ignore_ascii_case("walls"))
-        {
-            if layer.offset_px() != [0.0; 2] || layer.parallax() != [1.0; 2] {
-                return Err("walls must be aligned with the map grid".into());
-            }
-            for (wall, tile) in solid.iter_mut().zip(layer.cells()) {
-                *wall |= tile.is_some();
-            }
-        }
-        Ok(Self {
-            walls: solid,
-            coverage: floor::coverage(map, routing)?,
-        })
-    }
-
-    pub fn nav(&self, grid: [u32; 2]) -> Result<TileNavGrid2d> {
-        route::navigation(grid, &self.walls, self.coverage.as_deref())
     }
 }
 
@@ -153,7 +98,7 @@ impl Map {
     ) -> Result<Self> {
         let terrain = Terrain::new(&map, query.is_some())?;
         let strips = match query {
-            Some(query) => query.plan(&terrain.nav(map.grid())?, MAX_MODELS)?,
+            Some(query) => query.plan(&terrain.nav()?, MAX_MODELS)?,
             None => Vec::new(),
         };
         Self::assemble(map, png, terrain, strips)
@@ -166,19 +111,7 @@ impl Map {
         route: Vec<Strip>,
     ) -> Result<Self> {
         let size = map.grid().map(|n| n as f32);
-        let image = decode_bytes(
-            png,
-            DecodePolicy::default()
-                .with_max_width(4096)
-                .with_max_height(4096)
-                .with_max_encoded_bytes(MAX_PNG_BYTES)
-                .with_max_pixels(4096 * 4096)
-                .with_max_rgba_bytes(MAX_RGBA),
-        )?;
-        let actual = image.texture().size();
-        if [actual.width(), actual.height()] != map.image_pixel_size() {
-            return Err("atlas dimensions differ from TMX".into());
-        }
+        let image = decode_atlas(&map, png)?;
         let mut scene = Game2dScene::new(Game2dSceneConfig {
             texture_cache: TextureCacheConfig2d::new(2, MAX_RGBA + 4, MAX_RGBA + 4)?,
             draw_budget: DrawBudget2d::new(MAX_MODELS + 4, 256 * 256 * 8, 4096)?,
@@ -271,7 +204,7 @@ fn blockout(
 ) -> Result<TextureRegion> {
     let [width, _] = map.grid();
     let [w, d] = map.grid().map(|n| n as f32);
-    let Terrain { walls, coverage } = terrain;
+    let (walls, coverage) = terrain.into_parts();
     let walls = rectangles(walls, width as usize);
     let [tw, th] = map.tile_pixel_size().map(|n| n as f32);
     let mut markers = Vec::new();
@@ -391,20 +324,18 @@ pub(super) fn full_size_plan(walls: bool) -> Result<Map> {
         vec!["1"; 128 * 128].join(",")
     );
     let png = include_bytes!("../../../../tools/maps/examples/post07.png");
-    let map = TiledMapImporter::new(limits())?
-        .import_map(ImportSource::new("checker.tmx", tmx.as_bytes()))?
-        .asset;
+    let map = source_map(tmx.as_bytes())?;
     Map::from_parts(map, png, None)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use yuyib::profile_2d::world_file::sibling_name;
 
     #[test]
     fn only_a_sibling_png_can_be_loaded_from_tmx() {
         for name in ["tiles.png", "tiles.v1.PNG", "Палуба 2.png"] {
-            assert_eq!(atlas_name(name).unwrap(), name);
+            assert_eq!(sibling_name(name, &["png"]).unwrap(), name);
         }
         for name in [
             "a.jpg",
@@ -418,7 +349,7 @@ mod tests {
             "COM¹.png",
             "https://example.com/a.png",
         ] {
-            assert!(atlas_name(name).is_err(), "{name}");
+            assert!(sibling_name(name, &["png"]).is_err(), "{name}");
         }
     }
 }

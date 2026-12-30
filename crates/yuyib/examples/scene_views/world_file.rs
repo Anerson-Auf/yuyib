@@ -8,7 +8,10 @@ use super::{
 use std::{collections::BTreeSet, path::Path};
 use yuyib::{
     game_2d::TileNavGrid2d,
-    profile_2d::world_file::{MAX_CELLS, MAX_FILE, Manifest},
+    profile_2d::{
+        world_file::{MAX_FILE, Manifest},
+        world_maps::Budget,
+    },
     tiled::ImportedTiledMap,
 };
 
@@ -71,36 +74,6 @@ fn overlays(
     Ok((views, steps))
 }
 
-#[derive(Default)]
-struct Budget {
-    cells: usize,
-    layer_cells: usize,
-    pixels: u64,
-    encoded: usize,
-}
-
-impl Budget {
-    fn include(&mut self, map: &ImportedTiledMap, encoded: usize) -> Result<()> {
-        let [w, h] = map.grid().map(|n| n as usize);
-        let [x, y] = map.image_pixel_size();
-        if x > 4096 || y > 4096 {
-            return Err("world atlas exceeds 4096 pixels per side".into());
-        }
-        self.cells += w * h;
-        self.layer_cells += w * h * map.visual_layers().len();
-        self.pixels += u64::from(x) * u64::from(y);
-        self.encoded += encoded;
-        if self.cells > MAX_CELLS
-            || self.layer_cells > 512 * 1024
-            || self.pixels > 32 * 1024 * 1024
-            || self.encoded > 32 * 1024 * 1024
-        {
-            return Err("world grid or atlas budget exceeded".into());
-        }
-        Ok(())
-    }
-}
-
 pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
     let manifest = Manifest::parse(&map::read_file(path, MAX_FILE)?)?;
     let first = initial.or_else(|| manifest.route.as_ref().map(|r| r.start.level.as_str()));
@@ -112,7 +85,7 @@ pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
             .map_err(|e| format!("level {} ({}) failed to load, {e}", level.id, level.map))?;
         budget.include(&map, png.len())?;
         let terrain = Terrain::new(&map, true)?;
-        let nav = terrain.nav(map.grid())?;
+        let nav = terrain.nav()?;
         inputs.push(Loaded {
             map,
             png,

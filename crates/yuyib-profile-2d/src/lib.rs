@@ -19,6 +19,8 @@ mod platformer_playable;
 mod playable_loop;
 #[cfg(feature = "world-file")]
 pub mod world_file;
+#[cfg(feature = "world-maps")]
+pub mod world_maps;
 
 pub use camera_director::{CameraCut2d, CameraDirector2d};
 pub use camera_follow::{

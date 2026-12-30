@@ -1,30 +1,5 @@
-//! Floor coverage shared by the route planner, GPU geometry and picking.
+//! Grid geometry for terrain supplied by the shared level loader.
 use super::{Result, map::rectangles};
-use yuyib::tiled::ImportedTiledMap;
-
-/// No mask means the original full slab. Decorative maps with no unambiguous
-/// floor can still be viewed, but a route needs grid-aligned floor data.
-pub(super) fn coverage(map: &ImportedTiledMap, routing: bool) -> Result<Option<Vec<bool>>> {
-    let mut floors = map
-        .visual_layers()
-        .iter()
-        .filter(|layer| layer.name().eq_ignore_ascii_case("floor"));
-    let Some(floor) = floors.next() else {
-        return Ok(None);
-    };
-    if floors.next().is_some() || floor.offset_px() != [0.0; 2] || floor.parallax() != [1.0; 2] {
-        return if routing {
-            Err("route needs a single grid-aligned floor layer".into())
-        } else {
-            Ok(None)
-        };
-    }
-    let cells = floor.cells();
-    Ok(cells
-        .iter()
-        .any(Option::is_none)
-        .then(|| cells.iter().map(Option::is_some).collect()))
-}
 
 pub(super) struct Part {
     pub surface: bool,

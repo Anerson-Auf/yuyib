@@ -6049,6 +6049,7 @@ dependencies = [
  "serde",
  "serde_json",
  "yuyib-2d",
+ "yuyib-assets",
  "yuyib-character-2d",
  "yuyib-ecs",
  "yuyib-game-2d",
@@ -6057,6 +6058,7 @@ dependencies = [
  "yuyib-platform",
  "yuyib-render",
  "yuyib-render-2d",
+ "yuyib-tiled",
 ]
 
 [[package]]
