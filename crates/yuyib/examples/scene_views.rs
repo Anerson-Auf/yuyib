@@ -4,6 +4,8 @@
 
 #[path = "scene_views/map.rs"]
 mod map;
+#[path = "scene_views/navigation.rs"]
+mod navigation;
 #[path = "scene_views/pack.rs"]
 mod pack;
 #[path = "scene_views/route.rs"]
@@ -21,12 +23,12 @@ use yuyib::{
     platform::{
         WindowConfig,
         winit::{
-            event::{ElementState, MouseButton, WindowEvent},
+            event::{MouseButton, WindowEvent},
             keyboard::{KeyCode, PhysicalKey},
         },
     },
+    profile_2d::{MapCamera2d, WorldBounds2d},
     render::{ClearColor, OffscreenRenderer, RenderViewport},
-    render_2d::Camera2d,
     render_3d::{Camera3d, Game3dScene, Game3dSceneConfig},
     views::{SceneView2d, SceneView3d},
 };
@@ -38,7 +40,9 @@ const CLEAR: ClearColor = ClearColor::linear(0.009, 0.016, 0.027, 1.0);
 const HELP: &str =
     "scene_views [map.tmx|map.ypack] [--mode split|2d|3d] [--route x,y x,y] [--headless] [--output new.png]
 scene_views [map.tmx] --pack new.ypack
-Tab cycles views, Left/Right orbit, Up/Down zoom, click the plan to focus, Home resets, Esc exits.";
+Tab cycles views, Home resets both cameras, Esc exits. Scroll over a view to zoom.
+2D: right-drag or WASD to pan, +/- to zoom, left-click a point to focus 3D.
+3D: Left/Right to orbit and Up/Down to zoom.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -111,12 +115,10 @@ impl Orbit {
     }
 }
 
-fn plan_camera([w, h]: [f32; 2], view: RenderViewport) -> Camera2d {
-    let zoom = (view.width() as f32 / w).min(view.height() as f32 / h);
-    Camera2d::new([w / 2.0, h / 2.0], zoom * 0.92)
-}
-
 struct Controls {
+    navigation: Rc<Cell<MapCamera2d>>,
+    pointer: Option<[f64; 2]>,
+    panning: bool,
     layout: ViewLayout,
     plan: ViewHandle,
     volume: ViewHandle,
@@ -128,6 +130,7 @@ struct Controls {
 
 impl Controls {
     fn show(&mut self, mode: Mode) {
+        self.panning = false;
         self.mode = mode;
         self.volume.set_visible(mode != Mode::Plan);
         self.plan.set_visible(mode != Mode::Volume);
@@ -141,24 +144,11 @@ impl Controls {
     }
 
     fn focus(&mut self, parent: RenderViewport, cursor: [f64; 2]) -> Option<()> {
-        let (handle, local) = self.layout.hit_test(parent, cursor)?;
-        if handle.name() != self.plan.name() {
-            return None;
-        }
-        let view = handle.viewport(parent)?;
-        let point = plan_camera(self.size, view)
-            .screen_to_world(local.map(|v| v as f32), [view.width(), view.height()])
-            .ok()?;
-        if point
-            .iter()
-            .zip(self.size)
-            .any(|(&n, max)| !(0.0..max).contains(&n))
-        {
-            return None;
-        }
+        let view = self.plan_at(parent, cursor)?;
+        let point = self.navigation.get().world_at(view, cursor)?;
         self.orbit.set(Orbit {
             center: point,
-            zoom: 2.4,
+            zoom: self.orbit.get().zoom.max(2.4),
             ..self.orbit.get()
         });
         if self.mode == Mode::Plan {
@@ -171,7 +161,14 @@ impl Controls {
         let mut orbit = self.orbit.get();
         match key {
             KeyCode::Tab => self.show(self.mode.next()),
-            KeyCode::Home => orbit = Orbit::initial(self.size),
+            KeyCode::Home => {
+                self.panning = false;
+                let mut nav = self.navigation.get();
+                nav.reset();
+                self.navigation.set(nav);
+                orbit = Orbit::initial(self.size);
+            }
+            _ if self.mode == Mode::Plan => return false,
             KeyCode::ArrowLeft => orbit.angle -= 0.15,
             KeyCode::ArrowRight => orbit.angle += 0.15,
             KeyCode::ArrowUp => orbit.zoom = (orbit.zoom * 1.15).min(8.0),
@@ -212,12 +209,18 @@ impl Preview {
             SceneView3d::new(scene3d, models)
                 .with_camera(move |_, vp| camera.get().camera(size, vp)),
         )?;
+        let bounds = WorldBounds2d::from_origin_size([0.0; 2], size)?;
+        let navigation = Rc::new(Cell::new(MapCamera2d::new(bounds, 0.92, 32.0)?));
+        let map_camera = Rc::clone(&navigation);
         let plan = layers.add(
             "plan",
             split[1],
-            SceneView2d::new(scene).with_camera(move |_, vp| plan_camera(size, vp)),
+            SceneView2d::new(scene).with_camera(move |_, vp| map_camera.get().camera(vp)),
         )?;
         let mut controls = Controls {
+            navigation,
+            pointer: None,
+            panning: false,
             layout: layers.layout().clone(),
             plan,
             volume,
@@ -248,37 +251,37 @@ impl Preview {
 
     fn run(self) -> Result<()> {
         let mut controls = self.controls;
-        let mut pointer = None;
         let parent = Rc::new(Cell::new(None));
         let displayed = Rc::clone(&parent);
         Game::new().world(self.world).view_layers(self.layers)
             .render_loop(RenderLoop::OnDemand)
             .window(WindowConfig {
-                title: "Yuyib   2D / 3D     Tab   смена вида     Стрелки   поворот и масштаб     Клик по плану   приблизить     Home   сброс".into(),
+                title: "Yuyib   2D / 3D     Колесо   масштаб     ПКМ   сдвиг плана     ЛКМ   фокус 3D     Tab   вид     Home   сброс".into(),
                 width: WIDTH, height: HEIGHT, ..Default::default()
             }).clear_color(CLEAR)
             .on_render(move |frame| displayed.set(Some(frame.viewport())))
             .on_window_event(move |event, ctx| {
+                if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                    parent.set(None);
+                }
                 match event {
-                    WindowEvent::CursorMoved { position, .. } => pointer = Some([position.x, position.y]),
-                    WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => pointer = None,
-                    WindowEvent::Resized(_) => parent.set(None),
-                    WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                        if let Some((view, point)) = parent.get().zip(pointer)
-                            && controls.focus(view, point).is_some() {
-                            ctx.request_redraw();
-                        }
-                    }
                     WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                         if let PhysicalKey::Code(code) = event.physical_key {
                             if code == KeyCode::Escape {
                                 ctx.request_exit();
-                            } else if (code != KeyCode::Tab || !event.repeat) && controls.key(code) {
+                            } else if (code != KeyCode::Tab || !event.repeat)
+                                && (parent.get().is_some_and(|vp| controls.plan_key(vp, code))
+                                    || controls.key(code))
+                            {
                                 ctx.request_redraw();
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if controls.pointer_event(parent.get(), event) {
+                            ctx.request_redraw();
+                        }
+                    }
                 }
             }).run()?;
         Ok(())

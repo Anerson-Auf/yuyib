@@ -1,4 +1,8 @@
 use super::*;
+use yuyib::platform::winit::{
+    dpi::{PhysicalPosition, PhysicalSize},
+    event::{DeviceId, ElementState, MouseScrollDelta, TouchPhase},
+};
 
 fn fixture() -> Result<map::Map> {
     map::Map::load(
@@ -163,6 +167,150 @@ fn mixed_views_preserve_materials_and_isolate_repeated_draws() -> Result<()> {
     {
         assert_eq!(&a[edge * 4..], &b[edge * 4..]);
     }
+    Ok(())
+}
+
+fn moved(x: f64, y: f64) -> WindowEvent {
+    WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(x, y),
+    }
+}
+
+fn button(button: MouseButton, state: ElementState) -> WindowEvent {
+    WindowEvent::MouseInput {
+        device_id: DeviceId::dummy(),
+        state,
+        button,
+    }
+}
+
+fn wheel(delta: MouseScrollDelta, phase: TouchPhase) -> WindowEvent {
+    WindowEvent::MouseWheel {
+        device_id: DeviceId::dummy(),
+        delta,
+        phase,
+    }
+}
+
+#[test]
+fn dragged_map_keeps_the_clicked_location_in_the_3d_camera() -> Result<()> {
+    let mut c = Preview::new(fixture()?, Mode::Split)?.controls;
+    let parent = RenderViewport::new(37, 19, 1103, 605)?;
+    let vp = Some(parent);
+    let view = c.plan.viewport(parent).unwrap();
+    let x = f64::from(view.x()) + f64::from(view.width()) * 0.59;
+    let y = f64::from(view.y()) + f64::from(view.height()) * 0.47;
+    let original = c.navigation.get();
+    let point = original.world_at(view, [x, y]).unwrap();
+    let click = button(MouseButton::Left, ElementState::Pressed);
+    let step = MouseScrollDelta::LineDelta(0.0, 7.0);
+    assert!(!c.pointer_event(vp, &wheel(step, TouchPhase::Moved)));
+    assert!(!c.pointer_event(vp, &moved(x, y)));
+    assert!(!c.pointer_event(vp, &wheel(step, TouchPhase::Cancelled)));
+    for offset in [0.0, f64::NAN, f64::INFINITY] {
+        let d = MouseScrollDelta::PixelDelta(PhysicalPosition::new(18.0, offset));
+        assert!(!c.pointer_event(vp, &wheel(d, TouchPhase::Moved)));
+    }
+    assert_eq!(c.navigation.get(), original);
+    assert!(c.pointer_event(vp, &wheel(step, TouchPhase::Moved)));
+    assert!(!c.pointer_event(vp, &button(MouseButton::Right, ElementState::Pressed)));
+    assert!(c.pointer_event(vp, &moved(x - 35.25, y + 23.75)));
+    assert!(!c.pointer_event(vp, &click));
+    assert!(!c.pointer_event(vp, &button(MouseButton::Right, ElementState::Released)));
+    assert!(c.pointer_event(vp, &click));
+    let orbit = c.orbit.get();
+    for (a, b) in orbit.center.into_iter().zip(point) {
+        assert!((a - b).abs() < 0.0001, "{a} vs {b}");
+    }
+    let nav = c.navigation.get();
+    c.pointer_event(vp, &moved(50.0, y));
+    let pixel = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 40.0));
+    assert!(c.pointer_event(vp, &wheel(pixel, TouchPhase::Moved)));
+    assert!(c.orbit.get().zoom > orbit.zoom);
+    assert_eq!(c.navigation.get(), nav);
+    assert!(c.key(KeyCode::Home));
+    assert_eq!(c.navigation.get(), original);
+    assert_eq!(c.orbit.get().center, [13.0, 9.0]);
+    Ok(())
+}
+
+#[test]
+fn crossing_the_split_or_losing_focus_cancels_the_drag() -> Result<()> {
+    let mut c = Preview::new(fixture()?, Mode::Split)?.controls;
+    let parent = RenderViewport::new(0, 0, 1019, 509)?;
+    let vp = Some(parent);
+    for _ in 0..6 {
+        assert!(c.plan_key(parent, KeyCode::NumpadAdd));
+    }
+    for stop in [
+        moved(38.0, 250.0),
+        WindowEvent::CursorLeft {
+            device_id: DeviceId::dummy(),
+        },
+        WindowEvent::Focused(false),
+        WindowEvent::Resized(PhysicalSize::new(501, 701)),
+    ] {
+        c.pointer_event(vp, &moved(830.0, 250.0));
+        c.pointer_event(vp, &button(MouseButton::Right, ElementState::Pressed));
+        assert!(c.panning);
+        let before = c.navigation.get();
+        assert!(!c.pointer_event(vp, &stop));
+        assert!(!c.panning);
+        assert!(!c.pointer_event(vp, &button(MouseButton::Left, ElementState::Pressed)));
+        assert!(!c.pointer_event(vp, &moved(850.0, 250.0)));
+        assert_eq!(c.navigation.get(), before);
+    }
+    c.pointer_event(vp, &button(MouseButton::Right, ElementState::Pressed));
+    c.key(KeyCode::Tab);
+    assert!(!c.panning);
+    assert!(!c.plan_key(parent, KeyCode::Minus));
+    c.key(KeyCode::Tab);
+    assert!(c.plan_key(parent, KeyCode::Minus));
+    assert!(c.plan_key(parent, KeyCode::ArrowRight));
+    assert!(!c.key(KeyCode::ArrowRight));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn map_navigation_changes_only_plan_pixels_until_focus_and_resets_exactly() -> Result<()> {
+    let (w, h) = (1025, 513);
+    let mut preview = Preview::new(routed([3, 14], [22, 14])?, Mode::Split)?;
+    let mut target = OffscreenRenderer::new(w, h)?;
+    let parent = RenderViewport::new(0, 0, w, h)?;
+    let edge = preview.controls.plan.viewport(parent).unwrap().x() as usize;
+    let initial = preview.capture(&mut target)?;
+    for _ in 0..5 {
+        assert!(preview.controls.plan_key(parent, KeyCode::Equal));
+    }
+    assert!(preview.controls.plan_key(parent, KeyCode::KeyD));
+    let after = preview.capture(&mut target)?;
+    let mut changed = 0;
+    for (a, b) in initial
+        .chunks_exact(4 * w as usize)
+        .zip(after.chunks_exact(4 * w as usize))
+    {
+        assert!(a[..4 * edge] == b[..4 * edge]);
+        changed += a[4 * edge..]
+            .chunks_exact(4)
+            .zip(b[4 * edge..].chunks_exact(4))
+            .filter(|(p, q)| p != q)
+            .count();
+    }
+    eprintln!("Map navigation changed {changed} pixels");
+    assert!(changed > 10_000);
+    assert!(preview.controls.focus(parent, [810.0, 251.0]).is_some());
+    let focused = preview.capture(&mut target)?;
+    assert!(after != focused);
+    for (a, b) in after
+        .chunks_exact(4 * w as usize)
+        .zip(focused.chunks_exact(4 * w as usize))
+    {
+        assert!(a[4 * edge..] == b[4 * edge..]);
+    }
+    preview.controls.key(KeyCode::Home);
+    assert!(preview.capture(&mut target)? == initial);
     Ok(())
 }
 
