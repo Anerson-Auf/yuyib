@@ -1,4 +1,4 @@
-use super::{Query, Segment, squared_limit};
+use super::{Query, Segment, cell_bounds, squared_limit};
 use crate::{TileCollision2d, TileNavGrid2d};
 
 #[test]
@@ -44,6 +44,25 @@ fn all_step_directions_match_full_sweeps_including_the_mask_size_boundary() {
             }
         }
     }
+}
+
+#[test]
+fn cell_bounds_match_floors_at_quarter_cell_transitions() {
+    for r in [0.25_f32, 0.5, 0.75, 1.5, 3.25, 3.5, 2048.75, 8_388_608.0] {
+        for radius in [r.next_down(), r, r.next_up()] {
+            let (pad, band) = cell_bounds(radius);
+            let exact = f64::from(radius);
+            assert!((0.0..1.0).contains(&(exact + 0.5 - f64::from(pad))));
+            assert!((0.0..1.0).contains(&(2.0 * exact + 1.5 - f64::from(band))));
+        }
+    }
+    let limit = 2_147_483_648_f32;
+    assert_eq!(
+        cell_bounds(limit.next_down()),
+        (2_147_483_520, 4_294_967_041)
+    );
+    assert_eq!(cell_bounds(limit), (u32::MAX, u32::MAX));
+    assert_eq!(cell_bounds(f32::MAX), (u32::MAX, u32::MAX));
 }
 
 #[test]

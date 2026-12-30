@@ -18,6 +18,8 @@ impl Query<'_> {
         &mut self,
     ) -> impl FnMut(Cell, Cell, usize) -> Result<bool, TileNavUpdateError2d> + '_ {
         let masks = (self.pad <= 3).then(|| (self.step_mask([3, 4]), self.step_mask([3, 3])));
+        let stride =
+            isize::try_from(self.grid.grid[0]).expect("row fits the source collision mask");
         move |from, to, index| {
             let Some((axis, diagonal)) = masks else {
                 return self.clear(from, to);
@@ -25,7 +27,6 @@ impl Query<'_> {
             if !self.fits(to) {
                 return Ok(false);
             }
-            let stride = self.grid.grid[0] as isize;
             let dx = if to[0] < from[0] { -1 } else { 1 };
             let dy = if to[1] < from[1] { -stride } else { stride };
             let (mut bits, u, v) = if from[0] == to[0] {
@@ -36,7 +37,7 @@ impl Query<'_> {
                 (diagonal, dx, dy)
             };
             while bits != 0 {
-                let bit = bits.trailing_zeros() as isize;
+                let bit = isize::try_from(bits.trailing_zeros()).expect("bit in 8x8 mask");
                 let offset = (bit % 8 - 4) * u + (bit / 8 - 4) * v;
                 if !self.open(index.strict_add_signed(offset))? {
                     return Ok(false);
@@ -83,12 +84,17 @@ impl Query<'_> {
         let high = a[1].max(b[1]) + pad;
         // Для касания смещение центра клетки по каждой оси не больше r + 0.5.
         // Модуль наклона не больше 1, округление строки добавляет ещё 0.5.
-        let band = (2.0 * f64::from(self.radius) + 1.5) as u32;
+        let band = self.band;
         let run = u64::from(b[0] - a[0]);
         let rise = u64::from(b[1].abs_diff(a[1]));
         for x in a[0] - pad..=b[0] + pad {
-            let offset = u64::from(x.clamp(a[0], b[0]) - a[0]);
-            let delta = ((offset * rise + run / 2) / run.max(1)) as u32;
+            let delta = if rise == 0 {
+                0
+            } else {
+                let offset = u64::from(x.clamp(a[0], b[0]) - a[0]);
+                u32::try_from((offset * rise + run / 2) / run)
+                    .expect("interpolation bounded by the row span")
+            };
             let row = if a[1] <= b[1] {
                 a[1] + delta
             } else {
@@ -165,22 +171,41 @@ impl Segment {
     }
 }
 
-// Целая часть (2r)² * length² без потери точности около касания.
-// Нормальный f32 равен mantissa * 2^(exponent - 150). Для субнормального
-// радиуса результат нулевой даже при максимальном отрезке сетки u32.
-// До сдвига нужны максимум 48 + 65 бит. После проверки границ и длины
-// исходной Vec<bool> и предел, и квадрат зазора помещаются в u128.
-fn squared_limit(radius: f32, length2: u128) -> u128 {
+// Для обоих расчётов нормальный радиус равен mantissa * 2^(exponent - 150).
+// Субнормальный даёт ноль даже при максимальном отрезке сетки u32.
+fn radius_parts(radius: f32) -> (u128, u32) {
     let bits = radius.to_bits();
     let exponent = (bits >> 23) & 0xff;
-    if exponent == 0 {
-        return 0;
-    }
     let mantissa = u128::from((bits & 0x7f_ffff) | 0x80_0000);
-    let scaled = mantissa * mantissa * length2;
-    if exponent >= 149 {
-        scaled << (2 * (exponent - 149))
+    (mantissa, exponent)
+}
+
+fn scaled_floor(value: u128, exponent: u32, bias: u32) -> u128 {
+    if exponent >= bias {
+        value << (exponent - bias)
     } else {
-        scaled.checked_shr(2 * (149 - exponent)).unwrap_or(0)
+        value.unbounded_shr(bias - exponent)
     }
+}
+
+// Для floor(r + 0.5) и floor(2r + 1.5) достаточно целых четвертей клетки.
+// Так ближайший f32 ниже 0.5 не округляется до касания.
+pub(super) fn cell_bounds(radius: f32) -> (u32, u32) {
+    let (mantissa, exponent) = radius_parts(radius);
+    if exponent >= 158 {
+        // Диаметр от 2^32 не помещается ни в одну сетку u32.
+        return (u32::MAX, u32::MAX);
+    }
+    let quarters = scaled_floor(mantissa, exponent, 148);
+    let pad = u32::try_from((quarters + 2) / 4).expect("radius fits u32");
+    let band = u32::try_from(quarters.midpoint(3)).expect("diameter fits u32");
+    (pad, band)
+}
+
+// Целая часть (2r)² * length². До сдвига нужны максимум 48 + 65 бит.
+// После проверки границ и длины исходной Vec<bool> и предел, и квадрат
+// зазора помещаются в u128.
+fn squared_limit(radius: f32, length2: u128) -> u128 {
+    let (mantissa, exponent) = radius_parts(radius);
+    scaled_floor(mantissa * mantissa * length2, 2 * exponent, 2 * 149)
 }

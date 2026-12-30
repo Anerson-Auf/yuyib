@@ -28,9 +28,9 @@ fn intersects_box(a: [f64; 2], b: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> bool 
 // Координаты отсчитываются от границ клеток, перебираются все стены карты.
 fn clear(size: Cell, walls: &[Cell], a: Cell, b: Cell, radius: f32) -> bool {
     let center = |p: Cell| p.map(|x| f64::from(x) + 0.5);
-    let (a, b, r) = (center(a), center(b), f64::from(radius));
+    let (a, b, radius) = (center(a), center(b), f64::from(radius));
     for i in 0..2 {
-        if a[i].min(b[i]) <= r || a[i].max(b[i]) + r >= f64::from(size[i]) {
+        if a[i].min(b[i]) <= radius || a[i].max(b[i]) + radius >= f64::from(size[i]) {
             return false;
         }
     }
@@ -39,20 +39,21 @@ fn clear(size: Cell, walls: &[Cell], a: Cell, b: Cell, radius: f32) -> bool {
     let length2 = dx * dx + dy * dy;
     for cell in walls {
         let [x, y] = cell.map(f64::from);
-        if intersects_box(a, b, [x - r, y], [x + 1.0 + r, y + 1.0])
-            || intersects_box(a, b, [x, y - r], [x + 1.0, y + 1.0 + r])
+        if intersects_box(a, b, [x - radius, y], [x + 1.0 + radius, y + 1.0])
+            || intersects_box(a, b, [x, y - radius], [x + 1.0, y + 1.0 + radius])
         {
             return false;
         }
-        for u in [x, x + 1.0] {
-            for v in [y, y + 1.0] {
-                let t = if length2 == 0.0 {
+        for corner_x in [x, x + 1.0] {
+            for corner_y in [y, y + 1.0] {
+                let fraction = if length2 == 0.0 {
                     0.0
                 } else {
-                    (((u - a[0]) * dx + (v - a[1]) * dy) / length2).clamp(0.0, 1.0)
+                    (((corner_x - a[0]) * dx + (corner_y - a[1]) * dy) / length2).clamp(0.0, 1.0)
                 };
-                let distance2 = (a[0] + t * dx - u).powi(2) + (a[1] + t * dy - v).powi(2);
-                if distance2 <= r * r + 1e-12 {
+                let distance2 = (a[0] + fraction * dx - corner_x).powi(2)
+                    + (a[1] + fraction * dy - corner_y).powi(2);
+                if distance2 <= radius * radius + 1e-12 {
                     return false;
                 }
             }

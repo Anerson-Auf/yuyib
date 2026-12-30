@@ -6,8 +6,8 @@ use std::{error::Error, hint::black_box, time::Instant};
 use yuyib_2d::{PixelPoint, Texture, TextureRegion, TextureSize};
 use yuyib_assets::Assets;
 use yuyib_game_2d::{
-    TileLevel2d, TileLevels2d, TileMapComposer2d, TileNavGrid2d, TileNavOutcome2d, TileNavSearch2d,
-    TileNavUpdateError2d, TileStamp2d,
+    TileLevel2d, TileLevels2d, TileMapComposer2d, TileNavGrid2d, TileNavLimits2d, TileNavOutcome2d,
+    TileNavSearch2d, TileNavUpdateError2d, TileStamp2d,
 };
 
 const START: [u32; 2] = [8, 512];
@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         collision,
     })?;
     levels.activate("a")?;
-    let mut nav = TileNavGrid2d::from_active(&levels, Default::default())?;
+    let mut nav = TileNavGrid2d::from_active(&levels, TileNavLimits2d::default())?;
     let point = nav.find_path(START, GOAL).ok_or("нет пути для точки")?;
     assert_eq!(point.len(), 1008);
     assert!(point.contains(&[512, 512]));

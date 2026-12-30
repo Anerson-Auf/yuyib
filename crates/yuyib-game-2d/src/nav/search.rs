@@ -153,7 +153,9 @@ impl TileNavGrid2d {
             });
         }
         let width = self.grid[0] as usize;
-        let cell = |i: usize| [(i % width) as u32, (i / width) as u32];
+        let cell = |i: usize| {
+            [i % width, i / width].map(|n| u32::try_from(n).expect("cell in validated grid"))
+        };
         let start = cell(first);
         let goal = cell(last);
         if first == last {

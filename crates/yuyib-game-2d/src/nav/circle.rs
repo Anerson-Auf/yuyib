@@ -1,6 +1,8 @@
 //! Запросы для круга на том же снимке, что и обычный поиск по клеткам.
 
-use super::{TileNavGrid2d, TileNavOutcome2d, TileNavSearch2d, TileNavUpdateError2d};
+use super::{
+    TileNavGrid2d, TileNavOutcome2d, TileNavSearch2d, TileNavStats2d, TileNavUpdateError2d,
+};
 
 mod geometry;
 
@@ -59,7 +61,7 @@ impl TileNavGrid2d {
         let (first, last) = self.endpoints(start, goal)?;
         let direct = |outcome| TileNavSearch2d {
             outcome,
-            stats: Default::default(),
+            stats: TileNavStats2d::default(),
         };
         if !query.clear(start, start)? || (first != last && !query.clear(goal, goal)?) {
             return Ok(direct(TileNavOutcome2d::Unreachable));
@@ -93,6 +95,7 @@ struct Query<'a> {
     grid: &'a TileNavGrid2d,
     radius: f32,
     pad: u32,
+    band: u32,
     left: &'a mut usize,
     maximum: usize,
     stop: usize,
@@ -108,11 +111,12 @@ impl<'a> Query<'a> {
             return Err(TileNavUpdateError2d::InvalidRadius);
         }
         let maximum = (*left).min(TileNavGrid2d::MAX_CIRCLE_CHECKS);
+        let (pad, band) = geometry::cell_bounds(radius);
         Ok(Self {
             grid,
             radius,
-            // Сложение в f32 округлило бы ближайший радиус ниже 0.5 до касания.
-            pad: (f64::from(radius) + 0.5) as u32,
+            pad,
+            band,
             maximum,
             stop: *left - maximum,
             left,

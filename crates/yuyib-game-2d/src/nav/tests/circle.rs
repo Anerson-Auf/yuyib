@@ -1,6 +1,6 @@
 use super::{EMPTY, WALL, level, paint, selected};
 use crate::{
-    TileCollision2d, TileNavGrid2d,
+    TileCollision2d, TileNavGrid2d, TileNavLimits2d,
     TileNavOutcome2d::{BudgetExhausted, Found, Unreachable},
     TileNavUpdateError2d::{CheckLimit, InvalidRadius, OutOfBounds},
 };
@@ -136,7 +136,7 @@ fn two_passages() -> crate::TileLevels2d {
 fn reroutes_through_wide_gap_before_smoothing_and_tracks_live_edits() {
     let mut levels = two_passages();
     levels.insert(level("b", [13, 11])).unwrap();
-    let mut nav = TileNavGrid2d::from_active(&levels, Default::default()).unwrap();
+    let mut nav = TileNavGrid2d::from_active(&levels, TileNavLimits2d::default()).unwrap();
     let a = [2, 3];
     let b = [10, 3];
     let route = |nav: &TileNavGrid2d, radius| {
@@ -191,10 +191,12 @@ fn reroutes_through_wide_gap_before_smoothing_and_tracks_live_edits() {
 #[test]
 fn shortcuts_on_offset_tiles_match_rapier_before_and_after_closing_the_door() {
     use crate::TileRapier2d;
-    use yuyib_physics::{CastShape2d, DynamicsWorldConfig2d, RapierDynamicsWorld2d, Ray2d, Vec2};
+    use yuyib_physics::{
+        CastShape2d, DynamicsWorldConfig2d, RapierDynamicsWorld2d, Ray2d, ShapeCastOptions2d, Vec2,
+    };
 
     let mut levels = two_passages();
-    let mut nav = TileNavGrid2d::from_active(&levels, Default::default()).unwrap();
+    let mut nav = TileNavGrid2d::from_active(&levels, TileNavLimits2d::default()).unwrap();
     let mut world = RapierDynamicsWorld2d::new(DynamicsWorldConfig2d::top_down_60hz()).unwrap();
     let mut walls = TileRapier2d::default();
     walls.sync_active(&mut world, &levels).unwrap();
@@ -210,7 +212,10 @@ fn shortcuts_on_offset_tiles_match_rapier_before_and_after_closing_the_door() {
     let side = level.map.tile_size[0];
     let [x0, y0] = level.local_to_world([side * 0.5; 2]).unwrap();
     let blocked = |world: &RapierDynamicsWorld2d, from, to| {
-        let center = |[x, y]: [u32; 2]| Vec2::new(side * x as f32 + x0, side * y as f32 + y0);
+        let center = |cell: [u32; 2]| {
+            let [x, y] = cell.map(|n| f32::from(u16::try_from(n).unwrap()));
+            Vec2::new(side * x + x0, side * y + y0)
+        };
         let (p, q) = (center(from), center(to));
         let delta = Vec2::new(q.x - p.x, q.y - p.y);
         world
@@ -218,7 +223,7 @@ fn shortcuts_on_offset_tiles_match_rapier_before_and_after_closing_the_door() {
                 Ray2d::new(p, delta).unwrap(),
                 CastShape2d::Circle { radius: side },
                 delta.length_squared().sqrt(),
-                Default::default(),
+                ShapeCastOptions2d::default(),
             )
             .unwrap()
             .hit
