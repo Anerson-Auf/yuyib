@@ -47,8 +47,17 @@ cargo run --locked -p yuyib-tiled --no-default-features --example load_chunks --
 cargo run --locked -p yuyib-tiled --no-default-features --example stream_chunks -- target/map-delivery/chunks.ypack
 ```
 
-`pack_chunks` берёт `window.tmj` с тестовым отпечатком изображения. Для своих
-данных после каталога вывода передайте файл карты и пары `URI файл` для всех
+Для карты с одним PNG добавьте `--atlas` перед каталогом вывода.
+Загрузчику достаточно одного файла `chunks-atlas.ypack`.
+
+```sh
+cargo run --locked -p yuyib-tiled --example pack_chunks -- --atlas target/map-delivery
+cargo run --locked -p yuyib-tiled --no-default-features --example stream_chunks -- target/map-delivery/chunks-atlas.ypack
+```
+
+Без флага `pack_chunks` берёт `window.tmj` с тестовым отпечатком изображения.
+С флагом он включает в пакет `atlas.png`. Для своих данных после каталога
+вывода передайте файл карты и пары `URI файл` для всех
 тайлсетов и изображений. Пример ограничивает входы 128 зависимостями и `64 МиБ`
 суммарно. `load_chunks` принимает путь к одному пакету и при необходимости
 четыре числа `x y ширина высота` в тайлах. Он читает окно дважды, сдвигает
@@ -64,7 +73,8 @@ cargo run --locked -p yuyib-tiled --no-default-features --example stream_chunks 
 - [`cook::atlas::decode_atlas_pack`] возвращает карту и сжатый PNG.
   Хост декодирует пиксели с собственными лимитами и сверяет размер.
 - [`cook::chunks::ChunkMap`] выбирает чанки по области, проверяет их при
-  чтении и хранит в кэше с лимитом байтов. См. [`cook::chunks`].
+  чтении и хранит в кэше с лимитом байтов. [`cook::chunks::ChunkMap::take_atlas`]
+  передаёт приложению сжатый PNG для всех окон карты. См. [`cook::chunks`].
 - [`ImportedTiledMap::physics_contours`] возвращает мировые контуры
   прямоугольников, полигонов и ломаных объектного слоя. См. [`contours`]
   для разбиения вогнутых стен и запуска `tiled_contours` без импортёров.

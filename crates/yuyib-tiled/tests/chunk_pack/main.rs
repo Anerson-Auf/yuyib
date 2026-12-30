@@ -1,5 +1,6 @@
 //! Seekable cooked maps with and without source importers.
 
+mod atlas;
 mod integrity;
 #[cfg(feature = "source-import")]
 mod scale;
@@ -25,6 +26,7 @@ use yuyib_tiled::{
 };
 
 const PACK: &[u8] = include_bytes!("../fixtures/cooked-v1/chunks.ypack");
+const ATLAS_PACK: &[u8] = include_bytes!("../fixtures/cooked-v1/chunks-atlas.ypack");
 const PAGE: usize = 128 + 1 + 32 * 32;
 const BOTH: TiledRegion = TiledRegion::new([-2, -1], [3, 1]);
 const LEFT: TiledRegion = TiledRegion::new([-2, -1], [2, 1]);

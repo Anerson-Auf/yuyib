@@ -9,7 +9,7 @@ use std::{
     task::Poll,
 };
 
-use super::{ChunkError, ChunkFrame, ChunkMap, TiledRegion, Window, WindowLimits};
+use super::{ChunkAtlas, ChunkError, ChunkFrame, ChunkMap, TiledRegion, Window, WindowLimits};
 use worker::{Flight, Worker};
 
 pub use error::ChunkStreamError;
@@ -60,6 +60,7 @@ pub struct ChunkStreamStats {
 
 /// Одна задача в пуле и один последний запрос. Пул и видимая карта принадлежат хосту.
 pub struct ChunkStream<R> {
+    atlas: Option<ChunkAtlas>,
     flight: Option<Flight>,
     worker: Option<Arc<Mutex<Worker<R>>>>,
     limits: WindowLimits,
@@ -74,8 +75,9 @@ pub struct ChunkStream<R> {
 impl<R: Read + Seek + Send + 'static> ChunkMap<R> {
     /// Передаёт открытый пакет вместе с уже прогретым кэшем. Не создаёт потоков.
     #[must_use]
-    pub fn into_stream(self) -> ChunkStream<R> {
+    pub fn into_stream(mut self) -> ChunkStream<R> {
         ChunkStream {
+            atlas: self.take_atlas(),
             flight: None,
             limits: WindowLimits::from_reader(&self),
             worker: Some(Worker::shared(self, 1)),
@@ -90,6 +92,19 @@ impl<R: Read + Seek + Send + 'static> ChunkMap<R> {
 }
 
 impl<R: Read + Seek + Send + 'static> ChunkStream<R> {
+    /// Сжатый атлас текущего поколения, если приложение ещё не забрало его.
+    /// Атлас остаётся на стороне хоста, опрос не захватывает блокировку читателя.
+    #[must_use]
+    pub fn atlas(&self) -> Option<&ChunkAtlas> {
+        self.atlas.as_ref()
+    }
+
+    /// Передаёт атлас без копирования. После [`Self::replace_map`] заберите
+    /// текстуру нового поколения и примените её вместе с его первым окном.
+    pub fn take_atlas(&mut self) -> Option<ChunkAtlas> {
+        self.atlas.take()
+    }
+
     /// Поколение текущей карты.
     #[must_use]
     pub fn generation(&self) -> u64 {
@@ -138,12 +153,13 @@ impl<R: Read + Seek + Send + 'static> ChunkStream<R> {
     ///
     /// # Errors
     /// Поток закрыт либо исчерпаны номера поколений.
-    pub fn replace_map(&mut self, reader: ChunkMap<R>) -> Result<u64, ChunkStreamError> {
+    pub fn replace_map(&mut self, mut reader: ChunkMap<R>) -> Result<u64, ChunkStreamError> {
         self.ensure_open()?;
         let generation = next(self.generation)?;
         self.cancel();
         self.generation = generation;
         self.last = None;
+        self.atlas = reader.take_atlas();
         self.limits = WindowLimits::from_reader(&reader);
         self.worker = Some(Worker::shared(reader, generation));
         Ok(generation)
@@ -263,6 +279,7 @@ impl<R: Read + Seek + Send + 'static> ChunkStream<R> {
         self.cancel();
         self.flight = None;
         self.worker = None;
+        self.atlas = None;
     }
 
     fn deliver(

@@ -43,7 +43,20 @@ fn main() -> Result<()> {
     )?;
     println!("chunks={} open={:?}", reader.chunk_count(), start.elapsed());
     let start = Instant::now();
+    let embedded = reader.take_atlas();
     let frame = reader.load(window)?;
+    if let Some(atlas) = embedded {
+        if frame.map.image_uri() != atlas.image_uri
+            || frame.map.image_pixel_size() != atlas.image_pixel_size
+        {
+            return Err("window does not reference the embedded atlas".into());
+        }
+        println!(
+            "png_bytes={} pixels={:?}",
+            atlas.png.len(),
+            atlas.image_pixel_size
+        );
+    }
     println!("first={:?} {:?}", start.elapsed(), frame.stats);
     let size = window.size.map(f64::from);
     let center = std::array::from_fn(|i| f64::from(window.origin[i]) + size[i] / 2.0);

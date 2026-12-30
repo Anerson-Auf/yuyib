@@ -8,9 +8,9 @@ use yuyib_assets::{
 };
 
 use super::{
-    CELLS, CHUNK_SCHEMA, CHUNK_SIDE, ChunkError, DIRECTORY_ID, ImportedTiledMap, MASK, MAX_CHUNKS,
-    MAX_DIRECTORY, MAX_INDEX_BYTES, MAX_LAYER_BLOCKS, MAX_PACK_BYTES, MAX_TEMPLATE, MapCookError,
-    PAGE_ID, Result, TileFlip2d, cell_bytes, index, limit,
+    ATLAS_DIRECTORY_SCHEMA, CELLS, CHUNK_SCHEMA, CHUNK_SIDE, ChunkError, ImportedTiledMap, MASK,
+    MAX_CHUNKS, MAX_DIRECTORY, MAX_INDEX_BYTES, MAX_LAYER_BLOCKS, MAX_PACK_BYTES, MAX_TEMPLATE,
+    MapCookError, PAGE_ID, Result, TileFlip2d, cell_bytes, embedded, index, limit,
 };
 use crate::{
     ExternalTilesetBytes, GID_MASK, MapPlan, TiledImportError, TiledImportLimits, chunks,
@@ -36,6 +36,30 @@ pub fn cook_chunk_pack(
     inputs: &[ImportSource<'_>],
     limits: TiledImportLimits,
 ) -> Result<Vec<u8>> {
+    cook(source, inputs, limits, false)
+}
+
+/// Собирает пакет чанков с единственным сжатым PNG. В `inputs` передайте
+/// изображение и, если указан внешний тайлсет, его TSX или TSJ по точным URI.
+/// Чтение через [`ChunkMap::open`](super::ChunkMap::open) не требует исходников.
+///
+/// # Errors
+/// Ошибки [`cook_chunk_pack`], лишний вход, несколько тайлсетов, неверный PNG
+/// или несовпадение размера изображения. Пиксели проверяет декодер хоста.
+pub fn cook_chunk_atlas_pack(
+    source: ImportSource<'_>,
+    inputs: &[ImportSource<'_>],
+    limits: TiledImportLimits,
+) -> Result<Vec<u8>> {
+    cook(source, inputs, limits, true)
+}
+
+fn cook(
+    source: ImportSource<'_>,
+    inputs: &[ImportSource<'_>],
+    limits: TiledImportLimits,
+    embed_png: bool,
+) -> Result<Vec<u8>> {
     let limits = limits.validate().map_err(MapCookError::Limits)?;
     let bounded = cache::bounded_limits(limits);
     limit(
@@ -54,6 +78,9 @@ pub fn cook_chunk_pack(
         .collect();
     let raw = parse_map_document(source.bytes(), &bounded)?;
     let mut plan = prepare_map(raw, &bounded, &external, true)?;
+    let png = embed_png
+        .then(|| embedded::source(&plan, &inputs))
+        .transpose()?;
     chunks::prepare(&mut plan.layers, 1, plan.tile_size, &bounded)?;
 
     // Reuse ordinary import validation for order, names, visibility and transforms.
@@ -80,7 +107,10 @@ pub fn cook_chunk_pack(
     });
     output.dependencies = plan.dependencies;
     let artifact = cache::build_artifact(key, source.uri(), &output, &inputs)?;
-    pack(artifact, &positions, pages)
+    let atlas = png
+        .map(|bytes| embedded::encode(&output.asset, &artifact.manifest, bytes))
+        .transpose()?;
+    pack(artifact, &positions, pages, atlas)
 }
 
 struct Page {
@@ -189,7 +219,12 @@ fn record(key: CookKey, bytes: Vec<u8>) -> YPackEntry {
     entry(CookedArtifact { manifest, bytes })
 }
 
-fn pack(template: CookedArtifact, positions: &[[f64; 2]], pages: Pages) -> Result<Vec<u8>> {
+fn pack(
+    template: CookedArtifact,
+    positions: &[[f64; 2]],
+    pages: Pages,
+    atlas: Option<(u8, CookedArtifact)>,
+) -> Result<Vec<u8>> {
     limit("chunk template bytes", template.bytes.len(), MAX_TEMPLATE)?;
     let map = &template.manifest.key;
     let mut directory = Vec::from(*index::MAGIC);
@@ -200,12 +235,21 @@ fn pack(template: CookedArtifact, positions: &[[f64; 2]], pages: Pages) -> Resul
             .to_le_bytes(),
     );
     directory.extend(content_hash_blake3(&template.bytes).as_bytes());
+    let schema = if let Some((slot, _)) = &atlas {
+        directory.push(*slot);
+        ATLAS_DIRECTORY_SCHEMA
+    } else {
+        CHUNK_SCHEMA
+    };
     for point in positions {
         for value in point {
             directory.extend(value.to_le_bytes());
         }
     }
-    let mut entries = Vec::with_capacity(pages.len() + 2);
+    let mut entries = Vec::with_capacity(pages.len() + 2 + usize::from(atlas.is_some()));
+    if let Some((_, texture)) = atlas {
+        entries.push(entry(texture));
+    }
     for (id, (origin, page)) in pages.into_iter().enumerate() {
         let hash = content_hash_blake3(&page.bytes);
         for value in origin {
@@ -218,7 +262,7 @@ fn pack(template: CookedArtifact, positions: &[[f64; 2]], pages: Pages) -> Resul
         ));
     }
     limit("chunk directory bytes", directory.len(), MAX_DIRECTORY)?;
-    let key = index::record_key(map, DIRECTORY_ID, 0, &content_hash_blake3(&directory));
+    let key = index::directory_key(map, schema, &content_hash_blake3(&directory));
     entries.insert(0, record(key, directory));
     entries.insert(0, entry(template));
     let bytes = encode_ypack(&entries).map_err(MapCookError::Pack)?;

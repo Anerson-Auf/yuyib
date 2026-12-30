@@ -4,7 +4,9 @@ mod pool;
 
 use std::io::{Cursor, Read, Seek};
 
-use super::{BOTH, ChunkError, ChunkLimits, ChunkMap, LEFT, PACK, PAGE, RIGHT, TiledRegion};
+use super::{
+    ATLAS_PACK, BOTH, ChunkError, ChunkLimits, ChunkMap, LEFT, PACK, PAGE, RIGHT, TiledRegion,
+};
 use yuyib_tiled::cook::chunks::stream::{
     AssetLoadSubmitError, ChunkDelivery, ChunkJob, ChunkStream, ChunkStreamError,
     MAX_CHUNKS_PER_TASK,
@@ -293,4 +295,30 @@ fn cancel_is_reusable_close_is_final() {
         stream.set_chunks_per_task(1),
         Err(ChunkStreamError::Closed)
     ));
+}
+
+#[test]
+fn replacing_a_map_also_replaces_its_atlas_before_accepting_the_next_job() {
+    let mut stream = map(ATLAS_PACK).into_stream();
+    let old = stream.request(LEFT).unwrap();
+    queued(&mut stream)();
+    let expected = stream.atlas().unwrap().png.clone();
+    let generation = stream.replace_map(map(PACK)).unwrap();
+    assert_ne!(old.generation, generation);
+    assert!(stream.atlas().is_none());
+    let plain = stream.request(LEFT).unwrap();
+    queued(&mut stream)();
+    assert_eq!(ready(&mut stream).request, plain);
+    let next = stream.replace_map(map(ATLAS_PACK)).unwrap();
+    let current = stream.request(LEFT).unwrap();
+    assert_eq!(current.generation, next);
+    let job = queued(&mut stream);
+    assert_eq!(stream.take_atlas().unwrap().png, expected);
+    assert!(stream.take_atlas().is_none());
+    job();
+    assert_eq!(ready(&mut stream).request, current);
+    stream.replace_map(map(ATLAS_PACK)).unwrap();
+    assert!(stream.atlas().is_some());
+    stream.close();
+    assert!(stream.atlas().is_none());
 }

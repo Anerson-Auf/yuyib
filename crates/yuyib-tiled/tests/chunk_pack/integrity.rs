@@ -24,7 +24,7 @@ fn edit_index(edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
 }
 
 // Recompute valid outer identities so a test can reach the inner binary checks.
-fn restamp(records: &mut [YPackEntry], number: usize, id: usize) -> String {
+pub(super) fn restamp(records: &mut [YPackEntry], number: usize, id: usize) -> String {
     let hash = content_hash_blake3(&records[number].artifact.bytes);
     let options = &records[0].artifact.manifest.key.options_hash;
     let key = content_hash_blake3(format!("{options}|{id}|{hash}").as_bytes());

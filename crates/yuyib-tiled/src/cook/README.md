@@ -24,6 +24,27 @@ fn build(map: &[u8], atlas: &[u8]) -> Result<Vec<u8>, ChunkError> {
 # yuyib_tiled::cook::chunks::ChunkMap::open(std::io::Cursor::new(pack)).unwrap().verify_all().unwrap();
 ```
 
+Для доставки одного PNG в том же файле используйте [`chunks::cook_chunk_atlas_pack`].
+Загрузчику достаточно `Read + Seek`. Пример чтения без `source-import` приведён в [chunks].
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use yuyib_assets::ImportSource;
+use yuyib_tiled::{TiledImportLimits, cook::chunks::{ChunkMap, cook_chunk_atlas_pack}};
+# let map = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cook/window.tmj"));
+# let png = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cook/atlas.png"));
+let pack = cook_chunk_atlas_pack(
+    ImportSource::new("window.tmj", map),
+    &[ImportSource::new("atlas.png", png)],
+    TiledImportLimits::default(),
+)?;
+let mut reader = ChunkMap::open(std::io::Cursor::new(pack))?;
+let atlas = reader.take_atlas().ok_or("missing PNG")?;
+assert_eq!(atlas.png, png);
+# Ok(())
+# }
+```
+
 ## Карта в памяти
 
 `MapCooker` реализует `yuyib_assets::AssetCooker`. Функции `encode_map` и

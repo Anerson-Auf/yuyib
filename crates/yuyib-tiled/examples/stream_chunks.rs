@@ -127,6 +127,18 @@ fn main() -> Result<()> {
     );
     let mut stream = map.into_stream();
     let mut reference = ChunkMap::open(File::open(path)?)?;
+    // Второй читатель нужен только для сверки с синхронным API.
+    let atlas = stream.take_atlas();
+    if reference.take_atlas() != atlas {
+        return Err("stream and reference atlases disagree".into());
+    }
+    if let Some(image) = &atlas {
+        println!(
+            "png_bytes={} pixels={:?}",
+            image.png.len(),
+            image.image_pixel_size
+        );
+    }
     #[expect(
         clippy::default_trait_access,
         reason = "TaskPoolConfig belongs to the host crate"

@@ -1,5 +1,5 @@
 //! Seekable subset of `YPack` v1. The standard decoder reads and copies every
-//! payload, so only the bounded index and the first two records are read here.
+//! payload, so open reads only the bounded index, template, directory and optional PNG.
 
 use std::{
     collections::BTreeMap,
@@ -16,14 +16,15 @@ use yuyib_assets::{
 };
 
 use super::{
-    CHUNK_SCHEMA, CHUNK_SIDE, ChunkError, ChunkLimits, DIRECTORY_ID, HEADER, ImportedTiledMap,
-    MAX_CHUNKS, MAX_DIRECTORY, MAX_INDEX_BYTES, MAX_LAYER_BLOCKS, MAX_PACK_BYTES, MAX_TEMPLATE,
-    MapCookError, ObjectIndex, PAGE_ID, Result, cell_bytes, limit, page,
+    ATLAS_DIRECTORY_SCHEMA, CHUNK_SCHEMA, CHUNK_SIDE, ChunkAtlas, ChunkError, ChunkLimits,
+    DIRECTORY_ID, HEADER, ImportedTiledMap, MAX_CHUNKS, MAX_DIRECTORY, MAX_INDEX_BYTES,
+    MAX_LAYER_BLOCKS, MAX_PACK_BYTES, MAX_TEMPLATE, MapCookError, ObjectIndex, PAGE_ID, Result,
+    cell_bytes, embedded, limit, page,
 };
 use crate::{
     TILED_ID,
     bounds::bounded_list,
-    cook::{HASH_LEN, MAX_TILESETS, decode, manifest::manifest_hash, valid_hash},
+    cook::{HASH_LEN, MAX_TILESETS, atlas, decode, manifest::manifest_hash, valid_hash},
 };
 use ChunkError::Invalid;
 
@@ -34,6 +35,7 @@ pub(super) struct Catalog {
     pub template: ImportedTiledMap,
     pub manifest: CookManifest,
     pub pages: BTreeMap<[i32; 2], Record>,
+    pub atlas: Option<ChunkAtlas>,
 }
 
 pub(super) struct Record {
@@ -54,6 +56,13 @@ pub(super) fn record_key(map: &CookKey, kind: &str, id: usize, hash: &str) -> Co
     }
 }
 
+pub(super) fn directory_key(map: &CookKey, schema: u32, hash: &str) -> CookKey {
+    CookKey {
+        schema_version: schema,
+        ..record_key(map, DIRECTORY_ID, 0, hash)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
@@ -66,7 +75,10 @@ struct Index {
 struct Table {
     manifest: CookManifest,
     stamp: String,
-    records: Vec<Record>,
+    template: Record,
+    directory: Record,
+    png: Option<Record>,
+    chunks: Vec<Record>,
 }
 
 #[derive(Deserialize)]
@@ -98,7 +110,7 @@ fn entries<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Table, D::Err
         type Value = Table;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a template, a directory and ordered chunks")
+            f.write_str("a template, a directory, optional PNG and ordered chunks")
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Table, A::Error> {
@@ -110,29 +122,64 @@ fn entries<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Table, D::Err
                 return Err(A::Error::custom("expected a Tiled template"));
             }
             let stamp = manifest_hash(&manifest).map_err(A::Error::custom)?;
-            let mut records = vec![template];
+            let (directory, meta) = seq
+                .next_element::<Entry>()?
+                .ok_or_else(|| A::Error::custom("missing chunk directory"))?
+                .split(0)
+                .map_err(A::Error::custom)?;
+            let schema = meta.key.schema_version;
+            if !matches!(schema, CHUNK_SCHEMA | ATLAS_DIRECTORY_SCHEMA) {
+                return Err(A::Error::custom("unsupported chunk directory schema"));
+            }
+            if meta.key != directory_key(&manifest.key, schema, &directory.hash)
+                || !meta.dependencies.is_empty()
+                || !meta.dependency_fingerprints.is_empty()
+            {
+                return Err(A::Error::custom(
+                    "incompatible chunk directory key or dependencies",
+                ));
+            }
+            let png = if schema == ATLAS_DIRECTORY_SCHEMA {
+                let image = seq
+                    .next_element::<Entry>()?
+                    .filter(|entry| entry.cooker_id == atlas::ATLAS_COOKER_ID)
+                    .ok_or_else(|| A::Error::custom("expected PNG record after chunk directory"))?;
+                let (record, texture) = image.split(0).map_err(A::Error::custom)?;
+                if texture != atlas::atlas_manifest(record.hash.clone()) {
+                    return Err(A::Error::custom("incompatible chunk atlas manifest"));
+                }
+                Some(record)
+            } else {
+                None
+            };
+            let mut chunks = Vec::new();
             while let Some(entry) = seq.next_element::<Entry>()? {
-                if records.len() >= MAX_CHUNKS + 2 {
+                let id = chunks.len();
+                if id >= MAX_CHUNKS {
                     return Err(A::Error::custom("too many chunk records"));
                 }
-                let (kind, id) = if records.len() == 1 {
-                    (DIRECTORY_ID, 0)
-                } else {
-                    (PAGE_ID, records.len() - 2)
-                };
+                if entry.cooker_id == atlas::ATLAS_COOKER_ID {
+                    return Err(A::Error::custom("unexpected or duplicate PNG record"));
+                }
+                if entry.cooker_id != PAGE_ID {
+                    return Err(A::Error::custom("unexpected record instead of chunk"));
+                }
                 let (record, meta) = entry.split(id).map_err(A::Error::custom)?;
-                if meta.key != record_key(&manifest.key, kind, id, &record.hash)
+                if meta.key != record_key(&manifest.key, PAGE_ID, id, &record.hash)
                     || !meta.dependencies.is_empty()
                     || !meta.dependency_fingerprints.is_empty()
                 {
                     return Err(A::Error::custom("incompatible chunk key or dependencies"));
                 }
-                records.push(record);
+                chunks.push(record);
             }
             Ok(Table {
                 manifest,
                 stamp,
-                records,
+                template,
+                directory,
+                png,
+                chunks,
             })
         }
     }
@@ -175,17 +222,21 @@ impl Entry {
 }
 
 impl Record {
-    fn read_at_cursor(&self, reader: &mut impl Read) -> Result<Vec<u8>> {
+    fn read_at_cursor(&self, reader: &mut impl Read, error: &'static str) -> Result<Vec<u8>> {
         let mut bytes = vec![0; self.len];
         reader.read_exact(&mut bytes)?;
         if content_hash_blake3(&bytes) != self.hash {
-            return Err(Invalid("metadata checksum mismatch"));
+            return Err(Invalid(error));
         }
         Ok(bytes)
     }
 }
 
-fn read_index(reader: &mut (impl Read + Seek), limits: ChunkLimits) -> Result<Table> {
+fn read_index(
+    reader: &mut (impl Read + Seek),
+    limits: ChunkLimits,
+    max_png_bytes: usize,
+) -> Result<Table> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     let len = usize::try_from(file_len).unwrap_or(usize::MAX);
     limit(
@@ -219,16 +270,26 @@ fn read_index(reader: &mut (impl Read + Seek), limits: ChunkLimits) -> Result<Ta
         return Err(Invalid("incompatible ypack index"));
     }
     let mut table = index.entries;
-    let count = table
-        .records
-        .len()
-        .checked_sub(2)
-        .ok_or(Invalid("missing map or directory"))?;
-    limit("chunk count", count, limits.max_chunks.min(MAX_CHUNKS))?;
+    limit(
+        "chunk count",
+        table.chunks.len(),
+        limits.max_chunks.min(MAX_CHUNKS),
+    )?;
+    if let Some(png) = &table.png {
+        limit(
+            "PNG bytes",
+            png.len,
+            max_png_bytes.min(atlas::MAX_PNG_BYTES),
+        )?;
+    }
     let base = (size + HEADER) as u64;
     let payload = file_len - base;
     let mut end = 0;
-    for record in &mut table.records {
+    for record in [&mut table.template, &mut table.directory]
+        .into_iter()
+        .chain(&mut table.png)
+        .chain(&mut table.chunks)
+    {
         if record.offset != end {
             return Err(Invalid("non-contiguous or unordered chunk pack range"));
         }
@@ -249,7 +310,7 @@ fn read_index(reader: &mut (impl Read + Seek), limits: ChunkLimits) -> Result<Ta
 
 fn read_template(reader: &mut impl Read, entry: &Record, stamp: &str) -> Result<ImportedTiledMap> {
     limit("chunk template bytes", entry.len, MAX_TEMPLATE)?;
-    let bytes = entry.read_at_cursor(reader)?;
+    let bytes = entry.read_at_cursor(reader, "chunk template checksum mismatch")?;
     // Reject a substituted full-level grid before allocating any of its cells.
     let (header, input) = decode::header(&bytes, Some(stamp))?;
     if header.grid != [1, 1] || header.tile_origin != [0, 0] {
@@ -270,18 +331,19 @@ fn read_template(reader: &mut impl Read, entry: &Record, stamp: &str) -> Result<
 pub(super) fn open(
     reader: &mut (impl Read + Seek),
     limits: ChunkLimits,
+    max_png_bytes: usize,
 ) -> Result<(Catalog, ObjectIndex)> {
     let Table {
         manifest,
         stamp,
-        records,
-    } = read_index(reader, limits)?;
-    let mut chunks = records.into_iter();
-    let first = chunks.next().ok_or(Invalid("missing template"))?;
-    let directory = chunks.next().ok_or(Invalid("missing directory"))?;
+        template: first,
+        directory,
+        png,
+        chunks,
+    } = read_index(reader, limits, max_png_bytes)?;
     limit("chunk directory bytes", directory.len, MAX_DIRECTORY)?;
     let mut template = read_template(reader, &first, &stamp)?;
-    let bytes = directory.read_at_cursor(reader)?;
+    let bytes = directory.read_at_cursor(reader, "chunk directory checksum mismatch")?;
     let (header, data) = bytes
         .split_first_chunk::<{ 12 + HASH_LEN }>()
         .ok_or(Invalid("truncated chunk directory"))?;
@@ -295,6 +357,15 @@ pub(super) fn open(
             "chunk directory does not match the template or index",
         ));
     }
+    let data = if let Some(image) = &png {
+        let (&slot, data) = data
+            .split_first()
+            .ok_or(Invalid("missing PNG dependency index"))?;
+        embedded::check_reference(&template, &manifest, slot, &image.hash)?;
+        data
+    } else {
+        data
+    };
     let positions = template
         .object_layers
         .iter()
@@ -316,7 +387,10 @@ pub(super) fn open(
     let mut pages = BTreeMap::new();
     let mut blocks = 0;
     let width = cell_bytes(template.region_count());
-    for (entry, descriptor) in chunks.zip(descriptors.as_chunks::<DESCRIPTOR>().0) {
+    for (entry, descriptor) in chunks
+        .into_iter()
+        .zip(descriptors.as_chunks::<DESCRIPTOR>().0)
+    {
         let origin = [
             i32::from_le_bytes(descriptor[0..4].try_into().expect("fixed descriptor")),
             i32::from_le_bytes(descriptor[4..8].try_into().expect("fixed descriptor")),
@@ -336,11 +410,25 @@ pub(super) fn open(
         limit("chunk layer blocks", blocks, MAX_LAYER_BLOCKS)?;
         pages.insert(origin, entry);
     }
+    drop(bytes); // Release the directory buffer before allocating the PNG.
+    let atlas = if let Some(record) = png {
+        let png = record.read_at_cursor(reader, "PNG checksum mismatch")?;
+        let image_pixel_size = template.image_pixel_size();
+        embedded::check_png(image_pixel_size, &png)?;
+        Some(ChunkAtlas {
+            image_uri: template.image_uri().to_owned(),
+            image_pixel_size,
+            png,
+        })
+    } else {
+        None
+    };
     Ok((
         Catalog {
             template,
             manifest,
             pages,
+            atlas,
         },
         objects,
     ))

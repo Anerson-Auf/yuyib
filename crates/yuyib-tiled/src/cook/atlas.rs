@@ -17,7 +17,7 @@ use yuyib_assets::{
 #[cfg(feature = "source-import")]
 use yuyib_assets::{CookedArtifact, ImportSource, encode_ypack};
 
-const ATLAS_COOKER_ID: &str = "yuyib.tiled.atlas";
+pub(super) const ATLAS_COOKER_ID: &str = "yuyib.tiled.atlas";
 const HEADER_BYTES: usize = 12;
 const PNG_IHDR: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 const MAX_MAP: usize = 32 * 1024 * 1024;
@@ -40,10 +40,10 @@ pub struct AtlasMap {
     pub png: Vec<u8>,
 }
 
-fn atlas_manifest(png: &[u8]) -> CookManifest {
+pub(super) fn atlas_manifest(content_hash: String) -> CookManifest {
     CookManifest {
         key: CookKey {
-            content_hash: content_hash_blake3(png),
+            content_hash,
             importer_id: "yuyib.tiled.png".into(),
             importer_version: "1".into(),
             cooker_id: ATLAS_COOKER_ID.into(),
@@ -70,7 +70,6 @@ fn check_pair(
     texture: &CookManifest,
     png: &[u8],
 ) -> Result<()> {
-    let [width, height] = map.image_pixel_size();
     if map.tilesets().len() != 1
         || scene.dependencies.as_slice() != [map.image_uri()]
         || scene.dependency_fingerprints.as_slice() != [texture.key.content_hash.as_str()]
@@ -79,6 +78,10 @@ fn check_pair(
             "expected a single matching atlas dependency",
         ));
     }
+    check_png_header(map.image_pixel_size(), png)
+}
+
+pub(super) fn check_png_header([width, height]: [u32; 2], png: &[u8]) -> Result<()> {
     // Include the 13 data bytes and CRC. The host decoder verifies the CRC and pixels.
     if png.len() < PNG_IHDR.len() + 13 + 4
         || !png.starts_with(PNG_IHDR)
@@ -108,7 +111,7 @@ pub fn cook_atlas_pack(
     let cooked = cook_map(source, MapSelection::Tiled, &[atlas], limits)?;
     let scene = cooked.artifact;
     limit("YMAP bytes", scene.bytes.len(), MAX_MAP)?;
-    let manifest = atlas_manifest(png);
+    let manifest = atlas_manifest(content_hash_blake3(png));
     check_pair(&cooked.map, &scene.manifest, &manifest, png)?;
     let texture = CookedArtifact {
         manifest,
@@ -198,7 +201,7 @@ pub fn decode_atlas_pack(bytes: &[u8]) -> Result<AtlasMap> {
     } else {
         (b.artifact, a.artifact)
     };
-    if atlas.manifest != atlas_manifest(&atlas.bytes) {
+    if atlas.manifest != atlas_manifest(content_hash_blake3(&atlas.bytes)) {
         return Err(MapCookError::Invalid("incompatible atlas manifest"));
     }
     let map = decode_artifact(&scene)?;

@@ -10,6 +10,7 @@ use std::{
     },
 };
 
+use super::super::ATLAS_PACK;
 use super::{
     AssetLoadSubmitError, BOTH, ChunkError, ChunkJob, ChunkMap, ChunkStream, ChunkStreamError,
     LEFT, PACK, PAGE, RIGHT, TiledRegion, no_submit, ready,
@@ -264,4 +265,45 @@ fn cancellation_close_and_drop_do_not_wait_for_a_blocked_reader_or_join_its_pool
         flush(&mut host);
         assert_eq!(gate.bytes.load(Ordering::SeqCst), PAGE);
     }
+}
+
+#[test]
+fn one_open_and_one_atlas_across_synchronous_loads_and_worker_handoffs() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut map = ChunkMap::open(Slow {
+        file: Cursor::new(ATLAS_PACK),
+        pause_at: usize::MAX,
+        gate: None,
+        bytes: Arc::clone(&count),
+    })
+    .unwrap();
+    let measured = || count.swap(0, Ordering::SeqCst);
+    assert_eq!(measured(), ATLAS_PACK.len() - 2 * PAGE);
+    let allocation = map.atlas().unwrap().png.as_ptr();
+    let left = map.load(LEFT).unwrap();
+    assert_eq!(measured(), PAGE);
+
+    let mut host = pool();
+    let mut stream = map.into_stream();
+    let atlas = stream.take_atlas().unwrap();
+    assert_eq!(atlas.png.as_ptr(), allocation);
+    assert!(stream.atlas().is_none());
+    let mut reference = ChunkMap::open(Cursor::new(PACK)).unwrap();
+    assert_eq!(left.map, reference.load(LEFT).unwrap().map);
+    let empty = TiledRegion::new([900_000_000; 2], [4; 2]);
+    for (region, bytes, hits) in [(BOTH, PAGE, 1), (RIGHT, 0, 1), (empty, 0, 0), (BOTH, 0, 2)] {
+        let expected = reference.load(region).unwrap();
+        stream.request(region).unwrap();
+        dispatch(&mut stream, &mut host);
+        flush(&mut host);
+        let frame = ready(&mut stream).frame;
+        assert_eq!(frame.map, expected.map);
+        assert_eq!(
+            (measured(), frame.stats.read_bytes, frame.stats.cache_hits),
+            (bytes, bytes, hits)
+        );
+        assert!(stream.take_atlas().is_none());
+    }
+    assert_eq!(atlas.image_uri, "atlas.png");
+    assert_eq!(atlas.image_pixel_size, [16, 8]);
 }
