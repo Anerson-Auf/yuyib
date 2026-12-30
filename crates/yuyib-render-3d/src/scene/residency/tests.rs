@@ -357,7 +357,8 @@ fn view_and_residency_limits_count_the_right_units() {
         scene
             .plan_snapshots(&models, &views[..64], 1)
             .unwrap()
-            .required,
+            .required
+            .len(),
         1
     );
     assert!(matches!(

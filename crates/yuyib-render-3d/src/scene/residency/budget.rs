@@ -9,6 +9,13 @@ use super::{
 };
 
 impl SnapshotUploadBudget3d {
+    pub(super) fn exhausted(self, report: &SnapshotUploadReport3d) -> bool {
+        report.touched_models >= self.maximum_models
+            || report.oversized_texture.is_some()
+            || report.oversized_primitive.is_some()
+            || report.uploaded_bytes() >= self.target_upload_bytes
+    }
+
     fn remaining(self, used: &SnapshotUploadReport3d) -> ModelUploadBudget3d {
         let bytes = self
             .target_upload_bytes
@@ -93,16 +100,12 @@ impl Game3dScene {
     ) -> Result<SnapshotUploadReport3d, Game3dSceneError> {
         let mut report = SnapshotUploadReport3d {
             draw_records: plan.draw_records,
-            required_models: plan.required,
-            already_resident: plan.required - plan.pending.len(),
+            required_models: plan.required.len(),
+            already_resident: plan.required.len() - plan.pending.len(),
             ..Default::default()
         };
         for request in &plan.pending {
-            if report.touched_models >= budget.maximum_models
-                || report.oversized_texture.is_some()
-                || report.oversized_primitive.is_some()
-                || report.uploaded_bytes() >= budget.target_upload_bytes
-            {
+            if budget.exhausted(&report) {
                 report.first_pending.get_or_insert(request.model);
                 break;
             }
@@ -116,7 +119,7 @@ impl Game3dScene {
         Ok(report)
     }
 
-    fn publish_request(
+    pub(super) fn publish_request(
         &mut self,
         frame: &RenderFrame<'_>,
         models: &Assets<Model>,

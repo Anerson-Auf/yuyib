@@ -2,7 +2,10 @@
 
 mod residency;
 
-pub use residency::{SnapshotUploadBudget3d, SnapshotUploadError3d, SnapshotUploadReport3d};
+pub use residency::{
+    ModelPrefetchZone3d, SnapshotUploadBudget3d, SnapshotUploadError3d, SnapshotUploadReport3d,
+    ZoneUploadReport3d,
+};
 
 use std::{collections::HashMap, error::Error, fmt, path::Path};
 

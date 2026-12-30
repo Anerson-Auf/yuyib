@@ -3,10 +3,11 @@ use std::time::Instant;
 use yuyib_assets::Assets;
 use yuyib_ecs::{ViewMask, prelude::World};
 use yuyib_game_3d::{Model3d, Transform3d};
-use yuyib_model::Model;
+use yuyib_model::{Model, ModelHandle};
 use yuyib_render::OffscreenRenderer;
 use yuyib_render_3d::{
-    Game3dScene, Game3dSceneConfig, Game3dShading, ModelUploadBudget3d, SnapshotUploadBudget3d,
+    Game3dScene, Game3dSceneConfig, Game3dShading, ModelPrefetchZone3d as Zone,
+    ModelUploadBudget3d, SceneSnapshot3d, SnapshotUploadBudget3d,
 };
 
 use super::{HEIGHT, Result, WIDTHS, capture, step};
@@ -109,6 +110,74 @@ pub fn measure(target: &mut OffscreenRenderer, route: Game3dShading) -> Result<(
         cold.len(),
         hot[15],
         hot[29]
+    );
+    measure_zones(target, &mut scene, &models, &views, &handles, limits)
+}
+
+fn measure_zones(
+    target: &mut OffscreenRenderer,
+    scene: &mut Game3dScene,
+    models: &Assets<Model>,
+    views: &[SceneSnapshot3d],
+    handles: &[ModelHandle],
+    mut limits: SnapshotUploadBudget3d,
+) -> Result<()> {
+    let position = views[0].camera().position;
+    let next = VISIBLE + PER_FRAME;
+    let nearby = Zone::new(position, position, 0.0, &handles[PER_FRAME..next])?;
+    let distant = Zone::new([500.0; 3], [501.0; 3], 0.0, &handles[VISIBLE..VISIBLE * 2])?;
+    let mut zones = vec![distant; 256];
+    zones[255] = nearby;
+    limits.maximum_resident_models = next + 16;
+    let mut hot = Vec::new();
+    for i in 0..32 {
+        let (report, elapsed) = step(target, |frame| {
+            let start = Instant::now();
+            let report = scene
+                .prepare_snapshots_with_zones_for_frame(frame, models, views, &zones, limits, 16);
+            (report, start.elapsed())
+        });
+        let report = report?;
+        assert!(report.total.ready());
+        assert_eq!(report.visible_models, VISIBLE);
+        assert_eq!(report.total.required_models, next);
+        assert_eq!(report.total.occupied_models, next);
+        if i == 0 {
+            assert_eq!(report.active_zones, 1);
+            assert_eq!(report.total.published_models, PER_FRAME);
+            assert_eq!(report.total.uploaded_bytes(), limits.target_upload_bytes);
+            assert_eq!(scene.release_inactive_zone_models(views, &zones, 64)?, 0);
+            // Максимальное число ссылок при полном пересечении зон.
+            zones.fill(nearby);
+        } else {
+            assert_eq!(report.active_zones, zones.len());
+            assert_eq!(report.total.already_resident, next);
+            assert_eq!(
+                (report.total.touched_models, report.total.uploaded_bytes()),
+                (0, 0)
+            );
+            hot.push(elapsed);
+        }
+    }
+    assert_eq!(
+        scene.release_inactive_zone_models(&views[1..], &zones, 8)?,
+        8
+    );
+    assert_eq!(
+        scene.release_inactive_zone_models(&views[1..], &zones, 64)?,
+        PER_FRAME - 8
+    );
+    for (i, &id) in handles.iter().enumerate() {
+        assert_eq!(scene.is_model_resident(models, id), i < VISIBLE);
+    }
+    hot.sort_unstable();
+    println!(
+        "{:?} zones={} entries={} visible={VISIBLE} prefetched={PER_FRAME} resident={next} warm_bytes=0 warm_n=31 median={:?} p95={:?} released={PER_FRAME}",
+        scene.shading(),
+        zones.len(),
+        zones.len() * VISIBLE,
+        hot[15],
+        hot[29],
     );
     Ok(())
 }

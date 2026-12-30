@@ -1,3 +1,5 @@
+mod prefetch;
+
 use super::*;
 use yuyib_ecs::prelude::World;
 use yuyib_game_3d::{Model3d, Transform3d};

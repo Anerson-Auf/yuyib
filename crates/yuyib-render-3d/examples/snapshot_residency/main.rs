@@ -3,6 +3,7 @@
 
 mod fixture;
 mod scale;
+mod zones;
 
 #[cfg(test)]
 mod tests;
@@ -261,16 +262,22 @@ fn verify(target: &mut OffscreenRenderer, route: Game3dShading) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let measure = match (args.next(), args.next()) {
-        (None, None) => false,
-        (Some(flag), None) if flag == "--bench" => true,
-        _ => return Err("usage: snapshot_residency [--bench]".into()),
+    let (measure, zones) = match (args.next(), args.next()) {
+        (None, None) => (false, false),
+        (Some(flag), None) if flag == "--bench" => (true, true),
+        (Some(flag), None) if flag == "--zones" => (false, true),
+        _ => return Err("usage: snapshot_residency [--bench | --zones]".into()),
     };
     let mut target = OffscreenRenderer::new(WIDTHS.iter().sum(), HEIGHT)?;
     let info = target.with_raw_gpu(|device, _| device.adapter_info());
     println!("backend={:?} type={:?}", info.backend, info.device_type);
     for route in [Game3dShading::Lambert, Game3dShading::Pbr] {
-        verify(&mut target, route)?;
+        if !zones || measure {
+            verify(&mut target, route)?;
+        }
+        if zones {
+            zones::verify(&mut target, route)?;
+        }
         if measure {
             scale::measure(&mut target, route)?;
         }

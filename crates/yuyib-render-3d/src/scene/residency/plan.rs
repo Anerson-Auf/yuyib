@@ -5,7 +5,7 @@ use yuyib_game_3d::{ExtractedModels, ModelDrawBatch};
 use yuyib_model::{Mesh, Model, ModelHandle};
 use yuyib_model_assets::PreparedModelTextures;
 
-use crate::{LitSceneRenderError, StandardRenderError};
+use crate::{LitSceneRenderError, PbrSceneRenderError, StandardMaterial3d, StandardRenderError};
 
 use super::{
     Game3dScene, Game3dSceneError, Game3dShading, ModelUploadProgress3d, SceneSnapshot3d,
@@ -20,7 +20,8 @@ pub(super) const MAX_MODEL_PRIMITIVES: usize = 65_536;
 
 pub(super) struct Plan {
     pub draw_records: usize,
-    pub required: usize,
+    pub required: HashSet<ModelHandle>,
+    pub resources: usize,
     pub pending: Vec<Request>,
 }
 
@@ -57,40 +58,49 @@ impl Plan {
     ) -> Result<(), Fault> {
         for request in &self.pending {
             let model = request.model;
-            let source = source(models, model)?;
-            for (mesh, geometry) in source.meshes().iter().enumerate() {
-                for (primitive, part) in geometry.primitives().iter().enumerate() {
-                    let stride = match shading {
-                        Game3dShading::Lambert => match (part.normals(), part.tex_coords_0()) {
-                            (Some(_), Some(_)) => crate::TEXTURED_LIT_VERTEX_LAYOUT.array_stride,
-                            (Some(_), None) => crate::LIT_VERTEX_LAYOUT.array_stride,
-                            (None, Some(_)) => crate::TEXTURED_VERTEX_LAYOUT.array_stride,
-                            (None, None) => crate::POSITION_VERTEX_LAYOUT.array_stride,
-                        },
-                        Game3dShading::Pbr
-                            if !source.textures().is_empty() && pbr_uses_texture(source, part) =>
-                        {
-                            crate::pbr::TEXTURED_PBR_VERTEX_LAYOUT.array_stride
-                        }
-                        _ => crate::LIT_VERTEX_LAYOUT.array_stride,
-                    };
-                    let vertices = (part.positions().len() as u64).saturating_mul(stride);
-                    let indices = std::mem::size_of_val(part.indices()) as u64;
-                    let required = vertices.max(indices);
-                    if required > maximum {
-                        return Err(Fault::BufferLimit {
-                            model,
-                            mesh,
-                            primitive,
-                            maximum,
-                            required,
-                        });
-                    }
-                }
-            }
+            check_buffers(model, source(models, model)?, shading, maximum)?;
         }
         Ok(())
     }
+}
+
+fn check_buffers(
+    model: ModelHandle,
+    source: &Model,
+    shading: Game3dShading,
+    maximum: u64,
+) -> Result<(), Fault> {
+    for (mesh, geometry) in source.meshes().iter().enumerate() {
+        for (primitive, part) in geometry.primitives().iter().enumerate() {
+            let stride = match shading {
+                Game3dShading::Lambert => match (part.normals(), part.tex_coords_0()) {
+                    (Some(_), Some(_)) => crate::TEXTURED_LIT_VERTEX_LAYOUT.array_stride,
+                    (Some(_), None) => crate::LIT_VERTEX_LAYOUT.array_stride,
+                    (None, Some(_)) => crate::TEXTURED_VERTEX_LAYOUT.array_stride,
+                    (None, None) => crate::POSITION_VERTEX_LAYOUT.array_stride,
+                },
+                Game3dShading::Pbr
+                    if !source.textures().is_empty() && pbr_uses_texture(source, part) =>
+                {
+                    crate::pbr::TEXTURED_PBR_VERTEX_LAYOUT.array_stride
+                }
+                _ => crate::LIT_VERTEX_LAYOUT.array_stride,
+            };
+            let vertices = (part.positions().len() as u64).saturating_mul(stride);
+            let indices = std::mem::size_of_val(part.indices()) as u64;
+            let required = vertices.max(indices);
+            if required > maximum {
+                return Err(Fault::BufferLimit {
+                    model,
+                    mesh,
+                    primitive,
+                    maximum,
+                    required,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn groups(views: &[SceneSnapshot3d]) -> impl Iterator<Item = &ExtractedModels> {
@@ -213,12 +223,7 @@ impl Game3dScene {
         })
     }
 
-    pub(super) fn plan_snapshots(
-        &self,
-        models: &Assets<Model>,
-        views: &[SceneSnapshot3d],
-        capacity: usize,
-    ) -> Result<Plan, Game3dSceneError> {
+    pub(super) fn check_views(&self, views: &[SceneSnapshot3d]) -> Result<(), Game3dSceneError> {
         self.check_shading()?;
         if views.len() > MAX_VIEWS {
             return Err(Fault::TooManyViews(views.len()).into());
@@ -226,6 +231,16 @@ impl Game3dScene {
         if views.iter().any(|view| !self.accepts_snapshot(view)) {
             return Err(Game3dSceneError::IncompatibleSnapshot);
         }
+        Ok(())
+    }
+
+    pub(super) fn plan_snapshots(
+        &self,
+        models: &Assets<Model>,
+        views: &[SceneSnapshot3d],
+        capacity: usize,
+    ) -> Result<Plan, Game3dSceneError> {
+        self.check_views(views)?;
         let maximum = capacity.min(MAX_MODELS);
         let mut required = self.occupied_models();
         if required > maximum {
@@ -253,23 +268,14 @@ impl Game3dScene {
                 return Err(Fault::MissingMesh { model, mesh }.into());
             }
             let first = seen.insert(model);
+            let cached = first && self.cached(model);
             if first {
-                let before = resources;
-                for mesh in source.meshes() {
-                    resources = resources.saturating_add(mesh.primitives().len());
-                    if resources > MAX_RESOURCES {
-                        return Err(Fault::TooManyResources(resources).into());
-                    }
-                }
-                let actual = resources - before;
-                if actual > MAX_MODEL_PRIMITIVES && !self.cached(model) {
-                    return Err(Fault::TooManyPrimitives { model, actual }.into());
-                }
+                count_geometry(&mut resources, model, source, cached)?;
             }
             if self.shading() == Game3dShading::Lambert {
                 check_lambert_streams(source, batch, first, &mut checked_meshes)?;
             }
-            if !first || self.cached(model) {
+            if !first || cached {
                 continue;
             }
             let stage = self.stage(model);
@@ -279,11 +285,7 @@ impl Game3dScene {
             if required > MAX_MODELS {
                 return Err(Fault::ResidencyLimit { maximum, required }.into());
             }
-            let slots = check_slots(&stage, model, source)?;
-            resources = resources.saturating_add(slots);
-            if resources > MAX_RESOURCES {
-                return Err(Fault::TooManyResources(resources).into());
-            }
+            count_resources(&mut resources, check_slots(&stage, model, source)?)?;
             pending.push(stage.request(model));
         }
         if required > maximum {
@@ -291,10 +293,111 @@ impl Game3dScene {
         }
         Ok(Plan {
             draw_records,
-            required: seen.len(),
+            required: seen,
+            resources,
             pending,
         })
     }
+
+    pub(super) fn zone_request(
+        &self,
+        models: &Assets<Model>,
+        model: ModelHandle,
+        resources: &mut usize,
+        maximum: usize,
+        max_buffer_size: u64,
+    ) -> Result<Request, Game3dSceneError> {
+        let source = source(models, model)?;
+        let stage = self.stage(model);
+        if matches!(stage, Stage::Cold | Stage::Decoded(_)) && self.occupied_models() >= maximum {
+            return Err(Fault::ResidencyLimit {
+                maximum,
+                required: self.occupied_models() + 1,
+            }
+            .into());
+        }
+        count_geometry(resources, model, source, false)?;
+        count_resources(resources, check_slots(&stage, model, source)?)?;
+        self.check_zone_materials(model, source)?;
+        check_buffers(model, source, self.shading(), max_buffer_size)?;
+        Ok(stage.request(model))
+    }
+
+    // У фоновой модели ошибка привязки не должна занять место в кэше
+    // или прервать кадр уже готовых камер.
+    fn check_zone_materials(
+        &self,
+        model: ModelHandle,
+        source: &Model,
+    ) -> Result<(), Game3dSceneError> {
+        let policy = self.config.unbound_material_policy;
+        for (mesh_index, mesh) in source.meshes().iter().enumerate() {
+            if self.shading() == Game3dShading::Lambert {
+                check_mesh(source, mesh)?;
+            }
+            for (primitive_index, part) in mesh.primitives().iter().enumerate() {
+                let binding = part
+                    .material()
+                    .and_then(|i| source.materials().get(i.get()));
+                let material = policy.resolve(binding);
+                if self.shading() == Game3dShading::Lambert {
+                    let material = material.map_err(|()| LitSceneRenderError::UnboundMaterial {
+                        model,
+                        mesh_index,
+                        primitive_index,
+                    })?;
+                    StandardMaterial3d::from_model_material_for_lambert(material).map_err(
+                        |source| LitSceneRenderError::Material {
+                            model,
+                            mesh_index,
+                            primitive_index,
+                            source,
+                        },
+                    )?;
+                } else {
+                    let material = material.map_err(|()| PbrSceneRenderError::UnboundMaterial {
+                        model,
+                        mesh: mesh_index,
+                        primitive: primitive_index,
+                    })?;
+                    if material.specular_glossiness().is_some() {
+                        return Err(PbrSceneRenderError::SpecularGlossinessUnsupported {
+                            model,
+                            mesh: mesh_index,
+                            primitive: primitive_index,
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn count_resources(resources: &mut usize, count: usize) -> Result<(), Fault> {
+    *resources = resources.saturating_add(count);
+    if *resources > MAX_RESOURCES {
+        return Err(Fault::TooManyResources(*resources));
+    }
+    Ok(())
+}
+
+fn count_geometry(
+    resources: &mut usize,
+    model: ModelHandle,
+    source: &Model,
+    cached: bool,
+) -> Result<(), Fault> {
+    let before = *resources;
+    for mesh in source.meshes() {
+        count_resources(resources, mesh.primitives().len())?;
+    }
+    let actual = *resources - before;
+    if !cached && actual > MAX_MODEL_PRIMITIVES {
+        return Err(Fault::TooManyPrimitives { model, actual });
+    }
+    Ok(())
 }
 
 fn check_slots(stage: &Stage<'_>, model: ModelHandle, source: &Model) -> Result<usize, Fault> {

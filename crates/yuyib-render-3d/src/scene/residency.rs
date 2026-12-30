@@ -2,6 +2,9 @@
 
 mod budget;
 mod plan;
+mod zones;
+
+pub use zones::{ModelPrefetchZone3d, ZoneUploadReport3d};
 
 #[cfg(test)]
 mod tests;
@@ -103,6 +106,10 @@ pub enum SnapshotUploadError3d {
     FrameInUse(u64),
     /// Превышено число снимков.
     TooManyViews(usize),
+    /// Превышено число зон, включая дальние.
+    TooManyZones(usize),
+    /// Превышено общее число ссылок на модели во всех зонах.
+    TooManyZoneEntries(usize),
     /// Превышена сумма записей мира, наложений и источников тени.
     TooManyDraws(usize),
     /// Превышена сумма примитивов запрошенных моделей и слотов в работе.
@@ -163,6 +170,10 @@ impl fmt::Display for SnapshotUploadError3d {
                 write!(f, "frame {serial} already has a model publication path")
             }
             Self::TooManyViews(n) => write!(f, "{n} snapshots exceed {}", plan::MAX_VIEWS),
+            Self::TooManyZones(n) => write!(f, "{n} zones exceed {}", zones::MAX_ZONES),
+            Self::TooManyZoneEntries(n) => {
+                write!(f, "{n} zone entries exceed {}", zones::MAX_ENTRIES)
+            }
             Self::TooManyDraws(n) => write!(f, "{n} draw records exceed {}", plan::MAX_DRAWS),
             Self::TooManyResources(n) => {
                 write!(f, "{n} model resources exceed {}", plan::MAX_RESOURCES)
@@ -258,6 +269,17 @@ impl Game3dScene {
         snapshots: &[SceneSnapshot3d],
         budget: SnapshotUploadBudget3d,
     ) -> Result<SnapshotUploadReport3d, Game3dSceneError> {
+        let plan = self.frame_plan(frame, models, snapshots, budget)?;
+        self.publish_plan(frame, models, &plan, budget)
+    }
+
+    fn frame_plan(
+        &mut self,
+        frame: &RenderFrame<'_>,
+        models: &Assets<Model>,
+        snapshots: &[SceneSnapshot3d],
+        budget: SnapshotUploadBudget3d,
+    ) -> Result<plan::Plan, Game3dSceneError> {
         self.publication.begin(frame.frame_serial())?;
         let plan = self.plan_snapshots(models, snapshots, budget.maximum_resident_models)?;
         if !plan.pending.is_empty() {
@@ -267,7 +289,7 @@ impl Game3dScene {
                 frame.device().limits().max_buffer_size,
             )?;
         }
-        self.publish_plan(frame, models, &plan, budget)
+        Ok(plan)
     }
 
     /// Разрешает автоматическую загрузку при отрисовке со следующего кадра.
