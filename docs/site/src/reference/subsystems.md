@@ -45,8 +45,20 @@ points и намеренно не является полным API.
 |---|---|---|---|
 | `yuyib::two_d` | texture metadata, regions, sheets, animation | [2D concepts](../concepts/two-d.md) | [`yuyib_2d`](../api/yuyib_2d/index.html) |
 | `yuyib::game_2d` | ECS sprites, tilemaps, culling, high-level scene | [Game2dScene](../guides/game-2d-scene.md) | [`yuyib_game_2d`](../api/yuyib_game_2d/index.html) |
+| `yuyib::tiled` | Импорт карты или области, привязка атласа | [Импорт Tiled](../guides/tiled-layers.md) | [`yuyib_tiled`](../api/yuyib_tiled/index.html) |
 | `yuyib::render_2d` | low-level sprite GPU upload/draw | [Sprites](../guides/sprites-and-animation.md) | [`yuyib_render_2d`](../api/yuyib_render_2d/index.html) |
 | `yuyib::render_texture` | shared sampled GPU textures | [Textured materials](../guides/textured-materials.md) | [`yuyib_render_texture`](../api/yuyib_render_texture/index.html) |
+
+## Инструменты и просмотр
+
+| Точка входа | Задача | Проверка | Граница |
+|---|---|---|---|
+| `Application::view_layers`, `Game::view_layers` | Один мир с несколькими камерами | [scene_views](../guides/scene-views.md) | До 16 видов на окно |
+| `yuyib-map-studio`, `mapcheck` | Рисование стен и экспорт GLB с текстурами | [load_blockout](../guides/map-studio.md) | Карта от 3 × 3 до 128 × 128, статические поверхности |
+| `yuyib-ui-layout`, `register_sprite_atlas_importer` | Панели Native UI и клипы спрайтов | [load_design](../guides/map-studio.md) | Форматы YUI и YSPRITE версии 1, обработка событий в приложении |
+
+У инструментов отдельный workspace в `tools/maps`. Для сборки приложения
+с несколькими камерами подключать редактор не требуется.
 
 ## 3D
 

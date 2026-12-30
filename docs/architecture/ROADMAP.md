@@ -1,6 +1,7 @@
 # Roadmap Yuyib до Engine MVP
 
-Актуально на 2026-08-02. Этот файл измеряет готовность продукта. ADR рядом
+Проверки 2D, 3D и инструментов обновлены 2026-12-30. Остальные разделы
+сохраняют оценку от 2026-08-02. Этот файл измеряет готовность продукта. ADR рядом
 описывают принятые решения, но наличие ADR или отдельного типа Rust не означает,
 что пользовательский milestone завершён.
 
@@ -22,16 +23,16 @@
 | Область | Состояние | Главный остаток |
 |---|---|---|
 | Windows application | partial | multi-window, device-loss recovery, production diagnostics |
-| Game/ECS lifecycle | foundation + M5.1 profiles | Deep 2D HL started (`PlayableLoop2d`); save/load |
+| Game/ECS lifecycle | M5.1, `PlayableLoop2d`, `ViewLayers<World>` | Состояние мира между запусками |
 | Tasks/assets/importers | strong foundation | hot reload UI, eviction, shipping without importers |
-| 2D | partial + Deep 2D A–G + M7 Tiled/LDtk | Loop/platformer/HUD/animator + Tiled JSON/TMX + bounded LDtk + `LocationStack2d` + `TileMapComposer2d` |
+| 2D | Deep 2D A–I, редактирование уровней, свет и тени, потоковая загрузка Tiled | Восстановление правок, работа с большими картами при изменении препятствий |
 | 3D/glTF/animation | strong partial | compatibility tail, material overrides, animation authoring |
 | 3D rendering | usable MVP | validated CSM, TAA/GTAO, GPU instancing, timestamps |
 | Shader API | not as planned | high-level effects/material templates |
-| Physics | usable MVP (Rapier 3D/2D + platformer controller) | editor physics UI, tile broadphase cache |
+| Physics | Rapier 2D и 3D, контроллер платформера | Настройка физики в редакторе, [проверка кэша тайлов](https://github.com/Anerson-Auf/yuyib/pull/16) |
 | Navigation | early partial | agent navmesh, smoothing, dynamic obstacles |
 | Gameplay | partial | persistence, UI composition, authority/replication |
-| Native UI | early partial | ScrollView thumb drag + image extract; IME/a11y/inertia open |
+| Native UI | Компоненты, виртуальные списки, текстовое поле и ввод IME | Системная доступность окна, интеграция с приложением |
 | WebView | partial | facade decision, focus/accessibility/composition |
 | Audio | partial | spatial audio, buses, streaming and device policy |
 | Networking | early partial | TLS/auth, replication, prediction and observability |
@@ -41,6 +42,28 @@
 | Documentation/release | partial | book freshness, golden tests, stable policy; Actions foundation CI landed |
 
 ## Критический путь
+
+### Проверяемый путь между 2D и 3D
+
+1. [Создать карту](../site/src/guides/map-studio.md), нарисовать стену и
+   оставить проём. F5 передаёт несохранённый снимок отдельному процессу.
+   [Два вида](../site/src/guides/scene-views.md) показывают один план через
+   `Application::view_layers` или `Game::view_layers`.
+2. Экспортировать GLB через Ctrl+E или `mapcheck`. Пример
+   [load_blockout](../../tools/maps/studio/examples/load_blockout.rs)
+   проверяет импорт через `Game3dProfile`, высоту статических коллайдеров
+   по клеткам и освещение прохода двумя каскадами теней в 1920 × 1080.
+   Для M2 по-прежнему нужны согласованный бюджет времени кадра и набор
+   эталонных сцен на целевом GPU.
+3. [Собрать панель и клип](../../tools/maps/studio/docs/DESIGN.md).
+   Пример `load_design` меняет ширину панели, проверяет фокус и выбирает
+   кадр анимации через API движка. Привязка событий к действиям остаётся
+   в приложении. Границы форматов собраны в [матрице](../site/src/reference/subsystems.md).
+
+В [Windows CI](../../.github/workflows/map-tools.yml) отдельно проверяется
+workspace `tools/maps`. Проверки окна просмотра, рендера интерфейса и теней
+требуют локального GPU. Этот путь покрывает только работу с картой, панелью
+и клипами. Критерии готовности основного Editor остаются ниже.
 
 ### E1 — Первый полезный Editor vertical slice
 
@@ -273,9 +296,9 @@ Audio/interaction remain opt-in adapters.
 
 ## Ближайший порядок работ
 
-1. **Current (узкий M6)** — ScrollView glyph clip + vertical thumb (**done**);
-   images/icons extract (**done**); scrollbar thumb drag + track jump
-   (**done**, no inertia). Open: GPU textured UI pass, IME, a11y.
+1. M6. Проверить ввод и перемещение фокуса в окне Windows, в том числе
+   с системной IME и экранным диктором. Для длинного списка проверить
+   сохранение фокуса и позиции после изменения размеров.
 2. **High-Level composition (M5.2)** — engine-owned playable loop, не helpers в
    `examples/support`:
    - `AnimatedCharacter3d` / `AnimatedCharacterLoad3d` (**done**, smoke
@@ -310,10 +333,11 @@ Audio/interaction remain opt-in adapters.
      `WorldInteractionState`).
    - I. Tile region animation + TileNavGrid2d + gilrs adapter (**done**:
      Tiled `animation` → `TileRegionAnimation2d`; A* nav; feature `gamepad`).
-   - дальше: M6 IME → a11y; audio buses; dialogue JSON asset (1B) later.
+   - Дальше идут доступность, звуковые шины и загрузка диалогов из JSON.
   Rapier2D facade / `PlatformerController2d` / `Game2dProfile` smokes уже есть.
 
-**Deep 2D queue closed;** M6 UI LL: visuals + image extract + scroll drag.
+Пункты A–I составляют базовый набор Deep 2D. Проверка сохранения состояния
+и работы с большими картами ведётся отдельно.
 **Dialogue HL (1A/2A):** `DialogueGraph` / `DialogueSession` / `StoryFlags` +
 effects (`SetFlag`, `EmitQuestSignal`); UI `dialogue_overlay_tree` /
 `ApplicationUi::replace_tree`. JSON dialogue asset — later.
@@ -323,22 +347,15 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
 
 ### M6 — Application capability completion
 
-Native UI: scroll, nested clipping, images/icons, common widgets, text input,
-Windows IME, DPI и accessibility. **Done bites:**
-`ApplicationUi::with_visual_style` + `extract_draw_list`;
-`Widget::image` / `UiImageId` + `extract_image_draw_list` /
-`ApplicationUi::extract_image_draw_list`; ScrollView thumb drag + track jump
-via `handle_input` (wheel still `handle_scroll_input`). Open: GPU textured UI
-pass, IME, a11y, scroll inertia. Input: keyboard/mouse/gamepad profiles и
-persistent rebinding. Audio: listener/source, buses и master mixer. WebView:
-focus/input/accessibility lifecycle и окончательное facade decision.
+| Возможность | Воспроизводимая проверка | Что ещё проверить |
+| --- | --- | --- |
+| [Компоненты](../site/src/guides/native-components.md) | `native_components_window`, вкладки, меню, 100 000 образцов в виртуальном списке | Навигация при изменении данных в приложении |
+| [Ввод текста](../site/src/guides/native-text-layout.md) | `native_text_input --headless`, выделение, графемы, композиция IME и пиксели | Системная IME, [доступность поля](https://github.com/Anerson-Auf/yuyib/pull/17) и экранный диктор |
+| Прокрутка и изображения | Вложенные области `ScrollView`, отсечение текста и прямоугольников, перенос ползунка, `ApplicationUi::extract_image_draw_list` | [Текстуры на GPU и инерция](https://github.com/Anerson-Auf/yuyib/pull/18) на разных DPI |
 
-**Started:** bounded vertical `ScrollView` — retained wheel offset, viewport
-pointer clipping, WGPU scissor для rectangles **и** `ApplicationUi::with_text`
-glyph path (`UiLayout::clip` → `TextClipRect`), plus vertical thumb indicator
-на input-aware extract (`UiVisualStyle::scroll_thumb`) **и** pointer drag /
-track jump. Nested scroll clips intersect на layout path. Открыто: inertia,
-virtualization, IME, accessibility; GPU image sampling for UI.
+Для ввода нужны сохраняемые профили клавиатуры, мыши и геймпада. Для аудио
+нужны слушатель, позиционные источники, шины и общий микшер. У WebView
+остаются передача фокуса, ввод, доступность и выбор публичного API.
 
 ### M7 — Content formats
 
@@ -347,8 +364,9 @@ virtualization, IME, accessibility; GPU image sampling for UI.
 1. Tiled JSON/TMX или LDtk — **JSON/TMX + base64/zlib/gzip/zstd + LDtk**
    (`.ldtkl`, multi-tileset, layer offsets, world layout, **parallax**,
    **ellipse/polygon**, **tile animation**, **TileNavGrid2d**, virtual sticks,
-   `InteractionPrompt2d`, **gilrs** via feature `gamepad`); open: polyline/
-   tile-gid objects; LDtk non-square N/A;
+   `InteractionPrompt2d`, **gilrs** via feature `gamepad`).
+   [Проверка ломаных и объектов с GID](https://github.com/Anerson-Auf/yuyib/pull/15)
+   охватывает JSON и TMX. В LDtk используется квадратная сетка.
 2. Source 1 VMF material/UV/entity completion;
 3. BSP/VPK/lightmaps/displacements/props;
 4. TrenchBroom MAP;

@@ -32,6 +32,8 @@
 - [Native Application](guides/application.md)
 - [Один мир и несколько камер 2D и 3D](guides/scene-views.md)
 - [Native UI foundation](guides/native-ui.md)
+- [Компоненты и виртуальные списки](guides/native-components.md)
+- [Ввод и выделение текста](guides/native-text-layout.md)
 - [WebView: Windows Phase 1](guides/webview-windows.md)
 
 # Game и ECS
@@ -43,6 +45,7 @@
 
 # 2D
 
+- [От рисунка карты до 3D-сцены](guides/map-studio.md)
 - [High-level Game2dScene](guides/game-2d-scene.md)
 - [Sprites и animation](guides/sprites-and-animation.md)
 - [Offline atlas manifest](guides/offline-sprite-atlas.md)
@@ -50,6 +53,9 @@
 - [ECS animation](guides/ecs-sprite-animation.md)
 - [Sprite viewport culling](guides/sprite-viewport-culling.md)
 - [Tilemaps и culling](guides/tilemaps.md)
+- [Импорт слоёв Tiled](guides/tiled-layers.md)
+- [Выбор и редактирование уровней](guides/levels-2d.md)
+- [Видимость и освещение карты](guides/render-2d-visibility.md)
 - [Tilemap kinematic collision](guides/tilemap-kinematic-physics.md)
 - [2D pointer / touch interaction](guides/interaction-2d.md)
 
