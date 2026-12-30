@@ -5,7 +5,7 @@ use std::{
 
 use winit::{
     event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
-    keyboard::KeyCode,
+    keyboard::{KeyCode, ModifiersState},
 };
 use yuyib_gameplay::{ActionEvent, ActionId, ActionStates, ActionValue};
 
@@ -13,6 +13,9 @@ use super::{
     GamepadButton, GamepadStick, InputControl, InputProfile, ProfileError, WheelDirection,
 };
 use crate::{WinitInputUpdate, WinitKeyboardAdapter};
+
+mod routing;
+pub use routing::{KeyStroke, KeyboardRoute, KeyboardTextInput, TextKeyFilter};
 
 /// A frame-buffered input profile for one window and one local player.
 ///
@@ -23,6 +26,8 @@ pub struct WinitProfileAdapter {
     profile: InputProfile,
     keyboard: WinitKeyboardAdapter,
     focused: bool,
+    modifiers: ModifiersState,
+    text_keys: TextKeyFilter,
     raw: [[f32; 2]; 2],
     // Only active non-keyboard inputs are sampled. Keys retain the existing
     // many-to-one and repeat handling of WinitKeyboardAdapter.
@@ -39,6 +44,8 @@ impl WinitProfileAdapter {
             keyboard: WinitKeyboardAdapter::new(profile.keyboard_map()),
             profile,
             focused: true,
+            modifiers: ModifiersState::empty(),
+            text_keys: TextKeyFilter::default(),
             raw: [[0.0; 2]; 2],
             samples: BTreeMap::new(),
             dirty: BTreeSet::new(),
@@ -80,6 +87,7 @@ impl WinitProfileAdapter {
     }
 
     fn reset_samples(&mut self) {
+        self.text_keys.reset();
         self.raw = [[0.0; 2]; 2];
         self.samples.clear();
         // Repeated replacements before a frame retain only actual outstanding
@@ -97,12 +105,17 @@ impl WinitProfileAdapter {
                 let changed = self.focused != *focused;
                 self.focused = *focused;
                 if !focused {
-                    self.keyboard.release_keys();
+                    self.modifiers = ModifiersState::empty();
+                    self.release_keyboard();
                     self.reset_samples();
                 }
                 changed
             }
             _ if !self.focused => false,
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                false
+            }
             WindowEvent::KeyboardInput {
                 event: key,
                 is_synthetic,

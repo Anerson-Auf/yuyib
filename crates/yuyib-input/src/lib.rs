@@ -18,6 +18,8 @@
 //! navigation-key input for a retained [`UiTree`]. It has no event loop or
 //! renderer ownership: the host chooses when to call
 //! [`WinitUiAdapter::emit_frame`] and supplies an explicit [`UiDpiPolicy`].
+//! With a retained view and an editor use [`WinitProfileAdapter::route_keyboard_event`]
+//! as the single keyboard entry point. Keep pointer input on its usual path.
 //!
 //! # Свободная 3D-камера
 //!
@@ -55,9 +57,9 @@ pub use player_character::{
     PlayerCharacterControls3d, actions as player_actions,
 };
 pub use profile::{
-    GamepadButton, GamepadStick, INPUT_PROFILE_VERSION, InputControl, InputProfile,
-    MAX_ACTION_ID_BYTES, MAX_PROFILE_BINDINGS, MAX_PROFILE_BYTES, ProfileError, StickAxis,
-    WheelDirection, WinitProfileAdapter,
+    GamepadButton, GamepadStick, INPUT_PROFILE_VERSION, InputControl, InputProfile, KeyStroke,
+    KeyboardRoute, KeyboardTextInput, MAX_ACTION_ID_BYTES, MAX_PROFILE_BINDINGS, MAX_PROFILE_BYTES,
+    ProfileError, StickAxis, TextKeyFilter, WheelDirection, WinitProfileAdapter,
 };
 pub use virtual_stick::{VirtualStick2d, VirtualStickError2d};
 
@@ -248,6 +250,9 @@ impl WinitKeyboardAdapter {
     }
 
     fn release_keys(&mut self) {
+        if self.pressed.is_empty() {
+            return;
+        }
         for binding in &self.map.bindings {
             if self.pressed.contains(&binding.key) {
                 self.dirty_actions.insert(binding.action.clone());
@@ -605,15 +610,21 @@ impl WinitUiAdapter {
         let PhysicalKey::Code(key) = physical_key else {
             return WinitUiUpdate::Ignored;
         };
-        let input = match key {
-            KeyCode::Tab if self.modifiers.shift_key() => KeyboardInput::ShiftTab,
-            KeyCode::Tab => KeyboardInput::Tab,
-            KeyCode::Enter | KeyCode::NumpadEnter => KeyboardInput::Enter,
-            KeyCode::Space => KeyboardInput::Space,
-            _ => return WinitUiUpdate::Ignored,
+        let Some(input) = Self::keyboard_input(key, self.modifiers) else {
+            return WinitUiUpdate::Ignored;
         };
         self.buffered.push_back(BufferedUiInput::Keyboard(input));
         WinitUiUpdate::Buffered
+    }
+
+    fn keyboard_input(key: KeyCode, modifiers: ModifiersState) -> Option<KeyboardInput> {
+        Some(match key {
+            KeyCode::Tab if modifiers.shift_key() => KeyboardInput::ShiftTab,
+            KeyCode::Tab => KeyboardInput::Tab,
+            KeyCode::Enter | KeyCode::NumpadEnter => KeyboardInput::Enter,
+            KeyCode::Space => KeyboardInput::Space,
+            _ => return None,
+        })
     }
 
     /// Flushes buffered input at a caller-chosen UI frame boundary.

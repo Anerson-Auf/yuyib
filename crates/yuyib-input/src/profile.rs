@@ -12,7 +12,9 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-pub use adapter::WinitProfileAdapter;
+pub use adapter::{
+    KeyStroke, KeyboardRoute, KeyboardTextInput, TextKeyFilter, WinitProfileAdapter,
+};
 pub use controls::{GamepadButton, GamepadStick, InputControl, StickAxis, WheelDirection};
 
 /// Wire version of the `yuyib.input` profile.

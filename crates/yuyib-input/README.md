@@ -18,6 +18,81 @@ cargo +1.101.0 run --locked -p yuyib-input --example input_profile --features ga
 в памяти и обработку 0, 4 и 256 изменений за кадр. `--poll` однократно опрашивает
 `gilrs`. Пример работает и без подключённого контроллера.
 
+## Клавиатура в Native UI
+
+Передайте `WindowEvent` один раз в `WinitProfileAdapter::route_keyboard_event`.
+Хост хранит `ViewState`, одно поле `NativeTextInput` из `yuyib-app` с флагом
+`ui-text` и один адаптер на окно. Без поля передайте `&mut ()`. Для уже
+разобранной клавиши есть `route_key` с теми же правилами.
+
+```rust
+use winit::{event::WindowEvent, keyboard::{KeyCode, ModifiersState}};
+use yuyib_app::{NativeTextInput, TextInputResponse};
+use yuyib_input::{KeyboardRoute, WinitProfileAdapter};
+use yuyib_ui::{UiError, components::{View, ViewState}};
+
+fn route<V: View>(
+    event: &WindowEvent,
+    input: &mut WinitProfileAdapter,
+    view: &mut ViewState<V>,
+    field: &mut NativeTextInput,
+    save: &V::Action,
+) -> Result<KeyboardRoute<TextInputResponse>, UiError> {
+    input.route_keyboard_event(event, view, field, |_, key, mods| {
+        (key == KeyCode::KeyS && mods == ModifiersState::CONTROL)
+            .then(|| save.clone())
+    })
+}
+```
+
+1. Модальное меню `ViewState` забирает клавиатуру и снимает фокус поля.
+   Esc закрывает меню и возвращает фокус кнопке. Команды основного слоя
+   остаются недоступны до следующего нажатия.
+2. В поле с фокусом текст приходит из `KeyEvent::text` и событий IME.
+   Esc отменяет композицию, следующий Esc отменяет правку. Tab снимает
+   фокус поля. Enter подтверждает однострочный ввод. Даже `Ignored` внутри
+   `KeyboardRoute::Text` исключает повторную отправку клавиши приложению.
+3. В дереве Tab и Shift+Tab перемещают фокус. Пробел и Enter проходят
+   через `ActionMap` активного слоя. Для сочетаний верните команду
+   `View::Action` из функции разрешения. Она получает `ViewState` и может
+   проверить `view.active().input().focused()` для конкретной строки.
+4. Профиль получает клавишу без фокуса UI и без Ctrl, Alt или Super.
+   В конце кадра вызовите `emit_frame`. При смене фокуса клавиатура
+   отпускает свои действия. Удержание той же команды геймпадом сохраняется.
+
+Только `KeyboardRoute::Other` передавайте дальше, например адаптеру указателя.
+Чтобы открыть редактор из команды строки, вызовите `field.set_focused(true)`.
+После клика, команды доступности или прямой смены фокуса вызовите
+`input.sync_keyboard_focus(&view, &mut field)`, затем `field.sync_ime(window, clip)`.
+При `KeyboardRoute::State` обработайте ответ поля на смену фокуса или модификаторов.
+Обновляйте область IME после движения каретки и изменения размеров окна.
+
+В отдельном режиме `Application::run_with_text_input` поле само принимает Tab,
+ввод текста и IME. Если профиль подключён через `on_window_event`, в обработчике
+`on_response` при получении фокуса полем вызовите `input.release_keyboard()`.
+Он снимает прежние удержания без сброса других устройств.
+
+Маршрутизация синхронна. На событие приходится не более одной команды.
+Фильтр хранит одну клавишу повтора и признак AltGr. Новая очередь событий
+не создаётся. У поля по умолчанию 16 КиБ UTF-8 на значение и предварительный
+ввод, 256 строк и 64 снимка истории. Действуют также лимиты измерения текста.
+При отказе `Rejected` и `LayoutRejected` остаются в ответе поля. Ошибка
+`UiError` при перестроении сохраняет прежнее представление. Ни одна из этих
+ошибок не передаёт нажатие профилю.
+
+```sh
+cargo +1.101.0 run --locked -p yuyib-input --example keyboard_routing --release -j 1 -- --bench
+cargo +1.101.0 test --locked -p yuyib-input --test keyboard_routing -j 1
+cargo +1.101.0 test --locked -p yuyib-app --lib --features ui-text -j 1 text_input::tests::routing
+```
+
+[Пример со списком](examples/keyboard_routing.rs) выбирает строку из 100 000,
+вызывает Ctrl+S и возвращает клавиатуру приложению после закрытия панели.
+`--bench` измеряет фильтрацию повтора и 10 000 переходов по Tab.
+[Сквозной тест Windows](../yuyib-app/src/text_input/tests/routing.rs) добавляет
+реальное поле с Segoe UI. Он проверяет ввод Unicode, предварительный текст,
+подтверждение и отмену IME без создания окна.
+
 ## Переназначение
 
 Начните с `InputProfile::default()` или перенесите клавиши из

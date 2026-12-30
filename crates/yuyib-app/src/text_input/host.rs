@@ -1,5 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
+use yuyib_input::{KeyStroke, KeyboardTextInput, TextKeyFilter};
 use yuyib_platform::winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
@@ -22,6 +23,10 @@ impl Application {
     /// Field paint follows `on_render` and precedes any retained UI. Consumed
     /// keystrokes and primary clicks stay out of underlying buttons. The host
     /// enables native IME only while the editor has focus.
+    /// When a raw event hook drives a [`yuyib_input::WinitProfileAdapter`],
+    /// call [`yuyib_input::WinitProfileAdapter::release_keyboard`] on focus
+    /// gain in `on_response`. For a retained `ViewState` route events through
+    /// [`yuyib_input::WinitProfileAdapter::route_keyboard_event`] directly.
     ///
     /// # Errors
     /// Returns the same lifecycle failures as [`Self::run`], plus field
@@ -35,6 +40,7 @@ impl Application {
         let field = Rc::new(RefCell::new(Field {
             input,
             failure: None,
+            keys: TextKeyFilter::default(),
         }));
         let paint = Rc::clone(&field);
         let mut previous = self.on_render.take();
@@ -68,6 +74,67 @@ impl Application {
 struct Field {
     input: NativeTextInput,
     failure: Option<NativeUiTextError>,
+    keys: TextKeyFilter,
+}
+
+impl KeyboardTextInput for NativeTextInput {
+    type Response = TextInputResponse;
+
+    fn has_text_focus(&self) -> bool {
+        self.editor().is_focused()
+    }
+
+    fn blur_text(&mut self) {
+        self.set_focused(false);
+    }
+
+    fn text_key(&mut self, key: KeyStroke<'_>) -> TextInputResponse {
+        self.handle_key(key.key, key.state, key.text)
+    }
+
+    fn text_window_event(&mut self, event: &WindowEvent) -> TextInputResponse {
+        self.handle_window_event(event)
+    }
+}
+
+// The standalone host also accepts Tab to enter its one field. Releases
+// must reach a key pressed in the application before the field took focus.
+pub(super) fn field_key(
+    field: &mut NativeTextInput,
+    keys: &mut TextKeyFilter,
+    key: KeyStroke<'_>,
+) -> (TextInputResponse, bool) {
+    use TextInputResponse::Ignored;
+    if !field.window_focused {
+        return (Ignored, true);
+    }
+    let owned = field.has_text_focus();
+    let Some(response) = keys.route(key, field.modifiers, field) else {
+        return (Ignored, key.state.is_pressed());
+    };
+    let consumed = owned || !matches!(response, Ignored);
+    (response, consumed)
+}
+
+impl Field {
+    fn route(&mut self, event: &WindowEvent) -> (TextInputResponse, bool) {
+        if let Some(key) = KeyStroke::from_window_event(event) {
+            return field_key(&mut self.input, &mut self.keys, key);
+        }
+        let response = self.input.handle_window_event(event);
+        if !self.input.has_text_focus() || matches!(event, WindowEvent::Ime(_)) {
+            self.keys.reset();
+        }
+        let consumed = match event {
+            WindowEvent::Ime(_) => true,
+            WindowEvent::MouseInput { .. } => !matches!(
+                response,
+                TextInputResponse::Ignored | TextInputResponse::Blurred
+            ),
+            _ => false,
+        };
+        (response, consumed)
+    }
 }
 
 // ApplicationHost remains the sole owner of the window, renderer and runtime.
@@ -148,17 +215,8 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> ApplicationH
         if let WindowEvent::Resized(size) = &event {
             self.resize(*size);
         }
-        let response = self.field.borrow_mut().input.handle_window_event(&event);
+        let (response, consumed) = self.field.borrow_mut().route(&event);
         let updated = !matches!(response, TextInputResponse::Ignored);
-        let consumed = match event {
-            WindowEvent::KeyboardInput { .. } => {
-                updated || self.field.borrow().input.editor().marked_range().is_some()
-            }
-            WindowEvent::MouseInput { .. } => {
-                updated && !matches!(response, TextInputResponse::Blurred)
-            }
-            _ => false,
-        };
         if updated {
             (self.on_response)(self.field.borrow().input.editor(), response);
             if let Some(window) = &self.app.window {

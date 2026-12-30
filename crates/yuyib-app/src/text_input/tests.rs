@@ -6,6 +6,8 @@ use yuyib_ui_text::accessibility::{
 };
 use yuyib_ui_text::{FontSource, TextAffinity, TextEditLimits, TextLimits};
 
+mod routing;
+
 fn action(action: Action, value: Option<&str>) -> ActionRequest {
     ActionRequest {
         action,
