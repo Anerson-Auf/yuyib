@@ -4,6 +4,7 @@ use yuyib::{
     ecs::prelude::Entity,
     game_2d::Sprite2d,
     game_3d::{Model3d, Transform3d},
+    model::ModelHandle,
     two_d::TextureRegion,
 };
 
@@ -51,28 +52,30 @@ impl Controls {
         {
             return None;
         }
-        self.select_cell(parent, point.map(|n| n.floor() as u32))
+        let changed = self.select_cell(parent, point.map(|n| n.floor() as u32));
+        if self.mode == Mode::Volume {
+            self.show(Mode::Split);
+            return Some(());
+        }
+        changed.then_some(())
     }
 
-    pub(super) fn select_cell(&mut self, parent: RenderViewport, cell: [u32; 2]) -> Option<()> {
+    pub(super) fn select_cell(&mut self, parent: RenderViewport, cell: [u32; 2]) -> bool {
+        let changed = self.selected.replace(Some(cell)) != Some(cell);
         let plan = if self.mode == Mode::Volume {
-            self.split[1].resolve(parent)?
+            self.split[1].resolve(parent)
         } else {
-            self.plan.viewport(parent)?
+            self.plan.viewport(parent)
         };
+        let Some(plan) = plan else { return changed };
         let mut nav = self.navigation.get();
         let zoom = nav
             .zoom()
             .max(4.0)
             .max(self.size[0].max(self.size[1]) / 12.0);
         let moved = nav.focus_at(plan, cell.map(|n| n as f32 + 0.5), zoom);
-        let changed = self.selected.replace(Some(cell)) != Some(cell);
         self.navigation.set(nav);
-        if self.mode == Mode::Volume {
-            self.show(Mode::Split);
-            return Some(());
-        }
-        (moved || changed).then_some(())
+        moved || changed
     }
 }
 
@@ -95,6 +98,16 @@ impl Outline {
         Self { sides, cell: None }
     }
 
+    // Attach after building the picking list. The frame must never intercept
+    // clicks on a portal, even if the ray grazes one of its edges.
+    pub fn add_volume(&self, world: &mut World, model: ModelHandle) {
+        for edge in self.sides {
+            world
+                .entity_mut(edge)
+                .insert((Model3d::new(model), Transform3d::from_translation([0.0; 3])));
+        }
+    }
+
     pub fn sync(&mut self, world: &mut World, cell: Option<[u32; 2]>) {
         if self.cell == cell {
             return;
@@ -102,10 +115,14 @@ impl Outline {
         let offsets = [[0.50, 0.03], [0.50, 0.97], [0.03, 0.50], [0.97, 0.50]];
         for (edge, [x, y]) in self.sides.into_iter().zip(offsets) {
             let mask = if let Some([col, row]) = cell {
-                world
-                    .get_mut::<Sprite2d>(edge)
-                    .expect("plan outline")
-                    .position = [col as f32 + x, row as f32 + y];
+                let at = [col as f32 + x, row as f32 + y];
+                let mut sprite = world.get_mut::<Sprite2d>(edge).expect("plan outline");
+                sprite.position = at;
+                let [w, d] = sprite.size;
+                if let Some(mut transform) = world.get_mut::<Transform3d>(edge) {
+                    *transform = Transform3d::from_translation([at[0], 0.15, at[1]])
+                        .with_scale([w, 0.10, d]);
+                }
                 ViewMask::BASE
             } else {
                 ViewMask::NONE

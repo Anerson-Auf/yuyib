@@ -174,7 +174,7 @@ pub(super) fn rectangles(mut cells: Vec<bool>, width: usize) -> Vec<[usize; 4]> 
     rectangles
 }
 
-fn material(models: &mut Assets<Model>, rgb: [f32; 3]) -> Result<ModelHandle> {
+pub(super) fn material(models: &mut Assets<Model>, rgb: [f32; 3]) -> Result<ModelHandle> {
     let mut model = Model::cube(0.5)?;
     let [r, g, b] = rgb;
     let index = model.add_material(

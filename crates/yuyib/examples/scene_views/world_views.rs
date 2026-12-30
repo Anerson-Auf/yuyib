@@ -11,6 +11,7 @@ use std::{
 };
 use yuyib::{
     app::{Application, ViewError, ViewLayer, ViewRect, WindowEventContext},
+    profile_2d::world_file::Location,
     render::RenderFrame,
 };
 
@@ -28,7 +29,8 @@ struct Page {
 struct Pages {
     floors: Vec<Page>,
     current: usize,
-    steps: Option<usize>,
+    route: Vec<Location>,
+    step: Option<usize>,
 }
 
 impl Pages {
@@ -38,9 +40,14 @@ impl Pages {
     }
 
     fn title(&self) -> String {
-        let steps = self
-            .steps
-            .map_or_else(String::new, |n| format!("    Шагов  {n}"));
+        let steps = match (self.route.len().checked_sub(1), self.step) {
+            (Some(last), Some(i)) => {
+                let (_, [x, y]) = self.route[i];
+                format!("    Шаг {i} / {last}  ({x}, {y})    Пробел и Backspace")
+            }
+            (Some(last), None) => format!("    Шагов  {last}    Пробел   маршрут"),
+            _ => String::new(),
+        };
         let action = self.selected_exit().map_or_else(
             || "ЛКМ по синей метке".to_owned(),
             |(i, [x, y])| format!("Enter   переход на {} ({x}, {y})", self.floors[i].id),
@@ -54,38 +61,69 @@ impl Pages {
         )
     }
 
+    fn switch(&mut self, next: usize) -> &mut Controls {
+        let here = &mut self.floors[self.current].controls;
+        here.panning = false;
+        let pointer = here.pointer;
+        self.current = next;
+        let controls = &mut self.floors[next].controls;
+        controls.panning = false;
+        controls.pointer = pointer;
+        controls
+    }
+
+    fn land(&mut self, at: Location, view: RenderViewport, mode: Mode) {
+        let (floor, cell) = at;
+        let c = self.switch(floor);
+        c.show(mode);
+        c.select_cell(view, cell);
+        let mut orbit = c.orbit.get();
+        orbit.center = cell.map(|n| n as f32 + 0.5);
+        orbit.zoom = orbit.zoom.max(2.4);
+        c.orbit.set(orbit);
+    }
+
+    // Scrub the authored path. Rewinding never creates a reverse exit.
+    fn seek(&mut self, index: usize, view: RenderViewport) -> bool {
+        let Some(&at) = self.route.get(index) else {
+            return false;
+        };
+        let mode = self.floors[self.current].controls.mode;
+        self.land(at, view, mode);
+        self.step = Some(index);
+        true
+    }
+
     fn change(&mut self, code: KeyCode, parent: Option<RenderViewport>) -> bool {
-        let here = &self.floors[self.current];
         let last = self.floors.len() - 1;
-        let (next, landing) = match code {
-            KeyCode::PageUp => ((self.current + 1).min(last), None),
-            KeyCode::PageDown => (self.current.saturating_sub(1), None),
+        let next = match code {
+            KeyCode::Space | KeyCode::Backspace => {
+                let Some(view) = parent else { return false };
+                let step = if code == KeyCode::Space {
+                    Some(self.step.map_or(0, |i| i + 1))
+                } else {
+                    self.step.unwrap_or(self.route.len()).checked_sub(1)
+                };
+                return step.is_some_and(|i| self.seek(i, view));
+            }
+            KeyCode::PageUp => (self.current + 1).min(last),
+            KeyCode::PageDown => self.current.saturating_sub(1),
             KeyCode::Enter => {
                 let Some((to, cell)) = self.selected_exit() else {
                     return false;
                 };
                 let Some(viewport) = parent else { return false };
-                (to, Some((viewport, cell)))
+                self.step = None;
+                self.land((to, cell), viewport, Mode::Split);
+                return true;
             }
             _ => return false,
         };
         if next == self.current {
             return false;
         }
-        let cursor = here.controls.pointer;
-        self.floors[self.current].controls.panning = false;
-        self.current = next;
-        let controls = &mut self.floors[next].controls;
-        controls.panning = false;
-        controls.pointer = cursor;
-        if let Some((view, cell)) = landing {
-            controls.show(Mode::Split);
-            controls.select_cell(view, cell);
-            let mut orbit = controls.orbit.get();
-            orbit.center = cell.map(|n| n as f32 + 0.5);
-            orbit.zoom = orbit.zoom.max(2.4);
-            controls.orbit.set(orbit);
-        }
+        self.step = None;
+        self.switch(next);
         true
     }
 
@@ -97,10 +135,16 @@ impl Pages {
     ) {
         if let WindowEvent::KeyboardInput { event, .. } = event
             && event.state.is_pressed()
-            && let Some(code @ (KeyCode::PageUp | KeyCode::PageDown | KeyCode::Enter)) =
-                navigation::command(event.physical_key, &event.logical_key)
+            && let Some(
+                code @ (KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Enter
+                | KeyCode::Space
+                | KeyCode::Backspace),
+            ) = navigation::command(event.physical_key, &event.logical_key)
         {
-            if !event.repeat && self.change(code, parent.get()) {
+            let scrub = matches!(code, KeyCode::Space | KeyCode::Backspace);
+            if (!event.repeat || scrub) && self.change(code, parent.get()) {
                 ctx.set_title(&self.title());
                 ctx.request_redraw();
             }
@@ -109,6 +153,7 @@ impl Pages {
         let selection = self.floors[self.current].controls.selected.get();
         self.floors[self.current].controls.event(parent, event, ctx);
         if self.floors[self.current].controls.selected.get() != selection {
+            self.step = None;
             ctx.set_title(&self.title());
         }
     }
@@ -160,13 +205,15 @@ impl WorldPreview {
     pub fn new(building: Building, mode: Mode) -> Result<Self> {
         let mut floors = Vec::new();
         let mut pairs = Vec::new();
-        for level in building.levels {
+        for mut level in building.levels {
+            let frame = super::map::material(&mut level.map.models, [0.03, 0.94, 1.0])?;
             let Preview {
-                world,
+                mut world,
                 layers,
                 mut controls,
                 outline,
             } = Preview::new(level.map, mode)?;
+            outline.add_volume(&mut world, frame);
             controls.exits = level.exits;
             floors.push(Page {
                 id: level.id,
@@ -179,7 +226,8 @@ impl WorldPreview {
         let pages = Pages {
             floors,
             current: building.current,
-            steps: building.steps,
+            route: building.route,
+            step: None,
         };
         let mut layers = ViewLayers::default();
         layers.add(
@@ -191,6 +239,25 @@ impl WorldPreview {
             },
         )?;
         Ok(Self { pages, layers })
+    }
+
+    pub fn start(&mut self, step: Option<usize>) -> Result<()> {
+        let p = &mut self.pages;
+        let last = p.route.len().checked_sub(1);
+        if let Some(i) = step {
+            let end = last.ok_or("--step requires a world route")?;
+            if !p.seek(i, RenderViewport::new(0, 0, WIDTH, HEIGHT)?) {
+                return Err(format!("step {i} outside 0..={end}").into());
+            }
+            let (_, [x, y]) = p.route[i];
+            println!("Route step {i} of {end} at {x},{y}");
+        }
+        let current = &p.floors[p.current].id;
+        println!("Level {current} of {} floors", p.floors.len());
+        if let Some(steps) = last {
+            println!("Route length {steps} steps");
+        }
+        Ok(())
     }
 
     pub fn capture(&mut self, target: &mut OffscreenRenderer) -> Result<Vec<u8>> {

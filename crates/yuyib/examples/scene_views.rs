@@ -48,12 +48,13 @@ const CLEAR: ClearColor = ClearColor::linear(0.009, 0.016, 0.027, 1.0);
 const HELP: &str =
     "scene_views [map.tmx|map.ypack] [--mode split|2d|3d] [--route x,y x,y] [--headless] [--output new.png]
 scene_views [map.tmx] --pack new.ypack
-scene_views <levels.yworld|world.zip> [--level id] [--mode split|2d|3d] [--headless] [--output new.png]
+scene_views <levels.yworld|world.zip> [--level id|--step n] [--mode split|2d|3d] [--headless] [--output new.png]
 ZIP support requires the world-bundle feature.
 Without a path, use bundled examples/levels.yworld when present.
 --pack and --route use examples/survey.tmx by default.
 PageUp/PageDown change floors. Click a blue exit in either view and press Enter.
 Purple tiles mark arrivals without a return link.
+Space/Backspace inspect route steps in either direction. --step 0 starts at the first cell.
 Tab cycles views, Home resets both cameras, Esc exits. Scroll over a view to zoom.
 2D: right-drag or WASD to pan, +/- to zoom, left-click a point to focus 3D.
 3D: click geometry to locate the tile on the plan. Left/Right orbit, Up/Down zoom.";
@@ -259,7 +260,7 @@ impl Preview {
         ];
         let orbit = Rc::new(Cell::new(Orbit::initial(size)));
         let camera = Rc::clone(&orbit);
-        let scene3d = Game3dScene::new(".", Game3dSceneConfig::new(map::MAX_MODELS)?)?
+        let scene3d = Game3dScene::new(".", Game3dSceneConfig::new(map::MAX_MODELS + 4)?)?
             .with_view_mask(ViewMask::BASE);
         let volume = layers.add(
             "volume",
@@ -385,13 +386,21 @@ fn main() -> Result<()> {
     let mut package = None;
     let mut route = None;
     let mut level = None;
+    let mut step = None;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
             return Ok(());
         } else if arg == "--route" && route.is_none() {
             route = Some(route::Query::parse(&mut args)?);
-        } else if arg == "--level" && level.is_none() {
+        } else if arg == "--step" && step.is_none() && level.is_none() {
+            step = Some(
+                args.next()
+                    .and_then(|v| v.into_string().ok())
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .ok_or("expected a nonnegative step index")?,
+            );
+        } else if arg == "--level" && level.is_none() && step.is_none() {
             level = Some(args.next().and_then(|v| v.into_string().ok()).ok_or(HELP)?);
         } else if arg == "--pack" && package.is_none() {
             package = Some(PathBuf::from(args.next().ok_or(HELP)?));
@@ -425,7 +434,7 @@ fn main() -> Result<()> {
         None => sample(package.is_none() && route.is_none())?,
     };
     if let Some(output) = package {
-        if headless || mode.is_some() || route.is_some() || level.is_some() {
+        if headless || mode.is_some() || route.is_some() || level.is_some() || step.is_some() {
             return Err(HELP.into());
         }
         let length = pack::publish(&path, &output)?;
@@ -441,19 +450,15 @@ fn main() -> Result<()> {
             return Err("set route in the world manifest".into());
         }
         let building = world_file::load(&path, level.as_deref())?;
-        let current = &building.levels[building.current].id;
-        println!("Level {current} of {} floors", building.levels.len());
-        if let Some(steps) = building.steps {
-            println!("Route length {steps} steps");
-        }
         let mut preview = world_views::WorldPreview::new(building, mode)?;
+        preview.start(step)?;
         if !headless {
             return preview.run();
         }
         preview.capture(&mut OffscreenRenderer::new(WIDTH, HEIGHT)?)?
     } else {
-        if level.is_some() {
-            return Err("--level requires a .yworld manifest or world ZIP".into());
+        if level.is_some() || step.is_some() {
+            return Err("--level and --step require a .yworld manifest or world ZIP".into());
         }
         let mut preview = Preview::new(map::Map::load(&path, route)?, mode)?;
         if !headless {

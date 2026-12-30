@@ -10,7 +10,7 @@ fn parse(value: &Value) -> Result<Manifest> {
     Ok(Manifest::parse(&serde_json::to_vec(value)?)?)
 }
 
-fn plan(value: &Value) -> Result<(Vec<Overlay>, Option<usize>)> {
+fn plan(value: &Value) -> Result<(Vec<Overlay>, Vec<Location>)> {
     let manifest = parse(value)?;
     let mut grids = Vec::new();
     for level in &manifest.levels {
@@ -65,8 +65,8 @@ fn accepts_only_local_bounded_maps_and_unambiguous_ids() -> Result<()> {
         [1, 1],
         &yuyib::game_2d::TileCollision2d::new([1, 1], vec![false])?,
     )?;
-    let (levels, steps) = overlays(ok.plan(&[("а_1-А", &empty)])?)?;
-    assert_eq!(steps, None);
+    let (levels, cells) = overlays(ok.plan(&[("а_1-А", &empty)])?)?;
+    assert!(cells.is_empty());
     assert!(levels[0].pins.is_empty() && levels[0].path.is_empty());
 
     assert!(Manifest::parse(&vec![b' '; MAX_FILE + 1]).is_err());
@@ -94,8 +94,10 @@ fn accepts_only_local_bounded_maps_and_unambiguous_ids() -> Result<()> {
 #[test]
 fn changing_floors_splits_the_upper_route_at_the_wall() -> Result<()> {
     let mut source: Value = serde_json::from_slice(EXAMPLE)?;
-    let (views, steps) = plan(&source)?;
-    assert_eq!(steps, Some(35));
+    let (views, cells) = plan(&source)?;
+    assert_eq!(cells.len(), 36);
+    assert_eq!(cells.first(), Some(&(1, [3, 5])));
+    assert_eq!(cells.last(), Some(&(1, [13, 5])));
     assert_eq!(views[0].pins, BTreeSet::from([[4, 14], [21, 14]]));
     assert_eq!(views[1].pins, BTreeSet::from([[6, 5], [10, 5]]));
     assert_eq!(views[1].exits.len(), 1);
@@ -114,7 +116,7 @@ fn changing_floors_splits_the_upper_route_at_the_wall() -> Result<()> {
     source["route"]["goal"]["cell"] = json!([3, 5]);
     assert!(plan(&source).is_err());
     source["portals"][1]["two_way"] = json!(true);
-    assert_eq!(plan(&source)?.1, Some(35));
+    assert_eq!(plan(&source)?.1.len(), 36);
     Ok(())
 }
 
@@ -140,8 +142,8 @@ fn incomplete_routes_and_invalid_transfers_fail_before_drawing() -> Result<()> {
     }
     let mut pins = source.clone();
     pins.as_object_mut().unwrap().remove("route");
-    let (views, steps) = plan(&pins)?;
-    assert!(steps.is_none());
+    let (views, cells) = plan(&pins)?;
+    assert!(cells.is_empty());
     assert!(views.iter().all(|v| v.path.is_empty() && v.pins.len() == 2));
     Ok(())
 }

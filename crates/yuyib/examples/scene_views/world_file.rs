@@ -7,7 +7,7 @@ use super::{
 
 use std::{collections::BTreeSet, path::Path};
 use yuyib::profile_2d::{
-    world_file::{Cell, MAX_FILE, Manifest, Plan},
+    world_file::{Cell, Location, MAX_FILE, Manifest, Plan},
     world_maps::LoadedWorld,
 };
 
@@ -32,11 +32,10 @@ pub(super) struct Floor {
 pub(super) struct Building {
     pub levels: Vec<Floor>,
     pub current: usize,
-    pub steps: Option<usize>,
+    pub route: Vec<Location>,
 }
 
-fn overlays(plan: Plan) -> Result<(Vec<Overlay>, Option<usize>)> {
-    let steps = plan.steps();
+fn overlays(plan: Plan) -> Result<(Vec<Overlay>, Vec<Location>)> {
     let mut paths = (0..plan.floors.len())
         .map(|_| Vec::new())
         .collect::<Vec<_>>();
@@ -55,7 +54,7 @@ fn overlays(plan: Plan) -> Result<(Vec<Overlay>, Option<usize>)> {
             path,
         })
         .collect();
-    Ok((views, steps))
+    Ok((views, plan.route.unwrap_or_default()))
 }
 
 fn read_input(path: &Path) -> Result<LoadedWorld> {
@@ -87,7 +86,7 @@ pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
     } = read_input(path)?;
     let first = initial.or_else(|| manifest.route.as_ref().map(|r| r.start.level.as_str()));
     let current = first.map_or(Ok(0), |id| manifest.index(id))?;
-    let (overlays, steps) = overlays(plan)?;
+    let (overlays, route) = overlays(plan)?;
     let mut levels = Vec::new();
     let mut entities = 0;
     for ((level, src), mut overlay) in manifest.levels.into_iter().zip(inputs).zip(overlays) {
@@ -111,6 +110,6 @@ pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
     Ok(Building {
         levels,
         current,
-        steps,
+        route,
     })
 }

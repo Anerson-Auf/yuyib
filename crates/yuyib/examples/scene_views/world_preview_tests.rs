@@ -31,6 +31,102 @@ fn volume_point(c: &Controls, view: RenderViewport, cell: [u32; 2]) -> Result<[f
 }
 
 #[test]
+fn the_cursor_preserves_the_mode_and_rewinds_one_way_transfers_for_inspection() -> Result<()> {
+    let vp = RenderViewport::new(73, 9, 1001, 641)?;
+    for mode in [Mode::Split, Mode::Volume, Mode::Plan] {
+        let mut scene = WorldPreview::new(load(example(), None)?, mode)?;
+        assert!(scene.start(Some(36)).is_err());
+        let p = &mut scene.pages;
+        assert!(!p.change(KeyCode::Space, None));
+        assert_eq!(p.step, None);
+        for i in 0..=35 {
+            assert!(p.change(KeyCode::Space, Some(vp)));
+            let (level, cell) = p.route[i];
+            assert_eq!(p.step, Some(i));
+            assert_eq!(p.current, level);
+            let c = &p.floors[level].controls;
+            assert!(c.mode == mode);
+            assert_eq!(c.selected.get(), Some(cell));
+            assert_eq!(c.orbit.get().center, cell.map(|n| n as f32 + 0.5));
+            if i == 32 {
+                assert_eq!((level, cell), (1, [10, 5]));
+                assert!(!p.change(KeyCode::Enter, Some(vp)));
+            }
+        }
+        assert!(!p.change(KeyCode::Space, Some(vp)));
+        assert!(p.title().contains("35 / 35  (13, 5)"));
+        for i in (0..35).rev() {
+            assert!(p.change(KeyCode::Backspace, Some(vp)));
+            assert_eq!(p.step, Some(i));
+            if i == 31 {
+                assert_eq!(p.current, 0);
+                assert_eq!(p.selected_exit(), Some((1, [10, 5])));
+            }
+        }
+        assert!(!p.change(KeyCode::Backspace, Some(vp)));
+        assert!(p.change(KeyCode::PageDown, Some(vp)));
+        assert_eq!(p.step, None);
+        assert!(p.change(KeyCode::Backspace, Some(vp)));
+        assert_eq!(p.step, Some(35));
+        assert!(p.seek(3, vp));
+        assert!(p.change(KeyCode::Enter, Some(vp)));
+        assert_eq!(p.step, None);
+        assert_eq!(p.current, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn no_trip_and_a_zero_step_trip_are_distinct() -> Result<()> {
+    let vp = RenderViewport::new(0, 0, 600, 400)?;
+    let mut scene = WorldPreview::new(load(example(), None)?, Mode::Split)?;
+    scene.pages.route.clear();
+    assert!(scene.start(Some(0)).is_err());
+    assert!(!scene.pages.change(KeyCode::Space, Some(vp)));
+    assert!(!scene.pages.change(KeyCode::Backspace, Some(vp)));
+    scene.pages.route.push((1, [3, 5]));
+    scene.start(Some(0))?;
+    assert_eq!(scene.pages.step, Some(0));
+    assert!(!scene.pages.change(KeyCode::Space, Some(vp)));
+    assert!(!scene.pages.change(KeyCode::Backspace, Some(vp)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn both_cameras_mark_the_same_step_and_return_to_identical_pixels() -> Result<()> {
+    let mut scene = WorldPreview::new(load(example(), None)?, Mode::Split)?;
+    let (w, h) = (1001, 641);
+    let vp = RenderViewport::new(0, 0, w, h)?;
+    let mut gpu = OffscreenRenderer::new(w, h)?;
+    assert!(scene.pages.seek(3, vp));
+    let before = scene.capture(&mut gpu)?;
+    assert!(scene.pages.change(KeyCode::Space, Some(vp)));
+    let marked = scene.capture(&mut gpu)?;
+    let c = &scene.pages.floors[0].controls;
+    let split = c.plan.viewport(vp).unwrap().x() as usize;
+    assert_eq!(c.selected.replace(None), Some([4, 14]));
+    let plain = scene.capture(&mut gpu)?;
+    let mut cyan = [0; 2];
+    for (i, (a, b)) in marked
+        .chunks_exact(4)
+        .zip(plain.chunks_exact(4))
+        .enumerate()
+    {
+        if a != b && a[0] < 50 && a[1] > 120 && a[2] > 135 {
+            cyan[usize::from(i % w as usize >= split)] += 1;
+        }
+    }
+    eprintln!("Route outline pixels {cyan:?}");
+    assert!(cyan.iter().all(|n| *n > 40), "{cyan:?}");
+    assert!(scene.pages.change(KeyCode::Backspace, Some(vp)));
+    assert!(before == scene.capture(&mut gpu)?);
+    assert!(scene.pages.change(KeyCode::Space, Some(vp)));
+    assert!(marked == scene.capture(&mut gpu)?);
+    Ok(())
+}
+
+#[test]
 fn choose_initial_level_and_keep_each_floors_cameras_on_its_page() -> Result<()> {
     assert!(load(example(), Some("Missing")).is_err());
     let mut scene = WorldPreview::new(load(example(), Some("Тоннель"))?, Mode::Volume)?;
@@ -58,6 +154,12 @@ fn choose_initial_level_and_keep_each_floors_cameras_on_its_page() -> Result<()>
         (KeyCode::Numpad9, NamedKey::PageUp, KeyCode::PageUp),
         (KeyCode::Numpad3, NamedKey::PageDown, KeyCode::PageDown),
         (KeyCode::NumpadEnter, NamedKey::Enter, KeyCode::Enter),
+        (KeyCode::NumpadEnter, NamedKey::Space, KeyCode::Space),
+        (
+            KeyCode::NumpadEnter,
+            NamedKey::Backspace,
+            KeyCode::Backspace,
+        ),
     ] {
         assert_eq!(
             navigation::command(PhysicalKey::Code(physical), &Key::Named(named)),
@@ -73,7 +175,7 @@ fn plan_clicks_follow_links_in_the_declared_direction_only() -> Result<()> {
     let p = &mut scene.pages;
     let vp = RenderViewport::new(81, 27, 1001, 641)?;
     assert_eq!(p.current, 1);
-    assert_eq!(p.steps, Some(35));
+    assert_eq!(p.route.len(), 36);
     assert!(!p.change(KeyCode::Enter, Some(vp)));
     let c = &mut p.floors[1].controls;
     let exit = plan_point(c, vp, [6, 5])?;
