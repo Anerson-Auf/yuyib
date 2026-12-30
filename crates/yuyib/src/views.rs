@@ -75,6 +75,10 @@ impl ViewLayer<World> for SceneView2d {
     ) -> Result<(), Self::Error> {
         self.scene.draw_snapshot(frame, &snapshot).map(|_| ())
     }
+
+    fn needs_redraw(&self) -> bool {
+        self.scene.can_upload_pending()
+    }
 }
 
 /// A model layer with a shared immutable asset store and its own render caches.

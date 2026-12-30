@@ -172,3 +172,47 @@ fn pbr_keeps_distinct_transforms_and_colors_until_submit() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn on_demand_views_drain_uploads_without_spinning_on_a_full_cache() -> Result<()> {
+    use yuyib::{
+        assets::Assets,
+        game_2d::{Game2dScene, Game2dSceneConfig, TextureCacheConfig2d},
+        image::{DecodePolicy, decode_bytes},
+    };
+    let mut gpu = OffscreenRenderer::new(72, 48)?;
+    let png = encode_png_rgba8(1, 1, &[255; 4])?;
+    for (capacity, expected) in [(3, [true, true, false]), (2, [true, false, false])] {
+        let mut scene = Game2dScene::new(Game2dSceneConfig {
+            texture_cache: TextureCacheConfig2d::new(capacity, 12, 4)?,
+            ..Default::default()
+        });
+        let mut textures = Assets::new();
+        for _ in 0..3 {
+            let image = decode_bytes(&png, DecodePolicy::default())?;
+            let texture = textures.insert(image.texture().clone());
+            scene.queue_texture(texture, image)?;
+        }
+        let mut layers = ViewLayers::default();
+        let view = layers.add("plan", ViewRect::FULL, SceneView2d::new(scene))?;
+        let mut world = World::new();
+        for (visible, requested) in [
+            (true, expected[0]),
+            (false, false),
+            (true, expected[1]),
+            (true, expected[2]),
+        ] {
+            view.set_visible(visible);
+            let mut draw = Ok(());
+            gpu.render_frame(CLEAR, |frame| {
+                draw = layers
+                    .prepare(&mut world, frame.viewport())
+                    .and_then(|()| layers.draw(frame));
+            });
+            draw?;
+            assert_eq!(layers.needs_redraw(), requested);
+        }
+    }
+    Ok(())
+}

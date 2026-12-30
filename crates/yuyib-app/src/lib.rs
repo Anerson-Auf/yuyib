@@ -2539,7 +2539,7 @@ impl ApplicationHandler for ApplicationHost {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        let context = self.dispatch_window_event_hook(&event);
+        let mut context = self.dispatch_window_event_hook(&event);
         if !self.apply_cursor_request(event_loop, &context) {
             return;
         }
@@ -2563,15 +2563,11 @@ impl ApplicationHandler for ApplicationHost {
             return;
         }
         #[cfg(feature = "ui")]
-        let context = {
-            let mut context = context;
-            if let Some(ui) = &mut self.application.ui
-                && ui.handle_window_event(&event)
-            {
-                context.request_redraw();
-            }
-            context
-        };
+        if let Some(ui) = &mut self.application.ui
+            && ui.handle_window_event(&event)
+        {
+            context.request_redraw();
+        }
         let close_requested = matches!(event, WindowEvent::CloseRequested);
         match event {
             WindowEvent::CloseRequested => {
@@ -2711,11 +2707,15 @@ impl ApplicationHandler for ApplicationHost {
                             }
                         }
                     }
-                    if let Some(stack) = views
-                        && let Err(error) = stack.draw(frame)
-                    {
-                        view_error = Some(error);
-                        return;
+                    if let Some(stack) = views {
+                        match stack.draw(frame) {
+                            Ok(true) => context.request_redraw(),
+                            Ok(false) => {}
+                            Err(error) => {
+                                view_error = Some(error);
+                                return;
+                            }
+                        }
                     }
                     if let Some(callback) = on_render {
                         callback(frame);

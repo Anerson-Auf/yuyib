@@ -76,6 +76,11 @@ pub trait ViewLayer<S>: 'static {
         frame: &mut RenderFrame<'_>,
         snapshot: Self::Snapshot,
     ) -> Result<(), Self::Error>;
+
+    /// Ask an on-demand host for another frame if drawing can make progress.
+    fn needs_redraw(&self) -> bool {
+        false
+    }
 }
 
 type Cause = Box<dyn Error + Send + Sync>;
@@ -208,6 +213,7 @@ trait Slot<S> {
     fn extract(&mut self, source: &mut S, view: RenderViewport) -> Result<(), Cause>;
     fn draw(&mut self, frame: &mut RenderFrame<'_>) -> Result<(), Cause>;
     fn clear(&mut self);
+    fn needs_redraw(&self) -> bool;
 }
 
 struct TypedSlot<S, L: ViewLayer<S>> {
@@ -228,6 +234,9 @@ impl<S, L: ViewLayer<S>> Slot<S> for TypedSlot<S, L> {
     fn clear(&mut self) {
         self.snapshot = None;
     }
+    fn needs_redraw(&self) -> bool {
+        self.layer.needs_redraw()
+    }
 }
 
 /// Ordered views over one CPU source. A source may be an ECS world, a document,
@@ -237,6 +246,7 @@ pub struct ViewLayers<S> {
     slots: Vec<Box<dyn Slot<S>>>,
     active: Vec<(usize, RenderViewport)>,
     prepared: Option<RenderViewport>,
+    redraw: bool,
 }
 
 impl<S> Default for ViewLayers<S> {
@@ -246,6 +256,7 @@ impl<S> Default for ViewLayers<S> {
             slots: Vec::new(),
             active: Vec::new(),
             prepared: None,
+            redraw: false,
         }
     }
 }
@@ -305,6 +316,7 @@ impl<S: 'static> ViewLayers<S> {
     /// # Errors
     /// A source error drops every pending snapshot, including earlier views.
     pub fn prepare(&mut self, source: &mut S, parent: RenderViewport) -> Result<(), ViewError> {
+        self.redraw = false;
         self.discard();
         self.active.extend(
             self.layout
@@ -330,8 +342,19 @@ impl<S: 'static> ViewLayers<S> {
     /// The stack must be prepared again even after a failed draw.
     pub fn draw(&mut self, frame: &mut RenderFrame<'_>) -> Result<(), ViewError> {
         let result = self.draw_once(frame);
+        self.redraw = result.is_ok()
+            && self
+                .active
+                .iter()
+                .any(|&(i, _)| self.slots[i].needs_redraw());
         self.discard();
         result
+    }
+
+    /// True if a view drawn in the last successful frame requested more work.
+    #[must_use]
+    pub const fn needs_redraw(&self) -> bool {
+        self.redraw
     }
 
     fn draw_once(&mut self, frame: &mut RenderFrame<'_>) -> Result<(), ViewError> {
@@ -355,7 +378,7 @@ impl<S: 'static> ViewLayers<S> {
 
 pub(super) trait LayerHost {
     fn prepare(&mut self, parent: RenderViewport) -> Result<(), ViewError>;
-    fn draw(&mut self, frame: &mut RenderFrame<'_>) -> Result<(), ViewError>;
+    fn draw(&mut self, frame: &mut RenderFrame<'_>) -> Result<bool, ViewError>;
 }
 
 struct Host<S, T, F> {
@@ -372,8 +395,9 @@ impl<S: 'static, T, F: FnMut(&mut T) -> &mut S> LayerHost for Host<S, T, F> {
             .map_err(|_| ViewError::SourceBorrowed)?;
         self.layers.prepare((self.project)(&mut state), parent)
     }
-    fn draw(&mut self, frame: &mut RenderFrame<'_>) -> Result<(), ViewError> {
-        self.layers.draw(frame)
+    fn draw(&mut self, frame: &mut RenderFrame<'_>) -> Result<bool, ViewError> {
+        self.layers.draw(frame)?;
+        Ok(self.layers.needs_redraw())
     }
 }
 

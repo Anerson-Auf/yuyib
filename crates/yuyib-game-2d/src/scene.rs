@@ -345,6 +345,13 @@ impl Game2dScene {
         self.pending.len()
     }
 
+    /// Whether a new draw can upload at least one queued image without eviction.
+    #[must_use]
+    pub fn can_upload_pending(&self) -> bool {
+        !self.pending.is_empty()
+            && self.resident.len() < self.config.texture_cache.max_resident_textures
+    }
+
     /// Extracts visible ECS sprites and tiles, uploads bounded texture work and draws.
     ///
     /// Tiles win equal-layer ties before ordinary sprites. Within each source,

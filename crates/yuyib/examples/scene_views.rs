@@ -243,20 +243,22 @@ impl Preview {
     fn run(self) -> Result<()> {
         let mut controls = self.controls;
         let mut pointer = None;
-        let mut parent = RenderViewport::new(0, 0, WIDTH, HEIGHT).ok();
+        let parent = Rc::new(Cell::new(None));
+        let displayed = Rc::clone(&parent);
         Game::new().world(self.world).view_layers(self.layers)
             .render_loop(RenderLoop::OnDemand)
             .window(WindowConfig {
                 title: "Yuyib   2D / 3D     Tab   смена вида     Стрелки   поворот и масштаб     Клик по плану   приблизить     Home   сброс".into(),
                 width: WIDTH, height: HEIGHT, ..Default::default()
             }).clear_color(CLEAR)
+            .on_render(move |frame| displayed.set(Some(frame.viewport())))
             .on_window_event(move |event, ctx| {
                 match event {
                     WindowEvent::CursorMoved { position, .. } => pointer = Some([position.x, position.y]),
                     WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => pointer = None,
-                    WindowEvent::Resized(size) => parent = RenderViewport::new(0, 0, size.width, size.height).ok(),
+                    WindowEvent::Resized(_) => parent.set(None),
                     WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                        if let Some((view, point)) = parent.zip(pointer)
+                        if let Some((view, point)) = parent.get().zip(pointer)
                             && controls.focus(view, point).is_some() {
                             ctx.request_redraw();
                         }
