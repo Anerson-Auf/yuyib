@@ -6,10 +6,7 @@
 //! [`FreeCameraConfig3d`] / [`CharacterFollowCamera3d`]). Defaults match
 //! common FPS/third-person expectations: `W` forward, `Space` jump, mouse look.
 
-use winit::{
-    event::WindowEvent,
-    keyboard::KeyCode,
-};
+use winit::{event::WindowEvent, keyboard::KeyCode};
 
 use yuyib_gameplay::ActionId;
 use yuyib_physics::Vec2;
@@ -73,6 +70,19 @@ impl Default for PlayerCharacterBindings3d {
 
 impl PlayerCharacterBindings3d {
     /// Builds a [`KeyboardActionMap`] with unique physical-key ownership.
+    /// Use the same defaults as the starting point for a saved profile.
+    ///
+    /// ```
+    /// use yuyib_input::{
+    ///     GamepadButton, InputControl, InputProfile, PlayerCharacterBindings3d, player_actions,
+    /// };
+    ///
+    /// let map = PlayerCharacterBindings3d::default().keyboard_map()?;
+    /// let mut profile = InputProfile::from_keyboard(&map)?;
+    /// profile.bind(InputControl::Button(GamepadButton::South), player_actions::JUMP)?;
+    /// assert_eq!(profile.bindings().len(), map.bindings().len() + 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -294,7 +304,9 @@ impl PlayerCharacterControls3d {
     /// # Errors
     ///
     /// Returns config or binding map failures.
-    pub fn new(config: PlayerCharacterControlConfig3d) -> Result<Self, PlayerCharacterControlError3d> {
+    pub fn new(
+        config: PlayerCharacterControlConfig3d,
+    ) -> Result<Self, PlayerCharacterControlError3d> {
         config.validate()?;
         let map = config.bindings.keyboard_map()?;
         Ok(Self {
