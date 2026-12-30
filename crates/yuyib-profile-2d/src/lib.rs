@@ -11,20 +11,22 @@
 
 #![forbid(unsafe_code)]
 
-mod camera_director;
-mod camera_follow;
-mod level_nav;
-mod location_stack;
-mod map_camera;
-#[cfg(feature = "character-2d")]
-mod platformer_playable;
-mod playable_loop;
 #[cfg(feature = "world-bundle")]
 pub mod world_bundle;
 #[cfg(feature = "world-file")]
 pub mod world_file;
 #[cfg(feature = "world-maps")]
 pub mod world_maps;
+
+mod camera_director;
+mod camera_follow;
+mod level_nav;
+mod location_stack;
+mod map_camera;
+mod playable_loop;
+
+#[cfg(feature = "character-2d")]
+mod platformer_playable;
 
 pub use camera_director::{CameraCut2d, CameraDirector2d};
 pub use camera_follow::{
@@ -36,11 +38,12 @@ pub use location_stack::{
     LocationStackError2d,
 };
 pub use map_camera::MapCamera2d;
+pub use playable_loop::{PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d};
+
 #[cfg(feature = "character-2d")]
 pub use platformer_playable::{
     PlatformerPlayable2d, PlatformerPlayableDesc2d, PlatformerPlayableError2d, physics_to_sprite,
 };
-pub use playable_loop::{PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d};
 
 use std::{error::Error, fmt, time::Duration};
 
