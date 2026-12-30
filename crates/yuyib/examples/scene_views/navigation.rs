@@ -1,5 +1,29 @@
 use super::{Controls, KeyCode, MapCamera2d, Mode, MouseButton, RenderViewport, WindowEvent};
-use yuyib::platform::winit::event::{MouseScrollDelta, TouchPhase};
+use yuyib::platform::winit::{
+    event::{MouseScrollDelta, TouchPhase},
+    keyboard::{Key, NamedKey, PhysicalKey},
+};
+
+// A Windows keypad position can produce a navigation command or a digit.
+// Keep WASD physical so panning works independently of the text layout.
+pub(super) fn command(physical: PhysicalKey, logical: &Key) -> Option<KeyCode> {
+    if let Key::Named(name) = logical {
+        match name {
+            NamedKey::Home => return Some(KeyCode::Home),
+            NamedKey::ArrowUp => return Some(KeyCode::ArrowUp),
+            NamedKey::ArrowDown => return Some(KeyCode::ArrowDown),
+            NamedKey::ArrowLeft => return Some(KeyCode::ArrowLeft),
+            NamedKey::ArrowRight => return Some(KeyCode::ArrowRight),
+            NamedKey::Escape => return Some(KeyCode::Escape),
+            NamedKey::Tab => return Some(KeyCode::Tab),
+            _ => {}
+        }
+    }
+    match physical {
+        PhysicalKey::Code(code) => Some(code),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
 
 fn wheel_factor(delta: MouseScrollDelta) -> Option<f32> {
     let steps = match delta {

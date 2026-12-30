@@ -2,6 +2,7 @@ use super::*;
 use yuyib::platform::winit::{
     dpi::{PhysicalPosition, PhysicalSize},
     event::{DeviceId, ElementState, MouseScrollDelta, TouchPhase},
+    keyboard::PhysicalKey,
 };
 
 fn fixture() -> Result<map::Map> {
@@ -191,6 +192,35 @@ fn wheel(delta: MouseScrollDelta, phase: TouchPhase) -> WindowEvent {
         delta,
         phase,
     }
+}
+
+#[test]
+fn keypad_navigation_respects_num_lock_and_preserves_physical_pan_keys() {
+    use yuyib::platform::winit::keyboard::{Key, NamedKey};
+    for (pad, named, command) in [
+        (KeyCode::Numpad7, NamedKey::Home, KeyCode::Home),
+        (KeyCode::Numpad4, NamedKey::ArrowLeft, KeyCode::ArrowLeft),
+        (KeyCode::Numpad6, NamedKey::ArrowRight, KeyCode::ArrowRight),
+        (KeyCode::Numpad8, NamedKey::ArrowUp, KeyCode::ArrowUp),
+        (KeyCode::Numpad2, NamedKey::ArrowDown, KeyCode::ArrowDown),
+    ] {
+        let physical = PhysicalKey::Code(pad);
+        assert_eq!(
+            navigation::command(physical, &Key::Named(named)),
+            Some(command)
+        );
+        assert_eq!(
+            navigation::command(physical, &Key::Character("7".into())),
+            Some(pad)
+        );
+    }
+    assert_eq!(
+        navigation::command(
+            PhysicalKey::Code(KeyCode::KeyD),
+            &Key::Character("в".into())
+        ),
+        Some(KeyCode::KeyD)
+    );
 }
 
 #[test]

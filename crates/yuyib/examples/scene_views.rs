@@ -24,7 +24,7 @@ use yuyib::{
         WindowConfig,
         winit::{
             event::{MouseButton, WindowEvent},
-            keyboard::{KeyCode, PhysicalKey},
+            keyboard::KeyCode,
         },
     },
     profile_2d::{MapCamera2d, WorldBounds2d},
@@ -266,7 +266,7 @@ impl Preview {
                 }
                 match event {
                     WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                        if let PhysicalKey::Code(code) = event.physical_key {
+                        if let Some(code) = navigation::command(event.physical_key, &event.logical_key) {
                             if code == KeyCode::Escape {
                                 ctx.request_exit();
                             } else if (code != KeyCode::Tab || !event.repeat)
