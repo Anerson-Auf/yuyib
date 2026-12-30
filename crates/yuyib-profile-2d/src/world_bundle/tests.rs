@@ -233,6 +233,47 @@ fn one_profile_keeps_both_floors_live_and_follows_only_authored_exits() {
     );
 }
 
+#[test]
+fn rejected_arrival_keeps_the_floor_and_an_absent_exit_never_moves_the_actor() {
+    use crate::WorldScene2d;
+    use yuyib_game_2d::Game2dSceneConfig;
+    let mut scene =
+        WorldScene2d::from_bundle(&distinct_atlases(), [1., 1.], Game2dSceneConfig::default())
+            .unwrap();
+    let before = scene.active().mask;
+    let texture = scene.active().texture;
+    let actor = scene.profile_mut().world_mut().spawn_empty().id();
+    let rejected = scene.try_follow_exit([6, 5], |profile, floor, (index, cell)| {
+        assert_eq!((index, cell), (0, [4, 14]));
+        assert_ne!(floor.mask, before);
+        assert!(floor.nav.is_walkable(cell));
+        assert!(profile.world().entities().contains(actor));
+        Err::<(), _>("occupied")
+    });
+    assert_eq!(rejected, Err("occupied"));
+    assert_eq!(scene.active_id(), "Верх");
+    assert_eq!(scene.active().texture, texture);
+    assert_eq!(scene.active().mask, before);
+    let ok = scene.try_follow_exit([6, 5], |profile, floor, target| {
+        profile.world_mut().entity_mut(actor).insert(floor.mask);
+        Ok::<_, ()>(target)
+    });
+    assert_eq!(ok, Ok(Some((0, [4, 14]))));
+    assert_eq!(scene.active_id(), "Тоннель");
+    assert_eq!(
+        scene.profile().world().get::<yuyib_ecs::ViewMask>(actor),
+        Some(&scene.active().mask)
+    );
+    assert_eq!(scene.follow_exit([21, 14]), Some([10, 5]));
+    for cell in [[10, 5], [u32::MAX, 0]] {
+        assert_eq!(
+            scene.try_follow_exit::<(), ()>(cell, |_, _, _| panic!("unreachable transfer")),
+            Ok(None)
+        );
+        assert_eq!(scene.active_id(), "Верх");
+    }
+}
+
 fn distinct_atlases() -> Vec<u8> {
     let second = yuyib_image::encode_png_rgba8(64, 32, &[255; 64 * 32 * 4]).unwrap();
     let pack2 = cook_atlas_pack(

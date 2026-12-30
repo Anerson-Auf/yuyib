@@ -2,7 +2,7 @@
 
 use crate::{
     Game2dProfile, LevelNav2d, world_bundle,
-    world_file::{Cell, Manifest, Plan, WorldError},
+    world_file::{Cell, Location, Manifest, Plan, WorldError},
     world_maps::Terrain,
 };
 use std::collections::BTreeMap;
@@ -149,11 +149,36 @@ impl WorldScene2d {
 
     /// Follow an authored exit on the active floor. Returns the arrival cell
     /// on the new floor. A missing exit leaves the view untouched.
-    /// The caller moves the actor, its collision group and camera as appropriate.
+    /// Use [`Self::try_follow_exit`] if moving the actor can fail.
     pub fn follow_exit(&mut self, cell: Cell) -> Option<Cell> {
-        let (floor, arrival) = *self.plan.floors[self.active].exits.get(&cell)?;
-        self.select(floor);
-        Some(arrival)
+        self.try_follow_exit(cell, |_, _, (_, arrival)| {
+            Ok::<_, std::convert::Infallible>(arrival)
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// Move an actor before showing the destination floor.
+    ///
+    /// The callback receives the shared profile, the destination floor and the
+    /// target (manifest index, arrival cell). A missing or one-way return exit
+    /// yields `Ok(None)` without invoking the callback. On success the destination
+    /// mask is installed and the callback's result is returned.
+    ///
+    /// # Errors
+    /// Propagates a rejected move without selecting a new floor. The callback
+    /// owns its own mutations. Validate before writing to the profile or use a
+    /// relocation operation that leaves the actor unchanged on failure.
+    pub fn try_follow_exit<T, E>(
+        &mut self,
+        cell: Cell,
+        transfer: impl FnOnce(&mut Game2dProfile, &WorldFloor2d, Location) -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<T>, E> {
+        let Some(&target) = self.plan.floors[self.active].exits.get(&cell) else {
+            return Ok(None);
+        };
+        let moved = transfer(&mut self.profile, &self.floors[target.0], target)?;
+        self.select(target.0);
+        Ok(Some(moved))
     }
 
     /// ID of the floor selected for rendering and navigation.
