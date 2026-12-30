@@ -3,6 +3,7 @@
 mod atlases;
 #[cfg(feature = "source-import")]
 mod build;
+pub mod edits;
 mod embedded;
 mod index;
 mod page;

@@ -62,6 +62,7 @@ pub struct ChunkStreamStats {
 
 /// Одна задача в пуле и один последний запрос. Пул и видимая карта принадлежат хосту.
 pub struct ChunkStream<R> {
+    pub(super) edit_target: Option<super::edits::Target>,
     atlases: Option<ChunkAtlasSet>,
     flight: Option<Flight>,
     worker: Option<Arc<Mutex<Worker<R>>>>,
@@ -79,6 +80,7 @@ impl<R: Read + Seek + Send + 'static> ChunkMap<R> {
     #[must_use]
     pub fn into_stream(mut self) -> ChunkStream<R> {
         ChunkStream {
+            edit_target: Some(self.catalog.target.clone()),
             atlases: self.take_atlases(),
             flight: None,
             limits: WindowLimits::from_reader(&self),
@@ -172,6 +174,7 @@ impl<R: Read + Seek + Send + 'static> ChunkStream<R> {
         self.cancel();
         self.generation = generation;
         self.last = None;
+        self.edit_target = Some(reader.catalog.target.clone());
         self.atlases = reader.take_atlases();
         self.limits = WindowLimits::from_reader(&reader);
         self.worker = Some(Worker::shared(reader, generation));
@@ -292,6 +295,7 @@ impl<R: Read + Seek + Send + 'static> ChunkStream<R> {
         self.cancel();
         self.flight = None;
         self.worker = None;
+        self.edit_target = None;
         self.atlases = None;
     }
 

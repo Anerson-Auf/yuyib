@@ -38,6 +38,11 @@ fn inspect(input: impl Read + Seek) -> Result<(), ChunkError> {
 задачи в собственный пул. При ошибке предыдущее окно остаётся у приложения.
 См. [пример для камеры и правила отмены](stream).
 
+Для локальных правок создайте [`ChunkMap::edits`] и получайте окна через
+[`ChunkMap::load_editable`], [`ChunkMap::load_camera_editable`] или
+[`stream::ChunkStream::poll_editable`]. Правки хранятся отдельно от LRU.
+См. [`edits`] для сохранения и повторного запуска без исходников.
+
 ## Сборка и представление
 
 С `source-import` функция `cook_chunk_pack` принимает бесконечную ортогональную

@@ -19,6 +19,7 @@ use super::{
     LEFT, PACK, PAGE, RIGHT, TiledRegion, no_submit, ready,
 };
 use yuyib_assets::AssetLoader;
+use yuyib_tiled::cook::chunks::edits::{ChunkEdit, ChunkEditError, ChunkEditLimits};
 
 type Pool = AssetLoader<(), Infallible>;
 
@@ -395,4 +396,95 @@ fn stale_job_cannot_restore_the_previous_maps_images() {
     assert_eq!(stream.atlases().unwrap().images().len(), 2);
     stream.close();
     assert!(stream.atlases().is_none());
+}
+
+#[test]
+fn edits_during_blocked_io_are_applied_after_delivery_and_do_not_change_hits() {
+    let mut host = pool();
+    let (reader, gate) = gated_pack(MULTI, 4, 0);
+    let mut edits = reader.edits(ChunkEditLimits::default()).unwrap();
+    let mut stream = reader.into_stream();
+    let request = stream.request(VIEW).unwrap();
+    assert!(
+        stream
+            .poll_editable(|job| submit(&mut host, job))
+            .unwrap()
+            .is_none()
+    );
+    gate.entered.recv().unwrap();
+    let mut other = stream.edits(ChunkEditLimits::default()).unwrap();
+    let cell = VIEW.origin;
+    edits
+        .apply_batch(&[ChunkEdit::Erase { layer: 0, cell }])
+        .unwrap();
+    gate.release.send(Action::Read).unwrap();
+    flush(&mut host);
+    edits
+        .apply_batch(&[ChunkEdit::Solid { cell, solid: true }])
+        .unwrap();
+    let mut frame = stream.poll_editable(no_submit).unwrap().unwrap();
+    assert_eq!(frame.request(), Some(request));
+    assert_eq!(frame.frame().stats.read_bytes, 4 * PAGE);
+    assert_eq!(frame.apply(&edits).unwrap(), 2);
+    assert_eq!(frame.frame().map.cells()[0], None);
+    assert!(frame.frame().map.solid()[0]);
+    assert_eq!(gate.bytes.swap(0, Ordering::SeqCst), 4 * PAGE);
+
+    other.restore(&edits.encode().unwrap()).unwrap();
+    stream.request(VIEW).unwrap();
+    dispatch(&mut stream, &mut host);
+    flush(&mut host);
+    let mut hit = stream.poll_editable(no_submit).unwrap().unwrap();
+    assert_eq!(hit.frame().stats.cache_hits, 4);
+    assert_eq!(hit.frame().map.cells()[0], Some(0));
+    assert!(!hit.frame().map.solid()[0]);
+    assert_eq!(hit.apply(&other).unwrap(), 2);
+    assert_eq!(hit.frame().map, frame.frame().map);
+    assert_eq!(gate.bytes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn replacing_the_same_pack_discards_old_edits_until_explicit_restore() {
+    let mut host = pool();
+    let (old, gate) = gated(0);
+    let mut stream = old.into_stream();
+    let mut edits = stream.edits(ChunkEditLimits::default()).unwrap();
+    edits
+        .apply_batch(&[ChunkEdit::Erase {
+            layer: 0,
+            cell: BOTH.origin,
+        }])
+        .unwrap();
+    stream.request(BOTH).unwrap();
+    dispatch(&mut stream, &mut host);
+    gate.entered.recv().unwrap();
+    let (replacement, _) = gated(2);
+    let next = stream.replace_map(replacement).unwrap();
+    let request = stream.request(BOTH).unwrap();
+    gate.release.send(Action::Read).unwrap();
+    flush(&mut host);
+    dispatch(&mut stream, &mut host);
+    flush(&mut host);
+    let mut visible = stream.poll_editable(no_submit).unwrap().unwrap();
+    assert_eq!(request.generation, next);
+    assert_eq!(visible.request(), Some(request));
+    assert_eq!(stream.stats().discarded, 1);
+    assert!(matches!(
+        visible.apply(&edits),
+        Err(ChunkEditError::WrongGeneration)
+    ));
+    assert_eq!(visible.frame().map.cells()[0], Some(0));
+    let mut rebound = stream.edits(ChunkEditLimits::default()).unwrap();
+    rebound.restore(&edits.encode().unwrap()).unwrap();
+    assert_eq!(visible.apply(&rebound).unwrap(), 1);
+    assert_eq!(visible.frame().map.cells()[0], None);
+    stream.close();
+    assert!(matches!(
+        stream.edits(ChunkEditLimits::default()),
+        Err(ChunkEditError::Closed)
+    ));
+    assert!(matches!(
+        stream.poll_editable(no_submit),
+        Err(ChunkStreamError::Closed)
+    ));
 }

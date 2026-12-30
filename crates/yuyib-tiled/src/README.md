@@ -79,6 +79,8 @@ cargo run --locked -p yuyib-tiled --no-default-features --example stream_chunks 
 - [`cook::chunks::ChunkMap`] выбирает чанки по области, проверяет их при
   чтении и хранит в кэше с лимитом байтов. [`cook::chunks::ChunkMap::take_atlases`]
   передаёт приложению уникальные PNG для всех окон карты. См. [`cook::chunks`].
+- [`cook::chunks::edits`] сохраняет локальные правки плиток и проходимости
+  отдельно от карты. Пример `chunk_edits` проверяет их после вытеснения чанка.
 - [`ImportedTiledMap::physics_contours`] возвращает мировые контуры
   прямоугольников, полигонов и ломаных объектного слоя. См. [`contours`]
   для разбиения вогнутых стен и запуска `tiled_contours` без импортёров.

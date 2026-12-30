@@ -20,7 +20,7 @@ use super::{
     ChunkError, ChunkLimits, DIRECTORY_ID, HEADER, ImportedTiledMap, MAX_ATLAS_IMAGES, MAX_CHUNKS,
     MAX_DIRECTORY, MAX_INDEX_BYTES, MAX_LAYER_BLOCKS, MAX_PACK_BYTES, MAX_TEMPLATE,
     MULTI_ATLAS_DIRECTORY_SCHEMA, MapCookError, ObjectIndex, PAGE_ID, Result, atlases::Layout,
-    cell_bytes, embedded, limit, page,
+    cell_bytes, edits::Target, embedded, limit, page,
 };
 use crate::{
     TILED_ID,
@@ -33,6 +33,7 @@ pub(super) const MAGIC: &[u8; 4] = b"YDIR";
 const DESCRIPTOR: usize = 8 + HASH_LEN;
 
 pub(super) struct Catalog {
+    pub target: Target,
     pub template: ImportedTiledMap,
     pub manifest: CookManifest,
     pub pages: BTreeMap<[i32; 2], Record>,
@@ -85,7 +86,7 @@ struct Table {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
+pub(super) struct Entry {
     relative_path: String,
     artifact_hash: String,
     byte_offset: u64,
@@ -96,7 +97,7 @@ struct Entry {
     cooker_id: String,
     cooker_version: String,
     options_hash: String,
-    artifact_schema_version: u32,
+    pub(super) artifact_schema_version: u32,
     #[serde(deserialize_with = "dependencies")]
     dependencies: Vec<String>,
     #[serde(deserialize_with = "dependencies")]
@@ -212,7 +213,7 @@ fn dependencies<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Stri
 }
 
 impl Entry {
-    fn split(self, id: usize) -> Result<(Record, CookManifest)> {
+    pub(super) fn split(self, id: usize) -> Result<(Record, CookManifest)> {
         let key = CookKey {
             content_hash: self.content_hash,
             importer_id: self.importer_id,
@@ -434,6 +435,7 @@ pub(super) fn open(
     };
     Ok((
         Catalog {
+            target: Target::new(&template, directory.hash),
             template,
             manifest,
             pages,

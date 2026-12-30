@@ -2,6 +2,7 @@
 
 mod atlas;
 mod atlases;
+mod edits;
 mod integrity;
 #[cfg(feature = "source-import")]
 mod scale;
