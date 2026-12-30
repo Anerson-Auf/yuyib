@@ -11,6 +11,8 @@
 //! [`TileLevels2d::with_saves`] сохраняет отличия от исходных карт между запусками.
 //! Формат блока и бюджеты загрузки описаны в [`TileSaveLimits2d`].
 //! [`TileNavGrid2d`] учитывает правки этажей и временные препятствия при поиске пути.
+//! [`Game2dScene::bind_texture_array`] объединяет соседние тайлы и спрайты из разных
+//! слоёв массива. Пример `sprite_array_2d` сравнивает каждый пиксель с отдельными D2.
 //!
 //! # Painter-order guarantee
 //!
@@ -73,7 +75,8 @@ pub use nav::{
 };
 pub use scene::{
     DrawBudget2d, Game2dScene, Game2dSceneConfig, Game2dSceneConfigError, Game2dSceneError,
-    Game2dSceneStats, SceneSnapshot2d, TextureCacheConfig2d, TextureQueueError2d,
+    Game2dSceneStats, SceneSnapshot2d, TextureArrayBindError2d, TextureCacheConfig2d,
+    TextureQueueError2d,
 };
 pub use vector::{
     Decal2d, ExtractedVectorShapes2d, Layer2d, Particle2d, ParticleEmitter2d, VectorShape2d,
@@ -992,7 +995,15 @@ impl TileMap2d {
             usize::try_from(u64::from(row) * u64::from(self.grid[0]) + u64::from(column)).ok()?;
         let index = usize::try_from(self.tiles.get(offset).copied().flatten()?).ok()?;
         let flip = self.flips.get(offset).copied().unwrap_or(TileFlip2d::NONE);
-        let (size, rotation_radians) = flip.to_draw_size_rotation(self.tile_size);
+        // Диагональное отражение меняет оси UV. До поворота на 90°
+        // меняем стороны местами, чтобы тайл остался внутри своей ячейки.
+        let [width, height] = self.tile_size;
+        let local_size = if flip.diagonal {
+            [height, width]
+        } else {
+            self.tile_size
+        };
+        let (size, rotation_radians) = flip.to_draw_size_rotation(local_size);
         let region = if !self.region_animations.is_empty() {
             let resolved = self.resolved_region_index(index);
             self.regions[resolved]
@@ -2499,6 +2510,34 @@ mod tests {
         .to_draw_size_rotation([10.0, 20.0]);
         assert_eq!(diagonal.0, [10.0, -20.0]);
         assert!((diagonal.1 - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn diagonal_flip_preserves_bounds_of_rectangular_cells() {
+        let mut textures = Assets::new();
+        let flips: Vec<_> = (0..8)
+            .map(|bits| TileFlip2d::from_tiled_gid_flags(bits << 29))
+            .collect();
+        let map = TileMap2d::new(
+            [8, 1],
+            [16.0, 8.0],
+            vec![region(&mut textures)],
+            vec![Some(0); 8],
+        )
+        .unwrap()
+        .with_flips(flips)
+        .unwrap();
+        for column in 0..8 {
+            let draw = map.draw_at(column, 0, [-32.0, -4.0]).unwrap();
+            let [w, h] = draw.size.map(f32::abs);
+            let bounds = if draw.rotation_radians == 0.0 {
+                [w, h]
+            } else {
+                [h, w]
+            };
+            assert_eq!(bounds, map.tile_size, "column {column}");
+            assert_eq!(draw.position[1], 0.0);
+        }
     }
 
     #[test]

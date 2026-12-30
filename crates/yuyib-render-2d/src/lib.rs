@@ -1,9 +1,11 @@
 //! GPU-instanced 2D sprites for Yuyib's shared renderer.
 //!
-//! The crate intentionally starts with one texture per draw batch. [`SpriteDraw`]
+//! Each batch uses one GPU texture. [`SpriteDraw`]
 //! values are sorted stably by `layer`, then converted to instance data. When
 //! several textures appear in one phase, submit them together through
 //! [`SpriteRenderer::draw_prepared_batches`] for a single upload and pass.
+//! [`SpriteRenderer::bind_texture_array`] сопоставляет каждому слою идентификатор.
+//! [`GpuSpriteTexture::prepare`] собирает слои одного массива в один вызов отрисовки.
 //! Set [`PreparedSpriteBatch::clip`] to restrict a layer without rebuilding
 //! its instances or atlas UVs.
 //! Apply [`LightRenderer2d`] after the world batches and before the HUD to add
@@ -45,7 +47,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::{error::Error, fmt, mem::size_of};
+use std::{
+    borrow::Cow,
+    error::Error,
+    fmt,
+    mem::size_of,
+    sync::{Arc, OnceLock},
+};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -55,6 +63,10 @@ use yuyib_2d::{
 };
 use yuyib_image::DecodedImage;
 use yuyib_render::{RenderFrame, RenderViewport, Renderer, wgpu};
+
+mod array;
+use array::SpriteLayers;
+pub use array::{MAX_SPRITE_ARRAY_LAYERS, SpriteArrayError2d};
 
 mod lighting;
 pub use lighting::{
@@ -329,9 +341,10 @@ impl SpriteDraw {
     }
 }
 
-/// A GPU texture uploaded from validated row-major RGBA8 pixels.
+/// Текстура RGBA8 с одним изображением или массивом слоёв одинакового размера.
 pub struct GpuSpriteTexture {
     asset: TextureHandle,
+    layers: Option<Arc<SpriteLayers>>,
     size: TextureSize,
     bind_group: wgpu::BindGroup,
     _texture: wgpu::Texture,
@@ -340,10 +353,58 @@ pub struct GpuSpriteTexture {
 }
 
 impl GpuSpriteTexture {
-    /// Returns the asset handle this GPU texture represents.
+    /// Основной идентификатор. Для массива это слой с индексом 0.
     #[must_use]
     pub const fn asset(&self) -> TextureHandle {
         self.asset
+    }
+
+    /// Идентификаторы исходных изображений по порядку слоёв, начиная с нулевого.
+    #[must_use]
+    pub fn assets(&self) -> &[TextureHandle] {
+        self.layers.as_ref().map_or_else(
+            || std::slice::from_ref(&self.asset),
+            |layers| &layers.handles,
+        )
+    }
+
+    /// Использует ли [`Self::texture_view`] формат представления `D2Array`, в том числе для одного слоя.
+    #[must_use]
+    pub const fn is_array(&self) -> bool {
+        self.layers.is_some()
+    }
+
+    /// Индекс слоя для данного идентификатора. Для обычной `D2` возвращает 0.
+    /// Неизвестному идентификатору соответствует `None`.
+    #[must_use]
+    pub fn layer_index(&self, handle: TextureHandle) -> Option<u32> {
+        layer_index(self.asset, self.layers.as_deref(), handle)
+    }
+
+    /// Стабильно сортирует спрайты по порядку наложения и подбирает слой для каждого региона.
+    /// Обычная `D2` принимает только свой идентификатор.
+    ///
+    /// # Errors
+    /// Отклоняет чужие регионы, выход за границы, некорректные преобразования и оттенки.
+    pub fn prepare(
+        &self,
+        draws: impl IntoIterator<Item = SpriteDraw>,
+    ) -> Result<PreparedSpriteBatch, SpriteRenderError> {
+        prepare_batch(self.asset, self.size, self.layers.clone(), draws)
+    }
+
+    /// Собирает непрерывную группу с начала уже упорядоченного снимка сцены.
+    /// Останавливается перед первой другой текстурой. Следующая группа начинается
+    /// с `draws[batch.len()..]`. Порядок входа сохраняется без повторной сортировки.
+    ///
+    /// # Errors
+    /// Если первый регион относится к другой текстуре или внутри группы
+    /// встречаются недопустимые данные, возвращает [`SpriteRenderError`].
+    pub fn prepare_ordered_run(
+        &self,
+        draws: &[SpriteDraw],
+    ) -> Result<PreparedSpriteBatch, SpriteRenderError> {
+        pack_ordered(self.asset, self.size, self.layers.clone(), draws, true)
     }
 
     /// Returns the uploaded source dimensions.
@@ -356,7 +417,8 @@ impl GpuSpriteTexture {
     ///
     /// The view remains valid only while this resource is retained. Typical 2D
     /// code should use [`SpriteRenderer::draw`]; 3D material APIs may bind the
-    /// same uploaded RGBA texture through this explicit escape hatch.
+    /// same uploaded RGBA texture through this explicit escape hatch. A `D2`
+    /// material requires [`Self::is_array`] to be false.
     #[must_use]
     pub const fn texture_view(&self) -> &wgpu::TextureView {
         &self.view
@@ -374,6 +436,7 @@ impl GpuSpriteTexture {
 pub struct PreparedSpriteBatch {
     texture: TextureHandle,
     texture_size: TextureSize,
+    layers: Option<Arc<SpriteLayers>>,
     instances: Vec<GpuSpriteInstance>,
     /// Optional clip in absolute physical pixels of the active render target.
     ///
@@ -385,7 +448,7 @@ pub struct PreparedSpriteBatch {
 }
 
 impl PreparedSpriteBatch {
-    /// Returns the texture handle all draw submissions target.
+    /// Основной идентификатор физической текстуры.
     #[must_use]
     pub const fn texture(&self) -> TextureHandle {
         self.texture
@@ -415,12 +478,19 @@ impl PreparedSpriteBatch {
         packed: &mut Vec<GpuSpriteInstance>,
         camera: Camera2d,
         viewport: RenderViewport,
-    ) -> Option<RenderViewport> {
+        maximum: usize,
+    ) -> Result<Option<RenderViewport>, SpriteRenderError> {
         let Some(clip) = self.clip else {
+            let actual = packed.len().saturating_add(self.len());
+            if actual > maximum {
+                return Err(SpriteRenderError::TooManySprites { actual });
+            }
             packed.extend_from_slice(&self.instances);
-            return Some(viewport);
+            return Ok(Some(viewport));
         };
-        let rect = clip.intersect(viewport)?;
+        let Some(rect) = clip.intersect(viewport) else {
+            return Ok(None);
+        };
         // Measure from the viewport centre to avoid adding small edges to a large camera position.
         let axis = |start: u32, length: u32, span: u32, position: f32| {
             let centre = span as f32 * 0.5;
@@ -446,13 +516,19 @@ impl PreparedSpriteBatch {
             viewport.height(),
             camera.position[1],
         );
-        packed.extend(
-            self.instances
-                .iter()
-                .filter(|sprite| sprite.overlaps(camera.position, x, y))
-                .copied(),
-        );
-        Some(rect)
+        for &sprite in self
+            .instances
+            .iter()
+            .filter(|s| s.overlaps(camera.position, x, y))
+        {
+            if packed.len() >= maximum {
+                return Err(SpriteRenderError::TooManySprites {
+                    actual: packed.len() + 1,
+                });
+            }
+            packed.push(sprite);
+        }
+        Ok(Some(rect))
     }
 }
 
@@ -467,13 +543,25 @@ pub struct SpriteDrawStats {
 
 /// A reusable instanced sprite renderer.
 pub struct SpriteRenderer {
-    pipeline: wgpu::RenderPipeline,
-    texture_bind_group_layout: wgpu::BindGroupLayout,
+    pipelines: SpritePipelines,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     uploads: [Option<SpriteUpload>; 2],
     serial: Option<u64>,
     next_upload: usize,
+}
+
+struct SpritePipelines {
+    device: wgpu::Device,
+    format: wgpu::TextureFormat,
+    single: SpritePipeline,
+    array: OnceLock<SpritePipeline>,
+}
+
+struct SpritePipeline {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    texture_binding: u32,
 }
 
 struct SpriteUpload {
@@ -498,10 +586,10 @@ impl SpriteUpload {
                 resource: camera.as_entire_binding(),
             }],
         });
-        let capacity = required.checked_next_power_of_two().unwrap_or(required);
+        let capacity = instance_capacity(required, device.limits().max_buffer_size);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("yuyib sprite instances"),
-            size: u64::from(capacity) * size_of::<GpuSpriteInstance>() as u64,
+            size: instance_bytes(capacity),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -511,6 +599,17 @@ impl SpriteUpload {
             instances,
         }
     }
+}
+
+fn instance_bytes(count: u32) -> u64 {
+    u64::from(count) * size_of::<GpuSpriteInstance>() as u64
+}
+
+fn instance_capacity(required: u32, max_bytes: u64) -> u32 {
+    required
+        .checked_next_power_of_two()
+        .filter(|&n| instance_bytes(n) <= max_bytes)
+        .unwrap_or(required)
 }
 
 impl SpriteRenderer {
@@ -652,6 +751,9 @@ impl SpriteRenderer {
                     gpu: texture.size,
                 });
             }
+            if let Some(layers) = &batch.layers {
+                layers.check_binding(texture)?;
+            }
         }
         if batches.iter().all(|(_, batch)| batch.is_empty()) {
             return Ok(SpriteDrawStats::default());
@@ -659,10 +761,25 @@ impl SpriteRenderer {
         let projection = camera.projection(frame.draw_size())?;
         let viewport = frame.viewport();
         let mut ranges = Vec::with_capacity(batches.len());
-        let mut packed = Vec::new();
+        let maximum = (frame.device().limits().max_buffer_size / instance_bytes(1))
+            .min(u64::from(u32::MAX)) as usize;
+        let mut packed: Cow<'_, [GpuSpriteInstance]> = Cow::Borrowed(&[]);
         let mut total = 0;
         for &(texture, batch) in batches {
-            let Some(clip) = batch.pack_into(&mut packed, camera, viewport) else {
+            // Один массив без clip уже упакован в нужном порядке.
+            let clip = if batches.len() == 1 && batch.clip.is_none() {
+                if batch.len() > maximum {
+                    return Err(SpriteRenderError::TooManySprites {
+                        actual: batch.len(),
+                    });
+                }
+                packed = Cow::Borrowed(&batch.instances);
+                viewport
+            } else if let Some(clip) =
+                batch.pack_into(packed.to_mut(), camera, viewport, maximum)?
+            {
+                clip
+            } else {
                 continue;
             };
             let end =
@@ -697,8 +814,9 @@ impl SpriteRenderer {
         {
             *slot = None;
         }
-        let upload =
-            slot.get_or_insert_with(|| SpriteUpload::new(frame.device(), &self.pipeline, total));
+        let upload = slot.get_or_insert_with(|| {
+            SpriteUpload::new(frame.device(), &self.pipelines.single.pipeline, total)
+        });
         frame
             .queue()
             .write_buffer(&upload.camera, 0, bytemuck::cast_slice(&projection));
@@ -706,13 +824,23 @@ impl SpriteRenderer {
 
         let draw_calls = u32::try_from(ranges.len()).unwrap_or(u32::MAX);
         frame.with_surface_pass(wgpu::LoadOp::Load, |pass| {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &upload.bind_group, &[]);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, upload.instances.slice(..));
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             let mut active_clip = viewport;
+            let mut active_array = None;
             for (texture, clip, instances) in ranges {
+                let array = texture.is_array();
+                if active_array != Some(array) {
+                    let pipeline = if array {
+                        self.pipelines.array()
+                    } else {
+                        &self.pipelines.single
+                    };
+                    pass.set_pipeline(&pipeline.pipeline);
+                    pass.set_bind_group(0, &upload.bind_group, &[]);
+                    active_array = Some(array);
+                }
                 if clip != active_clip {
                     pass.set_scissor_rect(clip.x(), clip.y(), clip.width(), clip.height());
                     active_clip = clip;
@@ -727,7 +855,6 @@ impl SpriteRenderer {
         })
     }
 
-    #[allow(clippy::too_many_lines)] // WGPU pipeline descriptors are co-located for auditability.
     fn create(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let camera_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -743,38 +870,82 @@ impl SpriteRenderer {
                     count: None,
                 }],
             });
-        let texture_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("yuyib sprite texture layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
+        let single = SpritePipeline::new(device, format, &camera_bind_group_layout, false);
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("yuyib sprite quad vertices"),
+            contents: bytemuck::cast_slice(&QUAD_VERTICES),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("yuyib sprite quad indices"),
+            contents: bytemuck::cast_slice(&QUAD_INDICES),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        Self {
+            pipelines: SpritePipelines {
+                device: device.clone(),
+                format,
+                single,
+                array: OnceLock::new(),
+            },
+            vertex_buffer,
+            index_buffer,
+            uploads: [None, None],
+            serial: None,
+            next_upload: 0,
+        }
+    }
+}
+
+impl SpritePipelines {
+    fn array(&self) -> &SpritePipeline {
+        self.array.get_or_init(|| {
+            let camera = self.single.pipeline.get_bind_group_layout(0);
+            SpritePipeline::new(&self.device, self.format, &camera, true)
+        })
+    }
+}
+
+impl SpritePipeline {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        camera: &wgpu::BindGroupLayout,
+        array: bool,
+    ) -> Self {
+        let (texture_binding, view_dimension, fragment) = if array {
+            (2, wgpu::TextureViewDimension::D2Array, "fs_array")
+        } else {
+            (0, wgpu::TextureViewDimension::D2, "fs_main")
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("yuyib sprite texture layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: texture_binding,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension,
+                        multisampled: false,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("yuyib instanced sprite WGSL"),
             source: wgpu::ShaderSource::Wgsl(SPRITE_WGSL.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("yuyib sprite pipeline layout"),
-            bind_group_layouts: &[
-                Some(&camera_bind_group_layout),
-                Some(&texture_bind_group_layout),
-            ],
+            bind_group_layouts: &[Some(camera), Some(&layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -795,7 +966,7 @@ impl SpriteRenderer {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(fragment),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -806,27 +977,37 @@ impl SpriteRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("yuyib sprite quad vertices"),
-            contents: bytemuck::cast_slice(&QUAD_VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("yuyib sprite quad indices"),
-            contents: bytemuck::cast_slice(&QUAD_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
         Self {
             pipeline,
-            texture_bind_group_layout,
-            vertex_buffer,
-            index_buffer,
-            uploads: [None, None],
-            serial: None,
-            next_upload: 0,
+            layout,
+            texture_binding,
         }
     }
 
+    fn bind(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuyib sprite texture bind group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: self.texture_binding,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+}
+
+impl SpriteRenderer {
     fn upload_rgba8_with(
         &self,
         device: &wgpu::Device,
@@ -910,22 +1091,10 @@ impl SpriteRenderer {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib sprite texture bind group"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let bind_group = self.pipelines.single.bind(device, &view, &sampler);
         Ok(GpuSpriteTexture {
             asset,
+            layers: None,
             size,
             bind_group,
             _texture: gpu_texture,
@@ -948,23 +1117,70 @@ pub fn prepare_sprite_batch(
     texture_size: TextureSize,
     draws: impl IntoIterator<Item = SpriteDraw>,
 ) -> Result<PreparedSpriteBatch, SpriteRenderError> {
+    prepare_batch(texture, texture_size, None, draws)
+}
+
+fn layer_index(
+    primary: TextureHandle,
+    layers: Option<&SpriteLayers>,
+    handle: TextureHandle,
+) -> Option<u32> {
+    if handle == primary {
+        Some(0)
+    } else {
+        layers?.index(handle)
+    }
+}
+
+fn prepare_batch(
+    texture: TextureHandle,
+    texture_size: TextureSize,
+    layers: Option<Arc<SpriteLayers>>,
+    draws: impl IntoIterator<Item = SpriteDraw>,
+) -> Result<PreparedSpriteBatch, SpriteRenderError> {
     let mut ordered: Vec<SpriteDraw> = draws.into_iter().collect();
     ordered.sort_by_key(|draw| draw.layer);
-    let mut instances = Vec::with_capacity(ordered.len());
-    for draw in ordered {
-        if draw.region.texture() != texture {
+    pack_ordered(texture, texture_size, layers, &ordered, false)
+}
+
+fn pack_ordered(
+    texture: TextureHandle,
+    texture_size: TextureSize,
+    layers: Option<Arc<SpriteLayers>>,
+    ordered: &[SpriteDraw],
+    stop_at_next_texture: bool,
+) -> Result<PreparedSpriteBatch, SpriteRenderError> {
+    // У чередующихся D2 группа может состоять из одного спрайта.
+    // Резерв по всему остатку снимка в таком случае дал бы квадратичный расход памяти.
+    let capacity = if stop_at_next_texture {
+        ordered.len().min(1)
+    } else {
+        ordered.len()
+    };
+    let mut instances = Vec::with_capacity(capacity);
+    for &draw in ordered {
+        let handle = draw.region.texture();
+        let Some(array_layer) = layer_index(texture, layers.as_deref(), handle) else {
+            if stop_at_next_texture && !instances.is_empty() {
+                break;
+            }
             return Err(SpriteRenderError::DrawTextureMismatch {
                 expected: texture,
-                actual: draw.region.texture(),
+                actual: handle,
             });
-        }
+        };
         validate_region_against_texture(draw.region, texture_size)?;
         validate_draw(draw)?;
-        instances.push(GpuSpriteInstance::from_draw(draw, texture_size));
+        instances.push(GpuSpriteInstance::from_draw(
+            draw,
+            texture_size,
+            array_layer,
+        ));
     }
     Ok(PreparedSpriteBatch {
         texture,
         texture_size,
+        layers,
         instances,
         clip: None,
     })
@@ -1114,7 +1330,7 @@ pub enum SpriteRenderError {
     ZeroSizeDraw,
     /// The camera cannot make a finite projection.
     InvalidCamera(&'static str),
-    /// The batch length does not fit in WGPU's `u32` instance count.
+    /// The batch exceeds WGPU's instance count or device buffer size.
     TooManySprites {
         /// Observed sprite count.
         actual: usize,
@@ -1141,7 +1357,7 @@ impl fmt::Display for SpriteRenderError {
             Self::TooManySprites { actual } => {
                 write!(
                     formatter,
-                    "sprite batch has {actual} entries; maximum is u32::MAX"
+                    "sprite batch of {actual} instances exceeds draw or buffer limits"
                 )
             }
         }
@@ -1166,6 +1382,7 @@ struct GpuSpriteInstance {
     uv_max: [f32; 2],
     tint: [f32; 4],
     rotation_radians: f32,
+    array_layer: u32,
 }
 
 impl GpuSpriteInstance {
@@ -1184,7 +1401,7 @@ impl GpuSpriteInstance {
     }
 
     #[allow(clippy::cast_precision_loss)] // Valid texture coordinates are bounded by WGPU's maximum texture dimension.
-    fn from_draw(draw: SpriteDraw, texture_size: TextureSize) -> Self {
+    fn from_draw(draw: SpriteDraw, texture_size: TextureSize, array_layer: u32) -> Self {
         let origin: PixelPoint = draw.region.origin();
         let region_size = draw.region.size();
         let texture_width = texture_size.width() as f32;
@@ -1202,6 +1419,7 @@ impl GpuSpriteInstance {
             ],
             tint: draw.tint,
             rotation_radians: draw.rotation_radians,
+            array_layer,
         }
     }
 }
@@ -1241,6 +1459,7 @@ const SPRITE_INSTANCE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBu
         5 => Float32x2,
         6 => Float32x4,
         7 => Float32,
+        8 => Uint32,
     ],
 };
 
@@ -1252,6 +1471,7 @@ struct Camera {
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var sprite_texture: texture_2d<f32>;
 @group(1) @binding(1) var sprite_sampler: sampler;
+@group(1) @binding(2) var sprite_array: texture_2d_array<f32>;
 
 struct VertexInput {
     @location(0) local_position: vec2<f32>,
@@ -1262,12 +1482,14 @@ struct VertexInput {
     @location(5) uv_max: vec2<f32>,
     @location(6) tint: vec4<f32>,
     @location(7) rotation_radians: f32,
+    @location(8) array_layer: u32,
 };
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) tint: vec4<f32>,
+    @location(2) @interpolate(flat) array_layer: u32,
 };
 
 @vertex
@@ -1283,12 +1505,18 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.clip_position = camera.projection * vec4<f32>(input.position + rotated, 0.0, 1.0);
     output.uv = mix(input.uv_min, input.uv_max, input.local_uv);
     output.tint = input.tint;
+    output.array_layer = input.array_layer;
     return output;
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return textureSample(sprite_texture, sprite_sampler, input.uv) * input.tint;
+}
+
+@fragment
+fn fs_array(input: VertexOutput) -> @location(0) vec4<f32> {
+    return textureSample(sprite_array, sprite_sampler, input.uv, i32(input.array_layer)) * input.tint;
 }
 ";
 
@@ -1389,7 +1617,7 @@ mod tests {
         // The clip spans x = 90..110 and y = -35..-25 in world space.
         batch.clip = Some(SpriteClipRect2d::new(70, 50, 40, 20));
         let mut packed = Vec::new();
-        batch.pack_into(&mut packed, camera, viewport);
+        batch.pack_into(&mut packed, camera, viewport, 3).unwrap();
         assert_eq!(
             packed.iter().map(|s| s.position).collect::<Vec<_>>(),
             [[112.0, -30.0], [89.25, -30.0], [100.0, -30.0]]
@@ -1422,7 +1650,7 @@ mod tests {
         .unwrap();
         batch.clip = Some(SpriteClipRect2d::new(19, 7, 43, 41));
         let mut packed = Vec::new();
-        batch.pack_into(&mut packed, camera, viewport);
+        batch.pack_into(&mut packed, camera, viewport, 1).unwrap();
         assert_eq!(packed.len(), 1);
         assert_eq!(packed[0].position, tile.position);
     }
@@ -1450,8 +1678,8 @@ mod tests {
         ] {
             batch.clip = Some(clip);
             assert_eq!(
-                batch.pack_into(&mut packed, Camera2d::default(), viewport),
-                None
+                batch.pack_into(&mut packed, Camera2d::default(), viewport, 0),
+                Ok(None)
             );
         }
         assert!(packed.is_empty());
@@ -1462,14 +1690,43 @@ mod tests {
             u32::MAX,
         ));
         assert_eq!(
-            batch.pack_into(&mut packed, Camera2d::default(), viewport),
-            Some(viewport)
+            batch.pack_into(&mut packed, Camera2d::default(), viewport, 1),
+            Ok(Some(viewport))
         );
         assert_eq!(packed.len(), 1);
         batch.clip = None;
         packed.clear();
-        batch.pack_into(&mut packed, Camera2d::default(), viewport);
+        batch
+            .pack_into(&mut packed, Camera2d::default(), viewport, 2)
+            .unwrap();
         assert_eq!(packed.len(), 2);
+    }
+
+    #[test]
+    fn array_instance_buffer_checks_the_combined_size_after_clipping() {
+        assert_eq!(instance_capacity(5, instance_bytes(8)), 8);
+        assert_eq!(instance_capacity(5, instance_bytes(7)), 5);
+        assert_eq!(instance_capacity(u32::MAX, u64::MAX), u32::MAX);
+
+        let mut textures = Assets::new();
+        let region = region(&mut textures);
+        let draw = SpriteDraw::new(region);
+        let mut batch = prepare_sprite_batch(
+            region.texture(),
+            region.size(),
+            [draw, draw.with_position([500.0, 0.0])],
+        )
+        .unwrap();
+        let viewport = RenderViewport::new(0, 0, 32, 32).unwrap();
+        let camera = Camera2d::default();
+        let mut packed = Vec::new();
+        let error = Err(SpriteRenderError::TooManySprites { actual: 2 });
+        assert_eq!(batch.pack_into(&mut packed, camera, viewport, 1), error);
+        assert!(packed.is_empty());
+        batch.clip = Some(SpriteClipRect2d::new(0, 0, 32, 32));
+        batch.pack_into(&mut packed, camera, viewport, 1).unwrap();
+        assert_eq!(batch.pack_into(&mut packed, camera, viewport, 1), error);
+        assert_eq!(packed.len(), 1);
     }
 
     #[test]
@@ -1491,7 +1748,9 @@ mod tests {
         let viewport = RenderViewport::new(0, 0, 512, 256).unwrap();
         for x in [128.0, 192.0] {
             let mut packed = Vec::new();
-            batch.pack_into(&mut packed, Camera2d::new([x, 64.0], 2.0), viewport);
+            batch
+                .pack_into(&mut packed, Camera2d::new([x, 64.0], 2.0), viewport, 2048)
+                .unwrap();
             assert_eq!(packed.len(), 4 * 16 * 8);
             let (layers, remainder) = packed.as_chunks::<128>();
             assert!(remainder.is_empty());
