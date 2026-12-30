@@ -5,6 +5,7 @@ mod integrity;
 mod scale;
 #[cfg(feature = "source-import")]
 mod source;
+mod stream;
 
 use std::{
     cell::Cell,

@@ -44,6 +44,7 @@ cargo run --locked -p yuyib-tiled --no-default-features --example load_maps -- t
 ```sh
 cargo run --locked -p yuyib-tiled --example pack_chunks -- target/map-delivery
 cargo run --locked -p yuyib-tiled --no-default-features --example load_chunks -- target/map-delivery/chunks.ypack
+cargo run --locked -p yuyib-tiled --no-default-features --example stream_chunks -- target/map-delivery/chunks.ypack
 ```
 
 `pack_chunks` берёт `window.tmj` с тестовым отпечатком изображения. Для своих
@@ -52,6 +53,9 @@ cargo run --locked -p yuyib-tiled --no-default-features --example load_chunks --
 суммарно. `load_chunks` принимает путь к одному пакету и при необходимости
 четыре числа `x y ширина высота` в тайлах. Он читает окно дважды, сдвигает
 камеру к следующему столбцу и проверяет навигацию в первом окне.
+`stream_chunks` меняет цель камеры во время работы пула, сверяет готовые
+окна с синхронным чтением и показывает объём чтения и попадания в кэш.
+См. [`cook::chunks::stream`] для опроса из кадра и отмены запросов.
 
 ## Чтение в приложении
 

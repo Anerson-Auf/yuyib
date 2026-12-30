@@ -4,6 +4,8 @@
 mod build;
 mod index;
 mod page;
+pub mod stream;
+mod window;
 
 #[cfg(feature = "source-import")]
 pub use build::cook_chunk_pack;
@@ -17,6 +19,7 @@ use std::{
 use super::{MapCookError, cell_bytes, limit};
 use crate::{ImportedTiledMap, TiledRegion, chunk_cache::ChunkCache, objects::ObjectIndex};
 use index::{Catalog, Record};
+use window::{Window, WindowLimits};
 use yuyib_assets::CookManifest;
 use yuyib_game_2d::TileFlip2d;
 
@@ -155,8 +158,8 @@ pub struct ChunkFrame {
     pub stats: ChunkStats,
 }
 
-/// Синхронный читатель неизменяемого пакета. Для фонового чтения передайте
-/// его рабочему потоку хоста вместе с источником `Read + Seek`.
+/// Синхронный читатель неизменяемого пакета. Для чтения в пуле приложения
+/// используйте [`Self::into_stream`].
 pub struct ChunkMap<R> {
     reader: R,
     catalog: Catalog,
@@ -247,74 +250,8 @@ impl<R: Read + Seek> ChunkMap<R> {
     /// # Errors
     /// Пустое окно, переполнение, превышение лимитов, повреждение чанка или ошибка ввода.
     pub fn load(&mut self, window: TiledRegion) -> Result<ChunkFrame> {
-        if window.size.contains(&0) {
-            return Err(ChunkError::Invalid("empty window"));
-        }
-        let last = window.last_tile().ok_or(ChunkError::Invalid(
-            "window exceeds signed tile coordinates",
-        ))?;
-        for size in window.size {
-            limit("window side", size as usize, MAX_WINDOW_SIDE as usize)?;
-        }
-        let area = window.size[0] as usize * window.size[1] as usize;
-        let template = &self.catalog.template;
-        limit(
-            "window visual cells",
-            area * template.visual_layers.len(),
-            self.max_window_cells,
-        )?;
-        let mut map = template.clone();
-        map.tile_origin = window.origin;
-        map.grid = window.size;
-        map.solid = vec![false; area];
-        for layer in &mut map.visual_layers {
-            layer.cells = vec![None; area];
-            layer.flips = vec![TileFlip2d::NONE; area];
-        }
-        map.object_layers = self
-            .objects
-            .project(window, map.tile_pixel_size)
-            .map_err(ChunkError::Invalid)?;
-
-        let pages = &mut self.catalog.pages;
-        let mut hits = Vec::new();
-        let mut misses = Vec::new();
-        let [left, top] = window.origin.map(|v| v.div_euclid(CHUNK_SIDE));
-        let [right, bottom] = last.map(|v| v.div_euclid(CHUNK_SIDE));
-        for x in left..=right {
-            let x = x * CHUNK_SIDE;
-            let column = [x, top * CHUNK_SIDE]..=[x, bottom * CHUNK_SIDE];
-            for (&origin, record) in pages.range(column) {
-                if self.cache.contains(record.id, record.last_used) {
-                    hits.push(origin);
-                } else {
-                    misses.push(origin);
-                }
-            }
-        }
-        let mut stats = ChunkStats {
-            active_chunks: hits.len() + misses.len(),
-            ..Default::default()
-        };
-        let width = cell_bytes(map.region_count());
-        for origin in hits.into_iter().chain(misses) {
-            let record = pages
-                .get_mut(&origin)
-                .ok_or(ChunkError::Invalid("missing selected chunk"))?;
-            let data = if let Some(hit) = self.cache.take(record.id, record.last_used) {
-                stats.cache_hits += 1;
-                hit
-            } else {
-                let data = record.read(&mut self.reader, origin, template)?;
-                stats.read_chunks += 1;
-                stats.read_bytes += data.len();
-                data
-            };
-            page::copy(&data, origin, width, &mut map);
-            stats.evictions += self.cache.retain(record.id, &mut record.last_used, data);
-        }
-        stats.cache_bytes = self.cache.bytes();
-        stats.cached_chunks = self.cache.len();
-        Ok(ChunkFrame { map, stats })
+        let mut work = Window::prepare(self, window)?;
+        work.advance(self, usize::MAX, || false)?;
+        Ok(work.finish(self))
     }
 }
