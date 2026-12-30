@@ -4,13 +4,16 @@
 //! cargo run -p yuyib --no-default-features --example tiled_map_2d_smoke --features two-d
 //! ```
 
-use std::error::Error;
+use std::{
+    error::Error,
+    time::{Duration, Instant},
+};
 
 use yuyib::{
     assets::{Assets, ImportSource, ImporterRegistry},
     image::{DecodePolicy, decode_bytes},
     tiled::{
-        ExternalTilesetBytes, ImportedTiledMap, TiledMapImporter, TiledRegion,
+        ExternalTilesetBytes, ImportedTiledMap, TiledMapImporter, TiledRegion, TiledStreamConfig,
         register_tiled_map_importer,
     },
     two_d::{Texture, TextureHandle},
@@ -83,6 +86,7 @@ fn check_infinite_region(texture: TextureHandle) -> Result<(), Box<dyn Error>> {
     if json.asset != tmx.asset || json.dependencies.len() != 2 || tmx.dependencies.len() != 2 {
         return Err("infinite TMX/JSON region or tileset dependency mismatch".into());
     }
+    check_camera_stream(texture, &json.asset)?;
     let map = json.asset;
     if map.cells() != [Some(2), Some(0), None, None, Some(1), Some(3)]
         || map.solid() != [true, false, true, false, false, false]
@@ -102,6 +106,78 @@ fn check_infinite_region(texture: TextureHandle) -> Result<(), Box<dyn Error>> {
     {
         return Err("region origin, grid or spawn mismatch after binding".into());
     }
+    Ok(())
+}
+
+fn check_camera_stream(
+    texture: TextureHandle,
+    reference: &ImportedTiledMap,
+) -> Result<(), Box<dyn Error>> {
+    let config = TiledStreamConfig {
+        cache_bytes: 32,
+        margin_tiles: [0, 0],
+    };
+    let mut stream = TiledMapImporter::default().stream_with_external_tilesets(
+        ImportSource::new("world.tmx", WORLD_TMX.as_bytes()),
+        config,
+        &[ExternalTilesetBytes::new(
+            "demo_atlas.tsx",
+            EXTERNAL_TILESET_TSX.as_bytes(),
+        )],
+    )?;
+    // Slide right, teleport to a distant island, then return to the original spawn.
+    for (origin, hits, unloaded, evictions) in [
+        ([-2, -1], 0, 0, 0),
+        ([0, -1], 2, 1, 0),
+        ([1_000_001, 1_000_001], 0, 2, 1),
+        ([-2, -1], 2, 1, 1),
+    ] {
+        let center = [
+            f64::from(origin[0]) * 32.0 + 48.0,
+            f64::from(origin[1]) * 32.0 + 32.0,
+        ];
+        if !stream.update_camera(center, [96.0, 64.0], [32.0, 32.0])? {
+            return Err("unexpected camera window reuse".into());
+        }
+        // Only the headless driver waits. In a game poll once per frame.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let frame = loop {
+            if let Some(frame) = stream.try_next()? {
+                break frame;
+            }
+            if Instant::now() >= deadline {
+                return Err("Tiled worker timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let stats = frame.stats;
+        if stats.indexed_chunks != 4
+            || stats.cache_bytes > config.cache_bytes
+            || stats.cache_hits != hits
+            || stats.unloaded_chunks != unloaded
+            || stats.evictions != evictions
+        {
+            return Err(format!("unexpected cache state at {origin:?}: {stats:?}").into());
+        }
+        let map = frame.output.asset;
+        if origin == reference.tile_origin() && &map != reference {
+            return Err("streamed and direct map snapshots differ".into());
+        }
+        let bound = map.bind_texture_with_world_tile_size(texture, [32.0, 32.0])?;
+        if bound.tile_origin() != origin || bound.tile_map().grid() != [3, 2] {
+            return Err("stale camera snapshot".into());
+        }
+        println!(
+            "camera={origin:?} active={} loaded={} unloaded={} hits={} evictions={} cache_bytes={}",
+            stats.active_chunks,
+            stats.loaded_chunks,
+            stats.unloaded_chunks,
+            stats.cache_hits,
+            stats.evictions,
+            stats.cache_bytes
+        );
+    }
+    stream.shutdown()?;
     Ok(())
 }
 

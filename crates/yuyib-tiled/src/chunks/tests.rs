@@ -6,7 +6,7 @@ use yuyib_game_2d::TileCollision2d;
 
 const WINDOW: TiledRegion = TiledRegion::new([-2, -1], [4, 3]);
 
-fn json(layers: &str) -> String {
+pub(crate) fn json(layers: &str) -> String {
     format!(
         r#"{{"type":"map","orientation":"orthogonal","infinite":true,"width":0,"height":0,
     "tilewidth":8,"tileheight":16,"tilesets":[{{"firstgid":1,"columns":3,"tilecount":3,
@@ -16,7 +16,7 @@ fn json(layers: &str) -> String {
     )
 }
 
-fn xml(layers: &str) -> String {
+pub(crate) fn xml(layers: &str) -> String {
     format!(
         r#"<map orientation="orthogonal" infinite="1" width="0" height="0" tilewidth="8" tileheight="16">
     <tileset firstgid="1" columns="3" tilecount="3" tilewidth="8" tileheight="16">
@@ -37,7 +37,7 @@ fn import(doc: &str, window: TiledRegion) -> Result<ImportedTiledMap, TiledImpor
         .asset)
 }
 
-fn world_json() -> String {
+pub(crate) fn world_json() -> String {
     json(
         r#"{"type":"tilelayer","name":"below","chunks":[]},
       {"type":"group","offsetx":8,"layers":[{"type":"group","offsety":-16,"layers":[
@@ -63,7 +63,7 @@ fn world_json() -> String {
     )
 }
 
-fn world_xml() -> String {
+pub(crate) fn world_xml() -> String {
     xml(r#"<layer name="below"><data encoding="csv"/></layer>
       <group offsetx="8"><group offsety="-16">
         <layer name="ground" width="1000000005" height="1000000004"><data encoding="csv">
@@ -248,7 +248,7 @@ fn clipped_rows_match_per_cell_reference() {
     }
 }
 
-fn encoded_maps(compression: &str, bytes: &[u8]) -> [String; 2] {
+pub(crate) fn encoded_maps(compression: &str, bytes: &[u8]) -> [String; 2] {
     use base64::Engine;
     let payload = base64::engine::general_purpose::STANDARD.encode(bytes);
     [
@@ -265,7 +265,7 @@ fn encoded_maps(compression: &str, bytes: &[u8]) -> [String; 2] {
     ]
 }
 
-fn compress(codec: &str, raw: &[u8]) -> Vec<u8> {
+pub(crate) fn compress(codec: &str, raw: &[u8]) -> Vec<u8> {
     use flate2::{
         Compression,
         write::{GzEncoder, ZlibEncoder},

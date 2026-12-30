@@ -11,7 +11,8 @@
 //! constraint; embedded or host-resolved `.ldtkl`; multi-tileset; layer
 //! pixel offsets) plus a separate [`LdtkWorld2d`] world-layout readout.
 //!
-//! For infinite maps, use [TiledMapImporter::import_region] with an explicit tile window.
+//! For infinite maps, use [TiledMapImporter::import_region] for a single window
+//! or [TiledMapImporter::stream] to follow a camera on a background worker.
 //!
 //! Explicitly out of scope for this slice: hex/iso,
 //! polyline/tile-gid objects. LDtk tiles remain square (format
@@ -24,6 +25,7 @@ mod encoding;
 mod layers;
 mod ldtk;
 mod objects;
+mod stream;
 mod tileset;
 mod xml;
 
@@ -35,6 +37,9 @@ pub use ldtk::{
 pub use objects::{
     ImportedTiledObject2d, ImportedTiledObjectLayer2d, MAX_POLYGON_POINTS, TiledObjectShape2d,
     TiledPropertyValue, world_from_tiled_px,
+};
+pub use stream::{
+    TiledMapStream, TiledStreamConfig, TiledStreamError, TiledStreamFrame, TiledStreamStats,
 };
 pub use tileset::ExternalTilesetBytes;
 
@@ -1388,41 +1393,46 @@ pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
-fn convert_map(
-    mut raw: RawMap,
+struct MapPlan {
+    grid: [u32; 2],
+    tile_size: [u32; 2],
+    layers: Vec<RawLayer>,
+    objects: objects::ObjectIndex,
+    resolved: Vec<ResolvedTileset>,
+    tilesets: Vec<ImportedTiledTileset2d>,
+    animations: Vec<ImportedTileAnimation2d>,
+    dependencies: Vec<ImportDependency>,
+}
+
+fn prepare_map(
+    raw: RawMap,
     limits: &TiledImportLimits,
     external_tilesets: &[ExternalTilesetBytes<'_>],
-    region: Option<TiledRegion>,
-) -> Result<(ImportedTiledMap, Vec<ImportDependency>), TiledImportError> {
+    infinite: bool,
+) -> Result<MapPlan, TiledImportError> {
     if raw.map_type.as_deref() != Some("map") {
         return Err(TiledImportError::Unsupported("type must be \"map\""));
     }
     if raw.orientation.as_deref() != Some("orthogonal") {
         return Err(TiledImportError::Unsupported("only orthogonal maps"));
     }
-    match (raw.infinite == Some(true), region) {
-        (true, Some(window)) => [raw.width, raw.height] = window.size,
-        (true, None) => {
-            return Err(TiledImportError::Unsupported(
-                "infinite maps require import_region",
-            ));
-        }
-        (false, Some(_)) => {
-            return Err(TiledImportError::Unsupported(
-                "import_region requires an infinite map",
-            ));
-        }
-        (false, None) => {}
+    if infinite != (raw.infinite == Some(true)) {
+        return Err(TiledImportError::Unsupported(if infinite {
+            "windowed import requires an infinite map"
+        } else {
+            "infinite maps require import_region or stream"
+        }));
     }
     if let Some(order) = raw.renderorder.as_deref()
         && order != "right-down"
     {
         return Err(TiledImportError::Unsupported("only renderorder right-down"));
     }
-    if raw.width == 0
-        || raw.height == 0
-        || raw.width > limits.max_width
-        || raw.height > limits.max_height
+    if !infinite
+        && (raw.width == 0
+            || raw.height == 0
+            || raw.width > limits.max_width
+            || raw.height > limits.max_height)
     {
         return Err(TiledImportError::GridOutOfLimits {
             grid: [raw.width, raw.height],
@@ -1471,104 +1481,6 @@ fn convert_map(
         region_base = region_base.saturating_add(tileset.tilecount);
     }
 
-    let mut layers = layers::flatten(raw.layers, limits)?;
-    let tile_size = [raw.tilewidth, raw.tileheight];
-    if let Some(window) = region {
-        chunks::project(&mut layers, window, tile_size, &resolved, limits)?;
-    } else if layers.iter().any(|layer| layer.chunks.is_some()) {
-        return Err(TiledImportError::Unsupported(
-            "finite maps cannot contain chunks",
-        ));
-    }
-    let mut remaining_cells = layers::MAX_CELLS;
-    let mut visual_raw: Vec<&RawLayer> = Vec::new();
-    let mut collision_layer: Option<&RawLayer> = None;
-    for layer in &layers {
-        if layer.layer_type == "objectgroup" {
-            continue;
-        }
-        remaining_cells = remaining_cells
-            .checked_sub(layer.data.as_ref().map_or(0, Vec::len))
-            .ok_or(TiledImportError::Unsupported(
-                "Tiled map exceeds cell budget",
-            ))?;
-        validate_layer_name(&layer.name, limits)?;
-        if layer.name.eq_ignore_ascii_case("collision") {
-            if collision_layer.replace(layer).is_some() {
-                return Err(TiledImportError::Unsupported("multiple collision layers"));
-            }
-            if [layer.offsetx, layer.offsety] != [0.0; 2]
-                || [layer.parallaxx, layer.parallaxy] != [1.0; 2]
-            {
-                return Err(TiledImportError::Unsupported(
-                    "collision layer requires zero offset and unit parallax",
-                ));
-            }
-            continue;
-        }
-        if layer.visible == Some(false) {
-            if region.is_none() {
-                layer_data(layer, raw.width, raw.height)?;
-            }
-            continue;
-        }
-        visual_raw.push(layer);
-    }
-    if visual_raw.is_empty() {
-        return Err(TiledImportError::Unsupported(
-            "no visible tile layer found (excluding collision)",
-        ));
-    }
-    if visual_raw.len() > limits.max_visual_tile_layers {
-        return Err(TiledImportError::VisualLayerLimit {
-            limit: limits.max_visual_tile_layers,
-            actual: visual_raw.len(),
-        });
-    }
-
-    let mut visual_layers = Vec::with_capacity(visual_raw.len());
-    let area = usize::try_from(u64::from(raw.width) * u64::from(raw.height))
-        .map_err(|_| TiledImportError::Unsupported("map area too large"))?;
-    if area > layers::MAX_CELLS {
-        return Err(TiledImportError::Unsupported(
-            "map area exceeds cell budget",
-        ));
-    }
-    let mut solid = vec![false; area];
-    for layer in visual_raw {
-        let (cells, flips) = decode_layer_cells(layer, raw.width, raw.height, &resolved)?;
-        for (dst, cell) in solid.iter_mut().zip(cells.iter()) {
-            if let Some(index) = cell
-                && global_region_is_solid(&resolved, *index)
-            {
-                if [layer.offsetx, layer.offsety] != [0.0; 2] {
-                    return Err(TiledImportError::Unsupported(
-                        "offset solid tiles cannot share the map collision grid",
-                    ));
-                }
-                *dst = true;
-            }
-        }
-        visual_layers.push(ImportedTiledVisualLayer2d {
-            name: layer.name.clone(),
-            cells,
-            flips,
-            offset_px: [layer.offsetx as f32, layer.offsety as f32],
-            parallax: [layer.parallaxx, layer.parallaxy],
-        });
-    }
-
-    if let Some(collision) = collision_layer {
-        let (collision_cells, _) = decode_layer_cells(collision, raw.width, raw.height, &resolved)?;
-        for (dst, src) in solid.iter_mut().zip(collision_cells.iter()) {
-            if src.is_some() {
-                *dst = true;
-            }
-        }
-    }
-
-    let object_layers = objects::parse_object_layers(&layers, limits, region, tile_size)?;
-
     let mut tile_animations = Vec::new();
     for tileset in &resolved {
         for (local_id, frames) in &tileset.animations {
@@ -1584,19 +1496,162 @@ fn convert_map(
         }
     }
 
+    let mut layers = layers::flatten(raw.layers, limits)?;
+    let objects = objects::ObjectIndex::new(&layers, limits)?;
+    for layer in &mut layers {
+        layer.objects = None;
+    }
+    if !infinite && layers.iter().any(|layer| layer.chunks.is_some()) {
+        return Err(TiledImportError::Unsupported(
+            "finite maps cannot contain chunks",
+        ));
+    }
+    Ok(MapPlan {
+        grid: [raw.width, raw.height],
+        tile_size: [raw.tilewidth, raw.tileheight],
+        layers,
+        objects,
+        resolved,
+        tilesets: imported_tilesets,
+        animations: tile_animations,
+        dependencies,
+    })
+}
+
+fn convert_map(
+    raw: RawMap,
+    limits: &TiledImportLimits,
+    external_tilesets: &[ExternalTilesetBytes<'_>],
+    region: Option<TiledRegion>,
+) -> Result<(ImportedTiledMap, Vec<ImportDependency>), TiledImportError> {
+    let mut plan = prepare_map(raw, limits, external_tilesets, region.is_some())?;
+    if let Some(window) = region {
+        chunks::project(
+            &mut plan.layers,
+            window,
+            plan.tile_size,
+            &plan.resolved,
+            limits,
+        )?;
+        plan.grid = window.size;
+    }
+    let (visual_layers, solid) = plan.build_grid(limits, region.is_some())?;
+    let object_layers = match region {
+        None => plan.objects.into_finite()?,
+        Some(window) => plan.objects.project(window, plan.tile_size)?,
+    };
     Ok((
         ImportedTiledMap {
             tile_origin: region.map_or([0; 2], |window| window.origin),
-            grid: [raw.width, raw.height],
-            tile_pixel_size: [raw.tilewidth, raw.tileheight],
-            tilesets: imported_tilesets,
+            grid: plan.grid,
+            tile_pixel_size: plan.tile_size,
+            tilesets: plan.tilesets,
             visual_layers,
             solid,
             object_layers,
-            tile_animations,
+            tile_animations: plan.animations,
         },
-        dependencies,
+        plan.dependencies,
     ))
+}
+
+impl MapPlan {
+    fn build_grid(
+        &self,
+        limits: &TiledImportLimits,
+        infinite: bool,
+    ) -> Result<(Vec<ImportedTiledVisualLayer2d>, Vec<bool>), TiledImportError> {
+        let [width, height] = self.grid;
+        let resolved = &self.resolved;
+        let mut remaining_cells = layers::MAX_CELLS;
+        let mut visual_raw: Vec<&RawLayer> = Vec::new();
+        let mut collision_layer: Option<&RawLayer> = None;
+        for layer in &self.layers {
+            if layer.layer_type == "objectgroup" {
+                continue;
+            }
+            remaining_cells = remaining_cells
+                .checked_sub(layer.data.as_ref().map_or(0, Vec::len))
+                .ok_or(TiledImportError::Unsupported(
+                    "Tiled map exceeds cell budget",
+                ))?;
+            validate_layer_name(&layer.name, limits)?;
+            if layer.name.eq_ignore_ascii_case("collision") {
+                if collision_layer.replace(layer).is_some() {
+                    return Err(TiledImportError::Unsupported("multiple collision layers"));
+                }
+                if [layer.offsetx, layer.offsety] != [0.0; 2]
+                    || [layer.parallaxx, layer.parallaxy] != [1.0; 2]
+                {
+                    return Err(TiledImportError::Unsupported(
+                        "collision layer requires zero offset and unit parallax",
+                    ));
+                }
+                continue;
+            }
+            if layer.visible == Some(false) {
+                if !infinite {
+                    layer_data(layer, width, height)?;
+                }
+                continue;
+            }
+            visual_raw.push(layer);
+        }
+        if visual_raw.is_empty() {
+            return Err(TiledImportError::Unsupported(
+                "no visible tile layer found (excluding collision)",
+            ));
+        }
+        if visual_raw.len() > limits.max_visual_tile_layers {
+            return Err(TiledImportError::VisualLayerLimit {
+                limit: limits.max_visual_tile_layers,
+                actual: visual_raw.len(),
+            });
+        }
+
+        let mut visual_layers = Vec::with_capacity(visual_raw.len());
+        let area = usize::try_from(u64::from(width) * u64::from(height))
+            .map_err(|_| TiledImportError::Unsupported("map area too large"))?;
+        if area > layers::MAX_CELLS {
+            return Err(TiledImportError::Unsupported(
+                "map area exceeds cell budget",
+            ));
+        }
+        let mut solid = vec![false; area];
+        for layer in visual_raw {
+            let (cells, flips) = decode_layer_cells(layer, width, height, resolved)?;
+            for (dst, cell) in solid.iter_mut().zip(cells.iter()) {
+                if let Some(index) = cell
+                    && global_region_is_solid(resolved, *index)
+                {
+                    if [layer.offsetx, layer.offsety] != [0.0; 2] {
+                        return Err(TiledImportError::Unsupported(
+                            "offset solid tiles cannot share the map collision grid",
+                        ));
+                    }
+                    *dst = true;
+                }
+            }
+            visual_layers.push(ImportedTiledVisualLayer2d {
+                name: layer.name.clone(),
+                cells,
+                flips,
+                offset_px: [layer.offsetx as f32, layer.offsety as f32],
+                parallax: [layer.parallaxx, layer.parallaxy],
+            });
+        }
+
+        if let Some(collision) = collision_layer {
+            let (collision_cells, _) = decode_layer_cells(collision, width, height, resolved)?;
+            for (dst, src) in solid.iter_mut().zip(collision_cells.iter()) {
+                if src.is_some() {
+                    *dst = true;
+                }
+            }
+        }
+
+        Ok((visual_layers, solid))
+    }
 }
 
 fn validate_tileset_gid_ranges(tilesets: &[ResolvedTileset]) -> Result<(), TiledImportError> {
