@@ -1236,7 +1236,7 @@ fn state_of<T, E>(slot: &LoadSlot<T, E>) -> AssetLoadState {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::mpsc, thread};
+    use std::{collections::HashMap, sync::mpsc};
 
     use super::*;
     use yuyib_tasks::TaskPoolConfig;
@@ -1246,15 +1246,13 @@ mod tests {
             .expect("task workers start")
     }
 
-    fn poll_until_finished<T, E>(queue: &mut AssetLoadQueue<T, E>, expected_finished: usize) {
-        for _ in 0..10_000 {
-            queue.poll();
-            if queue.summary().finished() >= expected_finished {
-                return;
-            }
-            thread::yield_now();
-        }
-        panic!("background task did not complete");
+    // On a single FIFO worker, this task runs after the earlier result was sent.
+    fn wait_for_prior_load(pool: &TaskPool) {
+        assert_eq!(pool.config().workers(), 1);
+        pool.spawn(|| ())
+            .expect("test pool is live")
+            .join()
+            .expect("worker completed earlier jobs");
     }
 
     #[test]
@@ -1349,16 +1347,10 @@ mod tests {
             .expect("task accepted");
         assert_eq!(assets.state(handle), Some(AssetState::Loading));
 
-        for _ in 0..10_000 {
-            let update = server.update(&mut assets).expect("server owns the handle");
-            if !update.ready.is_empty() {
-                assert_eq!(update.ready, [handle]);
-                assert_eq!(assets.get(handle).map(String::as_str), Some("resident"));
-                return;
-            }
-            thread::yield_now();
-        }
-        panic!("asset server did not publish completed work");
+        wait_for_prior_load(&server.pool);
+        let update = server.update(&mut assets).expect("server owns the handle");
+        assert_eq!(update.ready, [handle]);
+        assert_eq!(assets.get(handle).map(String::as_str), Some("resident"));
     }
 
     #[test]
@@ -1377,19 +1369,14 @@ mod tests {
             )
             .expect("task accepted");
 
-        for _ in 0..10_000 {
-            let update = server.update(&mut assets).expect("server owns the handle");
-            if !update.failed.is_empty() {
-                assert_eq!(assets.state(handle), Some(AssetState::Failed));
-                assert!(matches!(
-                    server.failure(handle),
-                    Some(AssetLoadFailure::Loader("decode failed"))
-                ));
-                return;
-            }
-            thread::yield_now();
-        }
-        panic!("asset server did not publish failed work");
+        wait_for_prior_load(&server.pool);
+        let update = server.update(&mut assets).expect("server owns the handle");
+        assert_eq!(update.failed, [handle]);
+        assert_eq!(assets.state(handle), Some(AssetState::Failed));
+        assert!(matches!(
+            server.failure(handle),
+            Some(AssetLoadFailure::Loader("decode failed"))
+        ));
     }
 
     #[test]
@@ -1421,7 +1408,8 @@ mod tests {
         );
         assert_eq!(queue.poll(), 0);
         release_sender.send(()).expect("worker waits");
-        poll_until_finished(&mut queue, 1);
+        pool.shutdown().expect("drain accepted jobs");
+        assert_eq!(queue.poll(), 1);
 
         assert_eq!(
             queue.info(request).expect("request info").state,
@@ -1465,7 +1453,8 @@ mod tests {
         started_receiver.recv().expect("second worker started");
         release_first_sender.send(()).expect("first worker waits");
         release_second_sender.send(()).expect("second worker waits");
-        poll_until_finished(&mut queue, 2);
+        pool.shutdown().expect("drain both workers");
+        assert_eq!(queue.poll(), 2);
         assert_eq!(queue.summary().ready_to_publish, 2);
     }
 
@@ -1478,7 +1467,8 @@ mod tests {
                 Err("bad bytes")
             })
             .expect("queue accepts task");
-        poll_until_finished(&mut queue, 1);
+        pool.shutdown().expect("drain accepted jobs");
+        assert_eq!(queue.poll(), 1);
         assert!(matches!(
             queue.failure(request),
             Some(AssetLoadFailure::Loader("bad bytes"))
@@ -1500,17 +1490,8 @@ mod tests {
             .expect("request is accepted");
         let mut assets = Assets::new();
 
-        let update = (0..10_000)
-            .find_map(|_| {
-                let update = loader.update(&mut assets);
-                if update.published.is_empty() {
-                    thread::yield_now();
-                    None
-                } else {
-                    Some(update)
-                }
-            })
-            .expect("background task completes");
+        wait_for_prior_load(&loader.pool);
+        let update = loader.update(&mut assets);
 
         assert_eq!(update.completed, 1);
         assert_eq!(update.summary.published, 1);
@@ -1537,17 +1518,9 @@ mod tests {
             .expect("request is accepted");
         let mut assets = Assets::new();
 
-        let summary = (0..10_000)
-            .find_map(|_| {
-                let update = loader.update(&mut assets);
-                if update.summary.failed == 1 {
-                    Some(update.summary)
-                } else {
-                    thread::yield_now();
-                    None
-                }
-            })
-            .expect("background task completes");
+        wait_for_prior_load(&loader.pool);
+        let summary = loader.update(&mut assets).summary;
+        assert_eq!(summary.failed, 1);
 
         assert_eq!(summary.published, 0);
         assert!(matches!(
