@@ -1918,7 +1918,7 @@ mod tests {
         let prepared = prepare_glyph_draw(&draw_list(vec![quad()]), [8, 8], [100, 100], options)
             .expect("empty clip is not an error");
 
-        assert!(prepared.vertices.is_empty());
+        assert_eq!(prepared.vertices, []);
         assert_eq!(prepared.scissor, None);
     }
 
@@ -2030,7 +2030,7 @@ mod tests {
             .expect("capture");
 
         let mut bright = 0_u32;
-        for pixel in capture.pixels().chunks_exact(4) {
+        for pixel in capture.pixels().as_chunks::<4>().0 {
             if pixel[0] > 32 || pixel[1] > 32 || pixel[2] > 32 {
                 bright += 1;
             }
@@ -2118,7 +2118,7 @@ mod tests {
         let mut top_bright = 0_u32;
         let mut bottom_bright = 0_u32;
         let width = capture.width() as usize;
-        for (index, pixel) in capture.pixels().chunks_exact(4).enumerate() {
+        for (index, pixel) in capture.pixels().as_chunks::<4>().0.iter().enumerate() {
             if pixel[0] <= 32 && pixel[1] <= 32 && pixel[2] <= 32 {
                 continue;
             }

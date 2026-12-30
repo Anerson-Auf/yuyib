@@ -123,16 +123,17 @@ fn shelf_bounds_hold_after_repeated_history_wraps() {
     let mut next_y = 0;
     for batch in 0..8 {
         let before = cpu.clone();
-        for i in 0..MAX_ATLAS_CHANGES {
-            fill(&mut cpu, 8, 1 + (i % 2) as u32, batch + 1);
+        let heights = [1, 2].into_iter().cycle().take(MAX_ATLAS_CHANGES);
+        for height in heights.clone() {
+            fill(&mut cpu, 8, height, batch + 1);
         }
         let regions = patches(&cpu, &before).unwrap();
         assert_eq!(regions.len(), MAX_ATLAS_CHANGES);
-        for (i, region) in regions.into_iter().enumerate() {
+        for (region, height) in regions.into_iter().zip(heights) {
             assert_eq!(region.x, 0);
             assert_eq!(region.y, next_y);
             assert_eq!(region.width, 8);
-            assert_eq!(region.height, 1 + (i % 2) as u32);
+            assert_eq!(region.height, height);
             next_y += region.height;
         }
         assert!(next_y <= cpu.size()[1]);
@@ -181,7 +182,7 @@ fn verify(
 fn renderer(host: &mut OffscreenRenderer) -> TextGlyphRenderer {
     let mut result = None;
     host.render_frame(EMPTY, |frame| {
-        result = Some(TextGlyphRenderer::new_for_frame(frame))
+        result = Some(TextGlyphRenderer::new_for_frame(frame));
     });
     result.unwrap()
 }
@@ -192,7 +193,8 @@ fn empty_text_updates_the_snapshot_without_issuing_a_draw() {
     let mut host = OffscreenRenderer::new(8, 8).unwrap();
     let mut renderer = renderer(&mut host);
     let mut cpu = atlas(8, 8, 0);
-    let mut gpu = renderer.create_atlas(&cpu, Default::default()).unwrap();
+    let options = TextGlyphDrawOptions::new(TextViewport::new(0, 0, 8, 8));
+    let mut gpu = renderer.create_atlas(&cpu, options.limits).unwrap();
     fill(&mut cpu, 1, 1, 255);
     let empty = TextAtlasFrame {
         draw_list: TextDrawList {
@@ -201,7 +203,6 @@ fn empty_text_updates_the_snapshot_without_issuing_a_draw() {
         },
         glyphs_added: 0,
     };
-    let options = TextGlyphDrawOptions::new(TextViewport::new(0, 0, 8, 8));
     host.render_frame(EMPTY, |frame| {
         let stats = renderer
             .update_and_draw(frame, &mut gpu, &cpu, &empty, options)
@@ -230,8 +231,9 @@ fn shelf_writes_use_precise_origins_pitch_and_independent_resident_snapshots() {
     let mut host = OffscreenRenderer::new(16, 8).unwrap();
     let mut renderer = renderer(&mut host);
     let mut cpu = atlas(16, 8, 1);
-    let mut first = renderer.create_atlas(&cpu, Default::default()).unwrap();
-    let mut second = renderer.create_atlas(&cpu, Default::default()).unwrap();
+    let limits = TextGlyphRenderLimits::default();
+    let mut first = renderer.create_atlas(&cpu, limits).unwrap();
+    let mut second = renderer.create_atlas(&cpu, limits).unwrap();
     assert_eq!(first.last_upload(), AtlasUpload::Full { bytes: 512 });
     fill(&mut cpu, 3, 2, 17);
     verify(
@@ -276,7 +278,7 @@ fn shelf_writes_use_precise_origins_pitch_and_independent_resident_snapshots() {
     assert_eq!(first.last_upload().writes(), 0);
     assert_eq!(first.last_upload().bytes(), 0);
     let refresh = renderer
-        .update_atlas_with_mode(&mut first, &cpu, Default::default(), AtlasUpdateMode::Full)
+        .update_atlas_with_mode(&mut first, &cpu, limits, AtlasUpdateMode::Full)
         .unwrap();
     assert_eq!(refresh, AtlasUpload::Full { bytes: 512 });
 }
@@ -287,8 +289,9 @@ fn stale_and_unrelated_snapshots_replace_every_texel() {
     let mut host = OffscreenRenderer::new(128, 4).unwrap();
     let mut renderer = renderer(&mut host);
     let mut cpu = atlas(128, 4, 0);
-    let mut resident = renderer.create_atlas(&cpu, Default::default()).unwrap();
-    let mut lagging = renderer.create_atlas(&cpu, Default::default()).unwrap();
+    let limits = TextGlyphRenderLimits::default();
+    let mut resident = renderer.create_atlas(&cpu, limits).unwrap();
+    let mut lagging = renderer.create_atlas(&cpu, limits).unwrap();
     let replaced = AtlasUpload::Replaced { bytes: 2048 };
     for _ in 0..MAX_ATLAS_CHANGES {
         fill(&mut cpu, 1, 1, 44);
@@ -345,11 +348,9 @@ fn replacing_an_atlas_does_not_change_an_earlier_draw_before_submit() {
     let capture = host
         .render_and_capture_rgba8(EMPTY, |frame| {
             let mut renderer = TextGlyphRenderer::new_for_frame(frame);
-            let mut gpu = renderer
-                .upload_atlas(frame, &left, Default::default())
-                .unwrap();
-            let list = whole(&left);
             let view = TextGlyphDrawOptions::new(TextViewport::new(0, 0, 16, 8));
+            let mut gpu = renderer.upload_atlas(frame, &left, view.limits).unwrap();
+            let list = whole(&left);
             renderer.draw(frame, &gpu, &list, view).unwrap();
             renderer
                 .update_atlas(frame, &mut gpu, &right, view.limits)
@@ -372,15 +373,16 @@ fn a_rejected_frame_preserves_the_snapshot_until_a_successful_retry() {
     let mut host = OffscreenRenderer::new(8, 8).unwrap();
     let mut renderer = renderer(&mut host);
     let mut cpu = atlas(8, 8, 0);
-    let mut gpu = renderer.create_atlas(&cpu, Default::default()).unwrap();
+    let limits = TextGlyphRenderLimits::default();
+    let mut gpu = renderer.create_atlas(&cpu, limits).unwrap();
     let first = gpu.last_upload();
     let small = TextGlyphRenderLimits {
         max_atlas_bytes: 255,
-        ..Default::default()
+        ..limits
     };
     let invalid = TextGlyphRenderLimits {
         max_quads: 0,
-        ..Default::default()
+        ..limits
     };
     let sync = |gpu: &mut GpuGlyphAtlas, cpu: &GlyphAtlas, limits| {
         renderer.update_atlas_with_mode(gpu, cpu, limits, AtlasUpdateMode::Incremental)
@@ -405,7 +407,7 @@ fn a_rejected_frame_preserves_the_snapshot_until_a_successful_retry() {
         })
     );
     assert_eq!(
-        sync(&mut gpu, &atlas(4, 8, 0), Default::default()),
+        sync(&mut gpu, &atlas(4, 8, 0), limits),
         Err(TextGpuRenderError::AtlasSizeChanged {
             cpu: [4, 8],
             gpu: [8, 8]
@@ -413,7 +415,7 @@ fn a_rejected_frame_preserves_the_snapshot_until_a_successful_retry() {
     );
     let too_wide = host.with_raw_gpu(|device, _| device.limits().max_texture_dimension_2d + 1);
     assert!(matches!(
-        renderer.create_atlas(&atlas(too_wide, 1, 0), Default::default()),
+        renderer.create_atlas(&atlas(too_wide, 1, 0), limits),
         Err(TextGpuRenderError::AtlasDimensionUnsupported { .. })
     ));
     host.render_frame(EMPTY, |frame| {
@@ -449,11 +451,12 @@ fn another_queue_cannot_mark_a_texture_current_even_if_the_snapshot_matches() {
     let original = renderer(&mut host);
     let foreign = renderer(&mut other);
     let cpu = atlas(4, 4, 0);
-    let mut gpu = original.create_atlas(&cpu, Default::default()).unwrap();
+    let limits = TextGlyphRenderLimits::default();
+    let mut gpu = original.create_atlas(&cpu, limits).unwrap();
     other.render_frame(EMPTY, |frame| {
         for source in [&original, &foreign] {
             assert_eq!(
-                source.update_atlas(frame, &mut gpu, &cpu, Default::default()),
+                source.update_atlas(frame, &mut gpu, &cpu, limits),
                 Err(TextGpuRenderError::DeviceMismatch)
             );
         }
@@ -461,12 +464,12 @@ fn another_queue_cannot_mark_a_texture_current_even_if_the_snapshot_matches() {
     assert_eq!(gpu.last_upload(), AtlasUpload::Full { bytes: 64 });
     host.with_raw_gpu(|device, queue| {
         let standalone = || TextGlyphRenderer::new_for_gpu(device, queue, host.color_format());
-        let mut detached = standalone().create_atlas(&cpu, Default::default()).unwrap();
+        let mut detached = standalone().create_atlas(&cpu, limits).unwrap();
         assert_eq!(
             standalone().update_atlas_with_mode(
                 &mut detached,
                 &cpu,
-                Default::default(),
+                limits,
                 AtlasUpdateMode::Incremental,
             ),
             Err(TextGpuRenderError::DeviceMismatch)
