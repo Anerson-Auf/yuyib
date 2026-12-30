@@ -459,3 +459,62 @@ fn large_map_reuse() {
         );
     }
 }
+
+#[test]
+fn layer_policies_use_the_same_neutral_cache_entry_without_leaking_into_it() {
+    let dir = Scratch::new();
+    let inputs = [
+        ImportSource::new("base.png", &[0; 16 * 16 * 4]),
+        ImportSource::new("walls.png", &[255; 8 * 32 * 4]),
+    ];
+    for (name, data) in [
+        (
+            "layers.tmx",
+            include_bytes!("../fixtures/collision/layers.tmx").as_slice(),
+        ),
+        (
+            "layers.tmj",
+            include_bytes!("../fixtures/collision/layers.tmj").as_slice(),
+        ),
+    ] {
+        let source = ImportSource::new(name, data);
+        let load = || cook(&dir.0, source, MapSelection::Tiled, &inputs).unwrap();
+        let mut first = load();
+        assert!(!first.cache_hit);
+        let neutral = decode_artifact(&first.artifact).unwrap();
+        assert_eq!(neutral, first.map);
+        let walls = first.map.apply_collision_layers("walls", None).unwrap();
+        assert_eq!(walls.solid_cells, 4);
+        assert!(!first.map.solid()[7]);
+
+        let mut hit = load();
+        assert!(hit.cache_hit);
+        assert_eq!(hit.artifact, first.artifact);
+        assert_eq!(hit.map, neutral);
+        let floor = hit
+            .map
+            .apply_collision_layers("walls", Some("floor"))
+            .unwrap();
+        assert_eq!(floor.solid_cells, 5);
+        assert!(hit.map.solid()[7]);
+
+        let entries = collect_ypack_entries_from_cook_root(dir.0.root()).unwrap();
+        let package = encode_ypack(&entries).unwrap();
+        let packed = decode_ypack(&package)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.artifact.manifest.key == hit.artifact.manifest.key)
+            .unwrap();
+        assert_eq!(packed.artifact, hit.artifact);
+        let mut from_pack = decode_artifact(&packed.artifact).unwrap();
+        assert!(from_pack.apply_collision_layers("absent", None).is_err());
+        assert_eq!(from_pack, neutral);
+        from_pack.apply_collision_layers("walls", None).unwrap();
+        assert_eq!(from_pack, first.map);
+        assert_eq!(load().map, neutral);
+        assert_eq!(
+            dir.0.get(&first.artifact.manifest.key).unwrap(),
+            Some(first.artifact)
+        );
+    }
+}

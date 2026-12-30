@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.10" orientation="orthogonal" renderorder="right-down" width="6" height="3" tilewidth="8" tileheight="16">
+ <tileset firstgid="1" name="base" tilewidth="8" tileheight="16" tilecount="2" columns="2">
+  <image source="base.png" width="16" height="16"/>
+  <tile id="1"><properties><property name="solid" type="bool" value="true"/></properties></tile>
+ </tileset>
+ <tileset firstgid="17" name="wall" tilewidth="8" tileheight="16" tilecount="2" columns="1">
+  <image source="walls.png" width="8" height="32"/>
+  <tile id="0"><animation><frame tileid="0" duration="80"/><frame tileid="1" duration="120"/></animation></tile>
+ </tileset>
+ <layer name="floor" width="6" height="3">
+  <data encoding="csv">
+1,1,1,1,1,1,
+1,0,2,1,0,1,
+1,1,1,1,1,1
+</data>
+ </layer>
+ <group name="inner" offsetx="8" offsety="-3" parallaxx="0.5">
+  <layer name="Walls" width="6" height="3" offsetx="-8" offsety="3" parallaxx="2">
+   <data encoding="csv">
+0,0,3758096385,0,0,0,
+0,0,2147483665,0,1073741842,0,
+0,0,0,0,0,0
+</data>
+  </layer>
+ </group>
+ <layer name="decals" width="6" height="3" offsetx="2.5" parallaxy="0.25">
+  <data encoding="csv">
+0,0,0,0,17,0,
+0,0,0,0,0,0,
+0,0,0,0,0,0
+</data>
+ </layer>
+ <group name="hidden" visible="0">
+  <layer name="walls" width="6" height="3">
+   <data encoding="csv">
+1,0,0,0,0,0,
+0,0,0,0,0,0,
+0,0,0,0,0,0
+</data>
+  </layer>
+  <layer name="collision" width="6" height="3">
+   <data encoding="csv">
+0,0,0,0,0,0,
+0,0,0,0,0,0,
+0,0,0,0,0,17
+</data>
+  </layer>
+ </group>
+ <objectgroup name="logic">
+  <object id="1" name="pin" x="4" y="8"><point/></object>
+ </objectgroup>
+</map>

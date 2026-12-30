@@ -16,6 +16,7 @@
 //! or [TiledMapImporter::stream] to follow a camera on a background worker.
 //!
 //! Готовые карты, кэш и загрузка из ypack описаны в модуле [cook].
+//! Для коллизий по именам видимых слоёв используйте [`ImportedTiledMap::apply_collision_layers`].
 //!
 //! Explicitly out of scope for this slice: hex/iso,
 //! object templates and text. LDtk tiles remain square (format
@@ -25,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 mod chunks;
+mod collision;
 pub mod cook;
 mod encoding;
 mod layers;
@@ -35,6 +37,7 @@ mod tileset;
 mod xml;
 
 pub use chunks::TiledRegion;
+pub use collision::{TiledCollisionLayerError, TiledCollisionStats2d};
 pub use ldtk::{
     ExternalLdtkLevelBytes, LDTK_PROJECT_MEDIA_TYPE, LdtkLevelNeighbour2d, LdtkLevelPlacement2d,
     LdtkProjectImporter, LdtkWorld2d, LdtkWorldLayoutKind2d, register_ldtk_project_importer,
@@ -708,7 +711,8 @@ impl ImportedTiledMap {
             .unwrap_or(&[])
     }
 
-    /// Row-major solid flags (union of tile `solid` props + collision layer).
+    /// Row-major union of tile `solid` properties, the `collision` layer
+    /// and any explicit [`Self::apply_collision_layers`] calls.
     #[must_use]
     pub fn solid(&self) -> &[bool] {
         &self.solid
