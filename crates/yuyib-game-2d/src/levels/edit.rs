@@ -85,6 +85,8 @@ pub struct TileChanges2d {
     changes: Arc<[Change]>,
     reversed: bool,
     // ID и размеры могут совпадать у разных загрузок и ветвей истории.
+    pub(crate) registration: Arc<str>,
+    pub(crate) grid: [u32; 2],
     pub(crate) previous: [Arc<()>; 2],
     pub(crate) current: Arc<()>,
 }
@@ -145,6 +147,8 @@ impl LoadedLevel {
     pub(super) fn apply(&mut self, changes: Arc<[Change]>, reversed: bool) -> TileChanges2d {
         let result = TileChanges2d {
             level_id: self.level.id.clone(),
+            registration: Arc::clone(&self.registration),
+            grid: self.level.map.grid(),
             changes,
             reversed,
             previous: [

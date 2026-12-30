@@ -1,5 +1,7 @@
 //! Выбор загруженных уровней по ID и координатам в мире.
 
+use std::sync::Arc;
+
 use crate::{TileCollision2d, TileFlip2d, TileMap2d, TileStamp2d};
 
 mod edit;
@@ -144,6 +146,8 @@ struct Change {
 
 #[derive(Debug)]
 struct LoadedLevel {
+    // Даже копии одной сетки в разных наборах получают разные регистрации.
+    registration: Arc<str>,
     level: TileLevel2d,
     history: edit::History,
     last_changes: Option<TileChanges2d>,
@@ -226,6 +230,7 @@ impl TileLevels2d {
             }
         }
         self.levels.push(LoadedLevel {
+            registration: Arc::from(level.id.as_str()),
             base: self.saves.as_ref().map(|policy| policy.baseline(&level)),
             level,
             history: edit::History::default(),
@@ -248,6 +253,10 @@ impl TileLevels2d {
 
     pub(super) fn last_changes(&self) -> Option<&TileChanges2d> {
         self.levels[self.active?].last_changes.as_ref()
+    }
+
+    pub(super) fn active_registration(&self) -> Option<&Arc<str>> {
+        Some(&self.levels[self.active?].registration)
     }
 
     pub(super) fn active_map_mut(&mut self) -> Option<&mut TileMap2d> {

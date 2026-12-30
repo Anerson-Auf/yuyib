@@ -15,8 +15,9 @@ use yuyib_assets::Assets;
 use yuyib_ecs::prelude::World;
 use yuyib_game_2d::{
     TileChunkConfig2d, TileCollisionLimits, TileFlip2d, TileLevel2d, TileLevels2d,
-    TileMapComposer2d, TileQueryCache2d, TileSaveLimits2d, TileStamp2d, TileViewport2d,
-    extract_tile_collisions_in_2d, extract_tiles_chunked_2d,
+    TileMapComposer2d, TileNavGrid2d, TileNavOutcome2d, TileNavSync2d, TileQueryCache2d,
+    TileSaveLimits2d, TileStamp2d, TileViewport2d, extract_tile_collisions_in_2d,
+    extract_tiles_chunked_2d,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -59,6 +60,9 @@ fn read_levels(path: &Path, levels: TileLevels2d, wall: TextureRegion, limit: us
     source
         .take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
+    let mut nav = TileNavGrid2d::from_active(&levels, Default::default())?;
+    let (start_cell, goal) = ([509, 511], [512, 511]);
+    assert_eq!(nav.find_path(start_cell, goal).unwrap().len(), 4);
     let mut world = World::new();
     let id = world.spawn((levels, TileQueryCache2d::default())).id();
     let view = TileViewport2d::new([-32.0; 2], [32.0; 2])?;
@@ -74,6 +78,16 @@ fn read_levels(path: &Path, levels: TileLevels2d, wall: TextureRegion, limit: us
         levels.restore_edits(&bytes)?;
         let elapsed = start.elapsed();
         assert_eq!(levels.save_edits()?, bytes);
+        assert_eq!(
+            nav.sync_active(&levels)?,
+            TileNavSync2d::Patched {
+                examined: 4096,
+                updated: 2
+            }
+        );
+        // Сохранение вернуло две стены, одна из них без изображения.
+        let route = nav.find_path_active(&levels, start_cell, goal, 32)?;
+        assert!(matches!(route.outcome, TileNavOutcome2d::Found(path) if path.len() == 6));
         assert!(levels.undo()?.is_none() && levels.redo()?.is_none());
         let active = levels.active().ok_or("не выбран этаж")?;
         assert_eq!(active.id, "upper");
@@ -96,11 +110,16 @@ fn read_levels(path: &Path, levels: TileLevels2d, wall: TextureRegion, limit: us
         let mut levels = world.get_mut::<TileLevels2d>(id).ok_or("нет уровней")?;
         levels.set_visible("lower", true)?;
         levels.activate("lower")?;
+        assert_eq!(
+            nav.find_path_active(&levels, start_cell, goal, 32)?.outcome,
+            TileNavOutcome2d::Unreachable
+        );
+        assert_eq!(nav.level_id(), Some("lower"));
     }
     assert_eq!(walls(&mut world)?.len(), 16);
     assert_eq!(tiles(&mut world)?.len(), 16);
     println!(
-        "Восстановление {} мкс, проверены два этажа и кэш",
+        "Восстановление {} мкс, проверены два этажа, кэш и обход стен",
         elapsed.as_micros()
     );
     Ok(())

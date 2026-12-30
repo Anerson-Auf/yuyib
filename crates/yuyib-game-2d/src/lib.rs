@@ -10,6 +10,7 @@
 //! for camera extraction, regional collision queries and kinematic steps.
 //! [`TileLevels2d::with_saves`] сохраняет отличия от исходных карт между запусками.
 //! Формат блока и бюджеты загрузки описаны в [`TileSaveLimits2d`].
+//! [`TileNavGrid2d`] учитывает правки этажей и временные препятствия при поиске пути.
 //!
 //! # Painter-order guarantee
 //!
@@ -66,7 +67,10 @@ pub use levels::{
     TileCellChange2d, TileChanges2d, TileEdit2d, TileEditError2d, TileEditLimits2d, TileLevel2d,
     TileLevelError2d, TileLevelHit2d, TileLevels2d, TileSaveError2d, TileSaveLimits2d,
 };
-pub use nav::{TileNavError2d, TileNavGrid2d};
+pub use nav::{
+    TileNavError2d, TileNavGrid2d, TileNavLimits2d, TileNavOutcome2d, TileNavSearch2d,
+    TileNavStats2d, TileNavSync2d, TileNavUpdateError2d,
+};
 pub use scene::{
     DrawBudget2d, Game2dScene, Game2dSceneConfig, Game2dSceneConfigError, Game2dSceneError,
     Game2dSceneStats, SceneSnapshot2d, TextureCacheConfig2d, TextureQueueError2d,
@@ -1509,18 +1513,20 @@ impl TileCollision2d {
     ///
     /// Returns [`TileCollisionError::CellCount`] when flags do not match the map grid area.
     pub fn new(grid: [u32; 2], solid: Vec<bool>) -> Result<Self, TileCollisionError> {
-        let expected = usize::try_from(u64::from(grid[0]) * u64::from(grid[1]))
-            .map_err(|_| TileCollisionError::GridTooLarge)?;
-        if solid.len() != expected {
-            return Err(TileCollisionError::CellCount {
-                expected,
-                actual: solid.len(),
-            });
-        }
+        Self::validate_len(grid, solid.len())?;
         Ok(Self {
             solid,
             cell_version: Arc::default(),
         })
+    }
+
+    fn validate_len(grid: [u32; 2], actual: usize) -> Result<(), TileCollisionError> {
+        let expected = usize::try_from(u64::from(grid[0]) * u64::from(grid[1]))
+            .map_err(|_| TileCollisionError::GridTooLarge)?;
+        if actual != expected {
+            return Err(TileCollisionError::CellCount { expected, actual });
+        }
+        Ok(())
     }
 
     /// Row-major solid flags.
