@@ -139,6 +139,22 @@ Human-readable documentation и Editor palette генерируются из т�
 утверждение, что code-navigation UI уже реализован. До его появления operational
 status остаётся `Unavailable` в machine report.
 
+### Диалоги из JSON
+
+В реестре `yuyib.dialogue-json` имеет статус `CodeOnly`.
+Включите `dialogue-json` в `yuyib` или `yuyib-gameplay`. Пункт ведёт
+к [импортёру](../../crates/yuyib-gameplay/src/dialogue/json.rs) и
+[руководству](../site/src/guides/dialogue-assets.md). Владелец `yuyib.gameplay`.
+
+Файл `.ydialogue` версии 1 передаёт реплики и условия. Данные не входят
+в сцену. За состояние сеанса, книгу заданий и клавиатурные команды
+отвечает приложение. В Inspector пока нет графа узлов или импорта
+через окно Preview. Перенос изменений через Apply Play не предусмотрен.
+
+`dialogue_asset` проверяет видимые кнопки и переходы без открытия окна.
+Шаг Windows CI «Check dialogue imports and Native UI actions» запускает
+пример с файлом и тесты `yuyib-authoring-yuyib` и `yuyib-gameplay`.
+
 ## Definition of coverage
 
 ### Visual

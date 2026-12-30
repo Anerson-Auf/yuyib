@@ -88,6 +88,7 @@
 - [Typed asset handles](guides/assets.md)
 - [Загрузка без остановки окна](guides/asset-loading.md)
 - [Свой importer plugin](guides/custom-importers.md)
+- [Диалоги из JSON](guides/dialogue-assets.md)
 
 # Physics и gameplay
 

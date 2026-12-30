@@ -8,7 +8,7 @@
 //! for a started semantic use action.
 //!
 //! It is not an authority system. A server or game rule layer must still turn
-//! the returned request into [`InteractionResolved`].
+//! the returned request into [`crate::InteractionResolved`].
 
 use std::{error::Error, fmt};
 

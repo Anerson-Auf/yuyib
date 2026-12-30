@@ -15,6 +15,9 @@ on:
       - "crates/yuyib-profile-2d/src/world_*/**"
       - "crates/yuyib-profile-2d/Cargo.toml"
       - "crates/yuyib/Cargo.toml"
+      - "crates/yuyib-authoring-yuyib/**"
+      - "crates/yuyib-gameplay/**"
+      - "crates/yuyib/examples/dialogue_asset.rs"
       - "crates/yuyib-app/src/lib.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
       - "crates/yuyib-render-3d/src/picking.rs"
@@ -35,6 +38,9 @@ on:
       - "crates/yuyib-profile-2d/src/world_*/**"
       - "crates/yuyib-profile-2d/Cargo.toml"
       - "crates/yuyib/Cargo.toml"
+      - "crates/yuyib-authoring-yuyib/**"
+      - "crates/yuyib-gameplay/**"
+      - "crates/yuyib/examples/dialogue_asset.rs"
       - "crates/yuyib-app/src/lib.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
       - "crates/yuyib-render-3d/src/picking.rs"
@@ -110,6 +116,19 @@ jobs:
       - name: Check the paired 2D and 3D views without a GPU
         working-directory: .
         run: cargo test --locked -p yuyib --no-default-features --features game,two-d,three-d --example scene_views --target-dir tools/maps/target
+      - name: Check dialogue imports and Native UI actions
+        working-directory: .
+        env:
+          CARGO_TARGET_DIR: tools/maps/target
+        shell: pwsh
+        run: |
+          cargo test --locked -p yuyib-gameplay -p yuyib-authoring-yuyib --features yuyib-gameplay/dialogue-json
+          if ($LASTEXITCODE) { throw 'Dialogue or registry tests failed' }
+          $example = @('--locked', '-p', 'yuyib', '--no-default-features', '--features', 'dialogue-json,ui', '--example', 'dialogue_asset')
+          cargo test @example
+          if ($LASTEXITCODE) { throw 'Dialogue overlay tests failed' }
+          cargo run @example -- crates/yuyib-gameplay/examples/panel.ydialogue test result '@'
+          if ($LASTEXITCODE) { throw 'Dialogue interaction failed' }
       - name: Check cameras and inter-floor paths
         working-directory: .
         run: cargo test --locked -p yuyib-profile-2d --features world-maps --lib --target-dir tools/maps/target

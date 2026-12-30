@@ -63,6 +63,7 @@ points и намеренно не является полным API.
 | `yuyib-map-studio`, `mapcheck` | Рисование стен и экспорт GLB с текстурами | [load_blockout](../guides/map-studio.md) | Карта от 3 × 3 до 128 × 128, статические поверхности |
 | `cook::atlas`, `scene_views --pack` | Подготовка и загрузка плана с плитками | [Пакет YPACK](../guides/scene-views.md#передать-карту-одним-файлом) | Один встроенный набор тайлов, загрузка без исходных файлов |
 | `yuyib-ui-layout`, `register_sprite_atlas_importer` | Панели Native UI и клипы спрайтов | [load_design](../guides/map-studio.md) | Форматы YUI и YSPRITE версии 1, обработка событий в приложении |
+| `DialogueJsonImporter`, `DialogueFile` | Развилки и кнопки по условиям | [dialogue_asset](../guides/dialogue-assets.md) | Опция `dialogue-json`, до 256 КиБ и 512 узлов, состояние хранит приложение |
 
 У инструментов отдельный workspace в `tools/maps`. Для сборки приложения
 с несколькими камерами подключать редактор не требуется.

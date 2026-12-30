@@ -30,8 +30,8 @@
 | 3D rendering | usable MVP | validated CSM, TAA/GTAO, GPU instancing, timestamps |
 | Shader API | not as planned | high-level effects/material templates |
 | Physics | Rapier 2D и 3D, контроллер платформера | Настройка физики в редакторе, [проверка кэша тайлов](https://github.com/Anerson-Auf/yuyib/pull/16) |
-| Navigation | A* в сетке, маршруты между этажами через `LevelNav2d` | Навигационные сетки для агентов, сглаживание пути, проверка [подвижных препятствий](https://github.com/Anerson-Auf/yuyib/pull/16) |
-| Gameplay | partial | persistence, UI composition, authority/replication |
+| Navigation | A* в сетке, маршруты между этажами через `LevelNav2d` | Навигационные сетки, проверка [зазора для круга и подвижных препятствий](https://github.com/Anerson-Auf/yuyib/pull/16) |
+| Gameplay | Интерактивные объекты, задания, [ветвление из JSON](../site/src/guides/dialogue-assets.md) | Сохранение активного сеанса, проверка действий на сервере |
 | Native UI | Компоненты, виртуальные списки, текстовое поле и ввод IME | Системная доступность окна, интеграция с приложением |
 | WebView | partial | facade decision, focus/accessibility/composition |
 | Audio | partial | spatial audio, buses, streaming and device policy |
@@ -214,7 +214,7 @@ visual regression, resize/resource lifecycle tests и согласованный
 | Направление | Проверка | Граница |
 | --- | --- | --- |
 | [2D и текстуры](https://github.com/Anerson-Auf/yuyib/pull/16) | `visual_regression_2d`, `tile_array_2d`, `sprite_array_2d` | Свет после изменения размера, выбор слоя и уровня детализации, объединение тайлов и спрайтов |
-| [Сцены и таймеры](https://github.com/Anerson-Auf/yuyib/pull/18) | `render_reference_3d`, `gpu_timings`, `ssao_bilateral`, `color_lut`, `hdr_bloom`, `fxaa_views` | Улица, интерьер, стекло, границы затенения, свечение и сглаживание соседних камер на DX12 и Vulkan |
+| [Сцены и таймеры](https://github.com/Anerson-Auf/yuyib/pull/18) | `render_reference_3d`, `gpu_timings`, `ssao_bilateral`, `color_lut`, `hdr_bloom`, `fxaa_views` | Улица, интерьер, стекло, изоляция камер, переход из 3D в 2D с SSAO, свечение и сглаживание на DX12 и Vulkan |
 | [Геометрия и тени](https://github.com/Anerson-Auf/yuyib/pull/19) | `mesh_instancing`, `pbr_instancing`, `skinned_shadows`, `shadow_cascades` | Сравнение с одиночными вызовами, анимированные меши, движение камеры между каскадами на тестовой улице |
 
 Эти проверки дополняют M2. Для приёмки нужны повторяемые замеры на выбранной
@@ -245,7 +245,7 @@ Evidence:
 - full reverse dependency graph + editor hot-reload UI / file watchers;
 - shipping build without source importers (cooked-only feature);
 - [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19) проверяет сохранение `ImportReport` через `cook_report write` и `cook_report read` в двух процессах.
-- cook-time oversized primitive split + camera/zone residency budgets;
+- В том же PR `split_static` делит статическую геометрию до создания коллизий. Бюджет применяется явно через `split_static_primitives`. Автоматическое разбиение при потоковой загрузке и выбор резидентных ресурсов по камере ещё предстоят.
 - validated CSM, TAA/SMAA, GTAO, cooked 3D LUT, true GPU mesh instancing,
   GPU timestamp queries, broader UBO rings;
 - Editor post-process knob persistence / HUD diagnostics polish.
@@ -289,7 +289,10 @@ Rapier KCC — separate from top-down `KinematicSpriteController2d`).
 проверяет выпуклые препятствия, датчик и точный луч на наклонной поверхности.
 Для этого примера включите `rapier2d` в пакете `yuyib-physics`.
 В том же PR `shape_cast_2d` проверяет прохождение круга и капсулы через
-проём, его расширение, отмену и повтор. В [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19)
+проём, его расширение, отмену и повтор. В `circle_nav_2d` малый круг идёт
+прямо, большой обходит стену. Проверка радиуса оперирует клетками сетки,
+для сопоставления с физическим кругом нужны квадратные клетки.
+В [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19)
 пример `physics_3d_lowlevel --query-bench` измеряет перемещение капсул.
 Для управления через `RapierCharacter3d` включите `rapier` в `yuyib-profile-3d`.
 
@@ -370,14 +373,17 @@ Audio/interaction remain opt-in adapters.
      `WorldInteractionState`).
    - I. Tile region animation + TileNavGrid2d + gilrs adapter (**done**:
      Tiled `animation` → `TileRegionAnimation2d`; A* nav; feature `gamepad`).
-   - Дальше идут доступность, звуковые шины и загрузка диалогов из JSON.
+   - Следующие проверки охватывают доступность и звуковые шины.
   Rapier2D facade / `PlatformerController2d` / `Game2dProfile` smokes уже есть.
 
 Пункты A–I составляют базовый набор Deep 2D. Проверка сохранения состояния
 и работы с большими картами ведётся отдельно.
-**Dialogue HL (1A/2A):** `DialogueGraph` / `DialogueSession` / `StoryFlags` +
-effects (`SetFlag`, `EmitQuestSignal`); UI `dialogue_overlay_tree` /
-`ApplicationUi::replace_tree`. JSON dialogue asset — later.
+[Диалоги из JSON](../site/src/guides/dialogue-assets.md) подключаются
+через `dialogue-json`. Импортёр проверяет версию, условия и связи до
+создания `DialogueGraph`. Пример `dialogue_asset` передаёт состояние
+`DialogueSession` и `StoryFlags` в `dialogue_overlay_tree`, обновляет
+`ApplicationUi::replace_tree` и проверяет действия. Сигналы `QuestBook`
+проверяются отдельно. Визуальный редактор графа остаётся открытой задачей.
 
 End-game / later (не в текущем HL-базисе): particles/FX, weapon attach sockets,
 dash/attack timelines beyond simple once→idle, blend trees / crossfades.
@@ -393,8 +399,11 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
 В [PR №17](https://github.com/Anerson-Auf/yuyib/pull/17) примеры
 `input_profile` и `keyboard_routing` проверяют сохранение раскладки и приоритеты
 ввода. В `atlas_updates` сравниваются попиксельно кадры после полной
-и частичной загрузки глифов. Остаются проверка физического геймпада
-и работа системной IME.
+и частичной загрузки глифов. В `font_fallback` приложение передаёт два файла
+шрифтов. Пример проверяет каретку, выделение и отрисовку текста с кириллицей
+и ивритом. Для проверки каждого графического API используйте
+`atlas_updates` с параметром `--fallback`. Остаются проверка физического
+геймпада и работа системной IME.
 В [PR №18](https://github.com/Anerson-Auf/yuyib/pull/18) пример `spatial_mixer`
 проверяет слушателя, источники и шины в памяти. Для приёмки остаётся вывод на
 устройство. У WebView открыты передача фокуса, ввод, доступность и выбор API.
@@ -411,7 +420,10 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
    охватывает JSON и TMX. В том же PR примеры `pack_chunks` и `load_chunks`
    проверяют чтение видимых областей из YPACK с ограничением памяти кэша.
    Вместе с `pack_chunks --atlas` пример `stream_chunks` загружает окна
-   в фоне без исходных карт и соседнего PNG. Оба читателя собираются без
+   в фоне без исходных карт и соседнего PNG. Вариант `pack_chunks --atlases`
+   сохраняет несколько PNG с разными сетками. Читатель возвращает изображения
+   через `take_atlases` и сопоставляет текстуры с наборами плиток через
+   `texture_bindings`. Оба читателя собираются без
    импортёров исходных карт. Пример `tiled_contours` проверяет координаты
    контуров и разбиение вогнутого препятствия на треугольники.
    В LDtk используется квадратная сетка.
