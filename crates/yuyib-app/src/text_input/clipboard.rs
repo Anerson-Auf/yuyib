@@ -3,6 +3,9 @@ use super::{
     TextInputResponse,
 };
 
+#[cfg(all(windows, feature = "windows-clipboard"))]
+mod windows;
+
 pub(super) fn shortcut(code: Option<KeyCode>, mods: ModifiersState) -> Option<ClipboardAction> {
     use ClipboardAction::{Copy, Cut, Paste};
     use ModifiersState as Mods;

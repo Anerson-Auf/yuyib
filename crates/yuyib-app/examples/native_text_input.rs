@@ -1,5 +1,6 @@
 //! Multiline native field. Pass `--headless` to replay input and check the GPU
 //! output without opening a window. An optional argument selects a font file.
+//! `--windows-clipboard` enables system text transfer only in the interactive demo.
 
 use std::{error::Error, path::PathBuf};
 
@@ -29,13 +30,22 @@ fn bounds(size: Size) -> Rect {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut headless = false;
+    let mut system_clipboard = false;
     let mut font = None;
     for arg in std::env::args_os().skip(1) {
         if arg == "--headless" {
             headless = true;
+        } else if arg == "--windows-clipboard" {
+            system_clipboard = true;
         } else {
             font = Some(PathBuf::from(arg));
         }
+    }
+    if system_clipboard && headless {
+        return Err("Для --headless системный буфер отключён".into());
+    }
+    if system_clipboard && !cfg!(all(windows, feature = "windows-clipboard")) {
+        return Err("Для системного буфера нужны Windows и --features windows-clipboard".into());
     }
     let path = font
         .or_else(|| {
@@ -52,6 +62,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         return replay(input);
     }
 
+    #[cfg(all(windows, feature = "windows-clipboard"))]
+    let input = {
+        let mut input = input;
+        if system_clipboard {
+            input.use_windows_clipboard();
+        }
+        input
+    };
+
     Application::new()
         .window(WindowConfig {
             title: "Заметка. Ctrl+Enter подтверждает ввод, Esc отменяет".into(),
@@ -60,8 +79,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             ..Default::default()
         })
         .clear_color(ClearColor::linear(0.01, 0.012, 0.017, 1.0))
-        .run_with_text_input(input, bounds, |editor, response| match response {
+        .run_with_text_input(input, bounds, move |editor, response| match response {
+            TextInputResponse::Submitted if system_clipboard => println!("Заметка принята"),
             TextInputResponse::Submitted => println!("{}", editor.text()),
+            TextInputResponse::ClipboardRejected(error) => eprintln!("{error}"),
             TextInputResponse::Rejected(error) => eprintln!("{error}"),
             TextInputResponse::LayoutRejected(error) => eprintln!("{error}"),
             _ => {}

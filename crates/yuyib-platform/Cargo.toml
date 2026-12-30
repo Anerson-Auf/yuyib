@@ -7,6 +7,13 @@ authors.workspace = true
 repository.workspace = true
 description = "Windows-first window and platform abstractions for Yuyib."
 
+[features]
+windows-clipboard = [
+    "windows-sys/Win32_System_DataExchange",
+    "windows-sys/Win32_System_Memory",
+    "windows-sys/Win32_System_Ole",
+]
+
 [dependencies]
 winit.workspace = true
 
@@ -16,7 +23,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Child HWND parenting needs a narrow `unsafe` surface; workspace forbids it.
+# Only narrow Win32 boundaries may opt into unsafe code.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

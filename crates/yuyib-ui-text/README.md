@@ -135,6 +135,70 @@ $font = Join-Path $env:WINDIR 'Fonts/segoeui.ttf'
 cargo +1.101.0 run --release --locked -j 1 -p yuyib --no-default-features --features ui --example native_text_input_clipboard -- $font --gpu --bench
 ```
 
+## Системный буфер Windows
+
+Включите `windows-clipboard` у `yuyib-app`. Опция включает `ui-text`.
+Укажите, какие поля могут обмениваться данными с другими приложениями.
+Подключение адаптера само по себе не читает и не меняет буфер.
+
+```rust
+use yuyib_app::NativeTextInput;
+
+fn connect(title: &mut NativeTextInput, private_note: &mut NativeTextInput) {
+    title.use_windows_clipboard();
+    private_note.set_clipboard_export_allowed(false);
+    private_note.use_windows_clipboard();
+}
+```
+
+Для отключения вызовите `field.set_clipboard(None)`. Замена адаптера
+сохраняет запрет экспорта. Действуют те же сочетания клавиш и команды
+меню, что и у `MemoryClipboard`. Для ручной работы в окне запустите
+[пример](../yuyib-app/examples/native_text_input.rs) с явным флагом.
+В этом режиме копирование и вырезание заменяют содержимое буфера Windows.
+
+```powershell
+cargo +1.101.0 run --locked -j 1 -p yuyib-app --features windows-clipboard --example native_text_input -- --windows-clipboard
+```
+
+### Ограничения
+
+- Поддерживается простой текст [`CF_UNICODETEXT`](https://learn.microsoft.com/en-us/windows/win32/dataxchg/standard-clipboard-formats).
+  На выходе используются UTF-16, CRLF и завершающий ноль. При вставке
+  поле преобразует CRLF в LF. Встроенный ноль при записи, непарный
+  суррогат и отсутствие конца строки при чтении приводят к отказу.
+- На одну команду действует меньший из двух лимитов, бюджет поля и 1 МиБ
+  UTF-8. Учитываются оба байта CRLF. Если добавление CR превысит лимит,
+  вырезание сохранит выделение и прежний буфер. Адаптер просматривает
+  максимум `limit + 1` кодовых единиц UTF-16. При записи временный массив
+  и блок Windows занимают до `2 × (limit + 1)` байт каждый без округления
+  аллокатора.
+- Вызов синхронный на потоке ввода. Приложение не опрашивает буфер
+  в фоне. При занятости буфера или отсутствии текста поле возвращает
+  `ClipboardRejected(Unavailable)` без повторных попыток. Другой владелец
+  может задержать чтение, если формирует данные по запросу.
+- При ошибке чтения или записи поле сохраняет текст и историю. Если
+  [`SetClipboardData`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setclipboarddata)
+  завершается ошибкой после `EmptyClipboard`, прежние форматы Windows
+  уже могут быть потеряны. Буфер и история поля независимы.
+- Для собственного хоста есть `yuyib_platform::clipboard::read_text(limit)`
+  и `write_text(text, limit)` с опцией `windows-clipboard` у `yuyib-platform`.
+  Эти функции работают напрямую. Проверки фокуса, IME и политики поля
+  выполняет `NativeTextInput`.
+
+### Проверка без системного буфера
+
+В тестах платформы используются настоящие блоки памяти Windows и
+невидимое окно для сообщений. Все операции обмена выполняются на
+тестовых данных в памяти процесса. Тесты приложения проверяют команды
+полей с заданными ответами адаптера. Пример с `--headless` отклоняет
+сочетание с `--windows-clipboard`.
+
+```powershell
+cargo +1.101.0 test --locked -j 1 -p yuyib-platform -p yuyib-app -p yuyib-ui-text --features yuyib-app/windows-clipboard,yuyib-app/windows-accessibility --lib -- clipboard initial_editor_focus --test-threads=2
+cargo +1.101.0 run --locked -j 1 -p yuyib-app --features windows-clipboard --example native_text_input -- --headless
+```
+
 ## Одно поле в Windows
 
 У `yuyib-app` включите `windows-accessibility`. Эта опция включает `ui-text`
