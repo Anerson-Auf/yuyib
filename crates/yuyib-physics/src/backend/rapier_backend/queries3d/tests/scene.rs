@@ -1,6 +1,61 @@
 use super::*;
 
 #[test]
+fn upright_sweep_ignores_actor_and_support_only_for_this_query() {
+    let mut scene = world();
+    let floor = scene.insert_fixed_trimesh(&FLOOR, &FACES).unwrap();
+    let lift = scene
+        .insert_kinematic_position_cuboid([0., 2., 0.], [1., 0.2, 1.])
+        .unwrap();
+    let actor = scene
+        .insert_kinematic_position_sphere([0., 4., 0.], 0.3)
+        .unwrap();
+    let stale = BodyId3d::from_raw_parts(lift.index(), lift.generation() + 1);
+    let path = ray([0., 5., 0.], DOWN);
+    let filter = Filter {
+        exclude: Some(actor),
+        ..Default::default()
+    };
+    for indexed in [false, true] {
+        if indexed {
+            scene.step(None).unwrap();
+        }
+        let q = scene.queries(Limits::default()).unwrap();
+        assert_eq!(
+            q.kinematic_translation(lift, filter),
+            Ok(Some(Vec3::new(0., 2., 0.)))
+        );
+        assert_eq!(q.kinematic_translation(actor, filter), Ok(None));
+        assert_eq!(q.kinematic_translation(floor, filter), Ok(None));
+        assert_eq!(
+            q.kinematic_translation(stale, filter),
+            Err(QueryError::UnknownBody(stale))
+        );
+        for h in [0., 0.5] {
+            let result = q
+                .sweep_upright(path, h, 0.2, 6., filter, Some(lift))
+                .unwrap();
+            assert_eq!(result.hit.unwrap().body, floor);
+            assert_eq!(result.stats.colliders, 1);
+            let visible = q.sweep_upright(path, h, 0.2, 6., filter, None).unwrap();
+            assert_eq!(visible.hit.unwrap().body, lift);
+            assert_eq!(
+                q.sweep_upright(path, h, 0.2, 6., filter, Some(stale)),
+                Err(QueryError::UnknownBody(stale))
+            );
+        }
+        assert_eq!(
+            q.sweep_upright(path, -1., 0.2, 6., filter, None),
+            Err(QueryError::InvalidHalfHeight)
+        );
+        assert_eq!(
+            q.sweep_capsule_y(path, 0., 0.2, 6., filter),
+            Err(QueryError::InvalidHalfHeight)
+        );
+    }
+}
+
+#[test]
 fn filters_apply_to_all_casts_and_both_group_directions() {
     let mut scene = world();
     let floor = scene.insert_fixed_trimesh(&FLOOR, &FACES).unwrap();

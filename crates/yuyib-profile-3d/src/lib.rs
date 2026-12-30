@@ -3,6 +3,7 @@
 //! [`Game3dProfile`] owns the repeated playable wiring: shared [`TaskPool`],
 //! [`Game3dScene`], and one [`GltfSceneLoad`] / [`LoadedGltfScene`] lifecycle.
 //! [`CharacterGame3d`] is an opt-in adapter for mesh character spawn/step.
+//! [`RapierCharacter3d`] uses the caller's live physics world for fixed ticks.
 //! [`AnimatedCharacter3d`] is an opt-in skeletal presenter (load + animate +
 //! GPU). [`DynamicsOverlay3d`] is an opt-in Rapier props overlay (feature
 //! `rapier`) that stays side-by-side with mesh character collision. Genre
@@ -18,6 +19,7 @@ mod dynamics_overlay;
 mod environment;
 mod playable_load;
 mod playable_loop;
+pub mod rapier_character;
 
 pub use animated_character::{
     AnimatedCharacter3d, AnimatedCharacterError, AnimatedCharacterLoad3d, AnimatedCharacterStatus,
@@ -30,6 +32,9 @@ pub use playable_load::{Game3dPlayableLoad, Game3dPlayableLoadError, Game3dPlaya
 pub use playable_loop::{
     PlayableDrawStatus, PlayableLoop3d, PlayableLoopDesc3d, PlayableLoopError3d,
 };
+#[cfg(feature = "rapier")]
+pub use rapier_character::RapierCharacterStep3d;
+pub use rapier_character::{RapierCharacter3d, RapierCharacterConfig3d, RapierCharacterError3d};
 
 use std::{
     error::Error,

@@ -137,7 +137,7 @@ pub enum QueryError {
     InvalidHalfHeight,
     /// Траектория или геометрия не представима в конечных координатах.
     InvalidBounds,
-    /// Исключаемого тела нет в этом мире.
+    /// Запрошенного или исключаемого тела нет в этом мире.
     UnknownBody(BodyId3d),
     /// В мире больше коллайдеров, чем разрешено.
     ColliderLimit {
@@ -165,12 +165,9 @@ impl fmt::Display for QueryError {
                 f.write_str("capsule half-height must be finite and positive")
             }
             Self::InvalidBounds => f.write_str("query bounds cannot be represented"),
-            Self::UnknownBody(id) => write!(
-                f,
-                "unknown excluded body {}/{}",
-                id.index(),
-                id.generation()
-            ),
+            Self::UnknownBody(id) => {
+                write!(f, "unknown query body {}/{}", id.index(), id.generation())
+            }
             Self::ColliderLimit { count, limit } => {
                 write!(f, "{count} colliders exceed query limit {limit}")
             }
@@ -244,10 +241,46 @@ impl RapierDynamicsWorld3d {
 }
 
 impl SceneQueries<'_> {
+    /// Положение кинематической опоры в момент запроса. Для других типов тел
+    /// и опор, которые больше не проходят фильтр, возвращает `None`.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`QueryError::UnknownBody`] для отсутствующего тела или исключения.
+    pub fn kinematic_translation(
+        &self,
+        body: BodyId3d,
+        filter: Filter,
+    ) -> Result<Option<Vec3>, QueryError> {
+        let pipe = self.pipeline(filter)?;
+        let rigid = handle_from_body_id(body)
+            .and_then(|handle| pipe.bodies.get(handle))
+            .ok_or(QueryError::UnknownBody(body))?;
+        if !rigid.is_kinematic()
+            || !rigid.colliders().iter().any(|&handle| {
+                let collider = &pipe.colliders[handle];
+                collider.is_enabled() && pipe.filter.test(pipe.bodies, handle, collider)
+            })
+        {
+            return Ok(None);
+        }
+        let t = rigid.translation();
+        Ok(Some(Vec3::new(t.x, t.y, t.z)))
+    }
+
     /// Истинно, когда пакет использует готовое дерево последнего шага Rapier.
     #[must_use]
     pub fn uses_simulation_index(&self) -> bool {
         self.pending.is_none()
+    }
+
+    fn body_handle(
+        &self,
+        body: BodyId3d,
+    ) -> Result<rapier3d::prelude::RigidBodyHandle, QueryError> {
+        handle_from_body_id(body)
+            .filter(|handle| self.world.bodies.contains(*handle))
+            .ok_or(QueryError::UnknownBody(body))
     }
 
     fn pipeline(&self, filter: Filter) -> Result<QueryPipeline<'_>, QueryError> {
@@ -264,10 +297,7 @@ impl SceneQueries<'_> {
             query = query.exclude_sensors();
         }
         if let Some(body) = filter.exclude {
-            let handle = handle_from_body_id(body)
-                .filter(|handle| world.bodies.contains(*handle))
-                .ok_or(QueryError::UnknownBody(body))?;
-            query = query.exclude_rigid_body(handle);
+            query = query.exclude_rigid_body(self.body_handle(body)?);
         }
         let mut pipeline = world.broad_phase.as_query_pipeline(
             world.narrow_phase.query_dispatcher(),

@@ -5,7 +5,13 @@ use super::{
     Vec3,
 };
 use std::{hint::black_box, time::Instant};
-use yuyib::physics::queries3d::{Filter, Limits, QueryResult};
+use yuyib::{
+    character_3d::CharacterInput3d,
+    physics::{
+        Vec2,
+        queries3d::{Filter, Limits, QueryResult, SceneQueries},
+    },
+};
 
 const SIDE: u32 = 128;
 const DOWN: Vec3 = Vec3::new(0., -1., 0.);
@@ -64,6 +70,49 @@ fn measure(label: &str, paths: &[Ray3d], cast: impl Fn(Ray3d) -> QueryResult) {
         }
     }) / paths.len() as f64;
     println!("{label} {ns:.0} ns/query, max nodes {max_nodes}, max tests {max_tests}");
+}
+
+fn characters(q: &SceneQueries<'_>) -> Result<(), Box<dyn Error>> {
+    let mut actors = Vec::new();
+    let offset = 0.3 * (1.0_f32 + 5. / 1024.).sqrt() + 0.001;
+    for i in 0..256 {
+        let x = 1.25 + 6. * (i % 16) as f32;
+        let z = 2.625 + 7. * (i / 16) as f32;
+        let p = Vec3::new(x, (2. * x + z) / 32. + offset, z);
+        let mut actor = super::mesh_controller::character(p, 0.5)?;
+        actor.step_with_queries(CharacterInput3d::idle(), q)?;
+        actors.push(actor);
+    }
+    let input = CharacterInput3d::new(Vec2::new(1., 0.), false)?;
+    let mut max_casts = 0;
+    let mut max_tests = 0;
+    let mut max_error = 0.0_f32;
+    let mut batch = actors.clone();
+    let ns = median(|| {
+        batch.clone_from(&actors);
+        for _ in 0..60 {
+            for actor in &mut batch {
+                let result = actor.step_with_queries(input, q).unwrap();
+                assert!(result.support.is_some());
+                max_casts = max_casts.max(result.casts);
+                max_tests = max_tests.max(result.stats.tests);
+                let p = actor.controller().position();
+                max_error = max_error.max((p.y - (2. * p.x + p.z) / 32. - offset).abs());
+            }
+        }
+    });
+    for (before, after) in actors.iter().zip(&batch) {
+        assert!(
+            (after.controller().position().x - before.controller().position().x - 6.).abs() < 0.001
+        );
+    }
+    assert!(max_error < 0.0001, "{max_error}");
+    println!(
+        "256 capsules x 60 ticks, {:.0} ns/character, {:.3} ms/tick, max {max_casts} casts, {max_tests} tests, height error {max_error:.8} m",
+        ns / (256. * 60.),
+        ns / 60_000_000.
+    );
+    Ok(())
 }
 
 pub(super) fn run() -> Result<(), Box<dyn Error>> {
@@ -137,6 +186,9 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             q.sweep_capsule_y(p, 0.5, 0.25, 32., f).unwrap()
         });
         measure("block ray", &blocks, |p| q.raycast(p, 6., f).unwrap());
+        if indexed {
+            characters(&q)?;
+        }
     }
     Ok(())
 }

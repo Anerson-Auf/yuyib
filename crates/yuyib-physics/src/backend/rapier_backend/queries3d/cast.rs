@@ -26,7 +26,7 @@ impl SceneQueries<'_> {
         max_distance: f32,
         filter: Filter,
     ) -> Result<QueryResult, QueryError> {
-        self.cast(ray, max_distance, filter, None)
+        self.cast(ray, max_distance, filter, None, None)
     }
 
     /// Перемещает шар вдоль луча. Начало луча задаёт центр шара.
@@ -41,8 +41,7 @@ impl SceneQueries<'_> {
         max_distance: f32,
         filter: Filter,
     ) -> Result<QueryResult, QueryError> {
-        validate_radius(radius)?;
-        self.cast(ray, max_distance, filter, Some(&Ball::new(radius)))
+        self.sweep_upright(ray, 0., radius, max_distance, filter, None)
     }
 
     /// Перемещает вертикальную капсулу без вращения. Начало луча задаёт центр.
@@ -59,15 +58,51 @@ impl SceneQueries<'_> {
         max_distance: f32,
         filter: Filter,
     ) -> Result<QueryResult, QueryError> {
-        validate_radius(radius)?;
-        if !half_height.is_finite() || half_height <= 0.0 {
+        if half_height == 0.0 {
+            validate_radius(radius)?;
             return Err(QueryError::InvalidHalfHeight);
+        }
+        self.sweep_upright(ray, half_height, radius, max_distance, filter, None)
+    }
+
+    /// Общий проход вертикальной капсулы или шара при `half_height = 0`.
+    /// При переносе платформой можно исключить её на время этого прохода,
+    /// сохранив собственное тело персонажа в [`Filter::exclude`].
+    ///
+    /// # Errors
+    ///
+    /// Ошибки [`Self::sweep_ball`], неверная полудлина или неизвестная опора.
+    pub fn sweep_upright(
+        &self,
+        ray: Ray3d,
+        half_height: f32,
+        radius: f32,
+        max_distance: f32,
+        filter: Filter,
+        skip_support: Option<BodyId3d>,
+    ) -> Result<QueryResult, QueryError> {
+        validate_radius(radius)?;
+        if !half_height.is_finite() || half_height < 0.0 {
+            return Err(QueryError::InvalidHalfHeight);
+        }
+        if let Some(id) = skip_support {
+            self.body_handle(id)?;
+        }
+        if half_height == 0.0 {
+            return self.cast(
+                ray,
+                max_distance,
+                filter,
+                Some(&Ball::new(radius)),
+                skip_support,
+            );
         }
         self.cast(
             ray,
             max_distance,
             filter,
             Some(&Capsule::new_y(half_height, radius)),
+            skip_support,
         )
     }
 
@@ -77,6 +112,7 @@ impl SceneQueries<'_> {
         distance: f32,
         filter: Filter,
         moving: Option<&dyn Shape>,
+        skip_support: Option<BodyId3d>,
     ) -> Result<QueryResult, QueryError> {
         if !distance.is_finite() || distance < 0.0 {
             return Err(QueryError::InvalidDistance);
@@ -108,7 +144,6 @@ impl SceneQueries<'_> {
             if !collider.is_enabled() || !pipe.filter.test(pipe.bodies, handle, collider) {
                 return Ok(());
             }
-            work.result.stats.colliders += 1;
             let target = Target {
                 pose: collider.position(),
                 body: body_id_from_handle(collider.parent().ok_or(QueryError::InvalidBounds)?),
@@ -116,6 +151,10 @@ impl SceneQueries<'_> {
                 triangle: None,
                 shape: collider.shape(),
             };
+            if skip_support == Some(target.body) {
+                return Ok(());
+            }
+            work.result.stats.colliders += 1;
             if let Some(mesh) = target.shape.as_trimesh() {
                 let local = ray.inverse_transform_by(target.pose);
                 let local_extent = moving.map_or(Vector::ZERO, |s| {

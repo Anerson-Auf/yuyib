@@ -1473,6 +1473,32 @@ impl CharacterController3d {
         })
     }
 
+    /// Выполняет [`Self::step_with_collision`] после переноса опорой.
+    ///
+    /// Вызывающая сторона предварительно проверяет весь путь опоры. Перенос
+    /// до интегрирования сохраняет контакт для отрыва. При спуске лифта
+    /// собственная скорость прыжка не гасится смещением платформы.
+    ///
+    /// # Errors
+    ///
+    /// Ошибка переноса или шага оставляет контроллер без изменений.
+    pub fn step_with_collision_and_carry<F>(
+        &mut self,
+        input: CharacterInput3d,
+        displacement: Vec3,
+        resolve: F,
+    ) -> Result<CharacterControllerStep3d, CharacterControllerError3d>
+    where
+        F: FnMut(Vec3, f32) -> Result<CharacterCollisionResolution3d, CharacterCollisionError3d>,
+    {
+        let mut next = *self;
+        next.position = next.position + displacement;
+        validate_controller_position(next.position)?;
+        let step = next.step_with_collision(input, resolve)?;
+        *self = next;
+        Ok(step)
+    }
+
     /// Simulates one fixed step through a custom low-level collision resolver.
     ///
     /// The callback receives the desired sphere centre and radius, and must
@@ -2106,6 +2132,31 @@ mod tests {
         assert!(controller.position().y <= 0.7506);
         assert_eq!(controller.velocity().y, 0.0);
         assert!(!controller.is_grounded());
+    }
+
+    #[test]
+    fn invalid_or_rejected_carry_does_not_change_controller() {
+        let mut controller = CharacterController3d::new(Default::default(), Vec3::ZERO).unwrap();
+        let before = controller;
+        let input = CharacterInput3d::idle();
+        let invalid = Vec3::new(f32::NAN, 1., 0.);
+        let result =
+            controller.step_with_collision_and_carry(input, invalid, |_, _| unreachable!());
+        assert!(matches!(
+            result,
+            Err(CharacterControllerError3d::InvalidPosition)
+        ));
+        assert_eq!(controller, before);
+        let result =
+            controller.step_with_collision_and_carry(input, Vec3::new(1., 0., 0.), |p, _| {
+                assert_eq!(p.x, 1.);
+                Err(CharacterCollisionError3d::custom("blocked"))
+            });
+        assert!(matches!(
+            result,
+            Err(CharacterControllerError3d::Collision(_))
+        ));
+        assert_eq!(controller, before);
     }
 
     #[test]
