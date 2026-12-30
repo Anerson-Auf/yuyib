@@ -1395,7 +1395,8 @@ fn extract_view_tiles(
     config: TileChunkConfig2d,
     mask: ViewMask,
 ) -> Result<ExtractedTiles2d, TileChunkExtractError> {
-    let mut ordered = Vec::new();
+    let mut draws = Vec::new();
+    let mut spans = Vec::new();
     let mut query = world.query_filtered::<
         (TileSource, Option<&ViewMask>, Option<&mut TileQueryCache2d>),
         TileSourceFilter,
@@ -1419,41 +1420,53 @@ fn extract_view_tiles(
         let Some((first, last)) = map.visible_range(viewport, draw_origin) else {
             continue;
         };
+        let start = draws.len();
         let mut emit = |column, row| {
             if let Some(draw) = map.draw_at(column, row, draw_origin) {
-                if ordered.len() == config.max_draws {
+                if draws.len() == config.max_draws {
                     return Err(TileChunkExtractError::DrawLimitExceeded {
                         maximum: config.max_draws,
                     });
                 }
-                ordered.push((draw.layer, entity.to_bits(), row, column, draw));
+                draws.push(draw);
             }
             Ok(())
         };
         if let Some(mut cache) = cache {
             cache.visit(&source, cache::Cells::Visual, (first, last), emit)?;
-            continue;
-        }
-        let first_chunk = [first[0] / config.size[0], first[1] / config.size[1]];
-        let last_chunk = [last[0] / config.size[0], last[1] / config.size[1]];
-        for chunk_row in first_chunk[1]..=last_chunk[1] {
-            let row_start = first[1].max(chunk_row * config.size[1]);
-            let row_end = last[1].min((chunk_row + 1).saturating_mul(config.size[1]) - 1);
-            for chunk_column in first_chunk[0]..=last_chunk[0] {
-                let column_start = first[0].max(chunk_column * config.size[0]);
-                let column_end = last[0].min((chunk_column + 1).saturating_mul(config.size[0]) - 1);
+        } else {
+            let first_chunk = [first[0] / config.size[0], first[1] / config.size[1]];
+            let last_chunk = [last[0] / config.size[0], last[1] / config.size[1]];
+            for chunk_row in first_chunk[1]..=last_chunk[1] {
+                let row_start = first[1].max(chunk_row * config.size[1]);
+                let row_end = last[1].min((chunk_row + 1).saturating_mul(config.size[1]) - 1);
                 for row in row_start..=row_end {
-                    for column in column_start..=column_end {
-                        emit(column, row)?;
+                    for chunk_column in first_chunk[0]..=last_chunk[0] {
+                        let column_start = first[0].max(chunk_column * config.size[0]);
+                        let column_end =
+                            last[0].min((chunk_column + 1).saturating_mul(config.size[0]) - 1);
+                        for column in column_start..=column_end {
+                            emit(column, row)?;
+                        }
                     }
                 }
             }
         }
+        if start != draws.len() {
+            spans.push(((map.layer, entity.to_bits()), start..draws.len()));
+        }
     }
-    ordered.sort_by_key(|(layer, entity, row, column, _)| (*layer, *entity, *row, *column));
-    Ok(ExtractedTiles2d {
-        draws: ordered.into_iter().map(|(_, _, _, _, draw)| draw).collect(),
-    })
+    // У карты один слой, а клетки поступают в порядке строк. Ключ нужен
+    // только для непустой карты. В обычном случае готов и порядок самих карт.
+    if !spans.is_sorted_by_key(|(key, _)| *key) {
+        spans.sort_unstable_by_key(|(key, _)| *key);
+        let mut sorted = Vec::with_capacity(draws.len());
+        for (_, range) in spans {
+            sorted.extend_from_slice(&draws[range]);
+        }
+        draws = sorted;
+    }
+    Ok(ExtractedTiles2d { draws })
 }
 
 /// Extracts visible atlas tiles intersecting `viewport`.

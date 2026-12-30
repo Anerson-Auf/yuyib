@@ -179,9 +179,19 @@ impl Chunk {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Cells {
     Visual,
     Solid,
+}
+
+impl Cells {
+    const fn mask(self, chunk: &Chunk) -> &Mask {
+        match self {
+            Self::Visual => &chunk.visual,
+            Self::Solid => &chunk.solid,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -447,24 +457,26 @@ impl TileQueryCache2d {
         self.sync(source)?;
         for by in y0..=y1 {
             let y = by * SIDE;
-            let row_mask = coverage(y, first[1], last[1]);
-            for bx in x0..=x1 {
-                let chunk = &self.chunks[by as usize * self.columns + bx as usize];
-                let mask = match cells {
-                    Cells::Visual => &chunk.visual,
-                    Cells::Solid => &chunk.solid,
-                };
-                self.stats.visited_chunks = self.stats.visited_chunks.saturating_add(1);
-                let mut rows = mask.rows & row_mask;
-                if rows == 0 {
-                    continue;
-                }
-                let x = bx * SIDE;
-                let col_mask = coverage(x, first[0], last[0]);
-                while rows != 0 {
-                    let row = rows.trailing_zeros();
-                    rows &= rows - 1;
-                    let mut columns = mask.columns[row as usize] & col_mask;
+            let base = by as usize * self.columns;
+            let band = &self.chunks[base + x0 as usize..=base + x1 as usize];
+            // Сначала строка целиком, затем следующая. Так на стыках чанков
+            // сохраняется порядок рисования карты без сортировки каждой клетки.
+            let occupied = band.iter().fold(0, |rows, c| rows | cells.mask(c).rows);
+            self.stats.visited_chunks = self
+                .stats
+                .visited_chunks
+                .saturating_add(u64::from(x1 - x0 + 1));
+            let mut rows = occupied & coverage(y, first[1], last[1]);
+            while rows != 0 {
+                let row = rows.trailing_zeros();
+                rows &= rows - 1;
+                for (bx, chunk) in (x0..=x1).zip(band) {
+                    let mut columns = cells.mask(chunk).columns[row as usize];
+                    if columns == 0 {
+                        continue;
+                    }
+                    let x = bx * SIDE;
+                    columns &= coverage(x, first[0], last[0]);
                     while columns != 0 {
                         let column = columns.trailing_zeros();
                         columns &= columns - 1;

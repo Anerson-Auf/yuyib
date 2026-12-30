@@ -463,17 +463,25 @@ impl Game2dScene {
             self.mask,
         )?;
 
-        let mut draws = Vec::with_capacity(sprites.sprite_count() + tiles.len());
-        draws.extend_from_slice(tiles.draws());
+        let tile_count = tiles.len();
+        let mut draws = tiles.draws;
+        draws.reserve_exact(sprites.sprite_count());
         for batch in sprites.batches() {
             draws.extend_from_slice(batch.draws());
         }
-        draws.sort_by_key(|draw| draw.layer);
+        // Оба диапазона упорядочены. На общем слое тайлы остаются перед спрайтами.
+        if tile_count > 0
+            && draws
+                .get(tile_count)
+                .is_some_and(|s| s.layer < draws[tile_count - 1].layer)
+        {
+            draws.sort_by_key(|draw| draw.layer);
+        }
         Ok(SceneSnapshot2d {
             size,
             camera: self.config.camera,
             sprites: sprites.sprite_count(),
-            tiles: tiles.len(),
+            tiles: tile_count,
             draws,
         })
     }
