@@ -11,26 +11,28 @@
 
 mod camera_director;
 mod camera_follow;
+mod level_nav;
 mod location_stack;
 mod map_camera;
-mod playable_loop;
 #[cfg(feature = "character-2d")]
 mod platformer_playable;
+mod playable_loop;
 
 pub use camera_director::{CameraCut2d, CameraDirector2d};
 pub use camera_follow::{
     CameraFollow2d, CameraFollowRuntime2d, CameraShake2d, WorldBounds2d, WorldBoundsError2d,
 };
+pub use level_nav::{LevelCell2d, LevelNav2d, LevelNavError2d};
 pub use location_stack::{
     LocationFrame2d, LocationPortal2d, LocationPortalAction2d, LocationStack2d,
     LocationStackError2d,
 };
 pub use map_camera::MapCamera2d;
-pub use playable_loop::{PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d};
 #[cfg(feature = "character-2d")]
 pub use platformer_playable::{
     PlatformerPlayable2d, PlatformerPlayableDesc2d, PlatformerPlayableError2d, physics_to_sprite,
 };
+pub use playable_loop::{PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d};
 
 use std::{error::Error, fmt, time::Duration};
 
