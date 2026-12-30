@@ -263,7 +263,9 @@ impl UniformList {
                 mounted.restore(old, &mut focused);
             } else if old.offset == offset {
                 mounted.fraction = old.fraction;
-                mounted.resume_focus = old.resume_focus;
+                if self.height == 0 {
+                    mounted.resume_focus = old.resume_focus;
+                }
             }
         }
         if mounted.offset > self.max_offset() {
@@ -345,13 +347,32 @@ impl<A> ViewLayer<A> {
             .iter()
             .find_map(|(&list, mounted)| mounted.keys.index_of(id).map(|_| list))
     }
+
+    // A fixed-height list can stay mounted while its window has no area.
+    // Carry a visible focus through minimization, never one scrolled away.
+    pub(in crate::components) fn suspend_visible_row(&mut self, previous: &Self) {
+        if let Some(old) = previous.input.focused()
+            && let Some(list) = previous.focused_list(old)
+            && (previous.visible_bounds(old).is_some()
+                || previous.input.keyed_lists[&list].suspended(old))
+            && let Some(id) = self.input.focused()
+            && let Some(mounted) = self.input.keyed_lists.get_mut(&list)
+            && mounted.keys.index_of(id).is_some()
+        {
+            mounted.resume_focus = Some(id);
+        }
+    }
 }
 
 impl<V: View> ViewState<V> {
-    /// Direct Up, Down, Home or End to a specific keyed list. With no visible
-    /// focused row, Down enters at the first visible row and Up at the last.
-    /// No wrapping, activation or traversal through a popup. Returns whether
-    /// a visible target consumed the key.
+    /// Direct arrow, page, Home or End keys to a specific keyed list. With no
+    /// visible focus, Down enters at the first visible row and Up at the last.
+    /// Page keys start at the same respective edges and move by the number of
+    /// row heights in the clipped viewport (at least one). A fully visible
+    /// focused row keeps its screen position until a scroll limit is reached.
+    /// Ancestor scroll views reveal the target in the same update. If it is
+    /// unreachable, the previous focus and offsets remain intact. No wrapping,
+    /// activation or traversal through a popup.
     ///
     /// # Errors
     ///
@@ -371,24 +392,58 @@ impl<V: View> ViewState<V> {
             .focused
             .filter(|&id| layer.visible_bounds(id).is_some())
             .and_then(|id| mounted.keys.index_of(id));
+        let geometry = mounted.list;
+        let mut input = layer.input.clone();
         let index = match key {
             Navigation::Up => current.map_or_else(
                 || visible.next_back().unwrap_or(first).index,
                 |i| i.saturating_sub(1),
             ),
             Navigation::Down => current.map_or(first.index, |i| (i + 1).min(end)),
+            Navigation::PageUp | Navigation::PageDown => {
+                let height = layer
+                    .visible_bounds(list)
+                    .ok_or(UiError::UnknownLayoutWidget(list))?
+                    .size
+                    .height;
+                let step = (height / geometry.row).max(1) as usize;
+                let (from, to) = if key == Navigation::PageUp {
+                    let from =
+                        current.unwrap_or_else(|| visible.next_back().unwrap_or(first).index);
+                    (from, from.saturating_sub(step))
+                } else {
+                    let from = current.unwrap_or(first.index);
+                    (from, from.saturating_add(step).min(end))
+                };
+                let distance = geometry.row_top(from.abs_diff(to));
+                let old = input.scroll_offset(list);
+                let next = if from > to {
+                    old.saturating_sub(distance)
+                } else {
+                    old.saturating_add(distance).min(geometry.max_offset())
+                };
+                if next != old {
+                    input.scroll_offsets.insert(list, next);
+                }
+                to
+            }
             Navigation::Home => 0,
             Navigation::End => end,
             _ => return Ok(false),
         };
         let id = mounted.keys.as_slice()[index];
-        let geometry = mounted.list;
+        input.clear_pointer();
+        geometry.reveal(&mut input, index);
+        let mut target = layer
+            .layout
+            .bounds(list)
+            .ok_or(UiError::UnknownLayoutWidget(list))?;
+        let top = geometry
+            .row_top(index)
+            .saturating_sub(input.scroll_offset(list));
+        target.origin.y = target.origin.y.saturating_add(crate::to_i32(top));
+        target.size.height = geometry.row.min(target.size.height.saturating_sub(top));
         drop(visible);
-        self.route::<UiError>(|_, _, input| {
-            input.clear_pointer();
-            geometry.reveal(input, index);
-            Ok(Vec::new())
-        })?;
-        Ok(self.focus(id))
+        self.focus_list_row(list, id, target, input)
     }
 }

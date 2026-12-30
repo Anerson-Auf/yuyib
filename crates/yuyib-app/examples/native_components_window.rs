@@ -1,5 +1,6 @@
 //! Перемещение спрайта, выбор палитры и шага сетки в одном окне WGPU.
 //! Во вкладке палитры F2 меняет порядок, F3 оставляет нечётные номера.
+//! Page Up и Page Down перемещают фокус на страницу. Enter применяет цвет.
 //! `cargo run -p yuyib-app --features ui-text --example native_components_window`
 
 use std::{cell::RefCell, error::Error, num::NonZeroU32, path::PathBuf, rc::Rc};
@@ -26,7 +27,7 @@ use yuyib_ui::{
 };
 use yuyib_ui_render::{
     UiClipRect, UiCustomPaintRegistry, UiPaintCanvas, UiRectangle, UiRenderLimits, UiRenderer,
-    UiVisualStyle, extract_draw_list_with_input_and_custom_paint,
+    UiScale, UiVisualStyle, extract_draw_list_with_input_and_custom_paint,
 };
 use yuyib_ui_text::{FontSource, TextEngine, TextLayoutOptions, TextLimits};
 use yuyib_ui_text_render::{
@@ -42,6 +43,7 @@ const LIST: WidgetId = WidgetId::new(5);
 const GRID: WidgetId = WidgetId::new(6);
 const SNAP: WidgetId = WidgetId::new(7);
 const PALETTE_LEN: usize = 100_000;
+const SWATCH_HEIGHT: u32 = 44;
 const SWATCH_BASE: u64 = 10_000;
 const GAP: u32 = 12;
 const PADDING: u32 = 16;
@@ -81,7 +83,7 @@ impl Default for Scene {
         Self {
             palette: false,
             swatches: PaletteOrder::default(),
-            row_height: NonZeroU32::new(44).unwrap(),
+            row_height: NonZeroU32::new(SWATCH_HEIGHT).unwrap(),
             selected: 0,
             grid: true,
             snap: true,
@@ -203,6 +205,21 @@ fn swatch(index: usize) -> Color {
 
 fn swatch_id(index: usize) -> WidgetId {
     WidgetId::new(SWATCH_BASE + index as u64)
+}
+
+fn swatch_bounds(area: Rect) -> Result<Rect, UiError> {
+    let inset = area.size.height.saturating_sub(28) / 2;
+    let x = area
+        .origin
+        .x
+        .checked_add(8)
+        .ok_or(UiError::CoordinateOverflow)?;
+    let y = area
+        .origin
+        .y
+        .checked_add_unsigned(inset)
+        .ok_or(UiError::CoordinateOverflow)?;
+    Ok(rect(x, y, 28, 28))
 }
 
 fn swatch_index(id: WidgetId) -> Option<usize> {
@@ -518,6 +535,8 @@ impl Demo {
             Key::Named(NamedKey::ArrowDown) => Navigation::Down,
             Key::Named(NamedKey::ArrowLeft) => Navigation::Left,
             Key::Named(NamedKey::ArrowRight) => Navigation::Right,
+            Key::Named(NamedKey::PageUp) => Navigation::PageUp,
+            Key::Named(NamedKey::PageDown) => Navigation::PageDown,
             Key::Named(NamedKey::Home) => Navigation::Home,
             Key::Named(NamedKey::End) => Navigation::End,
             Key::Named(NamedKey::Escape) => Navigation::Escape,
@@ -540,13 +559,14 @@ impl Demo {
     }
 
     fn scale_changed(&mut self, scale: f64) -> Result<bool, Failure> {
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(yuyib_input::WinitUiError::InvalidScaleFactor(scale).into());
-        }
+        let dpi = UiScale::new(scale)
+            .map_err(|_| yuyib_input::WinitUiError::InvalidScaleFactor(scale))?;
         // Ввод и поверхность остаются в физических пикселях. Высота строки
         // меняется вместе с масштабом, текст и цветовой образец остаются по центру.
-        let row =
-            NonZeroU32::new((44.0 * scale).round() as u32).ok_or(UiError::CoordinateOverflow)?;
+        let area = dpi
+            .physical_rect(rect(0, 0, 1, SWATCH_HEIGHT))
+            .map_err(|_| UiError::CoordinateOverflow)?;
+        let row = NonZeroU32::new(area.size.height).ok_or(UiError::CoordinateOverflow)?;
         UniformList::new(LIST, PALETTE_LEN, row, 0)?;
         Ok(self.view.update(|scene| scene.row_height = row)?)
     }
@@ -787,10 +807,8 @@ impl Gpu {
                     .layout()
                     .bounds(item.id)
                     .ok_or(UiError::UnknownLayoutWidget(item.id))?;
-                let inset = area.size.height.saturating_sub(28) / 2;
                 let clip = UiClipRect::new(item.bounds);
-                let chip = rect(area.origin.x + 8, area.origin.y + inset as i32, 28, 28);
-                let Some(bounds) = clip.intersection(chip) else {
+                let Some(bounds) = clip.intersection(swatch_bounds(area)?) else {
                     continue;
                 };
                 feedback.push(UiRectangle {
@@ -1008,6 +1026,8 @@ mod tests {
     fn winit_tabs_menu_and_escape_use_only_the_active_layer() {
         let mut demo = Demo::new(WIDE).unwrap();
         key(&mut demo, KeyCode::Tab);
+        assert_eq!(demo.view.active().input().focused(), Some(FIELD));
+        assert!(!demo.shortcut(&Key::Named(NamedKey::PageUp)).unwrap());
         assert_eq!(demo.view.active().input().focused(), Some(FIELD));
         demo.shortcut(&Key::Named(NamedKey::ArrowRight)).unwrap();
         assert!(demo.view.model().palette);
@@ -1287,6 +1307,15 @@ mod tests {
         assert!(demo.scale_changed(1.0)?);
         check_rows(demo, 50_002, 50_000, 13);
         assert_eq!(demo.view.model().selected, 50_001);
+        // На странице помещается 2 или 10 целых шагов. Фильтр пропускает каждый второй ID.
+        let rows = if demo.view.size() == NARROW { 2 } else { 10 };
+        assert!(demo.shortcut(&Key::Named(NamedKey::PageDown))?);
+        check_rows(demo, 50_002 - 2 * rows, 50_000 - 2 * rows, 13);
+        inspect(demo)?;
+        assert!(demo.shortcut(&Key::Named(NamedKey::PageUp))?);
+        check_rows(demo, 50_002, 50_000, 13);
+        inspect(demo)?;
+        assert_eq!(demo.view.model().selected, 50_001);
         assert!(demo.shortcut(&Key::Named(NamedKey::ArrowDown))?);
         key(demo, KeyCode::Enter);
         assert_eq!(demo.view.model().selected, 49_998);
@@ -1305,10 +1334,53 @@ mod tests {
             }
             click(&mut demo, SETTINGS);
             assert!(demo.view.active().visible_list_rows(LIST).next().is_none());
+            let before = demo.view.active().input().clone();
+            for page in [NamedKey::PageUp, NamedKey::PageDown] {
+                assert!(!demo.shortcut(&Key::Named(page))?);
+                assert_eq!(demo.view.active().input(), &before);
+            }
             assert!(!demo.shortcut(&Key::Named(NamedKey::F3))?);
             assert!(demo.view.model().swatches.filtered);
         }
         Ok(())
+    }
+
+    #[test]
+    fn swatch_scale_rounds_half_pixels_and_rejects_overflow_atomically() -> Result<(), Failure> {
+        let mut demo = Demo::new(NARROW)?;
+        let unit = f64::from(SWATCH_HEIGHT);
+        let max_height = u32::try_from(i32::MAX)? / u32::try_from(PALETTE_LEN)?;
+        for (physical, expected) in [(0.5, 1), (44.5, 45), (f64::from(max_height), max_height)] {
+            assert!(demo.scale_changed(physical / unit)?);
+            assert_eq!(demo.view.model().row_height.get(), expected);
+        }
+        let revision = demo.view.revision();
+        for physical in [0.49, f64::from(max_height + 1), f64::MAX] {
+            let err = demo.scale_changed(physical / unit).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<UiError>(),
+                Some(&UiError::CoordinateOverflow)
+            );
+            assert_eq!(demo.view.revision(), revision);
+            assert_eq!(demo.view.model().row_height.get(), max_height);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swatch_bounds_keep_signed_origins_and_reject_overflow() {
+        assert_eq!(
+            swatch_bounds(rect(-8, -20, 200, 55)),
+            Ok(rect(0, -7, 28, 28))
+        );
+        assert_eq!(swatch_bounds(rect(0, 0, 200, 1)), Ok(rect(8, 0, 28, 28)));
+        assert_eq!(
+            swatch_bounds(rect(i32::MAX - 8, 14, 200, u32::MAX)),
+            Ok(rect(i32::MAX, i32::MAX, 28, 28))
+        );
+        for area in [rect(i32::MAX - 7, 0, 200, 44), rect(0, 15, 200, u32::MAX)] {
+            assert_eq!(swatch_bounds(area), Err(UiError::CoordinateOverflow));
+        }
     }
 
     fn verify_chips(demo: &Demo, frame: &yuyib_render::CapturedFrameRgba8) {

@@ -67,7 +67,7 @@ fn screen(keys: ListKeys) -> Screen {
     .unwrap()
 }
 
-fn wheel(view: &mut Screen, pixels: i32) {
+fn wheel<V: View>(view: &mut ViewState<V>, pixels: i32) {
     view.route::<UiError>(|tree, layout, input| {
         Ok(vec![handle_scroll_input(
             tree,
@@ -80,7 +80,7 @@ fn wheel(view: &mut Screen, pixels: i32) {
     .unwrap();
 }
 
-fn press(view: &mut Screen, key: KeyboardInput) {
+fn press<V: View>(view: &mut ViewState<V>, key: KeyboardInput) {
     view.route::<UiError>(|tree, layout, input| {
         Ok(vec![handle_keyboard_input(tree, layout, input, key)?])
     })
@@ -347,4 +347,235 @@ fn editing_the_second_list_does_not_cancel_a_click_in_the_first() {
     let _ = mount(&mut input, &ListKeys::default());
     assert_eq!(input.scroll_offset(SECOND), 0);
     assert_eq!(input.focused(), Some(key(11)));
+}
+
+#[derive(Clone, PartialEq)]
+struct Panel {
+    keys: ListKeys,
+    activated: Option<WidgetId>,
+    scrollable: bool,
+}
+
+impl View for Panel {
+    type Action = WidgetId;
+
+    fn update(&mut self, action: WidgetId) {
+        self.activated = Some(action);
+    }
+
+    fn render(&self, _: Size, input: &mut UiInputState) -> Result<Element<WidgetId>, UiError> {
+        use crate::{Dimension, LayoutConstraints, Widget, components::Component};
+
+        let height = |n| {
+            LayoutConstraints::auto()
+                .with_width(Dimension::Fill)
+                .with_height(Dimension::Points(n))
+        };
+        let list = UniformList::new(LIST, self.keys.len(), NonZeroU32::new(24).unwrap(), 120)?;
+        let content = column(ROOT.child("body"))
+            .with_constraints(height(140))
+            .child(Widget::spacer(ROOT.child("header")).with_constraints(height(20)))
+            .child(list.keyed_rows(input, &self.keys, |_, id| button(id, "Item", id))?);
+        if self.scrollable {
+            Ok(Widget::scroll_view(ROOT).render().child(content))
+        } else {
+            Ok(column(ROOT).child(content))
+        }
+    }
+}
+
+fn clipped_panel(scrollable: bool) -> ViewState<Panel> {
+    let model = Panel {
+        keys: order(0..100),
+        activated: None,
+        scrollable,
+    };
+    let mut view = ViewState::new(model, Size::new(200, 44)).unwrap();
+    assert!(view.focus(key(0)));
+    assert_eq!(view.active().visible_list_rows(LIST).count(), 1);
+    view
+}
+
+#[test]
+fn pages_preserve_the_focused_slot_and_partial_row_until_an_edge() {
+    let mut view = screen(order(0..32));
+    wheel(&mut view, 247);
+    assert!(view.focus(key(11)));
+    let position = view.active().visible_bounds(key(11)).unwrap();
+    for (command, record, scroll) in [
+        (Navigation::PageDown, 14, 319),
+        (Navigation::PageUp, 11, 247),
+    ] {
+        let revision = view.revision();
+        assert!(view.navigate(command).unwrap());
+        assert_eq!(view.revision(), revision + 1);
+        assert_eq!(offset(&view), scroll);
+        assert_eq!(focused(&view), Some(key(record)));
+        assert_eq!(view.active().visible_bounds(key(record)), Some(position));
+        assert_eq!(view.model().activated, None);
+    }
+    for (command, record, scroll) in [
+        (Navigation::PageDown, 31, 32 * 24 - 90),
+        (Navigation::PageUp, 0, 0),
+    ] {
+        for _ in 0..11 {
+            assert!(view.navigate(command).unwrap());
+        }
+        assert_eq!(focused(&view), Some(key(record)));
+        assert_eq!(offset(&view), scroll);
+        let revision = view.revision();
+        assert!(view.navigate(command).unwrap());
+        assert_eq!(view.revision(), revision);
+        press(&mut view, KeyboardInput::Enter);
+        assert_eq!(view.model().activated, Some(key(record)));
+    }
+}
+
+#[test]
+fn pages_use_the_clipped_height_and_skip_empty_views() {
+    let mut view = clipped_panel(true);
+    assert!(view.navigate(Navigation::PageDown).unwrap());
+    assert_eq!(view.active().input().focused(), Some(key(1)));
+    assert_eq!(view.active().input().scroll_offset(ROOT), 0);
+    assert_eq!(view.active().input().scroll_offset(LIST), 24);
+    view.resize(Size::new(200, 10)).unwrap();
+    assert!(view.navigate(Navigation::PageDown).unwrap());
+    assert_eq!(view.active().input().focused(), Some(key(2)));
+    view.resize(Size::new(200, 140)).unwrap();
+    assert!(view.navigate(Navigation::PageDown).unwrap());
+    assert_eq!(view.active().input().focused(), Some(key(7)));
+    for key in [Navigation::PageUp, Navigation::PageDown] {
+        let mut empty = screen(ListKeys::default());
+        assert!(!empty.navigate_list(LIST, key).unwrap());
+        let mut hidden = screen(order(0..50));
+        hidden.resize(Size::new(300, 0)).unwrap();
+        assert!(!hidden.navigate_list(LIST, key).unwrap());
+    }
+}
+
+#[test]
+fn pages_enter_from_visible_records_and_roll_back_an_invalid_destination() {
+    for (command, record) in [(Navigation::PageUp, 11), (Navigation::PageDown, 13)] {
+        let mut view = screen(order(0..60));
+        wheel(&mut view, 247);
+        assert!(view.navigate_list(LIST, command).unwrap());
+        assert_eq!(focused(&view), Some(key(record)));
+    }
+    let mut view = screen(order(0..60));
+    view.update(|m| m.disabled = Some(key(5))).unwrap();
+    assert!(view.focus(key(2)));
+    let revision = view.revision();
+    let input = view.active().input().clone();
+    assert_eq!(
+        view.navigate(Navigation::PageDown),
+        Err(UiError::InvalidListRow {
+            expected: key(5),
+            actual: key(5)
+        })
+    );
+    assert_eq!(view.revision(), revision);
+    assert_eq!(view.active().input(), &input);
+}
+
+#[test]
+fn nested_list_reveals_each_destination_before_enter() {
+    let mut view = clipped_panel(true);
+    for (command, record, outer, inner) in [
+        (Navigation::Down, 1, 24, 0),
+        (Navigation::End, 99, 96, 2_280),
+        (Navigation::Home, 0, 20, 0),
+    ] {
+        let revision = view.revision();
+        assert!(view.navigate(command).unwrap(), "{command:?}");
+        let layer = view.active();
+        assert_eq!(view.revision(), revision + 1);
+        assert_eq!(layer.input().focused(), Some(key(record)));
+        assert_eq!(layer.input().scroll_offset(ROOT), outer);
+        assert_eq!(layer.input().scroll_offset(LIST), inner);
+        assert_eq!(layer.visible_bounds(key(record)).unwrap().size.height, 24);
+        press(&mut view, KeyboardInput::Enter);
+        assert_eq!(view.model().activated, Some(key(record)));
+    }
+}
+
+#[test]
+fn nested_list_keeps_a_visible_anchor_after_sort_and_outer_resize() {
+    let mut view = clipped_panel(true);
+    view.update(|m| m.keys = order((0..100).rev())).unwrap();
+    assert_eq!(view.active().input().focused(), Some(key(0)));
+    assert_eq!(view.active().input().scroll_offset(ROOT), 96);
+    view.resize(Size::new(200, 32)).unwrap();
+    assert_eq!(view.active().input().scroll_offset(ROOT), 108);
+    assert_eq!(
+        view.active().visible_bounds(key(0)).unwrap().size.height,
+        24
+    );
+    press(&mut view, KeyboardInput::Enter);
+    assert_eq!(view.model().activated, Some(key(0)));
+}
+
+#[test]
+fn nested_list_unreachable_destination_does_not_publish_a_scroll() {
+    let mut view = clipped_panel(false);
+    let revision = view.revision();
+    let input = view.active().input().clone();
+    assert!(!view.navigate(Navigation::End).unwrap());
+    assert_eq!(view.revision(), revision);
+    assert_eq!(view.active().input(), &input);
+    press(&mut view, KeyboardInput::Enter);
+    assert_eq!(view.model().activated, Some(key(0)));
+}
+
+#[test]
+fn nested_list_respects_manual_partial_scroll_on_activation() {
+    let mut view = clipped_panel(true);
+    // The pointer is over the header, so the wheel moves the outer panel.
+    wheel(&mut view, 26);
+    let before = view.active().visible_bounds(key(0)).unwrap();
+    assert_eq!(before.size.height, 18);
+    press(&mut view, KeyboardInput::Enter);
+    assert_eq!(view.model().activated, Some(key(0)));
+    assert_eq!(view.active().input().scroll_offset(ROOT), 26);
+    assert_eq!(view.active().visible_bounds(key(0)), Some(before));
+    view.update(|m| m.keys = order((0..100).rev())).unwrap();
+    assert_eq!(view.active().input().focused(), Some(key(0)));
+    assert!(view.active().visible_bounds(key(0)).is_some());
+}
+
+#[test]
+fn nested_list_resumes_visible_focus_only_after_minimization() {
+    for minimized in [Size::new(0, 0), Size::new(0, 44)] {
+        let mut view = clipped_panel(true);
+        assert!(view.navigate(Navigation::End).unwrap());
+        view.resize(minimized).unwrap();
+        view.resize(Size::new(200, 0)).unwrap();
+        assert!(!view.navigate(Navigation::PageUp).unwrap());
+        view.resize(Size::new(200, 16)).unwrap();
+        assert_eq!(view.active().input().focused(), Some(key(99)));
+        assert_eq!(
+            view.active().visible_bounds(key(99)).unwrap().size.height,
+            16
+        );
+    }
+
+    let mut hidden = clipped_panel(true);
+    hidden.resize(Size::new(0, 0)).unwrap();
+    hidden.resize(Size::new(200, 44)).unwrap();
+    wheel(&mut hidden, 52);
+    assert!(hidden.active().visible_bounds(key(0)).is_none());
+    hidden.resize(Size::new(0, 0)).unwrap();
+    hidden.resize(Size::new(200, 44)).unwrap();
+    assert_eq!(hidden.active().input().scroll_offset(ROOT), 52);
+    assert!(hidden.active().visible_bounds(key(0)).is_none());
+}
+
+#[test]
+fn nested_list_home_uses_the_effective_parent_offset_after_growth() {
+    let mut view = clipped_panel(true);
+    assert!(view.navigate(Navigation::End).unwrap());
+    assert_eq!(view.active().input().scroll_offset(ROOT), 96);
+    view.resize(Size::new(200, 96)).unwrap();
+    assert!(view.navigate(Navigation::Home).unwrap());
+    assert_eq!(view.active().input().scroll_offset(ROOT), 20);
+    assert_eq!(view.active().visible_bounds(key(0)).unwrap().origin.y, 0);
 }

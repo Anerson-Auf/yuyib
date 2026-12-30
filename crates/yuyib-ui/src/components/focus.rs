@@ -115,18 +115,34 @@ pub(crate) fn reveal_focus(
     state: &mut UiInputState,
     actions: &mut Vec<UiAction>,
 ) -> Option<Rect> {
+    reveal_ancestors(widget, layout, id, layout.bounds(id)?, state, &mut |view| {
+        actions.push(UiAction::Scrolled(view));
+    })
+}
+
+// For a virtual destination the row need not be mounted yet. The caller
+// supplies its bounds inside the list after the proposed inner scroll.
+pub(super) fn reveal_ancestors(
+    widget: &Widget,
+    layout: &UiLayout,
+    id: WidgetId,
+    bounds: Rect,
+    state: &mut UiInputState,
+    scrolled: &mut impl FnMut(WidgetId),
+) -> Option<Rect> {
     if widget.id() == id {
-        return layout.bounds(id);
+        return Some(bounds);
     }
     let mut target = widget
         .children()
         .iter()
-        .find_map(|child| reveal_focus(child, layout, id, state, actions))?;
+        .find_map(|child| reveal_ancestors(child, layout, id, bounds, state, scrolled))?;
     if matches!(widget.kind(), WidgetKind::ScrollView) {
         let viewport = layout.bounds(widget.id())?;
         let content = layout.bounds(widget.children().first()?.id())?;
         let max = content.size.height.saturating_sub(viewport.size.height);
-        let old = state.scroll_offset(widget.id());
+        // Layout already clamps stale offsets to the new scroll range on resize.
+        let old = state.scroll_offset(widget.id()).min(max);
         let delta = target.origin.y.saturating_sub(viewport.origin.y);
         let slack = to_i32(viewport.size.height.saturating_sub(target.size.height));
         let next = old
@@ -134,7 +150,7 @@ pub(crate) fn reveal_focus(
             .min(max);
         if next != old {
             state.scroll_offsets.insert(widget.id(), next);
-            actions.push(UiAction::Scrolled(widget.id()));
+            scrolled(widget.id());
             target.origin.y = target
                 .origin
                 .y

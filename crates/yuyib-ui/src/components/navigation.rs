@@ -50,10 +50,14 @@ pub enum Navigation {
     Left,
     /// Activate the next tab.
     Right,
-    /// Focus the previous menu item, or open the menu at its last item.
+    /// Focus the previous row or menu item, or open a menu at its last item.
     Up,
-    /// Focus the next menu item, or open the menu at its first item.
+    /// Focus the next row or menu item, or open a menu at its first item.
     Down,
+    /// Move up by one visible page of a keyed list, without wrapping.
+    PageUp,
+    /// Move down by one visible page of a keyed list, without wrapping.
+    PageDown,
     /// Focus the first available item.
     Home,
     /// Focus the last available item.

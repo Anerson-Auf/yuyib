@@ -137,6 +137,16 @@ fn main() -> Result<(), UiError> {
     }
     let elapsed = start.elapsed();
     assert_eq!(view.active().input().focused(), Some(id(1_000)));
+    let before = view.active().input().scroll_offset(LIST);
+    for (command, record, offset) in [
+        (Navigation::PageDown, 1_004, before + 4 * 24),
+        (Navigation::PageUp, 1_000, before),
+    ] {
+        assert!(view.navigate(command)?);
+        assert_eq!(view.active().input().focused(), Some(id(record)));
+        assert_eq!(view.active().input().scroll_offset(LIST), offset);
+        peak = peak.max(view.active().layout().paint_order().len());
+    }
     assert!(peak <= 11);
     println!(
         "records={COUNT} index={indexed:?} viewport=360x117 max_nodes={peak} steps=1000 elapsed={elapsed:?}"
