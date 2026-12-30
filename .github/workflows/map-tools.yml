@@ -7,7 +7,10 @@ on:
       - "tools/maps/**"
       - "crates/yuyib-tiled/**"
       - "crates/yuyib-assets/src/**"
+      - "crates/yuyib-profile-2d/src/camera_*.rs"
+      - "crates/yuyib-profile-2d/src/map_camera.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
+      - "crates/yuyib-render-3d/src/picking.rs"
       - "crates/yuyib/examples/scene_views.rs"
       - "crates/yuyib/examples/scene_views/**"
       - ".github/workflows/map-tools.yml"
@@ -17,7 +20,10 @@ on:
       - "tools/maps/**"
       - "crates/yuyib-tiled/**"
       - "crates/yuyib-assets/src/**"
+      - "crates/yuyib-profile-2d/src/camera_*.rs"
+      - "crates/yuyib-profile-2d/src/map_camera.rs"
       - "crates/yuyib-render-3d/src/lib.rs"
+      - "crates/yuyib-render-3d/src/picking.rs"
       - "crates/yuyib/examples/scene_views.rs"
       - "crates/yuyib/examples/scene_views/**"
       - ".github/workflows/map-tools.yml"
@@ -62,9 +68,12 @@ jobs:
       - name: Check the paired 2D and 3D views without a GPU
         working-directory: .
         run: cargo test --locked -p yuyib --no-default-features --features game,two-d,three-d --example scene_views --target-dir tools/maps/target
-      - name: Check normals for large grid previews
+      - name: Check map and follow cameras
         working-directory: .
-        run: cargo test --locked -p yuyib-render-3d --lib --target-dir tools/maps/target normal_matrix_
+        run: cargo test --locked -p yuyib-profile-2d --lib --target-dir tools/maps/target
+      - name: Check transformed normals and 3D picking
+        working-directory: .
+        run: 'cargo test --locked -p yuyib-render-3d --lib --target-dir tools/maps/target -- normal_matrix_ picking::'
       - name: Compare standalone atlas packs
         working-directory: .
         shell: pwsh
