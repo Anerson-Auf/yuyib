@@ -5,8 +5,8 @@ use std::{
     sync::Arc,
 };
 
-use super::{LoadedLevel, TileLevels2d};
-use crate::{TileChunkConfig2d, TileStamp2d, composer::rect_end};
+use super::{Cell, Change, LoadedLevel, TileLevels2d};
+use crate::{TileChunkConfig2d, TileFlip2d, TileStamp2d, composer::rect_end};
 
 /// Бюджет одной правки и общей истории отмены и повтора каждого уровня.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +42,8 @@ pub enum TileEditError2d {
     WorkLimit,
     /// Даже после вытеснения старых записей правку нельзя будет отменить.
     HistoryLimit,
+    /// Число отличий от исходной карты превысило бюджет сохранения уровня.
+    SaveLimit,
     /// Обработчик штампа прервался до окончания обхода.
     Interrupted,
 }
@@ -54,6 +56,7 @@ impl std::fmt::Display for TileEditError2d {
             Self::InvalidTile(tile) => write!(f, "tile {tile} outside the level atlas"),
             Self::WorkLimit => f.write_str("tile edit exceeds the work limit"),
             Self::HistoryLimit => f.write_str("tile edit exceeds the undo budget"),
+            Self::SaveLimit => f.write_str("tile edit exceeds the saved cell budget"),
             Self::Interrupted => f.write_str("tile edit interrupted"),
         }
     }
@@ -79,7 +82,7 @@ pub struct TileCellChange2d {
 pub struct TileChanges2d {
     /// Стабильный ID изменённого уровня.
     pub level_id: String,
-    changes: Arc<[TileCellChange2d]>,
+    changes: Arc<[Change]>,
     reversed: bool,
     // ID и размеры могут совпадать у разных загрузок и ветвей истории.
     pub(crate) previous: [Arc<()>; 2],
@@ -88,7 +91,29 @@ pub struct TileChanges2d {
 
 impl TileChanges2d {
     /// Уникальные клетки по строкам слева направо. При отмене значения поменяны местами.
+    /// Если изменилась только ориентация, значения штампа совпадают.
     pub fn cells(&self) -> impl ExactSizeIterator<Item = TileCellChange2d> + '_ {
+        self.oriented_cells().map(|(change, _, _)| change)
+    }
+
+    /// Изменение штампа и ориентации до и после операции, включая отмену.
+    pub fn oriented_cells(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (TileCellChange2d, TileFlip2d, TileFlip2d)> + '_ {
+        self.directed().map(|change| {
+            (
+                TileCellChange2d {
+                    cell: change.cell,
+                    before: change.before.stamp,
+                    after: change.after.stamp,
+                },
+                change.before.flip,
+                change.after.flip,
+            )
+        })
+    }
+
+    fn directed(&self) -> impl ExactSizeIterator<Item = Change> + '_ {
         self.changes.iter().copied().map(|mut change| {
             if self.reversed {
                 std::mem::swap(&mut change.before, &mut change.after);
@@ -111,13 +136,13 @@ impl TileChanges2d {
 
 #[derive(Default, Debug)]
 pub(super) struct History {
-    steps: VecDeque<Arc<[TileCellChange2d]>>,
+    steps: VecDeque<Arc<[Change]>>,
     applied: usize,
     stored_cells: usize,
 }
 
 impl LoadedLevel {
-    fn apply(&mut self, changes: Arc<[TileCellChange2d]>, reversed: bool) -> TileChanges2d {
+    pub(super) fn apply(&mut self, changes: Arc<[Change]>, reversed: bool) -> TileChanges2d {
         let result = TileChanges2d {
             level_id: self.level.id.clone(),
             changes,
@@ -131,11 +156,15 @@ impl LoadedLevel {
         if result.changes.is_empty() {
             return result;
         }
-        for change in result.cells() {
+        for change in result.directed() {
             // Сетка и атлас после регистрации неизменяемы. Все индексы проверены до записи.
             let index = self.level.index_of(change.cell).expect("validated cell");
-            self.level.map.tiles[index] = change.after.tile;
-            self.level.collision.solid[index] = change.after.solid;
+            if let Some(base) = &mut self.base {
+                base.update(index, change.before, change.after);
+            }
+            self.level.map.tiles[index] = change.after.stamp.tile;
+            self.level.map.flips[index] = change.after.flip;
+            self.level.collision.solid[index] = change.after.stamp.solid;
         }
         self.level.map.cell_version = Arc::clone(&result.current);
         self.level.collision.cell_version = Arc::clone(&result.current);
@@ -145,7 +174,7 @@ impl LoadedLevel {
 
     fn record(
         &mut self,
-        changes: Arc<[TileCellChange2d]>,
+        changes: Arc<[Change]>,
         limits: TileEditLimits2d,
     ) -> Result<TileChanges2d, TileEditError2d> {
         if changes.is_empty() {
@@ -153,6 +182,11 @@ impl LoadedLevel {
         }
         if changes.len() > limits.max_history_cells || limits.max_history_steps == 0 {
             return Err(TileEditError2d::HistoryLimit);
+        }
+        if let Some(base) = &self.base
+            && !base.fits(&self.level, &changes)
+        {
+            return Err(TileEditError2d::SaveLimit);
         }
         let history = &mut self.history;
         while history.steps.len() > history.applied {
@@ -237,18 +271,53 @@ pub struct TileEdit2d<'a> {
     target: &'a mut LoadedLevel,
     limits: TileEditLimits2d,
     // Ключ [строка, столбец] задаёт порядок результатов без сортировки всей карты.
-    pending: BTreeMap<[u32; 2], TileStamp2d>,
+    pending: BTreeMap<[u32; 2], Cell>,
     failure: Option<TileEditError2d>,
 }
 
 impl TileEdit2d<'_> {
     /// Значение с учётом уже нанесённых мазков или `None` за пределами карты.
     #[must_use]
-    pub fn cell(&self, [x, y]: [u32; 2]) -> Option<TileStamp2d> {
+    pub fn cell(&self, cell: [u32; 2]) -> Option<TileStamp2d> {
+        self.state(cell).map(|state| state.stamp)
+    }
+
+    fn state(&self, [x, y]: [u32; 2]) -> Option<Cell> {
+        self.pending.get(&[y, x]).copied().or_else(|| {
+            let level = &self.target.level;
+            Some(level.state(level.index_of([x, y])?))
+        })
+    }
+
+    fn put_stamp(&mut self, [x, y]: [u32; 2], value: TileStamp2d) {
         self.pending
-            .get(&[y, x])
-            .copied()
-            .or_else(|| self.target.level.cell([x, y]))
+            .entry([y, x])
+            .or_insert_with(|| Cell {
+                stamp: value,
+                flip: self.target.level.flip([x, y]).expect("validated cell"),
+            })
+            .stamp = value;
+    }
+
+    /// Текущая ориентация с учётом черновика.
+    #[must_use]
+    pub fn flip(&self, cell: [u32; 2]) -> Option<TileFlip2d> {
+        self.state(cell).map(|state| state.flip)
+    }
+
+    /// Меняет только ориентацию. Следующий мазок сохраняет её.
+    ///
+    /// # Errors
+    ///
+    /// Отклоняет весь черновик при выходе за границы или превышении бюджета работы.
+    pub fn set_flip(&mut self, [x, y]: [u32; 2], flip: TileFlip2d) -> Result<(), TileEditError2d> {
+        self.stage(|edit| {
+            edit.charge(1)?;
+            let mut state = edit.state([x, y]).ok_or(TileEditError2d::OutOfBounds)?;
+            state.flip = flip;
+            edit.pending.insert([y, x], state);
+            Ok(())
+        })
     }
 
     fn stage(
@@ -311,7 +380,7 @@ impl TileEdit2d<'_> {
                 .cell;
             edit.charge(1)?;
             edit.validate(value)?;
-            edit.pending.insert([y, x], value);
+            edit.put_stamp([x, y], value);
             Ok(())
         })
     }
@@ -352,7 +421,7 @@ impl TileEdit2d<'_> {
                     if let Some(value) = brush(col, row, old) {
                         edit.validate(value)?;
                         if old != value {
-                            edit.pending.insert([row, col], value);
+                            edit.put_stamp([col, row], value);
                         }
                     }
                 }
@@ -379,7 +448,7 @@ impl TileEdit2d<'_> {
             if value == source {
                 return Ok(());
             }
-            edit.pending.insert([seed[1], seed[0]], value);
+            edit.put_stamp(seed, value);
             let mut frontier = vec![seed];
             while let Some([x, y]) = frontier.pop() {
                 // Максимальный допустимый индекс меньше u32::MAX. Отрицательные
@@ -392,7 +461,7 @@ impl TileEdit2d<'_> {
                 ] {
                     if edit.cell([col, row]) == Some(source) {
                         edit.charge(1)?;
-                        edit.pending.insert([row, col], value);
+                        edit.put_stamp([col, row], value);
                         frontier.push([col, row]);
                     }
                 }
@@ -406,7 +475,7 @@ impl TileEdit2d<'_> {
     ///
     /// # Errors
     ///
-    /// Возвращает первую ошибку черновика или отказ из-за бюджета истории.
+    /// Возвращает первую ошибку черновика или отказ из-за бюджета истории или сохранения.
     /// В обоих случаях карта, маска и история сохраняют прежние значения.
     pub fn commit(self) -> Result<TileChanges2d, TileEditError2d> {
         if let Some(error) = self.failure {
@@ -417,8 +486,9 @@ impl TileEdit2d<'_> {
             .into_iter()
             .filter_map(|([y, x], after)| {
                 let cell = [x, y];
-                let before = self.target.level.cell(cell).expect("validated cell");
-                (before != after).then_some(TileCellChange2d {
+                let level = &self.target.level;
+                let before = level.state(level.index_of(cell).expect("validated cell"));
+                (before != after).then_some(Change {
                     cell,
                     before,
                     after,

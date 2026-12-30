@@ -8,6 +8,8 @@
 //!
 //! Add [`TileQueryCache2d`] to a map or level entity to index occupied cells
 //! for camera extraction, regional collision queries and kinematic steps.
+//! [`TileLevels2d::with_saves`] сохраняет отличия от исходных карт между запусками.
+//! Формат блока и бюджеты загрузки описаны в [`TileSaveLimits2d`].
 //!
 //! # Painter-order guarantee
 //!
@@ -62,7 +64,7 @@ pub use cache::{
 pub use composer::{TileMapComposer2d, TileMapComposerError2d, TileStamp2d};
 pub use levels::{
     TileCellChange2d, TileChanges2d, TileEdit2d, TileEditError2d, TileEditLimits2d, TileLevel2d,
-    TileLevelError2d, TileLevelHit2d, TileLevels2d,
+    TileLevelError2d, TileLevelHit2d, TileLevels2d, TileSaveError2d, TileSaveLimits2d,
 };
 pub use nav::{TileNavError2d, TileNavGrid2d};
 pub use scene::{

@@ -1,9 +1,11 @@
 //! Выбор загруженных уровней по ID и координатам в мире.
 
-use crate::{TileCollision2d, TileMap2d, TileStamp2d};
+use crate::{TileCollision2d, TileFlip2d, TileMap2d, TileStamp2d};
 
 mod edit;
+mod save;
 pub use edit::{TileCellChange2d, TileChanges2d, TileEdit2d, TileEditError2d, TileEditLimits2d};
+pub use save::{TileSaveError2d, TileSaveLimits2d};
 
 #[cfg(test)]
 mod tests;
@@ -95,6 +97,22 @@ impl TileLevel2d {
         })
     }
 
+    /// Ориентация клетки, включая пустые клетки и скрытые уровни.
+    #[must_use]
+    pub fn flip(&self, cell: [u32; 2]) -> Option<TileFlip2d> {
+        self.map.flips.get(self.index_of(cell)?).copied()
+    }
+
+    fn state(&self, index: usize) -> Cell {
+        Cell {
+            stamp: TileStamp2d {
+                tile: self.map.tiles[index],
+                solid: self.collision.solid[index],
+            },
+            flip: self.map.flips[index],
+        }
+    }
+
     /// Возвращает данные клетки по мировой точке. Скрытый уровень даёт `None`.
     #[must_use]
     pub fn sample(&self, world: [f32; 2]) -> Option<TileLevelHit2d<'_>> {
@@ -111,17 +129,32 @@ impl TileLevel2d {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Cell {
+    stamp: TileStamp2d,
+    flip: TileFlip2d,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    cell: [u32; 2],
+    before: Cell,
+    after: Cell,
+}
+
 #[derive(Debug)]
 struct LoadedLevel {
     level: TileLevel2d,
     history: edit::History,
     last_changes: Option<TileChanges2d>,
+    base: Option<save::Baseline>,
 }
 
 /// Набор загруженных карт с независимой историей правок.
 /// В ECS отрисовка и коллизии читают активный уровень прямо из компонента.
 /// Он имеет приоритет над отдельной картой на той же сущности даже без выбора.
 /// Для больших карт добавьте [`crate::TileQueryCache2d`] на ту же сущность.
+/// Для продолжения после перезапуска создайте набор через [`Self::with_saves`].
 ///
 /// ```
 /// # use yuyib_2d::{PixelPoint, Texture, TextureRegion, TextureSize};
@@ -157,6 +190,7 @@ pub struct TileLevels2d {
     levels: Vec<LoadedLevel>,
     active: Option<usize>,
     limits: TileEditLimits2d,
+    saves: Option<save::Policy>,
 }
 
 impl TileLevels2d {
@@ -164,7 +198,8 @@ impl TileLevels2d {
     ///
     /// # Errors
     ///
-    /// Отклоняет пустой или повторный ID, неверные границы и разное число клеток.
+    /// Отклоняет пустой или повторный ID, неверные границы, разное число клеток
+    /// и превышение бюджета исходных карт при включённых сохранениях.
     pub fn insert(&mut self, level: TileLevel2d) -> Result<(), TileLevelError2d> {
         if level.id.trim().is_empty() {
             return Err(TileLevelError2d::EmptyId);
@@ -174,6 +209,11 @@ impl TileLevels2d {
         }
         if level.map.tiles.len() != level.collision.solid().len() {
             return Err(TileLevelError2d::CollisionSize);
+        }
+        if let Some(policy) = &self.saves {
+            policy
+                .check_source(&level, &self.levels)
+                .map_err(TileLevelError2d::Save)?;
         }
         for (i, origin) in level.map.position.into_iter().enumerate() {
             let mut previous = origin;
@@ -186,6 +226,7 @@ impl TileLevels2d {
             }
         }
         self.levels.push(LoadedLevel {
+            base: self.saves.as_ref().map(|policy| policy.baseline(&level)),
             level,
             history: edit::History::default(),
             last_changes: None,
@@ -274,6 +315,8 @@ impl TileLevels2d {
 /// Ошибка добавления, выбора или изменения видимости уровня.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TileLevelError2d {
+    /// При регистрации превышен бюджет исходных данных сохранения.
+    Save(TileSaveError2d),
     /// ID пуст или состоит из пробельных символов.
     EmptyId,
     /// Такой ID уже занят.
@@ -293,6 +336,7 @@ pub enum TileLevelError2d {
 impl std::fmt::Display for TileLevelError2d {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Save(error) => return error.fmt(f),
             Self::EmptyId => "tile level ID is empty",
             Self::DuplicateId => "tile level ID is already registered",
             Self::UnknownId => "unknown tile level ID",
@@ -304,4 +348,11 @@ impl std::fmt::Display for TileLevelError2d {
     }
 }
 
-impl std::error::Error for TileLevelError2d {}
+impl std::error::Error for TileLevelError2d {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Save(error) => Some(error),
+            _ => None,
+        }
+    }
+}
