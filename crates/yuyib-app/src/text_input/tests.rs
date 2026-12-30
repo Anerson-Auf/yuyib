@@ -6,6 +6,7 @@ use yuyib_ui_text::accessibility::{
 };
 use yuyib_ui_text::{FontSource, TextAffinity, TextEditLimits, TextLimits};
 
+mod atlas;
 mod routing;
 
 pub(super) fn action(action: Action, value: Option<&str>) -> ActionRequest {
@@ -24,11 +25,15 @@ pub(super) fn bounds() -> Rect {
     }
 }
 
-pub(super) fn input(text: &str, limits: TextEditLimits, shape: TextLimits) -> NativeTextInput {
+fn font_source() -> FontSource {
     let path = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap())
         .join("Fonts")
         .join("segoeui.ttf");
-    let config = NativeUiTextConfig::new(FontSource::file(path)).with_text_limits(shape);
+    FontSource::file(path)
+}
+
+pub(super) fn input(text: &str, limits: TextEditLimits, shape: TextLimits) -> NativeTextInput {
+    let config = NativeUiTextConfig::new(font_source()).with_text_limits(shape);
     let mut field =
         NativeTextInput::new(TextEditor::new(text, limits).unwrap(), config, bounds()).unwrap();
     field.set_focused(true);
