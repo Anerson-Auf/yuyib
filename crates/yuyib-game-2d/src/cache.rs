@@ -15,7 +15,7 @@ pub(super) use collision::{all_collisions, movement_candidates};
 #[cfg(test)]
 mod tests;
 
-const SIDE: u32 = u32::BITS;
+pub(super) const SIDE: u32 = u32::BITS;
 
 /// Ограничения на одну карту. Один блок охватывает 32 × 32 клетки.
 /// Нулевой лимит запрещает соответствующую работу.

@@ -17,7 +17,7 @@ impl RapierDynamicsWorld2d {
     ///
     /// Учитывает вставки и [`Self::set_translation`] сразу, без шага симуляции.
     /// Группы проверяются в обе стороны. Односторонняя платформа видна с обеих сторон.
-    /// Бюджет считает пересечённые листья BVH до фильтров, включая датчики и `ignored`.
+    /// Бюджет считает живые листья BVH до фильтров, включая датчики и `ignored`.
     ///
     /// # Errors
     ///
@@ -66,17 +66,16 @@ impl RapierDynamicsWorld2d {
         // внутри AABB, поэтому обходим те же листья до точной проверки формы.
         let candidates = queries
             .bvh
-            .leaves(|node| node.aabb().intersects_local_ray(&ray, max_distance));
+            .leaves(|node| node.aabb().intersects_local_ray(&ray, max_distance))
+            // Снятые до шага прямоугольники ещё имеют листья, но не коллайдеры.
+            .filter_map(|leaf| self.colliders.get_unknown_gen(leaf));
         let mut nearest: Option<(BodyId2d, f32, Vec2)> = None;
-        for (index, leaf) in candidates.enumerate() {
+        for (index, (collider, handle)) in candidates.enumerate() {
             if index >= max_candidates {
                 return Err(DynamicsBackendError2d::RayCandidateLimit {
                     limit: max_candidates,
                 });
             }
-            let Some((collider, handle)) = self.colliders.get_unknown_gen(leaf) else {
-                continue;
-            };
             if !filter.test(&self.bodies, handle, collider) {
                 continue;
             }

@@ -3,9 +3,14 @@
 mod convex;
 #[cfg(test)]
 mod convex_tests;
+mod fixed_chunks;
+#[cfg(test)]
+mod fixed_chunks_tests;
 #[cfg(test)]
 mod query_tests;
 mod raycast;
+
+pub use fixed_chunks::{RapierFixedChunks2d, RapierFixedError2d};
 
 use std::collections::HashSet;
 
@@ -40,6 +45,7 @@ pub struct RapierDynamicsWorld2d {
     multibody_joints: MultibodyJointSet,
     ccd_solver: CCDSolver,
     one_way_bodies: HashSet<BodyId2d>,
+    fixed_chunks: fixed_chunks::WorldChunks,
 }
 
 impl RapierDynamicsWorld2d {
@@ -69,6 +75,7 @@ impl RapierDynamicsWorld2d {
             multibody_joints: MultibodyJointSet::new(),
             ccd_solver: CCDSolver::new(),
             one_way_bodies: HashSet::new(),
+            fixed_chunks: fixed_chunks::WorldChunks::default(),
         })
     }
 
@@ -81,6 +88,11 @@ impl RapierDynamicsWorld2d {
         let body = self
             .bodies
             .insert(builder.translation(Vector::from_array(origin)));
+        self.attach_collider(body, shape);
+        body_id_from_handle(body)
+    }
+
+    fn attach_collider(&mut self, body: RigidBodyHandle, shape: ColliderBuilder) {
         let handle = self
             .colliders
             .insert_with_parent(shape, body, &mut self.bodies);
@@ -90,7 +102,6 @@ impl RapierDynamicsWorld2d {
             handle,
             self.colliders[handle].compute_aabb(),
         );
-        body_id_from_handle(body)
     }
 
     /// Inserts a fixed axis-aligned cuboid collider.
@@ -173,6 +184,13 @@ impl RapierDynamicsWorld2d {
             RigidBodyBuilder::dynamic(),
             ColliderBuilder::capsule_y(half_height, radius),
         ))
+    }
+
+    /// Скорость тела в единицах мира в секунду. Удалённое тело даёт `None`.
+    #[must_use]
+    pub fn linear_velocity(&self, body: BodyId2d) -> Option<[f32; 2]> {
+        let rigid = self.bodies.get(handle_from_body_id(body)?)?;
+        Some(rigid.linvel().to_array())
     }
 
     /// Sets the linear velocity of a dynamic or kinematic body.
@@ -871,6 +889,7 @@ impl DynamicsBackend2d for RapierDynamicsWorld2d {
             &(),
             &(),
         );
+        self.fixed_chunks.retired = 0;
         Ok(())
     }
 

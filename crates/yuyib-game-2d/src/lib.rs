@@ -11,6 +11,8 @@
 //! [`TileLevels2d::with_saves`] сохраняет отличия от исходных карт между запусками.
 //! Формат блока и бюджеты загрузки описаны в [`TileSaveLimits2d`].
 //! [`TileNavGrid2d`] учитывает правки этажей и временные препятствия при поиске пути.
+//! С фичей `rapier2d` компонент `TileRapier2d` синхронизирует стены активного этажа
+//! с работающим миром. Пример `rapier_tiles_2d` проверяет движение и отмену правок.
 //! [`Game2dScene::bind_texture_array`] объединяет соседние тайлы и спрайты из разных
 //! слоёв массива. Пример `sprite_array_2d` сравнивает каждый пиксель с отдельными D2.
 //!
@@ -47,6 +49,8 @@ mod cache;
 mod composer;
 mod levels;
 mod nav;
+#[cfg(feature = "rapier2d")]
+mod rapier_tiles;
 mod scene;
 mod vector;
 
@@ -73,6 +77,8 @@ pub use nav::{
     TileNavError2d, TileNavGrid2d, TileNavLimits2d, TileNavOutcome2d, TileNavSearch2d,
     TileNavStats2d, TileNavSync2d, TileNavUpdateError2d,
 };
+#[cfg(feature = "rapier2d")]
+pub use rapier_tiles::{TileRapier2d, TileRapierError2d, TileRapierLimits2d, TileRapierSync2d};
 pub use scene::{
     DrawBudget2d, Game2dScene, Game2dSceneConfig, Game2dSceneConfigError, Game2dSceneError,
     Game2dSceneStats, SceneSnapshot2d, TextureArrayBindError2d, TextureCacheConfig2d,
