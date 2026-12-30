@@ -23,8 +23,12 @@
 //! ([`cook_ggx_specular_ibl`]) produces that cube pack. Skybox presentation
 //! ([`SkyboxRenderer3d`]) samples mip0 of the same probe. Textured-PBR specular
 //! probe wiring beyond the scene attachment path, float HDR cubes, textured
-//! shadow sampling / cascaded shadows, instancing and occlusion culling remain
+//! shadow sampling / cascaded shadows and occlusion culling remain
 //! outside the first shadow MVP.
+//! [`Game3dScene`] объединяет соседние непрозрачные меши Lambert в команды GPU.
+//! Для собственного меша и массива матриц используйте
+//! [`LitMeshRenderer3d::draw_instances_with_depth_load`].
+//!
 //! [`SkinnedMeshRenderer3d`] is a separate low-level path
 //! for a glTF four-joint skin and a sampled [`yuyib_gltf::SkinPalette`]; scene
 //! ownership, animation choice and character materials remain outside it.
@@ -55,12 +59,14 @@
 //! [`MeshRenderer3d::draw_with_depth_load`] with [`DepthLoad::Load`], or use
 //! [`SceneRenderer3d`] for an extracted ECS scene.
 
+#![doc = include_str!("instancing.md")]
 #![forbid(unsafe_code)]
 
 mod draw_uniforms;
 mod equirect;
 mod ggx_cook;
 mod ibl;
+mod instancing;
 mod loading;
 mod pbr;
 mod scene;
@@ -81,7 +87,7 @@ pub use loading::{
     GltfSceneCollisionPredicate3d, GltfSceneCollisionSelector3d, GltfSceneGpuProgress,
     GltfSceneLoad, GltfSceneLoadConfig, GltfSceneLoadError, GltfSceneLoadProgress,
     GltfSceneLoadStage, GltfSceneLoadStartError, LoadedGltfScene,
-    LoadedGltfSceneMaterialPolicyError, LoadedGltfSceneRenderError,
+    LoadedGltfSceneMaterialPolicyError, LoadedGltfSceneModelEditError, LoadedGltfSceneRenderError,
 };
 pub use pbr::{
     DiffuseIrradianceSh3d, DiffuseIrradianceShError, GpuPbrMesh, GpuTexturedPbrMaterial,
@@ -4784,6 +4790,16 @@ pub struct SceneDrawStats {
     pub triangles: u64,
     /// Number of GPU draw calls issued.
     pub draw_calls: u64,
+    /// Число индексированных команд с двумя или более экземплярами.
+    pub instanced_draw_calls: u64,
+    /// Число примитивов в таких командах с учётом всех экземпляров.
+    pub instanced_instances: u64,
+    /// Записи непрерывных диапазонов экземпляров в GPU за этот вызов.
+    pub instance_page_writes: u64,
+    /// Новые страницы вершинных буферов экземпляров. При повторном кадре переиспользуются.
+    pub instance_buffer_allocations: u64,
+    /// Примитивы, отправленные по одиночному пути из-за пределов GPU или страниц.
+    pub instance_fallback_draws: u64,
     /// Number of models uploaded to the cache during this call.
     pub cache_misses: u64,
     /// Number of GPU render passes recorded by this scene call.
@@ -4815,7 +4831,7 @@ impl SceneDrawStats {
     #[must_use]
     pub fn summary_line(&self) -> String {
         format!(
-            "draws={} passes={} tris={} primitives={} cache_miss={} mat_bg={} promoted_blend={} transient_ubo={}",
+            "draws={} passes={} tris={} primitives={} cache_miss={} mat_bg={} promoted_blend={} transient_ubo={} instanced_draws={} instances={} instance_writes={} instance_alloc={} instance_fallback={}",
             self.draw_calls,
             self.render_passes,
             self.triangles,
@@ -4824,6 +4840,11 @@ impl SceneDrawStats {
             self.material_bind_group_creations,
             self.promoted_blend_draws,
             self.transient_uniform_buffer_allocations,
+            self.instanced_draw_calls,
+            self.instanced_instances,
+            self.instance_page_writes,
+            self.instance_buffer_allocations,
+            self.instance_fallback_draws,
         )
     }
 }
@@ -4904,6 +4925,7 @@ impl Error for SceneRenderError {
 /// низкоуровневые [`TexturedLitMeshRenderer3d`] и [`LitMeshRenderer3d`].
 pub struct LitSceneRenderer3d {
     standard: StandardRenderer3d,
+    instancing: bool,
     texture_loader: ModelTextureLoader,
     texture_assets: Assets<Texture>,
     texture_cache: TextureCache,
@@ -5114,6 +5136,9 @@ pub(crate) fn primitive_source_geometry_bytes(primitive: &MeshPrimitive) -> u64 
 /// material's culling policy. Singular/non-finite matrices are rejected by
 /// draw-uniform validation before GPU submission.
 pub(crate) fn model_matrix_reverses_winding(matrix: [f32; 16]) -> bool {
+    // Знак нужен и для обратимых матриц, у которых куб масштаба
+    // выходит за диапазон f32. Все произведения трёх f32 помещаются в f64.
+    let matrix = matrix.map(f64::from);
     let determinant = matrix[0] * matrix[5].mul_add(matrix[10], -(matrix[9] * matrix[6]))
         - matrix[4] * matrix[1].mul_add(matrix[10], -(matrix[9] * matrix[2]))
         + matrix[8] * matrix[1].mul_add(matrix[6], -(matrix[5] * matrix[2]));
@@ -5143,6 +5168,7 @@ impl LitSceneRenderer3d {
     pub fn new_for_frame(frame: &RenderFrame<'_>, texture_loader: ModelTextureLoader) -> Self {
         Self {
             standard: StandardRenderer3d::new_for_frame(frame),
+            instancing: true,
             texture_loader,
             texture_assets: Assets::new(),
             texture_cache: TextureCache::new(),
@@ -5151,6 +5177,13 @@ impl LitSceneRenderer3d {
             preparing_models: HashMap::new(),
             unbound_material_policy: UnboundMaterialPolicy3d::Error,
         }
+    }
+
+    /// Разрешает объединять соседние совместимые объекты в одну команду GPU.
+    #[must_use]
+    pub const fn with_instancing(mut self, enabled: bool) -> Self {
+        self.instancing = enabled;
+        self
     }
 
     /// Selects how unbound primitives are handled on this Lambert scene path.
@@ -5422,10 +5455,6 @@ impl LitSceneRenderer3d {
     ///
     /// Возвращает [`LitSceneRenderError`] при отсутствующей модели, ошибке
     /// загрузки текстуры, неподдержанном material feature или GPU draw.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "The high-level route keeps cache, batch and exceptional fallback phases adjacent for review."
-    )]
     pub fn draw_for_frame(
         &mut self,
         frame: &mut RenderFrame<'_>,
@@ -5456,130 +5485,7 @@ impl LitSceneRenderer3d {
             material_bind_group_creations,
             ..Default::default()
         };
-        // The common map path is fully textured + lit.  Collect it first so
-        // the GPU gets one depth render pass instead of one pass per imported
-        // primitive. Opaque draw order is irrelevant under the shared depth
-        // test; the unusual solid/untextured material variants are submitted
-        // afterwards with `Load` and keep their existing StandardRenderer API.
-        let mut textured_lit_draws = Vec::new();
-        for batch in scene.batches() {
-            let cached = self.cached_models.get(&batch.model()).ok_or(
-                LitSceneRenderError::MissingModel {
-                    model: batch.model(),
-                },
-            )?;
-            for draw in batch.draws() {
-                if let Some(mesh) = draw.mesh
-                    && mesh >= cached.meshes.len()
-                {
-                    return Err(LitSceneRenderError::MissingMesh {
-                        model: batch.model(),
-                        mesh,
-                    });
-                }
-                stats.model_instances += 1;
-                for (mesh_index, primitives) in cached.meshes.iter().enumerate() {
-                    if draw.mesh.is_some_and(|requested| requested != mesh_index) {
-                        continue;
-                    }
-                    for primitive in primitives {
-                        stats.primitive_draws += 1;
-                        if let (Some(mesh), Some(material)) = (
-                            primitive.mesh.textured_lit.as_ref(),
-                            primitive.textured_lit_material.as_ref(),
-                        ) {
-                            textured_lit_draws.push(TexturedLitBatchDraw::new(
-                                mesh,
-                                LitMeshInstance3d::new(
-                                    draw.model_matrix,
-                                    LitMaterial3d::new(primitive.material.base_color_factor),
-                                    lighting,
-                                ),
-                                material,
-                                primitive.material.double_sided,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        let mut depth_started = false;
-        for draws in textured_lit_draws.chunks(TexturedLitMeshRenderer3d::DEFAULT_BATCH_CAPACITY) {
-            let draw_stats = self
-                .standard
-                .textured_lit
-                .draw_batch_with_depth_load(
-                    frame,
-                    camera,
-                    draws,
-                    if depth_started {
-                        DepthLoad::Load
-                    } else {
-                        DepthLoad::Clear
-                    },
-                )
-                .map_err(|source| {
-                    LitSceneRenderError::StandardRender(StandardRenderError::TexturedLit(source))
-                })?;
-            depth_started = true;
-            stats.render_passes += 1;
-            stats.triangles += u64::from(draw_stats.triangles);
-            stats.draw_calls += u64::from(draw_stats.draw_calls);
-        }
-        // Only the exceptional material variants reach this loop.  Keeping it
-        // explicit preserves StandardRenderer's exact fallback/error behavior
-        // without charging the normal textured-map path an extra pass.
-        for batch in scene.batches() {
-            let cached = self.cached_models.get(&batch.model()).ok_or(
-                LitSceneRenderError::MissingModel {
-                    model: batch.model(),
-                },
-            )?;
-            for draw in batch.draws() {
-                for (mesh_index, primitives) in cached.meshes.iter().enumerate() {
-                    if draw.mesh.is_some_and(|requested| requested != mesh_index) {
-                        continue;
-                    }
-                    for primitive in primitives {
-                        if primitive.textured_lit_material.is_some()
-                            && primitive.mesh.textured_lit.is_some()
-                        {
-                            continue;
-                        }
-                        let draw_stats = self
-                            .standard
-                            .draw_with_depth_load(
-                                frame,
-                                camera,
-                                &primitive.mesh,
-                                StandardDraw3d::new(
-                                    draw.model_matrix,
-                                    primitive.material,
-                                    Some(lighting),
-                                ),
-                                StandardTextureResources {
-                                    bindings: &cached.textures,
-                                    textures: &self.texture_cache,
-                                },
-                                if depth_started {
-                                    DepthLoad::Load
-                                } else {
-                                    DepthLoad::Clear
-                                },
-                            )
-                            .map_err(LitSceneRenderError::StandardRender)?;
-                        depth_started = true;
-                        stats.render_passes += 1;
-                        stats.triangles += u64::from(draw_stats.triangles);
-                        stats.draw_calls += u64::from(draw_stats.draw_calls);
-                    }
-                }
-            }
-        }
-        if !depth_started {
-            MeshRenderer3d::begin_depth_phase(frame);
-            stats.render_passes = 1;
-        }
+        self.draw_resident(frame, camera, lighting, scene, &mut stats)?;
         Ok(stats)
     }
 
@@ -6781,7 +6687,7 @@ impl fmt::Display for MeshRenderError {
                 capacity,
             } => write!(
                 formatter,
-                "unlit batch has {requested} draws but capacity is {capacity}"
+                "mesh batch has {requested} draws but capacity is {capacity}"
             ),
             Self::UniformRingFull { uniform, capacity } => write!(
                 formatter,
@@ -9212,6 +9118,7 @@ pub struct GpuLitMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    small_geometry: Option<Box<[u8]>>,
 }
 
 impl GpuLitMesh {
@@ -9236,6 +9143,7 @@ pub struct LitMeshRenderer3d {
     mirrored_double_sided_pipeline: wgpu::RenderPipeline,
     camera_uniforms: CameraUniformRing,
     draw_uniforms: draw_uniforms::DrawUniforms<LitMeshUniform>,
+    instances: instancing::LambertInstances,
 }
 
 impl LitMeshRenderer3d {
@@ -9456,6 +9364,7 @@ impl LitMeshRenderer3d {
             ),
             camera_uniforms,
             draw_uniforms,
+            instances: instancing::LambertInstances::new(&camera_layout),
         }
     }
 
@@ -9511,6 +9420,7 @@ impl LitMeshRenderer3d {
             vertex_buffer,
             index_buffer,
             index_count,
+            small_geometry: instancing::small_geometry(&vertices, primitive.indices()),
         })
     }
 }
