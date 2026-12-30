@@ -1,7 +1,7 @@
 //! Bounded glyph rasterization, atlas packing, draw-list output, and WGPU pass.
 //!
-//! [`TextRasterizer`] consumes [`yuyib_ui_text::ShapedText`] from an equivalent
-//! explicit font source, uses `cosmic-text` 0.19's [`SwashCache`] to rasterize
+//! [`TextRasterizer`] consumes [`yuyib_ui_text::ShapedText`] from the same
+//! explicit font source or shared [`FontSet`], uses `cosmic-text` 0.19's [`SwashCache`] to rasterize
 //! glyphs, and stores RGBA pixels in a deterministic shelf atlas.
 //! [`TextGlyphRenderer`] synchronizes new shelf regions of the supplied RGBA8
 //! atlas and draws its [`TextDrawList`] as alpha-blended WGPU quads. The GPU
@@ -15,25 +15,19 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::HashMap,
-    error::Error,
-    fmt,
-    fs::File,
-    io::{self, Read},
-    mem::size_of,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashMap, error::Error, fmt, io, mem::size_of, path::PathBuf, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{
     CacheKey, CacheKeyFlags, FontSystem, SwashCache, SwashContent,
-    fontdb::{Database, ID, Weight},
+    fontdb::{ID, Weight},
 };
 use wgpu::util::DeviceExt;
 use yuyib_render::{RenderDeviceId, RenderFrame, Renderer, wgpu};
-use yuyib_ui_text::{FontSource, PositionedGlyph, ShapedText};
+use yuyib_ui_text::{FontFace, FontSet, FontSource, PositionedGlyph, ShapedText, TextError};
+
+#[cfg(all(test, windows))]
+mod font_tests;
 
 mod upload;
 use upload::AtlasChanges;
@@ -99,7 +93,7 @@ pub struct GlyphAtlasConfig {
     pub max_glyphs: usize,
     /// Maximum RGBA atlas allocation in bytes.
     pub max_atlas_bytes: usize,
-    /// Maximum bytes read from an explicit rasterizer font source.
+    /// Maximum bytes for one font source, summed across a set.
     pub max_font_bytes: usize,
 }
 
@@ -958,6 +952,7 @@ struct CachedGlyph {
 /// Isolated glyph rasterizer and cache for a matching explicit text font source.
 pub struct TextRasterizer {
     font_system: FontSystem,
+    font_set: Option<FontSet>,
     faces: Vec<(ID, Weight)>,
     swash_cache: SwashCache,
     atlas: GlyphAtlas,
@@ -970,6 +965,7 @@ impl TextRasterizer {
     /// This uses an isolated font database and never scans installed fonts.
     /// For stable `font_index` matching, construct this rasterizer from the
     /// same immutable bytes (or unchanged explicit path) as the text engine.
+    /// With [`FontSource::Set`], pass a clone of the same prepared set.
     ///
     /// # Errors
     ///
@@ -979,19 +975,29 @@ impl TextRasterizer {
         config: GlyphAtlasConfig,
     ) -> Result<Self, TextRenderError> {
         config.validate()?;
-        let bytes = read_font_source(source, config.max_font_bytes)?;
-        let mut database = Database::new();
-        database.load_font_data(bytes);
-        let faces: Vec<_> = database
-            .faces()
-            .map(|face| (face.id, face.weight))
-            .collect();
-        if faces.is_empty() {
-            return Err(TextRenderError::InvalidFontData);
-        }
-        let font_system = FontSystem::new_with_locale_and_db(String::from("ru-RU"), database);
+        let (font_system, font_set) =
+            source
+                .into_font_system(config.max_font_bytes)
+                .map_err(|error| match error {
+                    TextError::FontRead { path, source } => {
+                        TextRenderError::FontRead { path, source }
+                    }
+                    TextError::FontTooLarge { actual, limit } => {
+                        TextRenderError::FontTooLarge { actual, limit }
+                    }
+                    _ => TextRenderError::InvalidFontData,
+                })?;
+        let faces = match &font_set {
+            Some(set) => set.faces().iter().map(FontFace::font_key).collect(),
+            None => font_system
+                .db()
+                .faces()
+                .map(|face| (face.id, face.weight))
+                .collect(),
+        };
         Ok(Self {
             font_system,
+            font_set,
             faces,
             swash_cache: SwashCache::new(),
             atlas: GlyphAtlas::new(config)?,
@@ -1013,12 +1019,16 @@ impl TextRasterizer {
     ///
     /// # Errors
     ///
-    /// Returns a source-index, rasterization, bitmap, cache, or atlas error.
+    /// Rejects a different ordered set before mutating the cache. Also returns
+    /// source-index, rasterization, bitmap, cache, or atlas errors.
     pub fn rasterize(
         &mut self,
         shaped: &ShapedText,
         color: TextColor,
     ) -> Result<TextAtlasFrame, TextRenderError> {
+        if shaped.font_set() != self.font_set.as_ref() {
+            return Err(TextRenderError::FontSetMismatch);
+        }
         let mut quads = Vec::with_capacity(shaped.metrics().glyph_count);
         let mut glyphs_added = 0_usize;
         for line in shaped.lines() {
@@ -1123,6 +1133,8 @@ pub enum TextRenderError {
     },
     /// Font parsing produced no usable face.
     InvalidFontData,
+    /// Layout and rasterizer do not share the same ordered set.
+    FontSetMismatch,
     /// Bitmap dimensions/data are invalid.
     InvalidBitmap,
     /// Cache has reached its configured glyph region limit.
@@ -1179,6 +1191,9 @@ impl fmt::Display for TextRenderError {
             }
             Self::InvalidFontData => {
                 formatter.write_str("raster font bytes contain no usable face")
+            }
+            Self::FontSetMismatch => {
+                formatter.write_str("layout and rasterizer require the same ordered font set")
             }
             Self::InvalidBitmap => formatter.write_str("glyph bitmap is not tightly packed RGBA8"),
             Self::GlyphCacheFull { limit } => {
@@ -1647,38 +1662,6 @@ fn to_f32(value: u32) -> f32 {
 #[allow(clippy::cast_precision_loss)]
 fn to_f32_i32(value: i32) -> f32 {
     value as f32
-}
-
-fn read_font_source(source: FontSource, max_bytes: usize) -> Result<Vec<u8>, TextRenderError> {
-    match source {
-        FontSource::Bytes(bytes) => {
-            if bytes.len() > max_bytes {
-                return Err(TextRenderError::FontTooLarge {
-                    actual: bytes.len(),
-                    limit: max_bytes,
-                });
-            }
-            Ok(bytes)
-        }
-        FontSource::File(path) => {
-            let file = File::open(&path).map_err(|source| TextRenderError::FontRead {
-                path: path.clone(),
-                source,
-            })?;
-            let read_limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-            let mut bytes = Vec::new();
-            file.take(read_limit)
-                .read_to_end(&mut bytes)
-                .map_err(|source| TextRenderError::FontRead { path, source })?;
-            if bytes.len() > max_bytes {
-                return Err(TextRenderError::FontTooLarge {
-                    actual: bytes.len(),
-                    limit: max_bytes,
-                });
-            }
-            Ok(bytes)
-        }
-    }
 }
 
 fn bitmap_from_swash(

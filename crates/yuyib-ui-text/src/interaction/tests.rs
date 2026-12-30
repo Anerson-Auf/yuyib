@@ -59,6 +59,7 @@ pub(super) fn measured(rows: &[&[(Range<usize>, f32, bool)]]) -> ShapedText {
         metrics.height += metrics.line_height;
     }
     ShapedText {
+        font_set: None,
         source_len: line_maps.iter().map(|m| m.bytes.end).max().unwrap_or(0),
         metrics,
         lines,

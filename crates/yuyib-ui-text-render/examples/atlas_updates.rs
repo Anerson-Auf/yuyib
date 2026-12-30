@@ -1,5 +1,5 @@
 //! Compare incremental and full uploads by reading back actual text on one
-//! requested native backend. Run `atlas_updates <vulkan|dx12> <font> [--bench]`.
+//! requested native backend. Run `atlas_updates <vulkan|dx12> <font> [--fallback <font>] [--bench]`.
 
 use std::{
     error::Error,
@@ -10,7 +10,7 @@ use std::{
 };
 
 use yuyib_render::{OFFSCREEN_COLOR_FORMAT, TextureReadbackFormat, read_texture_rgba8, wgpu};
-use yuyib_ui_text::{FontSource, TextEngine, TextLayoutOptions, TextLimits};
+use yuyib_ui_text::{FontSet, FontSource, TextEngine, TextLayoutOptions, TextLimits};
 use yuyib_ui_text_render::{
     AtlasUpdateMode, AtlasUpload, GlyphAtlas, GlyphAtlasConfig, GlyphBitmap, GpuGlyphAtlas,
     TextColor, TextDrawList, TextGlyphDrawOptions, TextGlyphRenderLimits, TextGlyphRenderer,
@@ -21,7 +21,21 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const WIDTH: u32 = 512;
 const HEIGHT: u32 = 256;
 const HEADER_ROWS: usize = 64;
-const USAGE: &str = "atlas_updates <vulkan|dx12> <font> [--bench]";
+const USAGE: &str = "atlas_updates <vulkan|dx12> <font> [--fallback <font>] [--bench]";
+const SINGLE: [&str; 5] = [
+    "Слой 7",
+    "Слой 7 Р",
+    "Слой 7 Ре",
+    "Слой 7 Рек",
+    "Слой 7 Река",
+];
+const MIXED: [&str; 5] = [
+    "Слой 7",
+    "Слой 7 ש",
+    "Слой 7 של",
+    "Слой 7 שלו",
+    "Слой 7 שלום",
+];
 
 // Native wgpu-core resolves both requests synchronously. An asynchronous
 // implementation would require a host executor, not a spin loop.
@@ -148,6 +162,11 @@ fn visible_cells(engine: &mut TextEngine, rasterizer: &mut TextRasterizer) -> Re
 }
 
 fn compare(target: &Target, font: FontSource) -> Result<()> {
+    let labels = if matches!(font, FontSource::Set(_)) {
+        MIXED
+    } else {
+        SINGLE
+    };
     let mut engine = TextEngine::from_source(font.clone(), TextLimits::default())?;
     let mut rasterizer = TextRasterizer::from_source(font, GlyphAtlasConfig::default())?;
     let options = TextLayoutOptions {
@@ -158,13 +177,6 @@ fn compare(target: &Target, font: FontSource) -> Result<()> {
     let limits = TextGlyphRenderLimits::default();
     let renderer = &target.renderer;
     let cells = visible_cells(&mut engine, &mut rasterizer)?;
-    let labels = [
-        "Слой 7",
-        "Слой 7 Р",
-        "Слой 7 Ре",
-        "Слой 7 Рек",
-        "Слой 7 Река",
-    ];
     let mut previous = Vec::new();
     let mut sparse = renderer.create_atlas(rasterizer.atlas(), limits)?;
     let mut reference = renderer.create_atlas(rasterizer.atlas(), limits)?;
@@ -176,6 +188,17 @@ fn compare(target: &Target, font: FontSource) -> Result<()> {
     for frame in 0..labels.len() * 4 {
         let label = labels[frame / 4];
         let shaped = engine.shape(label, options)?;
+        if let Some(set) = shaped.font_set() {
+            let mut used = [false; 2];
+            for glyph in shaped.lines().iter().flat_map(|line| &line.glyphs) {
+                used[set.faces()[glyph.font_index as usize].source_index] = true;
+            }
+            if used != [true, frame >= 4] {
+                return Err(
+                    "select a primary font without Hebrew and a fallback covering Hebrew".into(),
+                );
+            }
+        }
         let text = rasterizer.rasterize(&shaped, TextColor::white())?;
         let mut list = text.draw_list().translated(12.0, 12.0);
         list.append(&cells)?;
@@ -281,13 +304,22 @@ fn measure(target: &Target, mode: AtlasUpdateMode, interval: usize) -> Result<()
 }
 
 fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let backend = match args.next().as_deref().and_then(|b| b.to_str()) {
         Some("vulkan") => wgpu::Backend::Vulkan,
         Some("dx12") => wgpu::Backend::Dx12,
         _ => return Err(USAGE.into()),
     };
     let font = FontSource::file(args.next().ok_or(USAGE)?);
+    let font = if args.next_if(|flag| flag == "--fallback").is_some() {
+        let fallback = FontSource::file(args.next().ok_or(USAGE)?);
+        FontSource::Set(FontSet::new(
+            [font, fallback],
+            TextLimits::default().max_font_bytes,
+        )?)
+    } else {
+        font
+    };
     let bench = match args.next() {
         Some(flag) if flag == "--bench" && args.next().is_none() => true,
         None => false,

@@ -32,6 +32,65 @@ fn paint(
 После ошибки часть глифов может уже находиться в кэше. Выполните синхронизацию
 перед следующим рисованием, даже если тогда `glyphs_added` равен нулю.
 
+## Два шрифта в одном атласе
+
+Подготовьте [упорядоченный набор](../yuyib-ui-text/README.md#смешанные-подписи-и-поля)
+один раз. Движок и растеризатор используют одни байты и индексы начертаний.
+Каждый хранит свой кэш. Для смены набора создайте новую пару и заново
+измерьте подписи.
+
+```rust
+use yuyib_ui_text::{FontSet, FontSource, TextEngine, TextLayoutOptions, TextLimits};
+use yuyib_ui_text_render::{GlyphAtlasConfig, TextAtlasFrame, TextColor, TextRasterizer};
+
+fn label(fonts: FontSet) -> Result<(TextRasterizer, TextAtlasFrame), Box<dyn std::error::Error>> {
+    let source = FontSource::Set(fonts);
+    let mut engine = TextEngine::from_source(source.clone(), TextLimits::default())?;
+    let mut raster = TextRasterizer::from_source(source, GlyphAtlasConfig::default())?;
+    let layout = engine.shape("Слой א", TextLayoutOptions::default())?;
+    let frame = raster.rasterize(&layout, TextColor::white())?;
+    Ok((raster, frame))
+}
+```
+
+Даже повторный вызов `FontSet::new` с теми же путями создаёт самостоятельный
+снимок. `TextRenderError::FontSetMismatch` отклоняет чужую раскладку до
+изменения кэша и атласа. Та же проверка действует при смешении набора
+и одиночного источника.
+
+```powershell
+$env:RUST_TEST_THREADS = "2"
+$primary = Join-Path $env:WINDIR 'Fonts/consola.ttf'
+$fallback = Join-Path $env:WINDIR 'Fonts/arial.ttf'
+cargo +1.101.0 run --release --locked -p yuyib-ui-text-render --example font_fallback -j 1 -- $primary $fallback --bench
+cargo +1.101.0 test --locked -p yuyib-ui-text --lib -j 1 fonts:: -- --include-ignored
+cargo +1.101.0 test --locked -p yuyib-ui-text-render --lib -j 1 font_tests:: -- --include-ignored
+```
+
+`font_fallback` открывает только два указанных файла. Первому поручена
+кириллица, второму иврит. Пример проверяет каретку, выделение и попадание
+в текст при синтетическом предварительном вводе. Без окна он считывает
+кадры 320 × 80 с аппаратного Vulkan или DX12. Пример считает видимые пиксели
+внутри выделения и сравнивает кадр с полной загрузкой заново заполненного
+атласа побайтно. Подтверждение и отмена правки используют уже загруженные
+глифы. `--bench` дополнительно измеряет 1000 раскладок и растеризаций
+для одной подписи и для 128 повторов без передачи на GPU. Тесты Windows
+дополнительно используют Arial Bold, Cambria и Segoe UI Emoji.
+
+Для проверки конкретного бэкенда запустите `atlas_updates` с `--fallback`.
+В этом режиме в названии слоя после кириллицы появляется иврит. Каждый
+кадр проверяет выбор источников, совпадение частичной и полной загрузок
+и неизменность пикселей 42 ранее отрисованных подписей.
+
+```powershell
+$primary = Join-Path $env:WINDIR 'Fonts/consola.ttf'
+$fallback = Join-Path $env:WINDIR 'Fonts/arial.ttf'
+foreach ($api in 'vulkan', 'dx12') {
+    cargo +1.101.0 run --release --locked -p yuyib-ui-text-render --example atlas_updates -j 1 -- $api $primary --fallback $fallback
+    if ($LASTEXITCODE) { throw "Ошибка проверки $api" }
+}
+```
+
 ## Что отправляется на GPU
 
 | `GpuGlyphAtlas::last_upload()` | Записи в очередь |
@@ -65,7 +124,7 @@ fn paint(
 ## Бюджеты и отказ
 
 По умолчанию атлас 2048 × 2048 занимает 16 МиБ. Пределы составляют
-32 МиБ на атлас, 32 768 регионов, 64 МиБ на источник шрифта и 100 000
+32 МиБ на атлас, 32 768 регионов, 64 МиБ на весь набор шрифтов и 100 000
 квадов за вызов. Даже для пустого обновления действует лимит на весь атлас.
 Один вызов ставит в очередь до 64 записей и не больше объёма атласа.
 

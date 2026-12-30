@@ -1,7 +1,7 @@
 //! Bounded renderer-agnostic native UI text shaping for Yuyib.
 //!
 //! [`TextEngine`] owns an isolated `cosmic-text` font database and loads only
-//! application-provided font bytes or one explicit font-file path. It does not
+//! application-provided bytes, an explicit path or a prepared [`FontSet`]. It does not
 //! scan system font directories, retain global font state, rasterize glyphs, or
 //! depend on a window/GPU backend. Layout outputs positioned glyph IDs and
 //! metrics for a later atlas renderer. [`ShapedText::layout_at`] maps between
@@ -23,17 +23,19 @@ use std::{
 };
 
 use cosmic_text::{
-    Align, Attrs, Buffer, Family, FontSystem, LineEnding, LineIter, Metrics, Shaping, Wrap,
-    fontdb::{Database, ID},
+    Align, Attrs, Buffer, Family, FontSystem, LayoutRun, LineEnding, LineIter, Metrics, Shaping,
+    Wrap, fontdb::ID,
 };
 
 mod editor;
+mod fonts;
 mod interaction;
 pub use editor::{TextEditError, TextEditLimits, TextEditor, TextMovement, TextSelection};
+pub use fonts::{FontFace, FontSet, MAX_FONT_FACES};
 pub use interaction::accessibility;
 pub use interaction::{SelectionRect, TextAffinity, TextCaret, TextHit, TextLayout};
 
-/// Explicit source for one application-controlled font file or byte payload.
+/// One application-controlled file, byte payload or ordered fallback set.
 ///
 /// [`Self::File`] opens exactly the supplied path; it does not enumerate font
 /// directories or ask the operating system to select a font. Prefer
@@ -44,6 +46,8 @@ pub enum FontSource {
     Bytes(Vec<u8>),
     /// One exact application-selected font file path.
     File(PathBuf),
+    /// Strict fallback in application order. Clone this source for all consumers.
+    Set(FontSet),
 }
 
 impl FontSource {
@@ -63,7 +67,7 @@ impl FontSource {
 /// Hard limits for one isolated text engine and each layout request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextLimits {
-    /// Maximum bytes accepted from [`FontSource`].
+    /// Maximum bytes accepted from [`FontSource`], summed over a set.
     pub max_font_bytes: usize,
     /// Maximum UTF-8 bytes accepted by one [`TextEngine::shape`] request.
     pub max_text_bytes: usize,
@@ -272,6 +276,7 @@ pub struct PositionedLine {
 /// Complete positioned glyph output for one UTF-8 request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShapedText {
+    font_set: Option<FontSet>,
     source_len: usize,
     metrics: TextMetrics,
     lines: Vec<PositionedLine>,
@@ -279,6 +284,12 @@ pub struct ShapedText {
 }
 
 impl ShapedText {
+    /// Ordered set used to produce this layout, if strict fallback was enabled.
+    #[must_use]
+    pub const fn font_set(&self) -> Option<&FontSet> {
+        self.font_set.as_ref()
+    }
+
     /// Returns aggregate measurement information.
     #[must_use]
     pub const fn metrics(&self) -> TextMetrics {
@@ -295,6 +306,7 @@ impl ShapedText {
 /// Isolated `cosmic-text` shaping state with no global or implicit font source.
 pub struct TextEngine {
     font_system: FontSystem,
+    font_set: Option<FontSet>,
     primary_family: String,
     font_indices: HashMap<ID, u32>,
     font_families: Vec<String>,
@@ -302,40 +314,52 @@ pub struct TextEngine {
 }
 
 impl TextEngine {
-    /// Creates an isolated text engine from a single explicit font source.
+    /// Creates an isolated text engine from an explicit font source.
     ///
     /// No installed-font scan is performed. A font collection may provide
     /// several faces, all exposed through [`Self::font_families`]. The first
-    /// declared family becomes the primary shaping family.
+    /// declared family becomes the primary shaping family for a file or byte
+    /// source. [`FontSource::Set`] selects the first covering face per grapheme.
     ///
     /// # Errors
     ///
     /// Returns source I/O, byte-budget, font parsing, or invalid-limit errors.
     pub fn from_source(source: FontSource, limits: TextLimits) -> Result<Self, TextError> {
         limits.validate()?;
-        let bytes = source.read_bounded(limits.max_font_bytes)?;
-        let mut database = Database::new();
-        database.load_font_data(bytes);
+        let (mut font_system, font_set) = source.into_font_system(limits.max_font_bytes)?;
         let mut font_indices = HashMap::new();
         let mut font_families = Vec::new();
-        for face in database.faces() {
-            let family = face
-                .families
-                .first()
-                .map(|(name, _)| name.clone())
-                .ok_or(TextError::FontHasNoFamily)?;
+        let mut register = |id, family: &str| -> Result<(), TextError> {
             let index =
                 u32::try_from(font_families.len()).map_err(|_| TextError::TooManyFontFaces)?;
-            font_indices.insert(face.id, index);
-            font_families.push(family);
+            font_indices.insert(id, index);
+            font_families.push(family.to_owned());
+            Ok(())
+        };
+        if let Some(set) = &font_set {
+            for face in set.faces() {
+                let (id, weight) = face.font_key();
+                font_system
+                    .get_font(id, weight)
+                    .ok_or(TextError::InvalidFontFace {
+                        source_index: face.source_index,
+                        face_index: face.face_index,
+                    })?;
+                register(id, &face.family)?;
+            }
+        } else {
+            for face in font_system.db().faces() {
+                let (family, _) = face.families.first().ok_or(TextError::FontHasNoFamily)?;
+                register(face.id, family)?;
+            }
         }
         let primary_family = font_families
             .first()
             .cloned()
             .ok_or(TextError::InvalidFontData)?;
-        let font_system = FontSystem::new_with_locale_and_db(String::from("ru-RU"), database);
         Ok(Self {
             font_system,
+            font_set,
             primary_family,
             font_indices,
             font_families,
@@ -349,7 +373,7 @@ impl TextEngine {
         self.limits
     }
 
-    /// Returns deterministic face-family names loaded from the explicit source.
+    /// Face families in `font_index` order. Equal names may identify different faces.
     #[must_use]
     pub fn font_families(&self) -> &[String] {
         &self.font_families
@@ -366,6 +390,8 @@ impl TextEngine {
     ///
     /// Returns a validation error, text/line/glyph budget error, or an error
     /// when shaping selects a face outside this engine's explicit source.
+    /// [`FontSource::Set`] reports [`TextError::MissingGlyph`] for uncovered
+    /// graphemes. Single files and byte payloads retain missing-glyph output.
     pub fn shape(
         &mut self,
         text: &str,
@@ -383,21 +409,36 @@ impl TextEngine {
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(options.max_width, None);
         buffer.set_wrap(options.wrap.into());
-        let attrs = Attrs::new().family(Family::Name(&self.primary_family));
+        let attrs = match &self.font_set {
+            Some(set) => set.primary_attrs(),
+            None => Attrs::new().family(Family::Name(&self.primary_family)),
+        };
         buffer.set_text(
             text,
             &attrs,
             Shaping::Advanced,
             Some(options.alignment.into()),
         );
+        if let Some(set) = &self.font_set {
+            set.select_faces(&mut buffer.lines, &line_offsets, &mut self.font_system)?;
+        }
         buffer.shape_until_scroll(&mut self.font_system, false);
+        self.collect_layout(&buffer, &line_offsets, text.len(), options)
+    }
 
+    fn collect_layout(
+        &self,
+        buffer: &Buffer,
+        line_offsets: &[usize],
+        source_len: usize,
+        options: TextLayoutOptions,
+    ) -> Result<ShapedText, TextError> {
         let mut lines = Vec::new();
         let mut line_maps = Vec::new();
         let mut glyph_count = 0_usize;
         let mut max_width = 0.0_f32;
         let mut height = 0.0_f32;
-        for run in buffer.layout_runs() {
+        let collect = |run: LayoutRun<'_>| {
             if lines.len() == self.limits.max_lines {
                 return Err(TextError::TooManyLines {
                     limit: self.limits.max_lines,
@@ -424,11 +465,23 @@ impl TextEngine {
                     .get(&glyph.font_id)
                     .copied()
                     .ok_or(TextError::UnexpectedShapedFont)?;
+                let text_range = source_offset.saturating_add(glyph.start)
+                    ..source_offset.saturating_add(glyph.end);
+                if let Some(set) = &self.font_set {
+                    if glyph.glyph_id == 0 {
+                        return Err(TextError::MissingGlyph {
+                            text_range,
+                            face_count: set.faces().len(),
+                        });
+                    }
+                    if glyph.metadata != font_index as usize {
+                        return Err(TextError::UnexpectedShapedFont);
+                    }
+                }
                 glyphs.push(PositionedGlyph {
                     font_index,
                     glyph_id: glyph.glyph_id,
-                    text_range: source_offset.saturating_add(glyph.start)
-                        ..source_offset.saturating_add(glyph.end),
+                    text_range,
                     x: glyph.x,
                     y: run.line_y + glyph.y,
                     advance: glyph.w,
@@ -449,9 +502,16 @@ impl TextEngine {
                 width: run.line_w,
                 glyphs,
             });
+            Ok(())
+        };
+        if self.font_set.is_some() {
+            fonts::wrapping::visit_runs(buffer, options, collect)?;
+        } else {
+            buffer.layout_runs().try_for_each(collect)?;
         }
         Ok(ShapedText {
-            source_len: text.len(),
+            font_set: self.font_set.clone(),
+            source_len,
             metrics: TextMetrics {
                 width: max_width,
                 height,
@@ -467,8 +527,9 @@ impl TextEngine {
 }
 
 impl FontSource {
-    fn read_bounded(self, max_bytes: usize) -> Result<Vec<u8>, TextError> {
+    fn read_bounded(self, max_bytes: usize, source_index: usize) -> Result<Vec<u8>, TextError> {
         match self {
+            Self::Set(_) => Err(TextError::NestedFontSet { source_index }),
             Self::Bytes(bytes) => {
                 if bytes.len() > max_bytes {
                     return Err(TextError::FontTooLarge {
@@ -521,6 +582,34 @@ pub enum TextError {
     },
     /// Font parser did not load any usable face.
     InvalidFontData,
+    /// An ordered set requires at least one source.
+    EmptyFontSet,
+    /// An ordered set accepts files and byte payloads only.
+    NestedFontSet {
+        /// Zero-based source position.
+        source_index: usize,
+    },
+    /// A source in an ordered set contains a missing or unusable face.
+    InvalidFontFace {
+        /// Zero-based source position.
+        source_index: usize,
+        /// Zero-based collection index within that source.
+        face_index: u32,
+    },
+    /// The aggregate number of declared faces exceeded [`MAX_FONT_FACES`].
+    FontFaceLimit {
+        /// Number of faces requested so far.
+        actual: usize,
+        /// Maximum permitted number of faces.
+        limit: usize,
+    },
+    /// No single supplied face could shape the complete cluster.
+    MissingGlyph {
+        /// UTF-8 bytes in the original input, including earlier line endings.
+        text_range: Range<usize>,
+        /// Number of faces in the ordered set.
+        face_count: usize,
+    },
     /// A parsed font face did not declare a family name.
     FontHasNoFamily,
     /// More loaded faces existed than can fit the public font index.
@@ -567,6 +656,29 @@ impl fmt::Display for TextError {
                 write!(formatter, "font byte length {actual} exceeds limit {limit}")
             }
             Self::InvalidFontData => formatter.write_str("font bytes contain no usable face"),
+            Self::EmptyFontSet => formatter.write_str("ordered font set requires a source"),
+            Self::NestedFontSet { source_index } => {
+                write!(formatter, "font source {source_index} is a nested font set")
+            }
+            Self::InvalidFontFace {
+                source_index,
+                face_index,
+            } => write!(
+                formatter,
+                "font source {source_index} has an unusable face at index {face_index}"
+            ),
+            Self::FontFaceLimit { actual, limit } => write!(
+                formatter,
+                "font set declares {actual} faces, limit is {limit}"
+            ),
+            Self::MissingGlyph {
+                text_range,
+                face_count,
+            } => write!(
+                formatter,
+                "none of {face_count} font faces covers the cluster at UTF-8 bytes {}..{}",
+                text_range.start, text_range.end
+            ),
             Self::FontHasNoFamily => formatter.write_str("font face declares no family"),
             Self::TooManyFontFaces => formatter.write_str("font source contains too many faces"),
             Self::InvalidMetric(name) => {
