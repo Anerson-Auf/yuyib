@@ -26,6 +26,7 @@ impl UiInputState {
     /// focus if it is absent, clipped out, disabled or non-interactive.
     pub fn focus(&mut self, layout: &UiLayout, id: WidgetId) -> bool {
         if layout.interactive.contains(&id) && visible(layout, id) {
+            self.stop_scroll();
             self.focused = Some(id);
             true
         } else {
@@ -51,6 +52,12 @@ impl UiInputState {
         self.scroll_drag = self
             .scroll_drag
             .filter(|drag| layout.bounds.contains_key(&drag.scroll_view));
+        if self
+            .scroll_inertia_target()
+            .is_some_and(|id| !layout.bounds.contains_key(&id))
+        {
+            self.stop_scroll();
+        }
     }
 }
 

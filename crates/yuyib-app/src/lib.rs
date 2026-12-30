@@ -36,8 +36,6 @@ use yuyib_render::{
     RenderStatus, Renderer, RendererInitError, SurfaceValidationError,
 };
 #[cfg(feature = "ui")]
-use yuyib_ui::UiInputState;
-#[cfg(feature = "ui")]
 use yuyib_ui::UiResponse;
 #[cfg(feature = "ui")]
 use yuyib_ui::{
@@ -47,6 +45,10 @@ use yuyib_ui::{
 };
 #[cfg(feature = "ui-text")]
 use yuyib_ui::{LayoutWithMeasureError, UiMeasurer, layout_with_measurer_and_input_state};
+#[cfg(feature = "ui")]
+use yuyib_ui::{UiAction, UiInputState, advance_scroll};
+#[cfg(feature = "ui")]
+pub use yuyib_ui::{UiScrollInertia, UiScrollInertiaError};
 #[cfg(feature = "ui-text")]
 use yuyib_ui_render::UiRectangle;
 #[cfg(feature = "ui")]
@@ -842,7 +844,8 @@ impl Error for NativeUiTextError {
 /// [`WinitUiAdapter`]. [`Application`] forwards native events into that adapter
 /// and flushes ordered [`UiResponse`] values before `on_render` and this UI's
 /// overlay pass. The adapter keeps its explicit [`yuyib_input::UiDpiPolicy`].
-/// With the `ui-text` feature, [`Self::with_text`] adds labels and button
+/// [`Self::with_scroll_inertia`] enables bounded motion for wheel input.
+/// With the `ui-text` feature, `ApplicationUi::with_text` adds labels and button
 /// captions from one explicitly configured font. Glyph draws honour retained
 /// [`UiLayout::clip`] from `ScrollView` (WGPU scissor). Customise rectangle
 /// chrome via [`Self::with_visual_style`]. [`Self::with_images`] enables
@@ -861,6 +864,7 @@ pub struct ApplicationUi {
     renderer: Option<UiRenderer>,
     images: Option<UiImages>,
     scale: UiScale,
+    scroll_inertia: Option<UiScrollInertia>,
     #[cfg(feature = "ui-text")]
     text: Option<ApplicationUiText>,
     input: Option<ApplicationUiInput>,
@@ -879,6 +883,76 @@ struct ApplicationUiInput {
     state: yuyib_ui::UiInputState,
     on_response: UiResponseCallback,
     pending_error: Option<WinitUiError>,
+    pixel_remainder: f64,
+    suppress_inertia: bool,
+}
+
+#[cfg(feature = "ui")]
+impl ApplicationUiInput {
+    fn reset_pointer(&mut self, policy: UiDpiPolicy) -> Result<(), WinitUiError> {
+        self.adapter = WinitUiAdapter::new(policy)?;
+        self.state.clear_pointer();
+        self.pixel_remainder = 0.0;
+        self.suppress_inertia = false;
+        Ok(())
+    }
+
+    fn buffer(
+        &mut self,
+        event: &WindowEvent,
+        scale: UiScale,
+    ) -> Result<WinitUiUpdate, WinitUiError> {
+        use yuyib_platform::winit::event::{MouseScrollDelta, TouchPhase};
+        match event {
+            WindowEvent::MouseWheel {
+                phase: TouchPhase::Cancelled,
+                ..
+            }
+            | WindowEvent::Resized(_)
+            | WindowEvent::Occluded(true) => {
+                self.state.stop_scroll();
+                self.pixel_remainder = 0.0;
+                self.suppress_inertia = self.adapter.pending_len() != 0;
+                return Ok(WinitUiUpdate::Ignored);
+            }
+            WindowEvent::MouseWheel {
+                delta: MouseScrollDelta::PixelDelta(position),
+                phase,
+                ..
+            } => {
+                // A trackpad can already deliver its own momentum. Scale its
+                // physical samples once and keep subpixel contributions.
+                if !position.y.is_finite() || position.y == 0.0 {
+                    return Ok(WinitUiUpdate::Ignored);
+                }
+                if *phase == TouchPhase::Started {
+                    self.pixel_remainder = 0.0;
+                }
+                let mut logical = *position;
+                let y = position.y / scale.factor() + self.pixel_remainder;
+                self.pixel_remainder = 0.0;
+                if !y.is_finite() || y.abs() > f64::from(i32::MAX) {
+                    return Ok(WinitUiUpdate::Ignored);
+                }
+                self.state.stop_scroll();
+                logical.y = y.round();
+                self.pixel_remainder = y - logical.y;
+                let update = self
+                    .adapter
+                    .handle_mouse_wheel(MouseScrollDelta::PixelDelta(logical));
+                // Keep mixed pixel and line samples in this frame immediate.
+                self.suppress_inertia |= update == WinitUiUpdate::Buffered;
+                return Ok(update);
+            }
+            WindowEvent::MouseWheel { .. }
+            | WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::Focused(false) => self.pixel_remainder = 0.0,
+            _ => {}
+        }
+        self.adapter.handle_window_event(event)
+    }
 }
 
 /// Private bridge that keeps high-level UI text coherent with one explicit font.
@@ -1302,6 +1376,7 @@ impl ApplicationUi {
             renderer: None,
             images: None,
             scale: UiScale::default(),
+            scroll_inertia: None,
             #[cfg(feature = "ui-text")]
             text: None,
             input: None,
@@ -1364,8 +1439,7 @@ impl ApplicationUi {
             return Ok(false);
         }
         // Pending pointer positions belong to the old coordinate space.
-        input.adapter = WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor })?;
-        input.state.clear_pointer();
+        input.reset_pointer(UiDpiPolicy::LogicalPixels { scale_factor })?;
         self.layout = None;
         Ok(true)
     }
@@ -1443,6 +1517,7 @@ impl ApplicationUi {
         if let Some(text) = &mut self.text {
             text.invalidate_frame_caches();
         }
+        self.suspend_input();
         if let Some(input) = &mut self.input {
             input.state.clear();
         }
@@ -1466,6 +1541,44 @@ impl ApplicationUi {
         Ok(self)
     }
 
+    /// Enables bounded wheel momentum with [`Self::with_winit_input`].
+    /// Native pixel deltas remain immediate to avoid double trackpad inertia.
+    #[must_use]
+    pub fn with_scroll_inertia(mut self, policy: UiScrollInertia) -> Self {
+        self.set_scroll_inertia(Some(policy));
+        self
+    }
+
+    /// Changes the policy or stops and disables momentum with `None`.
+    pub fn set_scroll_inertia(&mut self, policy: Option<UiScrollInertia>) {
+        self.scroll_inertia = policy;
+        if let Some(input) = &mut self.input {
+            input.state.set_scroll_inertia(policy);
+        }
+    }
+
+    /// Live retained state for hosts that own the input and redraw loop.
+    #[must_use]
+    pub fn input_state(&self) -> Option<&UiInputState> {
+        self.input.as_ref().map(|input| &input.state)
+    }
+
+    /// Stops the current wheel continuation without moving the viewport.
+    pub fn stop_scroll(&mut self) {
+        if let Some(input) = &mut self.input {
+            input.state.stop_scroll();
+            input.suppress_inertia = input.adapter.pending_len() != 0;
+        }
+    }
+
+    fn suspend_input(&mut self) {
+        if let Some(input) = &mut self.input {
+            input
+                .reset_pointer(input.adapter.dpi_policy())
+                .expect("validated Winit DPI policy");
+        }
+    }
+
     /// Integrates a caller-configured Winit UI adapter and response callback.
     ///
     /// [`Application`] routes each [`WindowEvent`] to `adapter` after the
@@ -1483,11 +1596,15 @@ impl ApplicationUi {
         adapter: WinitUiAdapter,
         on_response: impl FnMut(&UiResponse) + 'static,
     ) -> Self {
+        let mut state = UiInputState::default();
+        state.set_scroll_inertia(self.scroll_inertia);
         self.input = Some(ApplicationUiInput {
             adapter,
-            state: yuyib_ui::UiInputState::default(),
+            state,
             on_response: Box::new(on_response),
             pending_error: None,
+            pixel_remainder: 0.0,
+            suppress_inertia: false,
         });
         self
     }
@@ -1546,6 +1663,9 @@ impl ApplicationUi {
                 *cached_size != size || *cached_scroll != scroll_key
             });
         if should_rebuild {
+            if self.layout.as_ref().is_some_and(|(old, _, _)| *old != size) {
+                self.stop_scroll();
+            }
             let default_input = yuyib_ui::UiInputState::default();
             let input_state = self
                 .input
@@ -1616,7 +1736,10 @@ impl ApplicationUi {
         Ok(())
     }
 
-    fn handle_window_event(&mut self, event: &WindowEvent) -> bool {
+    /// Buffers one Winit event. Returns whether to request a frame.
+    /// [`Application`] calls this automatically for its attached overlay.
+    #[must_use]
+    pub fn handle_window_event(&mut self, event: &WindowEvent) -> bool {
         if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
             return match self.change_scale(*scale_factor) {
                 Ok(changed) => changed,
@@ -1629,12 +1752,14 @@ impl ApplicationUi {
             };
         }
         if !self.is_active() {
+            self.suspend_input();
             return false;
         }
+        let scale = self.scale();
         let Some(input) = &mut self.input else {
             return false;
         };
-        match input.adapter.handle_window_event(event) {
+        match input.buffer(event, scale) {
             Ok(WinitUiUpdate::Buffered | WinitUiUpdate::FocusLost) => true,
             Ok(WinitUiUpdate::Ignored | WinitUiUpdate::ModifiersChanged) => false,
             Err(error) => {
@@ -1644,16 +1769,30 @@ impl ApplicationUi {
         }
     }
 
-    fn emit_input(&mut self, size: UiSize) -> Result<(), ApplicationUiError> {
+    /// Flushes buffered events once per frame before rendering. Pass physical
+    /// surface dimensions and the time since the preceding frame. Returns
+    /// `true` while momentum requires another redraw. A fresh wheel impulse
+    /// never consumes elapsed time from an idle window.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid input, scale and layout errors.
+    pub fn update_input(
+        &mut self,
+        size: UiSize,
+        elapsed: std::time::Duration,
+    ) -> Result<bool, ApplicationUiError> {
         if !self.is_active() {
-            return Ok(());
+            self.suspend_input();
+            return Ok(false);
         }
         if let Some(input) = &mut self.input
             && let Some(error) = input.pending_error.take()
         {
             return Err(ApplicationUiError::Input(error));
         }
-        self.layout_for(self.scale().logical_size(size)?)?;
+        let size = self.scale().logical_size(size)?;
+        self.layout_for(size)?;
         let Self {
             tree,
             layout,
@@ -1662,23 +1801,40 @@ impl ApplicationUi {
             ..
         } = self;
         let Some(input) = input else {
-            return Ok(());
+            return Ok(false);
         };
         let layout = layout
             .as_ref()
             .map(|(_, _, layout)| layout)
             .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
-        let responses = input
+        let mut responses = input
             .adapter
             .emit_frame(tree, layout, &mut input.state)
             .map_err(ApplicationUiError::Input)?;
+        if std::mem::take(&mut input.suppress_inertia) {
+            input.state.stop_scroll();
+        }
+        if input.state.scroll_inertia_target().is_some()
+            && !responses
+                .iter()
+                .flat_map(UiResponse::actions)
+                .any(|a| matches!(a, UiAction::Scrolled(_)))
+        {
+            let response = advance_scroll(tree, layout, &mut input.state, elapsed)
+                .map_err(ApplicationUiError::Layout)?;
+            if !response.actions().is_empty() {
+                responses.push(response);
+            }
+        }
         for response in &responses {
             if let Some(behaviors) = behaviors.as_mut() {
                 behaviors.dispatch(response);
             }
             (input.on_response)(response);
         }
-        Ok(())
+        let more = input.state.scroll_inertia_target().is_some();
+        self.layout_for(size)?;
+        Ok(more && self.is_active())
     }
 
     /// Draws the same overlay used by [`Application`] to a full surface or
@@ -1694,6 +1850,7 @@ impl ApplicationUi {
         frame: &mut RenderFrame<'_>,
     ) -> Result<UiPaintStats, ApplicationUiError> {
         if !self.is_active() {
+            self.suspend_input();
             return Ok(UiPaintStats::default());
         }
         if frame.draw_size() != frame.surface_size() {
@@ -2654,6 +2811,8 @@ impl ApplicationHandler for ApplicationHost {
             }
             WindowEvent::RedrawRequested => {
                 let frame = self.runtime.begin_frame();
+                #[cfg(feature = "ui")]
+                let ui_elapsed = frame.delta;
                 let mut frame_cursor_control = None;
                 if let Some(callback) = &mut self.application.on_frame {
                     callback(&mut FrameContext {
@@ -2696,14 +2855,16 @@ impl ApplicationHandler for ApplicationHost {
                 let mut ui_error = None;
                 let render_result = renderer.render_frame(self.application.clear_color, |frame| {
                     #[cfg(feature = "ui")]
-                    if let Some(ui) = ui
-                        && let Err(error) = ui.emit_input(UiSize::new(
-                            frame.surface_size()[0],
-                            frame.surface_size()[1],
-                        ))
-                    {
-                        ui_error = Some(error);
-                        return;
+                    if let Some(ui) = ui {
+                        let [width, height] = frame.surface_size();
+                        match ui.update_input(UiSize::new(width, height), ui_elapsed) {
+                            Ok(true) => context.request_redraw(),
+                            Ok(false) => {}
+                            Err(error) => {
+                                ui_error = Some(error);
+                                return;
+                            }
+                        }
                     }
                     if let Some(stack) = views
                         && let Err(error) = stack.prepare(frame.viewport())
@@ -3203,7 +3364,7 @@ mod tests {
                 .handle_key_code(PhysicalKey::Code(KeyCode::Tab), ElementState::Pressed),
             WinitUiUpdate::Buffered
         );
-        ui.emit_input(Size::new(320, 180))
+        ui.update_input(Size::new(320, 180), std::time::Duration::ZERO)
             .expect("input frame must succeed");
         assert_eq!(received.borrow().as_slice(), &[UiAction::Focused(button)]);
         assert_eq!(
@@ -3212,7 +3373,7 @@ mod tests {
         );
 
         assert!(ui.handle_window_event(&WindowEvent::Focused(false)));
-        ui.emit_input(Size::new(320, 180))
+        ui.update_input(Size::new(320, 180), std::time::Duration::ZERO)
             .expect("focus-loss frame must succeed");
         assert_eq!(
             ui.input.as_ref().expect("registered input").state.focused(),
@@ -3567,6 +3728,7 @@ mod tests {
 #[cfg(all(test, feature = "ui"))]
 mod textured_ui_tests {
     use super::*;
+    use yuyib_platform::winit::event::{MouseScrollDelta, TouchPhase};
     use yuyib_platform::winit::{
         dpi::PhysicalPosition,
         event::{ElementState, MouseButton},
@@ -3629,6 +3791,202 @@ mod textured_ui_tests {
         }
     }
 
+    const VIEW: UiSize = UiSize::new(64, 64);
+    const STEP: std::time::Duration = std::time::Duration::from_millis(90);
+
+    fn scrolling_tree() -> UiTree {
+        let size = |h| {
+            LayoutConstraints::auto()
+                .with_width(Dimension::Fill)
+                .with_height(Dimension::Points(h))
+        };
+        let content = Widget::container(id("page"), LayoutKind::Column)
+            .with_constraints(size(256))
+            .with_children(vec![
+                Widget::image(id("gradient"), ICON).with_constraints(size(256)),
+            ]);
+        UiBuilder::new(id("root"), LayoutKind::Column)
+            .child(
+                Widget::scroll_view(id("scroll"))
+                    .with_constraints(size(64))
+                    .with_children(vec![content]),
+            )
+            .build()
+            .unwrap()
+    }
+
+    fn wheel(delta: MouseScrollDelta) -> WindowEvent {
+        WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta,
+            phase: TouchPhase::Moved,
+        }
+    }
+
+    fn down() -> WindowEvent {
+        wheel(MouseScrollDelta::LineDelta(0.0, -1.0))
+    }
+
+    fn scrolling_ui() -> ApplicationUi {
+        ApplicationUi::new(scrolling_tree())
+            .with_winit_input(
+                WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels).unwrap(),
+                |_| {},
+            )
+            .with_scroll_inertia(UiScrollInertia::default())
+    }
+
+    fn offset(ui: &ApplicationUi) -> u32 {
+        ui.input_state().unwrap().scroll_offset(id("scroll"))
+    }
+
+    #[test]
+    fn winit_scroll_only_requests_subsequent_frames_during_continuation() {
+        let events = Rc::new(Cell::new(0));
+        let seen = Rc::clone(&events);
+        let mut ui = ApplicationUi::new(scrolling_tree())
+            .with_scroll_inertia(UiScrollInertia::default())
+            .with_winit_input(
+                WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels).unwrap(),
+                move |r| {
+                    if r.actions() == [UiAction::Scrolled(id("scroll"))] {
+                        seen.set(seen.get() + 1);
+                    }
+                },
+            );
+        assert!(!ui.handle_window_event(&down()));
+        assert!(ui.handle_window_event(&pointer(4.0, 12.0)));
+        assert!(ui.handle_window_event(&down()));
+        assert!(ui.update_input(VIEW, std::time::Duration::MAX).unwrap());
+        assert_eq!((offset(&ui), events.get()), (24, 1));
+        assert!(ui.handle_window_event(&pointer(5.0, 12.0)));
+        assert!(ui.update_input(VIEW, STEP).unwrap());
+        assert_eq!((offset(&ui), events.get()), (42, 2));
+        assert_eq!(
+            ui.cached_layout()
+                .unwrap()
+                .bounds(id("gradient"))
+                .unwrap()
+                .origin
+                .y,
+            -42
+        );
+        assert!(!ui.update_input(VIEW, STEP).unwrap());
+        assert!(!ui.update_input(VIEW, STEP).unwrap());
+        assert_eq!((offset(&ui), events.get()), (48, 3));
+        ui.set_scroll_inertia(None);
+        assert!(ui.handle_window_event(&down()));
+        assert!(!ui.update_input(VIEW, STEP).unwrap());
+        assert_eq!(offset(&ui), 72);
+        assert!(ui.handle_window_event(&pointer(65.0, 12.0)));
+        assert!(ui.handle_window_event(&down()));
+        assert!(!ui.update_input(VIEW, STEP).unwrap());
+        assert_eq!(offset(&ui), 72);
+    }
+
+    #[test]
+    fn winit_pixel_scroll_is_logical_and_does_not_double_native_momentum() {
+        let mut ui = ApplicationUi::new(scrolling_tree())
+            .with_winit_input(
+                WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 2.0 }).unwrap(),
+                |_| {},
+            )
+            .with_scroll_inertia(UiScrollInertia::default());
+        let size = UiSize::new(128, 128);
+        assert!(ui.handle_window_event(&pointer(16.0, 16.0)));
+        let pixels = |amount| {
+            wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                0.0, amount,
+            )))
+        };
+        assert!(ui.handle_window_event(&pixels(-20.0)));
+        assert!(!ui.update_input(size, STEP).unwrap());
+        assert_eq!(offset(&ui), 10);
+        assert!(!ui.handle_window_event(&pixels(-0.8)));
+        assert!(ui.handle_window_event(&pixels(-0.8)));
+        assert!(!ui.update_input(size, STEP).unwrap());
+        assert_eq!(offset(&ui), 11);
+        assert!(!ui.handle_window_event(&pixels(f64::NAN)));
+        assert!(ui.handle_window_event(&down()));
+        assert!(ui.update_input(size, STEP).unwrap());
+        assert_eq!(offset(&ui), 35);
+        assert!(ui.handle_window_event(&pixels(8.0)));
+        assert!(!ui.update_input(size, STEP).unwrap());
+        assert_eq!(offset(&ui), 31);
+        assert!(ui.handle_window_event(&pixels(-4.0)));
+        assert!(ui.handle_window_event(&down()));
+        assert!(!ui.update_input(size, STEP).unwrap());
+        assert_eq!(offset(&ui), 57);
+        assert!(ui.handle_window_event(&down()));
+        assert!(ui.update_input(size, STEP).unwrap());
+        assert_eq!(offset(&ui), 81);
+    }
+
+    #[test]
+    fn winit_cancellation_resize_focus_and_overlay_deactivation_stop_motion() {
+        for stop in 0..8 {
+            let active = Rc::new(Cell::new(true));
+            let mut ui = scrolling_ui().with_active_flag(Rc::clone(&active));
+            assert!(ui.handle_window_event(&pointer(8.0, 8.0)));
+            assert!(ui.handle_window_event(&down()));
+            assert!(ui.update_input(VIEW, STEP).unwrap());
+            match stop {
+                0 => assert!(ui.handle_window_event(&WindowEvent::Focused(false))),
+                1 => active.set(false),
+                2 => ui.replace_tree(scrolling_tree()),
+                3 => ui.stop_scroll(),
+                4 => {
+                    let event = WindowEvent::MouseWheel {
+                        device_id: DeviceId::dummy(),
+                        delta: MouseScrollDelta::LineDelta(0.0, -1.0),
+                        phase: TouchPhase::Cancelled,
+                    };
+                    assert!(!ui.handle_window_event(&event));
+                }
+                5 => {
+                    assert!(ui.handle_window_event(&pointer(62.0, 10.0)));
+                    assert!(ui.handle_window_event(&button(ElementState::Pressed)));
+                }
+                6 => assert!(!ui.handle_window_event(&WindowEvent::Occluded(true))),
+                _ => assert!(!ui.update_input(UiSize::new(72, 64), STEP).unwrap()),
+            }
+            assert!(!ui.update_input(VIEW, STEP).unwrap());
+            assert_eq!(offset(&ui), 24, "case {stop}");
+            assert_eq!(ui.input_state().unwrap().scroll_inertia_target(), None);
+            if stop == 5 {
+                assert_eq!(
+                    ui.input_state().unwrap().scroll_dragging(),
+                    Some(id("scroll"))
+                );
+            }
+            active.set(true);
+            assert!(!ui.update_input(VIEW, STEP).unwrap());
+            assert_eq!(offset(&ui), 24);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or DX12 adapter"]
+    fn winit_inertia_scrolls_the_same_gpu_texture_without_reuploading() {
+        let images = UiImages::default();
+        let pixels: Vec<u8> = (0..=u8::MAX).flat_map(|y| [y, 70, 80, 255]).collect();
+        images
+            .insert_rgba8(ICON, UiSize::new(1, 256), &pixels)
+            .unwrap();
+        let mut ui = scrolling_ui().with_images(images);
+        let mut gpu = OffscreenRenderer::new(64, 64).unwrap();
+        assert!(ui.handle_window_event(&pointer(8.0, 8.0)));
+        assert!(ui.handle_window_event(&down()));
+        for (uploads, distance, redraw) in [(1, 24, true), (0, 42, true), (0, 48, false)] {
+            assert_eq!(ui.update_input(VIEW, STEP).unwrap(), redraw);
+            let image = capture(&mut gpu, &mut ui, uploads);
+            for y in 0..64 {
+                let i = (y * 64 + 8) * 4;
+                assert_eq!(&image.pixels()[i..i + 4], [distance + y as u8, 70, 80, 255]);
+            }
+        }
+    }
+
     #[test]
     fn dpi_changes_relayout_and_drop_stale_pointer_events_without_losing_focus() {
         let tree = UiBuilder::new(id("root"), LayoutKind::Absolute)
@@ -3650,7 +4008,7 @@ mod textured_ui_tests {
         );
         assert!(ui.handle_window_event(&pointer(48.0, 24.0)));
         assert!(ui.handle_window_event(&button(ElementState::Pressed)));
-        ui.emit_input(screen).unwrap();
+        ui.update_input(screen, std::time::Duration::ZERO).unwrap();
         assert_eq!(
             ui.cached_layout().unwrap().bounds(id("root")).unwrap().size,
             UiSize::new(80, 40)
@@ -3662,7 +4020,7 @@ mod textured_ui_tests {
         assert!(!ui.change_scale(1.25).unwrap());
         assert!(ui.change_scale(0.0).is_err());
         assert!(ui.cached_layout().is_none());
-        ui.emit_input(screen).unwrap();
+        ui.update_input(screen, std::time::Duration::ZERO).unwrap();
         let state = &ui.input.as_ref().unwrap().state;
         assert_eq!(state.focused(), Some(id("tool")));
         assert_eq!(state.pressed(), None);
@@ -3672,7 +4030,7 @@ mod textured_ui_tests {
             UiSize::new(128, 64)
         );
         assert!(ui.handle_window_event(&pointer(48.0, 24.0)));
-        ui.emit_input(screen).unwrap();
+        ui.update_input(screen, std::time::Duration::ZERO).unwrap();
         assert_eq!(ui.input.as_ref().unwrap().state.hovered(), None);
     }
 

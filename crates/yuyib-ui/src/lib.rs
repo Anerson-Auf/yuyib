@@ -9,6 +9,9 @@
 #![forbid(unsafe_code)]
 
 pub mod components;
+mod scroll_motion;
+
+pub use scroll_motion::{UiScrollInertia, UiScrollInertiaError, advance_scroll};
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -1136,6 +1139,8 @@ pub struct UiInputState {
     focused: Option<WidgetId>,
     scroll_offsets: BTreeMap<WidgetId, u32>,
     scroll_drag: Option<ScrollThumbDrag>,
+    inertia: Option<UiScrollInertia>,
+    motion: Option<scroll_motion::Motion>,
 }
 
 /// Active vertical scrollbar thumb drag.
@@ -1155,6 +1160,7 @@ impl UiInputState {
         self.hovered = None;
         self.pressed = None;
         self.scroll_drag = None;
+        self.stop_scroll();
     }
 
     /// Clears pointer and keyboard-focus state without emitting an action.
@@ -1448,8 +1454,8 @@ pub enum UiAction {
     Focused(WidgetId),
     /// Focused interactive widget was activated with Enter or Space.
     Activated(WidgetId),
-    /// A viewport accepted wheel or scrollbar-thumb input and changed its
-    /// retained offset.
+    /// A viewport changed its retained offset after wheel, thumb,
+    /// keyboard navigation or kinetic motion.
     Scrolled(WidgetId),
     /// Detailed event from an application-defined [`Widget::custom`] element.
     Custom(UiCustomEvent),
@@ -1501,6 +1507,9 @@ pub fn handle_input(
     input: PointerInput,
 ) -> Result<UiResponse, UiError> {
     validate_layout(tree.root(), layout)?;
+    if !matches!(input, PointerInput::Move(_)) {
+        state.stop_scroll();
+    }
     let point = match input {
         PointerInput::Move(point)
         | PointerInput::PrimaryDown(point)
@@ -1654,6 +1663,8 @@ pub fn handle_input(
 ///
 /// Positive deltas move content towards the top; negative deltas move it
 /// towards the bottom. The offset always remains within content overflow.
+/// Use [`UiInputState::set_scroll_inertia`] and [`advance_scroll`] to opt into
+/// a bounded continuation of the accepted movement.
 pub fn handle_scroll_input(
     tree: &UiTree,
     layout: &UiLayout,
@@ -1662,24 +1673,26 @@ pub fn handle_scroll_input(
     vertical_delta: i32,
 ) -> Result<UiResponse, UiError> {
     validate_layout(tree.root(), layout)?;
-    if !layout.accepts_pointer(tree, point) {
+    if state.scroll_dragging().is_some()
+        || !layout.viewport().is_some_and(|view| view.contains(point))
+    {
+        state.stop_scroll();
         return Ok(UiResponse::default());
     }
     let target = layout.paint_order.iter().rev().copied().find(|id| {
-        scroll_view_by_id(tree.root(), *id).is_some()
-            && layout.bounds(*id).is_some_and(|rect| rect.contains(point))
+        layout.bounds(*id).is_some_and(|rect| rect.contains(point))
             && layout.clip(*id).is_none_or(|clip| clip.contains(point))
+            && scroll_view_by_id(tree.root(), *id).is_some_and(Widget::enabled)
     });
     let Some(id) = target else {
+        state.stop_scroll();
         return Ok(UiResponse::default());
     };
-    let viewport = layout.bounds(id).ok_or(UiError::UnknownLayoutWidget(id))?;
-    let content = scroll_view_by_id(tree.root(), id)
-        .and_then(|widget| widget.children.first())
-        .and_then(|child| layout.bounds(child.id))
-        .ok_or(UiError::UnknownLayoutWidget(id))?;
-    let maximum = content.size.height.saturating_sub(viewport.size.height);
-    let current = state.scroll_offset(id);
+    let metrics = scroll_view_metrics(tree, layout, id)?.ok_or(UiError::UnknownLayoutWidget(id))?;
+    let maximum = metrics
+        .content_height
+        .saturating_sub(metrics.viewport.size.height);
+    let current = state.scroll_offset(id).min(maximum);
     let next = if vertical_delta.is_positive() {
         current.saturating_sub(vertical_delta.unsigned_abs())
     } else {
@@ -1687,17 +1700,10 @@ pub fn handle_scroll_input(
             .saturating_add(vertical_delta.unsigned_abs())
             .min(maximum)
     };
-    if next == current {
-        return Ok(UiResponse {
-            target: Some(id),
-            actions: Vec::new(),
-        });
+    if vertical_delta != 0 {
+        state.wheel_moved(id, current, next, maximum);
     }
-    state.scroll_offsets.insert(id, next);
-    Ok(UiResponse {
-        target: Some(id),
-        actions: vec![UiAction::Scrolled(id)],
-    })
+    set_scroll_offset(state, id, next)
 }
 
 /// Computes the vertical scrollbar thumb inside a scroll viewport.
@@ -1838,7 +1844,7 @@ fn scroll_view_metrics(
     layout: &UiLayout,
     id: WidgetId,
 ) -> Result<Option<ScrollViewMetrics>, UiError> {
-    let Some(widget) = scroll_view_by_id(tree.root(), id) else {
+    let Some(widget) = scroll_view_by_id(tree.root(), id).filter(|widget| widget.enabled()) else {
         return Ok(None);
     };
     let viewport = layout.bounds(id).ok_or(UiError::UnknownLayoutWidget(id))?;
@@ -1984,6 +1990,9 @@ fn set_scroll_offset(
             actions: Vec::new(),
         });
     }
+    // A row that moved away must not complete an earlier pointer press.
+    state.pressed = None;
+    state.hovered = None;
     state.scroll_offsets.insert(id, next);
     Ok(UiResponse {
         target: Some(id),
@@ -2058,6 +2067,7 @@ pub fn handle_keyboard_input(
     input: KeyboardInput,
 ) -> Result<UiResponse, UiError> {
     validate_layout(tree.root(), layout)?;
+    state.stop_scroll();
     let focus_order: Vec<_> = layout
         .focus_order()
         .filter(|id| {
@@ -2570,7 +2580,11 @@ fn apply_scroll_views(
     }
     for child in &widget.children {
         if matches!(widget.kind, WidgetKind::ScrollView) {
-            translate_bounds(child, layout, state.scroll_offset(widget.id))?;
+            let content = layout
+                .bounds(child.id)
+                .ok_or(UiError::UnknownLayoutWidget(child.id))?;
+            let maximum = content.size.height.saturating_sub(bounds.size.height);
+            translate_bounds(child, layout, state.scroll_offset(widget.id).min(maximum))?;
         }
         apply_scroll_views(child, layout, state, clip)?;
     }
