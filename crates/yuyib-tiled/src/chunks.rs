@@ -8,14 +8,13 @@ use serde::{
 };
 
 use super::{
-    GID_MASK, RawLayer, ResolvedTileset, TiledImportError, TiledImportLimits, layers::MAX_CELLS,
-    resolve_gid,
+    GID_MASK, HEX_ROTATION, RawLayer, ResolvedTileset, TiledImportError, TiledImportLimits,
+    layers::MAX_CELLS, resolve_gid,
 };
 use TiledImportError::Unsupported;
 
 pub(super) const MAX_CHUNKS: usize = 16_384;
 const MAX_CHUNK_CELLS: usize = 1024 * 1024;
-const HEX_ROTATION: u32 = 0x1000_0000;
 
 /// Half-open rectangle in signed Tiled tile coordinates, increasing right and down.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,37 +79,10 @@ pub(super) enum ChunkData {
     Base64(String),
 }
 
-// Read numeric JSON arrays directly into u32 storage instead of buffering a
-// generic value for every tile. Enforce per-array bounds before growing the Vec.
-fn bounded_sequence<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
-    mut seq: A,
-    limit: usize,
-    message: &'static str,
-) -> Result<Vec<T>, A::Error> {
-    let mut values = Vec::new();
-    while let Some(value) = seq.next_element()? {
-        if values.len() == limit {
-            return Err(A::Error::custom(message));
-        }
-        values.push(value);
-    }
-    Ok(values)
-}
-
 pub(super) fn deserialize_chunks<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<RawChunk>>, D::Error> {
-    struct Chunks;
-    impl<'de> Visitor<'de> for Chunks {
-        type Value = Vec<RawChunk>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an array of Tiled chunks")
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-            bounded_sequence(seq, MAX_CHUNKS, "Tiled map exceeds 16384 chunks")
-        }
-    }
-    deserializer.deserialize_seq(Chunks).map(Some)
+    super::encoding::bounded_list(deserializer, MAX_CHUNKS, "Tiled map exceeds 16384 chunks")
 }
 
 impl<'de> Deserialize<'de> for ChunkData {
@@ -125,8 +97,12 @@ impl<'de> Deserialize<'de> for ChunkData {
                 Ok(ChunkData::Base64(text.to_owned()))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-                bounded_sequence(seq, MAX_CHUNK_CELLS, "Tiled chunk exceeds 1048576 cells")
-                    .map(ChunkData::Gids)
+                super::encoding::bounded_sequence(
+                    seq,
+                    MAX_CHUNK_CELLS,
+                    "Tiled chunk exceeds 1048576 cells",
+                )
+                .map(ChunkData::Gids)
             }
         }
         deserializer.deserialize_any(Payload)

@@ -1,0 +1,7 @@
+<map orientation="orthogonal" width="1" height="1" tilewidth="8" tileheight="16">
+  <tileset firstgid="1" tilewidth="8" tileheight="16" tilecount="1" columns="1">
+    <image source="ground.png" width="8" height="16"/>
+  </tileset>
+  <layer name="floor"><data encoding="csv">1</data></layer>
+  <objectgroup name="markers"><object name="missing" x="8" y="16" gid="2147483650"/></objectgroup>
+</map>

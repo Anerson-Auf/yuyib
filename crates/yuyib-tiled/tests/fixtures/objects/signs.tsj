@@ -1,0 +1,7 @@
+{
+  "type": "tileset", "version": "1.10", "tiledversion": "1.11.2",
+  "name": "signs", "objectalignment": "center", "fillmode": "stretch",
+  "tilewidth": 12, "tileheight": 8, "tilecount": 2, "columns": 2,
+  "margin": 1, "spacing": 2, "tileoffset": { "x": 2, "y": -1 },
+  "image": "signs.png", "imagewidth": 28, "imageheight": 10
+}

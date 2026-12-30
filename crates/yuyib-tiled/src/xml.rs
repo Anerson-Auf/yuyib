@@ -7,7 +7,7 @@ use super::{
     RawLayer, RawMap, RawProperty, RawTile, TiledImportError, objects, objects::RawObject,
     strip_utf8_bom,
 };
-use crate::tileset::RawTileset;
+use crate::tileset::{RawTileOffset, RawTileset};
 
 /// True when `bytes` look like a Tiled XML document (after BOM strip).
 #[must_use]
@@ -54,6 +54,9 @@ pub(crate) fn parse_tmx_map(
     let mut budget = LayerBudget {
         infinite,
         chunks: MAX_CHUNKS,
+        objects_per_layer: limits
+            .max_objects_per_layer
+            .min(objects::MAX_TILED_LAYER_OBJECTS),
         area,
         cells: super::layers::MAX_CELLS,
         layers: super::layers::MAX_LAYERS,
@@ -109,7 +112,20 @@ fn parse_tileset_element(
                 "nested external tileset source is not supported",
             ));
         }
+        if node.attribute("objectalignment").is_some()
+            || node.attribute("fillmode").is_some()
+            || node
+                .children()
+                .any(|child| child.has_tag_name("tileoffset"))
+        {
+            return Err(TiledImportError::Unsupported(
+                "external tileset entry cannot override object placement",
+            ));
+        }
         return Ok(RawTileset {
+            objectalignment: None,
+            fillmode: None,
+            tileoffset: None,
             firstgid: Some(require_u32(node, "firstgid")?),
             name: attr_string(node, "name"),
             image: None,
@@ -127,6 +143,7 @@ fn parse_tileset_element(
         });
     }
 
+    let mut tileoffset = None;
     let mut image = None;
     let mut imagewidth = None;
     let mut imageheight = None;
@@ -139,12 +156,25 @@ fn parse_tileset_element(
                 imageheight = attr_u32(child, "height")?;
             }
             "tile" => tiles.push(parse_tile(child)?),
-            "wangsets" | "terraintypes" | "grid" | "transformations" | "tileoffset" => {}
+            "tileoffset" => {
+                if tileoffset.is_some() {
+                    return Err(TiledImportError::Unsupported(
+                        "duplicate tileset tileoffset",
+                    ));
+                }
+                tileoffset = Some(RawTileOffset {
+                    x: attr_i32(child, "x")?,
+                    y: attr_i32(child, "y")?,
+                });
+            }
             _ => {}
         }
     }
 
     Ok(RawTileset {
+        objectalignment: attr_string(node, "objectalignment"),
+        fillmode: attr_string(node, "fillmode"),
+        tileoffset,
         firstgid: attr_u32(node, "firstgid")?,
         name: attr_string(node, "name"),
         image,
@@ -189,6 +219,7 @@ fn parse_tile(node: Node<'_, '_>) -> Result<RawTile, TiledImportError> {
 struct LayerBudget {
     infinite: bool,
     chunks: usize,
+    objects_per_layer: usize,
     area: usize,
     cells: usize,
     layers: usize,
@@ -232,6 +263,19 @@ impl LayerBudget {
                     "TMX chunk requires a layer data element",
                 ));
             }
+            if kind != "group"
+                && node.children().filter(Node::is_element).any(|n| {
+                    matches!(
+                        n.tag_name().name(),
+                        "layer" | "group" | "objectgroup" | "polyline" | "polygon"
+                    ) || (kind == "tilelayer" && n.has_tag_name("object"))
+                        || (kind == "objectgroup" && n.has_tag_name("data"))
+                })
+            {
+                return Err(TiledImportError::Unsupported(
+                    "misplaced TMX layer or object geometry",
+                ));
+            }
             self.layers = self
                 .layers
                 .checked_sub(1)
@@ -269,12 +313,15 @@ impl LayerBudget {
             match kind {
                 "group" => layer.layers = Some(self.parse_layers(node, depth + 1)?),
                 "objectgroup" => {
-                    layer.objects = Some(
-                        node.children()
-                            .filter(|n| n.has_tag_name("object"))
-                            .map(parse_object)
-                            .collect::<Result<_, _>>()?,
-                    )
+                    let nodes = node.children().filter(|n| n.has_tag_name("object"));
+                    let count = nodes.clone().count();
+                    if count > self.objects_per_layer {
+                        return Err(TiledImportError::ObjectLimit {
+                            limit: self.objects_per_layer,
+                            actual: count,
+                        });
+                    }
+                    layer.objects = Some(nodes.map(parse_object).collect::<Result<_, _>>()?);
                 }
                 _ => {
                     let mut nodes = node.children().filter(|n| n.has_tag_name("data"));
@@ -498,29 +545,50 @@ fn parse_object(node: Node<'_, '_>) -> Result<RawObject, TiledImportError> {
     let mut text = None;
     for child in node.children().filter(Node::is_element) {
         match child.tag_name().name() {
-            "point" => point = true,
-            "ellipse" => ellipse = true,
-            "polygon" => {
-                let points_text = attr_string(child, "points").unwrap_or_default();
-                polygon = Some(objects::parse_tmx_points(&points_text)?);
+            "object" | "objectgroup" | "group" | "layer" => {
+                return Err(TiledImportError::Unsupported("nested TMX object or layer"));
             }
-            "polyline" => polyline = Some(serde_json::Value::Bool(true)),
+            "point" if !point => point = true,
+            "ellipse" if !ellipse => ellipse = true,
+            "polygon" | "polyline" => {
+                let path = if child.has_tag_name("polygon") {
+                    &mut polygon
+                } else {
+                    &mut polyline
+                };
+                if path.is_some() {
+                    return Err(TiledImportError::Unsupported("duplicate TMX path"));
+                }
+                let points = child
+                    .attribute("points")
+                    .ok_or(TiledImportError::Unsupported("missing TMX path points"))?;
+                *path = Some(objects::parse_tmx_points(points)?);
+            }
+            "point" | "ellipse" => {
+                return Err(TiledImportError::Unsupported("duplicate TMX object shape"));
+            }
             "text" => text = Some(serde_json::Value::Bool(true)),
+            "capsule" => {
+                return Err(TiledImportError::Unsupported(
+                    "object capsules are not supported",
+                ));
+            }
             "properties" => {}
             _ => {}
         }
     }
     Ok(RawObject {
         visible: visibility(node)?,
-        rotation: attr_f32(node, "rotation")?.unwrap_or_default(),
+        rotation: coordinate(node, "rotation")?,
         name: attr_string(node, "name").unwrap_or_default(),
         type_name: attr_string(node, "type").unwrap_or_default(),
         class: attr_string(node, "class").unwrap_or_default(),
         x: coordinate(node, "x")?,
         y: coordinate(node, "y")?,
-        width: attr_f32(node, "width")?.unwrap_or(0.0),
-        height: attr_f32(node, "height")?.unwrap_or(0.0),
+        width: coordinate(node, "width")?,
+        height: coordinate(node, "height")?,
         point,
+        capsule: false,
         ellipse,
         polygon,
         polyline,
