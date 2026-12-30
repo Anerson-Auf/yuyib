@@ -13,6 +13,7 @@ pub use yuyib_profile_2d::world_file::{
     Address, Level, MAX_LEVELS, MAX_PORTALS, Manifest, Plan, Portal, Trip, WorldError,
 };
 use yuyib_profile_2d::{
+    world_bundle::{MAX_BUNDLE_BYTES, WorldBundle},
     world_file::{MAX_FILE, sibling_name},
     world_maps::Budget,
 };
@@ -31,6 +32,20 @@ fn target(path: &Path) -> Result<PathBuf> {
     Ok(directory(path)?.join(name))
 }
 
+enum Source {
+    Local(Vec<u8>),
+    Archive(WorldBundle),
+}
+
+impl Source {
+    fn archive(&self) -> Option<&WorldBundle> {
+        match self {
+            Self::Archive(bundle) => Some(bundle),
+            Self::Local(_) => None,
+        }
+    }
+}
+
 struct State {
     manifest: Manifest,
     sheets: Sheets,
@@ -38,7 +53,12 @@ struct State {
 }
 
 impl State {
-    fn build(dir: &Path, manifest: Manifest, cached: &Sheets) -> Result<Self> {
+    fn build(
+        dir: &Path,
+        manifest: Manifest,
+        cached: &Sheets,
+        archive: Option<&WorldBundle>,
+    ) -> Result<Self> {
         manifest.encode().map_err(|e| e.to_string())?;
         let mut budget = Budget::default();
         let mut sheets = Sheets::new();
@@ -49,8 +69,15 @@ impl State {
                     sheets.insert(level.map.clone(), Arc::clone(sheet));
                 }
             } else {
-                let sheet = Sheet::load(&dir.join(&level.map), &mut budget)
-                    .map_err(|e| format!("Этаж {} ({}). {e}", level.id, level.map))?;
+                let sheet = if let Some(bundle) = archive {
+                    let bytes = bundle
+                        .map_bytes(&level.map)
+                        .ok_or("Карты нет в комплекте этажей")?;
+                    Sheet::embedded(bytes, &mut budget)
+                } else {
+                    Sheet::load(&dir.join(&level.map), &mut budget)
+                }
+                .map_err(|e| format!("Этаж {} ({}). {e}", level.id, level.map))?;
                 sheets.insert(level.map.clone(), Arc::new(sheet));
             }
         }
@@ -73,21 +100,35 @@ impl State {
 pub struct WorldDocument {
     dir: PathBuf,
     state: State,
-    source: Option<(PathBuf, Vec<u8>)>,
+    source: Option<(PathBuf, Source)>,
     saved: Option<Manifest>,
 }
 
 impl WorldDocument {
     pub fn open(path: &Path) -> Result<Self> {
-        let path = target(path)?;
-        let bytes = read_limited(&path, MAX_FILE as u64)?;
-        let manifest = Manifest::parse(&bytes).map_err(|e| e.to_string())?;
+        let (path, manifest, source) = if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        {
+            let bytes = read_limited(path, MAX_BUNDLE_BYTES as u64)?;
+            let bundle = WorldBundle::open(&bytes).map_err(|e| e.to_string())?;
+            (
+                path.to_path_buf(),
+                bundle.manifest().clone(),
+                Source::Archive(bundle),
+            )
+        } else {
+            let path = target(path)?;
+            let bytes = read_limited(&path, MAX_FILE as u64)?;
+            let manifest = Manifest::parse(&bytes).map_err(|e| e.to_string())?;
+            (path, manifest, Source::Local(bytes))
+        };
         let dir = directory(&path)?;
-        let state = State::build(&dir, manifest.clone(), &Sheets::new())?;
+        let state = State::build(&dir, manifest.clone(), &Sheets::new(), source.archive())?;
         Ok(Self {
             dir,
             state,
-            source: Some((path, bytes)),
+            source: Some((path, source)),
             saved: Some(manifest),
         })
     }
@@ -104,7 +145,7 @@ impl WorldDocument {
             portals: vec![],
             route: None,
         };
-        let state = State::build(&dir, manifest, &Sheets::new())?;
+        let state = State::build(&dir, manifest, &Sheets::new(), None)?;
         Ok(Self {
             dir,
             state,
@@ -124,6 +165,15 @@ impl WorldDocument {
 
     pub fn folder(&self) -> &Path {
         &self.dir
+    }
+
+    fn archive(&self) -> Option<&WorldBundle> {
+        self.source.as_ref()?.1.archive()
+    }
+
+    /// This document uses embedded maps and saves to a new ZIP.
+    pub fn is_bundle(&self) -> bool {
+        self.archive().is_some()
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -154,11 +204,14 @@ impl WorldDocument {
 
     /// Check all references and build replacement grids before changing the current project.
     pub fn replace(&mut self, manifest: Manifest) -> Result<()> {
-        self.state = State::build(&self.dir, manifest, &self.state.sheets)?;
+        self.state = State::build(&self.dir, manifest, &self.state.sheets, self.archive())?;
         Ok(())
     }
 
     pub fn add_map(&mut self, path: &Path, id: &str) -> Result<()> {
+        if self.is_bundle() {
+            return Err("Для добавления карт распакуйте ZIP и откройте world.yworld".into());
+        }
         if directory(path)? != self.dir {
             return Err("Карты и проект должны лежать в одной папке".into());
         }
@@ -172,7 +225,10 @@ impl WorldDocument {
 
     /// Reload the inputs without discarding unsaved edits to the project.
     pub fn reload_maps(&mut self) -> Result<()> {
-        self.state = State::build(&self.dir, self.manifest().clone(), &Sheets::new())?;
+        if self.is_bundle() {
+            return Err("Чтобы перечитать карты из ZIP, заново откройте комплект".into());
+        }
+        self.state = State::build(&self.dir, self.manifest().clone(), &Sheets::new(), None)?;
         Ok(())
     }
 

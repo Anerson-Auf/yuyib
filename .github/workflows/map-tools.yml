@@ -101,6 +101,12 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP 'two-floors'
           cargo @check bundle $world $bundle
           if ($LASTEXITCODE) { throw 'World export failed' }
+          $direct = cargo @check world --json $bundle | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$direct.ready -or $direct.steps -ne $before.steps -or
+              ($before.visits | ConvertTo-Json -Compress -Depth 6) -cne ($direct.visits | ConvertTo-Json -Compress -Depth 6)) {
+            throw 'Route changed inside ZIP'
+          }
+          if (Test-Path -LiteralPath $dest) { throw 'Unexpected extracted directory' }
           Expand-Archive -LiteralPath $bundle -DestinationPath $dest
           $files = (Get-ChildItem -LiteralPath $dest -Recurse -File | Sort-Object Name).Name
           if (($files -join ',') -ne 'level-1.ypack,level-2.ypack,world.yworld') {
@@ -115,7 +121,7 @@ jobs:
         run: cargo run --locked -p yuyib-map-studio --example load_design -- examples/panel.yui examples/rotor.ysprite
       - name: Check the paired 2D and 3D views without a GPU
         working-directory: .
-        run: cargo test --locked -p yuyib --no-default-features --features game,two-d,three-d --example scene_views --target-dir tools/maps/target
+        run: cargo test --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views --target-dir tools/maps/target
       - name: Check dialogue imports and Native UI actions
         working-directory: .
         env:
@@ -131,7 +137,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Dialogue interaction failed' }
       - name: Check cameras and inter-floor paths
         working-directory: .
-        run: cargo test --locked -p yuyib-profile-2d --features world-maps --lib --target-dir tools/maps/target
+        run: cargo test --locked -p yuyib-profile-2d --features world-bundle --lib --target-dir tools/maps/target
       - name: Check transformed normals and 3D picking
         working-directory: .
         run: 'cargo test --locked -p yuyib-render-3d --lib --target-dir tools/maps/target -- normal_matrix_ picking::'

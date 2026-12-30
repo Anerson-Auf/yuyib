@@ -220,6 +220,70 @@ impl Budget {
     }
 }
 
+/// One floor in manifest order, ready for texture publication and navigation.
+pub struct LoadedLevel {
+    /// Geometry and object layers, with the original atlas coordinates.
+    pub map: ImportedTiledMap,
+    /// Decoded pixels. Register the texture before binding the map to a scene.
+    pub atlas: DecodedImage,
+    /// Independent wall and floor masks for a blockout or minimap.
+    pub terrain: Terrain,
+    /// Navigation at tile resolution.
+    pub nav: TileNavGrid2d,
+}
+
+/// A complete set of validated levels for an application or preview.
+pub struct LoadedWorld {
+    /// IDs, links and requested route.
+    pub manifest: crate::world_file::Manifest,
+    /// Entries have the same indices as the manifest, even with repeated maps.
+    pub levels: Vec<LoadedLevel>,
+    /// Checked exits and the optional cross-floor route.
+    pub plan: crate::world_file::Plan,
+}
+
+impl LoadedWorld {
+    /// Resolve file names through the host, then decode images and plan once.
+    /// No filesystem calls or graphics device are required.
+    ///
+    /// # Errors
+    /// Stops on any invalid declaration, map, atlas, budget, portal or route.
+    /// The caller receives a world only after the last check succeeds.
+    pub fn load_with<E: From<WorldError>>(
+        manifest: crate::world_file::Manifest,
+        mut resolve: impl FnMut(&str) -> std::result::Result<(ImportedTiledMap, Vec<u8>), E>,
+    ) -> std::result::Result<Self, E> {
+        manifest.validate()?;
+        let mut budget = Budget::default();
+        let mut levels = Vec::with_capacity(manifest.levels.len());
+        for level in &manifest.levels {
+            let (map, png) = resolve(&level.map)?;
+            budget.include(&map, png.len())?;
+            let terrain = Terrain::new(&map, true)?;
+            let nav = terrain.nav()?;
+            let atlas = decode_atlas(&map, &png)?;
+            levels.push(LoadedLevel {
+                map,
+                atlas,
+                terrain,
+                nav,
+            });
+        }
+        let grids = manifest
+            .levels
+            .iter()
+            .zip(&levels)
+            .map(|(level, data)| (level.id.as_str(), &data.nav))
+            .collect::<Vec<_>>();
+        let plan = manifest.plan(&grids)?;
+        Ok(Self {
+            manifest,
+            levels,
+            plan,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

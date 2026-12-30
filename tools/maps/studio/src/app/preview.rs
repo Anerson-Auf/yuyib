@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn only_ready_packs_and_worlds_bypass_the_editable_document() {
-        for name in ["basement.YPack", "Два этажа.yworld"] {
+        for name in ["basement.YPack", "Два этажа.yworld", "Два этажа.ZIP"] {
             assert!(Studio::preview_only(Path::new(name)));
         }
         for name in ["map.tmx", "scene.yworld.bak", "untitled"] {
@@ -242,8 +242,13 @@ mod tests {
         let bad = work.path().join("ошибка.yworld");
         fs::write(&bad, b"{}").unwrap();
         let world = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/levels.yworld");
+        let zip = work.path().join("Два этажа.zip");
+        mapkit::world::WorldDocument::open(&world)
+            .unwrap()
+            .export_zip(&zip)
+            .unwrap();
         let mut images = vec![];
-        for (file, ok) in [(&world, true), (&pack, true), (&bad, false)] {
+        for (file, ok) in [(&world, true), (&pack, true), (&zip, true), (&bad, false)] {
             studio.open_file(&ctx, file.clone());
             assert!(studio.popup.is_none());
             let preview = studio.preview.as_mut().expect("launched viewer");
@@ -264,6 +269,7 @@ mod tests {
             assert_eq!(studio.ed.doc.map.to_bytes(Output::YPack).unwrap(), before);
         }
         assert!(images[0] != images[1]);
+        assert!(images[0] == images[2]);
         assert_eq!(fs::read(pack).unwrap(), before);
         assert_eq!(fs::read(bad).unwrap(), b"{}");
     }

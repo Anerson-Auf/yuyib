@@ -1,38 +1,26 @@
 //! A local manifest links independent maps by tile coordinates.
 use super::{
     Result,
-    map::{self, Map, Terrain},
+    map::{self, Map},
     route::{self, Strip},
 };
 
 use std::{collections::BTreeSet, path::Path};
-use yuyib::{
-    game_2d::TileNavGrid2d,
-    profile_2d::{
-        world_file::{MAX_FILE, Manifest},
-        world_maps::Budget,
-    },
-    tiled::ImportedTiledMap,
+use yuyib::profile_2d::{
+    world_file::{Cell, MAX_FILE, Manifest, Plan},
+    world_maps::LoadedWorld,
 };
 
 #[cfg(test)]
 #[path = "world_manifest_tests.rs"]
 mod tests;
 
-use yuyib::profile_2d::world_file::Cell;
 pub(super) use yuyib::profile_2d::world_file::Exits;
 
 struct Overlay {
     pins: BTreeSet<Cell>,
     exits: Exits,
     path: Vec<Strip>,
-}
-
-struct Loaded {
-    map: ImportedTiledMap,
-    png: Vec<u8>,
-    terrain: Terrain,
-    nav: TileNavGrid2d,
 }
 
 pub(super) struct Floor {
@@ -47,11 +35,7 @@ pub(super) struct Building {
     pub steps: Option<usize>,
 }
 
-fn overlays(
-    manifest: &Manifest,
-    grids: &[(&str, &TileNavGrid2d)],
-) -> Result<(Vec<Overlay>, Option<usize>)> {
-    let plan = manifest.plan(grids)?;
+fn overlays(plan: Plan) -> Result<(Vec<Overlay>, Option<usize>)> {
     let steps = plan.steps();
     let mut paths = (0..plan.floors.len())
         .map(|_| Vec::new())
@@ -74,32 +58,36 @@ fn overlays(
     Ok((views, steps))
 }
 
-pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
+fn read_input(path: &Path) -> Result<LoadedWorld> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        #[cfg(feature = "world-bundle")]
+        {
+            use yuyib::profile_2d::world_bundle;
+            let bytes = map::read_file(path, world_bundle::MAX_BUNDLE_BYTES)?;
+            return Ok(world_bundle::load(&bytes)?);
+        }
+        #[cfg(not(feature = "world-bundle"))]
+        return Err("ZIP input requires --features world-bundle".into());
+    }
     let manifest = Manifest::parse(&map::read_file(path, MAX_FILE)?)?;
+    LoadedWorld::load_with(manifest, |name| {
+        map::read_parts(&path.with_file_name(name))
+            .map_err(|e| format!("map {name} failed to load, {e}").into())
+    })
+}
+
+pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
+    let LoadedWorld {
+        manifest,
+        levels: inputs,
+        plan,
+    } = read_input(path)?;
     let first = initial.or_else(|| manifest.route.as_ref().map(|r| r.start.level.as_str()));
     let current = first.map_or(Ok(0), |id| manifest.index(id))?;
-    let mut budget = Budget::default();
-    let mut inputs = Vec::new();
-    for level in &manifest.levels {
-        let (map, png) = map::read_parts(&path.with_file_name(&level.map))
-            .map_err(|e| format!("level {} ({}) failed to load, {e}", level.id, level.map))?;
-        budget.include(&map, png.len())?;
-        let terrain = Terrain::new(&map, true)?;
-        let nav = terrain.nav()?;
-        inputs.push(Loaded {
-            map,
-            png,
-            terrain,
-            nav,
-        });
-    }
-    let grids = manifest
-        .levels
-        .iter()
-        .zip(&inputs)
-        .map(|(level, data)| (level.id.as_str(), &data.nav))
-        .collect::<Vec<_>>();
-    let (overlays, steps) = overlays(&manifest, &grids)?;
+    let (overlays, steps) = overlays(plan)?;
     let mut levels = Vec::new();
     let mut entities = 0;
     for ((level, src), mut overlay) in manifest.levels.into_iter().zip(inputs).zip(overlays) {
@@ -109,7 +97,7 @@ pub(super) fn load(path: &Path, initial: Option<&str>) -> Result<Building> {
                 .into_iter()
                 .map(|p| Strip::portal(p, overlay.exits.contains_key(&p))),
         );
-        let map = Map::assemble(src.map, &src.png, src.terrain, overlay.path)?;
+        let map = Map::assemble(src.map, src.atlas, src.terrain, overlay.path)?;
         entities += map.world.entities().len();
         if entities > 131_072 {
             return Err("world preview exceeds 131072 entities".into());

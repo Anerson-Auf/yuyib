@@ -3,9 +3,11 @@
 //! [`Game2dProfile`] owns the repeated playground wiring: one ECS [`World`] and
 //! one [`Game2dScene`]. [`PlayableLoop2d`] adds top-down input → kinematic step
 //! → animation → camera follow → render. With feature `character-2d`,
-//! [`PlatformerPlayable2d`] adds Rapier gravity/jump with sprite↔body sync.
+//! `PlatformerPlayable2d` adds Rapier gravity/jump with sprite↔body sync.
 //! Opt-in [`yuyib_game_2d::SpriteAnimator2d`] state machines are stepped from
 //! [`Game2dProfile::step_animations`].
+//! Use `world-maps` to resolve linked floors through a host or `world-bundle`
+//! to load a complete world directly from an in-memory ZIP.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +19,8 @@ mod map_camera;
 #[cfg(feature = "character-2d")]
 mod platformer_playable;
 mod playable_loop;
+#[cfg(feature = "world-bundle")]
+pub mod world_bundle;
 #[cfg(feature = "world-file")]
 pub mod world_file;
 #[cfg(feature = "world-maps")]

@@ -2,10 +2,9 @@ use super::*;
 
 impl Desk {
     pub(super) fn load(&mut self, path: &Path) -> Result<()> {
-        let doc = if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yworld"))
-        {
+        let doc = if path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("yworld") || ext.eq_ignore_ascii_case("zip")
+        }) {
             WorldDocument::open(path)?
         } else {
             WorldDocument::from_map(path)?
@@ -59,7 +58,7 @@ impl Desk {
                 .add_filter("Карта", &["tmx", "ypack"])
         } else {
             self.picker("Открыть проект этажей")
-                .add_filter("Проект этажей", &["yworld"])
+                .add_filter("Проект этажей", &["yworld", "zip"])
         };
         if let Some(path) = chooser.pick_file() {
             self.request(Intent::Open(path));
@@ -73,14 +72,20 @@ impl Desk {
         if s.doc.plan().is_err() {
             return Err(s.doc.summary());
         }
-        if copy || s.doc.path().is_none() {
-            let Some(path) = FileDialog::new()
-                .set_title("Сохранить рядом с картами")
-                .set_directory(s.doc.folder())
-                .set_file_name("Этажи.yworld")
-                .add_filter("Проект этажей", &["yworld"])
-                .save_file()
-            else {
+        if copy || s.doc.path().is_none() || s.doc.is_bundle() {
+            let dialog = FileDialog::new().set_directory(s.doc.folder());
+            let dialog = if s.doc.is_bundle() {
+                dialog
+                    .set_title("Сохранить комплект в новом ZIP")
+                    .set_file_name("Этажи.zip")
+                    .add_filter("Комплект этажей", &["zip"])
+            } else {
+                dialog
+                    .set_title("Сохранить рядом с картами")
+                    .set_file_name("Этажи.yworld")
+                    .add_filter("Проект этажей", &["yworld"])
+            };
+            let Some(path) = dialog.save_file() else {
                 return Ok(false);
             };
             s.doc.save_as(&path)?;
@@ -113,7 +118,10 @@ impl Desk {
             return;
         };
         match s.doc.export_zip(&path) {
-            Ok(()) => self.notify(ctx, "Архив готов. После распаковки откройте world.yworld"),
+            Ok(()) => self.notify(
+                ctx,
+                "Комплект готов. ZIP можно открыть прямо в редакторе этажей",
+            ),
             Err(why) => self.error = Some(why),
         }
     }

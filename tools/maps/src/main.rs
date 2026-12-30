@@ -9,8 +9,8 @@ const HELP: &str = r#"Yuyib Maps / mapcheck
   mapcheck check [--json] [--strict] [--schema <правила.json>] <файлы.tmx...>
   mapcheck scan <папка> [--json] [--strict] [--schema <правила.json>]
   mapcheck route [--json] <план.tmx> <начало> <конец>   Имя точки или x,y
-  mapcheck world [--json] <этажи.yworld>        Проверить переходы и маршрут
-  mapcheck bundle <этажи.yworld> <набор.zip>    Упаковать проект с картами
+  mapcheck world [--json] <этажи.yworld|.zip>   Проверить переходы и маршрут
+  mapcheck bundle <этажи.yworld|.zip> <набор.zip> Упаковать проект с картами
   mapcheck assets <каталог.json> [--json]       Проверить описания ресурсов
   mapcheck atlas <плитки.png>                   Проверить набор плиток
   mapcheck tiles <пол.png> <стены.png> <набор.png>

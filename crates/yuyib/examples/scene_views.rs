@@ -48,7 +48,8 @@ const CLEAR: ClearColor = ClearColor::linear(0.009, 0.016, 0.027, 1.0);
 const HELP: &str =
     "scene_views [map.tmx|map.ypack] [--mode split|2d|3d] [--route x,y x,y] [--headless] [--output new.png]
 scene_views [map.tmx] --pack new.ypack
-scene_views levels.yworld [--level id] [--mode split|2d|3d] [--headless] [--output new.png]
+scene_views <levels.yworld|world.zip> [--level id] [--mode split|2d|3d] [--headless] [--output new.png]
+ZIP support requires the world-bundle feature.
 Without a path, use bundled examples/levels.yworld when present.
 --pack and --route use examples/survey.tmx by default.
 PageUp/PageDown change floors. Click a blue exit in either view and press Enter.
@@ -434,7 +435,7 @@ fn main() -> Result<()> {
     let mode = mode.unwrap_or(Mode::Split);
     let mut pixels = if path
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("yworld"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yworld") || ext.eq_ignore_ascii_case("zip"))
     {
         if route.is_some() {
             return Err("set route in the world manifest".into());
@@ -452,7 +453,7 @@ fn main() -> Result<()> {
         preview.capture(&mut OffscreenRenderer::new(WIDTH, HEIGHT)?)?
     } else {
         if level.is_some() {
-            return Err("--level requires a .yworld manifest".into());
+            return Err("--level requires a .yworld manifest or world ZIP".into());
         }
         let mut preview = Preview::new(map::Map::load(&path, route)?, mode)?;
         if !headless {

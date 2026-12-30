@@ -51,8 +51,23 @@ impl Sheet {
             let png = sidecar(path, &map)?;
             (map, png)
         };
+        Self::from_parts(&bytes, map, &png, packaged, budget)
+    }
+
+    pub(super) fn embedded(bytes: &[u8], budget: &mut Budget) -> Result<Self> {
+        let (map, png) = packed_map(bytes).map_err(|e| e.to_string())?;
+        Self::from_parts(bytes, map, &png, true, budget)
+    }
+
+    fn from_parts(
+        bytes: &[u8],
+        map: ImportedTiledMap,
+        png: &[u8],
+        packaged: bool,
+        budget: &mut Budget,
+    ) -> Result<Self> {
         budget.include(&map, png.len()).map_err(|e| e.to_string())?;
-        decode_atlas(&map, &png).map_err(|e| e.to_string())?;
+        decode_atlas(&map, png).map_err(|e| e.to_string())?;
         let terrain = Terrain::new(&map, true).map_err(|e| e.to_string())?;
         let nav = terrain.nav().map_err(|e| e.to_string())?;
         let (walls, floor) = terrain.into_parts();
@@ -74,8 +89,8 @@ impl Sheet {
             nav,
             tiles,
             png_len: png.len(),
-            file_hash: content_hash_blake3(&bytes),
-            sidecar_hash: (!packaged).then(|| content_hash_blake3(&png)),
+            file_hash: content_hash_blake3(bytes),
+            sidecar_hash: (!packaged).then(|| content_hash_blake3(png)),
         })
     }
 

@@ -82,11 +82,11 @@ impl Snapshot {
 
 fn input_path(path: &Path) -> Result<PathBuf> {
     if !path.extension().is_some_and(|ext| {
-        ["tmx", "ypack", "yworld"]
+        ["tmx", "ypack", "yworld", "zip"]
             .iter()
             .any(|suffix| ext.eq_ignore_ascii_case(suffix))
     }) {
-        return Err("Выберите карту TMX, пакет YPACK или этажи YWORLD".into());
+        return Err("Выберите TMX, YPACK, YWORLD или ZIP с этажами".into());
     }
     // A filename starting with a dash must stay a filename even after changing cwd.
     std::path::absolute(path).map_err(|e| e.to_string())

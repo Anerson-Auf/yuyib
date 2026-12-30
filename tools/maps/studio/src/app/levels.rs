@@ -184,7 +184,7 @@ impl Desk {
                 self.choose(false);
             }
             if button(ui, Icon::Save, "Сохранить", 118., false, loaded)
-                .on_hover_text("Сохранить YWORLD   Ctrl+S")
+                .on_hover_text("Сохранить проект этажей   Ctrl+S")
                 .clicked()
             {
                 self.save_current(&ctx, false);
@@ -241,7 +241,7 @@ impl Desk {
                 self.choose(true);
             }
             ui.add_space(6.);
-            if ui.button("Открыть YWORLD").clicked() {
+            if ui.button("Открыть YWORLD или ZIP").clicked() {
                 self.choose(false);
             }
             if let Some(path) = sample()

@@ -1,4 +1,4 @@
-use super::{WorldDocument, directory, target};
+use super::{MAX_BUNDLE_BYTES, Source, WorldDocument, directory, target};
 use crate::{Result, read_limited, storage::stage, write_new};
 use std::{
     collections::BTreeMap,
@@ -20,26 +20,39 @@ impl WorldDocument {
     }
 
     pub fn save_as(&mut self, path: &Path) -> Result<()> {
+        if self.is_bundle() {
+            let folder = directory(path)?;
+            self.export_zip(path)?;
+            self.dir = folder;
+            if let Some((source, _)) = &mut self.source {
+                *source = path.to_path_buf();
+            }
+            self.saved = Some(self.manifest().clone());
+            return Ok(());
+        }
         let path = target(path)?;
         if directory(&path)? != self.dir {
             return Err("Сохраните проект рядом с картами. Для переноса используйте ZIP".into());
         }
         let bytes = self.checked_manifest()?;
         write_new(&path, &bytes)?;
-        self.source = Some((path, bytes));
+        self.source = Some((path, Source::Local(bytes)));
         self.saved = Some(self.manifest().clone());
         Ok(())
     }
 
     pub fn save(&mut self) -> Result<()> {
-        let (path, original) = self.source.as_ref().ok_or("Задайте имя проекта")?;
+        let (path, Source::Local(original)) = self.source.as_ref().ok_or("Задайте имя проекта")?
+        else {
+            return Err("Сохраните изменения в новом ZIP".into());
+        };
         let bytes = self.checked_manifest()?;
         let file = stage(path, &bytes)?;
         if read_limited(path, MAX_FILE as u64)? != *original {
             return Err("Проект изменён извне. Сохраните свою версию под новым именем".into());
         }
         file.persist(path).map_err(|e| e.error.to_string())?;
-        self.source = Some((path.clone(), bytes));
+        self.source = Some((path.clone(), Source::Local(bytes)));
         self.saved = Some(self.manifest().clone());
         Ok(())
     }
@@ -48,6 +61,21 @@ impl WorldDocument {
     // share one pack while retaining distinct IDs, links and navigation grids.
     fn publish(&self, mut put: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<()> {
         self.plan().map_err(|_| self.summary())?;
+        if let Some(bundle) = self.archive() {
+            // Keep member names stable across removal, save and undo.
+            for name in self.state.sheets.keys() {
+                put(
+                    name,
+                    bundle
+                        .map_bytes(name)
+                        .ok_or("Карты нет в комплекте этажей")?,
+                )?;
+            }
+            return put(
+                "world.yworld",
+                &self.manifest().encode().map_err(|e| e.to_string())?,
+            );
+        }
         let mut world = self.manifest().clone();
         let mut packs = BTreeMap::<String, String>::new();
         for level in &mut world.levels {
@@ -96,6 +124,9 @@ impl WorldDocument {
                 zip.write_all(data).map_err(|e| e.to_string())
             })?;
             zip.finish().map_err(|e| e.to_string())?;
+        }
+        if file.as_file().metadata().map_err(|e| e.to_string())?.len() > MAX_BUNDLE_BYTES as u64 {
+            return Err("Размер комплекта этажей превышает 96 МиБ".into());
         }
         file.as_file().sync_all().map_err(|e| e.to_string())?;
         file.persist_noclobber(path)

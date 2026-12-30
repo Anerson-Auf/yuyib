@@ -14,7 +14,7 @@ use yuyib::{
     ecs::prelude::{ViewMask, World},
     game_2d::{DrawBudget2d, Game2dScene, Game2dSceneConfig, Sprite2d, TextureCacheConfig2d},
     game_3d::{DirectionalLight3d, Model3d, Transform3d},
-    image::{DecodePolicy, decode_bytes, encode_png_rgba8},
+    image::{DecodePolicy, DecodedImage, decode_bytes, encode_png_rgba8},
     model::{Material, Model, ModelHandle},
     tiled::{
         ImportedTiledMap,
@@ -101,17 +101,17 @@ impl Map {
             Some(query) => query.plan(&terrain.nav()?, MAX_MODELS)?,
             None => Vec::new(),
         };
-        Self::assemble(map, png, terrain, strips)
+        let image = decode_atlas(&map, png)?;
+        Self::assemble(map, image, terrain, strips)
     }
 
     pub(super) fn assemble(
         map: ImportedTiledMap,
-        png: &[u8],
+        image: DecodedImage,
         terrain: Terrain,
         route: Vec<Strip>,
     ) -> Result<Self> {
         let size = map.grid().map(|n| n as f32);
-        let image = decode_atlas(&map, png)?;
         let mut scene = Game2dScene::new(Game2dSceneConfig {
             texture_cache: TextureCacheConfig2d::new(2, MAX_RGBA + 4, MAX_RGBA + 4)?,
             draw_budget: DrawBudget2d::new(MAX_MODELS + 4, 256 * 256 * 8, 4096)?,

@@ -1,6 +1,8 @@
+use super::map::Terrain;
 use super::*;
 use serde_json::{Value, json};
 use yuyib::profile_2d::world_file::MAX_LEVELS;
+use yuyib::{game_2d::TileNavGrid2d, profile_2d::world_maps::Budget};
 
 const EXAMPLE: &[u8] = include_bytes!("../../../../tools/maps/examples/levels.yworld");
 
@@ -17,13 +19,14 @@ fn plan(value: &Value) -> Result<(Vec<Overlay>, Option<usize>)> {
         grids.push(Terrain::new(&map, true)?.nav()?);
     }
     overlays(
-        &manifest,
-        &manifest
-            .levels
-            .iter()
-            .zip(&grids)
-            .map(|(level, grid)| (level.id.as_str(), grid))
-            .collect::<Vec<_>>(),
+        manifest.plan(
+            &manifest
+                .levels
+                .iter()
+                .zip(&grids)
+                .map(|(level, grid)| (level.id.as_str(), grid))
+                .collect::<Vec<_>>(),
+        )?,
     )
 }
 
@@ -62,7 +65,7 @@ fn accepts_only_local_bounded_maps_and_unambiguous_ids() -> Result<()> {
         [1, 1],
         &yuyib::game_2d::TileCollision2d::new([1, 1], vec![false])?,
     )?;
-    let (levels, steps) = overlays(&ok, &[("а_1-А", &empty)])?;
+    let (levels, steps) = overlays(ok.plan(&[("а_1-А", &empty)])?)?;
     assert_eq!(steps, None);
     assert!(levels[0].pins.is_empty() && levels[0].path.is_empty());
 

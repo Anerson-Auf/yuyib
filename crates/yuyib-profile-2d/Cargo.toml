@@ -13,6 +13,8 @@ default = []
 world-file = ["dep:serde", "dep:serde_json"]
 ## Shared terrain rules for Tiled maps and single-atlas packs.
 world-maps = ["world-file", "dep:yuyib-tiled", "dep:yuyib-assets"]
+## Open a stored ZIP of linked YPACKs entirely in memory.
+world-bundle = ["world-maps", "dep:zip"]
 ## Rapier platformer playable (`PlatformerPlayable2d`).
 character-2d = ["dep:yuyib-character-2d", "dep:yuyib-physics", "yuyib-physics/rapier2d"]
 
@@ -31,6 +33,7 @@ yuyib-platform = { path = "../yuyib-platform" }
 yuyib-render = { path = "../yuyib-render" }
 yuyib-render-2d = { path = "../yuyib-render-2d" }
 yuyib-tiled = { path = "../yuyib-tiled", optional = true }
+zip = { version = "9.10.1", default-features = false, optional = true }
 
 [lints]
 workspace = true

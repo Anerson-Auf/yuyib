@@ -34,6 +34,8 @@ profile-3d = ["three-d"]
 ## M5 2D composition profile (`Game2dProfile`).
 ## Enabled with `two-d`; this alias keeps smoke examples explicit.
 profile-2d = ["two-d"]
+## Read standalone map bundles without extracting them to the filesystem.
+world-bundle = ["two-d", "yuyib-profile-2d/world-bundle"]
 gameplay = ["dep:yuyib-gameplay", "ecs", "physics"]
 dialogue-json = ["gameplay", "assets", "yuyib-gameplay/dialogue-json"]
 net = ["dep:yuyib-net", "yuyib-net/ecs"]

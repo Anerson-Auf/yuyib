@@ -98,6 +98,36 @@ fn edit_links_by_clicks_and_leave_without_losing_the_map() {
 }
 
 #[test]
+fn edits_a_zip_route_without_unpacking_files() {
+    let input = Path::new("../examples/levels.yworld");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Пересадка.ZIP");
+    WorldDocument::open(input)
+        .unwrap()
+        .export_zip(&path)
+        .unwrap();
+    let mut h = Harness::new();
+    h.open_world(vec2(1000., 650.), &path);
+    assert!(h.session().doc.is_bundle());
+    assert_eq!(h.session().doc.plan().unwrap().steps(), Some(35));
+    h.tap(Key::P);
+    h.choose_cell(4, 14);
+    h.choose_cell(21, 14);
+    assert_eq!(h.session().doc.plan().unwrap().steps(), Some(27));
+    assert!(h.desk().dirty());
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert!(!h.desk().dirty());
+    assert_eq!(h.session().doc.plan().unwrap().steps(), Some(35));
+    h.key(Key::Y, Modifiers::COMMAND);
+    assert_eq!(h.session().doc.plan().unwrap().steps(), Some(27));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(
+        WorldDocument::open(&path).unwrap().plan().unwrap().steps(),
+        Some(35)
+    );
+}
+
+#[test]
 fn minimized_dirty_world_cancels_the_os_close_request() {
     let mut h = Harness::new();
     h.open_world(h.size, Path::new("../examples/levels.yworld"));

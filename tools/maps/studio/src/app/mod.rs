@@ -162,9 +162,9 @@ impl Studio {
     fn choose(&mut self, ctx: &Context) {
         if let Some(path) = FileDialog::new()
             .set_title("Открыть карту или просмотреть этажи")
-            .add_filter("Карты и этажи", &["tmx", "ypack", "yworld"])
+            .add_filter("Карты и этажи", &["tmx", "ypack", "yworld", "zip"])
             .add_filter("Карта Tiled", &["tmx"])
-            .add_filter("Просмотр 2D и 3D", &["ypack", "yworld"])
+            .add_filter("Просмотр 2D и 3D", &["ypack", "yworld", "zip"])
             .pick_file()
         {
             self.open_file(ctx, path);
@@ -173,7 +173,9 @@ impl Studio {
 
     fn preview_only(path: &Path) -> bool {
         path.extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("yworld") || ext.eq_ignore_ascii_case("ypack")
+            ext.eq_ignore_ascii_case("yworld")
+                || ext.eq_ignore_ascii_case("ypack")
+                || ext.eq_ignore_ascii_case("zip")
         })
     }
 

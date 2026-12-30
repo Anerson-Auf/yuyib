@@ -57,13 +57,19 @@ Enter переводят на другой этаж. Формат и огран�
 
 Ctrl+S сохраняет описание проекта рядом с картами. Ctrl+R обновляет карты
 с диска. Ctrl+E собирает ZIP из YWORLD и встроенных атласов в отдельных
-пакетах YPACK. Распакуйте архив целиком. В [руководстве](../../docs/site/src/guides/map-studio.md#связать-этажи)
+пакетах YPACK. Готовый ZIP открывается в редакторе этажей через Ctrl+O.
+После правок Ctrl+S создаёт новый ZIP. Для добавления внешней карты
+распакуйте комплект и откройте `world.yworld`. Для просмотра ZIP в 2D
+и 3D соберите `scene_views` с возможностью `world-bundle`.
+В [руководстве](../../docs/site/src/guides/map-studio.md#связать-этажи)
 показаны выбор, отмена и повторная проверка пути.
 
 ```powershell
 mapcheck world examples/levels.yworld
 mapcheck world --json examples/levels.yworld
 mapcheck bundle examples/levels.yworld two-floors.zip
+mapcheck world --json two-floors.zip
+yuyib-map-studio.exe --world two-floors.zip
 ```
 
 Команда `world` возвращает код 0 для корректного проекта со статусом

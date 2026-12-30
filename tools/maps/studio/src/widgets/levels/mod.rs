@@ -153,8 +153,12 @@ impl Workspace {
                 if icon_button(
                     ui,
                     Icon::Plus,
-                    "Добавить TMX или YPACK из той же папки",
-                    count < MAX_LEVELS,
+                    if s.doc.is_bundle() {
+                        "Для добавления карт распакуйте ZIP и откройте world.yworld"
+                    } else {
+                        "Добавить TMX или YPACK из той же папки"
+                    },
+                    count < MAX_LEVELS && !s.doc.is_bundle(),
                 )
                 .clicked()
                 {
@@ -247,6 +251,15 @@ impl Workspace {
         })
         .inner?;
         divider(ui);
+        if s.doc.is_bundle() {
+            ui.label(
+                RichText::new("Сохранение в новый ZIP")
+                    .font(mono(12.))
+                    .color(DIM),
+            )
+            .on_hover_text("Чтобы добавить карту, распакуйте архив и откройте world.yworld");
+            return Ok(());
+        }
         if button(
             ui,
             Icon::Refresh,

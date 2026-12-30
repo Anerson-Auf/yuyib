@@ -29,7 +29,7 @@ getrandom = "0.4"
 zip = { version = "9", default-features = false }
 yuyib-assets = { path = "../../crates/yuyib-assets" }
 yuyib-game-2d = { path = "../../crates/yuyib-game-2d" }
-yuyib-profile-2d = { path = "../../crates/yuyib-profile-2d", features = ["world-maps"] }
+yuyib-profile-2d = { path = "../../crates/yuyib-profile-2d", features = ["world-bundle"] }
 yuyib-tiled = { path = "../../crates/yuyib-tiled" }
 
 [dev-dependencies]

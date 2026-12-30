@@ -11,7 +11,7 @@ PNG. Для передачи вместе с исходниками исполь
 умолчанию выполните эти команды из корня Yuyib.
 
 ```powershell
-cargo build --locked -p yuyib --no-default-features --features game,two-d,three-d --example scene_views
+cargo build --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views
 Set-Location tools/maps
 cargo build --locked --workspace
 Copy-Item -LiteralPath ../../target/debug/examples/scene_views.exe -Destination target/debug/
@@ -80,18 +80,24 @@ F вписывает его в окно.
 
 ## Передать этажи
 
-В редакторе этажей нажмите Ctrl+E и укажите новое имя ZIP. Распакуйте
-архив целиком. В нём будут `world.yworld` и файлы `level-N.ypack` с
-атласами. Перетащите `world.yworld` на `yuyib-viewer.exe`. Для продолжения
-работы над стенами и полом сохраните исходные TMX и PNG отдельно.
+В редакторе этажей нажмите Ctrl+E и укажите новое имя ZIP. Передайте этот
+файл целиком. Получатель может перетащить ZIP на `yuyib-viewer.exe` или
+открыть его через Ctrl+O в редакторе этажей. Оба приложения читают
+`world.yworld` и карты `level-N.ypack` с атласами из памяти.
+
+В открытом ZIP можно переименовать этажи, менять переходы и маршрут,
+отменять правки и запускать F5. Ctrl+S предлагает сохранить новый ZIP.
+Для добавления карт распакуйте комплект и откройте `world.yworld` рядом
+с файлами YPACK. Для работы над стенами и полом сохраните исходные TMX
+и PNG отдельно.
 
 Проверить и собрать тот же комплект можно из командной строки.
 
 ```powershell
 .\mapcheck.exe world --json examples/levels.yworld
 .\mapcheck.exe bundle examples/levels.yworld floors.zip
-Expand-Archive -LiteralPath floors.zip -DestinationPath floors
-.\mapcheck.exe world --json floors/world.yworld
+.\mapcheck.exe world --json floors.zip
+.\yuyib-map-studio.exe --world floors.zip
 ```
 
 Сравните `steps` и `visits` в двух отчётах. В примере три участка пути

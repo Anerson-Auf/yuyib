@@ -107,7 +107,34 @@ Yuyib Maps и откройте нужный проект. Для проверк�
 `mapcheck world --json examples/levels.yworld` из каталога инструментов.
 Модуль `world_file`
 доступен в `yuyib-profile-2d` с возможностью `world-file`. Для чтения
-планов и подготовки сеток включите `world-maps`.
+планов и подготовки сеток включите `world-maps`. Метод
+`LoadedWorld::load_with` принимает манифест и функцию чтения карт.
+Он возвращает проверенные уровни с изображениями, сетками навигации и
+общим планом маршрута.
+
+#### Открыть ZIP без распаковки
+
+В корне репозитория подготовьте [комплект этажей](map-studio.md#передать-этажи)
+и проверьте его нижний этаж в двух камерах.
+
+```powershell
+cargo run --locked --manifest-path tools/maps/Cargo.toml -p yuyib-map-tools --bin mapcheck -- bundle tools/maps/examples/levels.yworld floors.zip
+cargo run --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views -- floors.zip --level Тоннель --output lower.png
+```
+
+Функция `yuyib::profile_2d::world_bundle::load(bytes)` принимает содержимое
+архива. Включите возможность `world-bundle` в фасаде `yuyib` или в
+`yuyib-profile-2d`. Весь комплект ограничен 96 МиБ. В него входят один
+`world.yworld` и от одного до восьми файлов `level-N.ypack` без сжатия ZIP.
+Одна карта может использоваться на нескольких этажах. Каждый этаж
+учитывается в общем лимите сеток и изображений. Другие файлы, ссылки,
+дубликаты и повреждённые записи приводят к ошибке. Поиска рядом с ZIP нет.
+
+`WorldBundle::open` проверяет контейнер и список ссылок. Редактор может
+прочитать карты и дать исправить заблокированный переход. Для запуска
+сцены вызовите `WorldBundle::load`, чтобы проверить также все карты и путь.
+
+#### Описание этажей
 
 В файле `tools/maps/examples/levels.yworld`
 можно изменить карты, концы переходов и маршрут. Формат файла YWORLD версии 1

@@ -170,6 +170,9 @@ fn bundles_shared_sources_once_and_runs_without_sidecars() {
     assert!(doc.export_zip(&archive).is_err());
     assert_eq!(fs::read(&archive).unwrap(), bytes);
     assert!(doc.export_zip(&dir.path().join("bad.tmx")).is_err());
+    let direct = WorldDocument::open(&archive).unwrap();
+    assert_eq!(direct.plan().unwrap(), doc.plan().unwrap());
+    assert_eq!(cli(&archive, 0)["steps"], 35);
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     assert_eq!(zip.len(), 3);
     let extracted = tempdir().unwrap();
@@ -199,6 +202,80 @@ fn bundles_shared_sources_once_and_runs_without_sidecars() {
             .is_err()
     );
     assert_eq!(cli(&shot, 0)["steps"], 35);
+}
+
+#[test]
+fn edit_zip_in_memory_and_undo_after_saving_a_subset_elsewhere() {
+    let (dir, path) = fixture();
+    let archive = dir.path().join("Проект.ZIP");
+    WorldDocument::open(&path)
+        .unwrap()
+        .export_zip(&archive)
+        .unwrap();
+    let original = fs::read(&archive).unwrap();
+    fs::write(dir.path().join("level-1.ypack"), b"unrelated").unwrap();
+    let mut doc = WorldDocument::open(&archive).unwrap();
+    assert!(doc.is_bundle());
+    assert!(!doc.changed());
+    assert_eq!(cli(&archive, 0)["steps"], 35);
+    let baseline = doc.manifest().clone();
+    assert!(doc.add_map(&dir.path().join("upper.tmx"), "Чужая").is_err());
+    let mut external = baseline.clone();
+    external.levels[1].map = "upper.tmx".into();
+    assert!(doc.replace(external).is_err());
+    assert!(doc.reload_maps().is_err());
+    assert_eq!(doc.manifest(), &baseline);
+
+    doc.remove_level(0).unwrap();
+    doc.rename_level(0, "Башня").unwrap();
+    assert!(matches!(doc.plan(), Err(WorldError::NoPath)));
+    let invalid = dir.path().join("Нет пути.zip");
+    assert!(doc.save_as(&invalid).is_err());
+    assert!(!invalid.exists());
+    let mut upper = doc.manifest().clone();
+    upper.route = None;
+    doc.replace(upper).unwrap();
+    assert!(doc.changed());
+    assert!(doc.save().is_err());
+    assert!(doc.save_as(&archive).is_err());
+    assert!(doc.save_as(&dir.path().join("lost.yworld")).is_err());
+    assert_eq!(doc.path(), Some(archive.as_path()));
+    assert!(doc.changed());
+    let other = tempdir().unwrap();
+    let copy = other.path().join("Копия.zip");
+    doc.save_as(&copy).unwrap();
+    assert!(!doc.changed());
+    assert_eq!(doc.path(), Some(copy.as_path()));
+    let subset = WorldDocument::open(&copy).unwrap();
+    assert_eq!(subset.manifest(), doc.manifest());
+    assert_eq!(subset.sheet(0).unwrap().grid(), [17, 11]);
+    assert!(subset.sheet(1).is_none());
+    doc.replace(baseline.clone()).unwrap();
+    assert!(doc.changed());
+    let snap = tempdir().unwrap();
+    let preview = doc.snapshot(snap.path()).unwrap();
+    assert_eq!(cli(&preview, 0)["steps"], 35);
+    assert_eq!(doc.manifest(), &baseline);
+    let full = other.path().join("Полный.zip");
+    doc.save_as(&full).unwrap();
+    assert_eq!(cli(&full, 0)["steps"], 35);
+    assert_eq!(fs::read(&archive).unwrap(), original);
+    assert_eq!(
+        fs::read(dir.path().join("level-1.ypack")).unwrap(),
+        b"unrelated"
+    );
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn malformed_zip_fails_instead_of_reading_the_adjacent_world() {
+    let (dir, path) = fixture();
+    let bundle = dir.path().join("broken.zip");
+    fs::write(&bundle, b"bad zip").unwrap();
+    fs::copy(path, dir.path().join("world.yworld")).unwrap();
+    assert!(WorldDocument::open(&bundle).is_err());
+    assert_eq!(cli(&bundle, 2)["status"], "invalid");
+    assert_eq!(fs::read(&bundle).unwrap(), b"bad zip");
 }
 
 #[test]
