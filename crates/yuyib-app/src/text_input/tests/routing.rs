@@ -212,6 +212,98 @@ fn keyboard_routing_from_application_to_editor_menu_and_back() {
 }
 
 #[test]
+fn scoped_sequences_yield_to_editor_altgr_preedit_and_modal_menu() {
+    use KeyCode::*;
+    use std::time::Duration;
+    use yuyib_input::{KeyChord, ShortcutMap, ShortcutScope::Window};
+
+    let mut host = Host::new();
+    let mut keys = ShortcutMap::new(Duration::from_millis(750)).unwrap();
+    let ctrl = |code| KeyChord::new(code, ModifiersState::CONTROL);
+    keys.bind_sequence(Window, [ctrl(KeyK), ctrl(KeyF)], Edit::Save)
+        .unwrap();
+    keys.bind(Window, ctrl(KeyS), Edit::Save).unwrap();
+    keys.bind(
+        Window,
+        KeyChord::new(KeyQ, ModifiersState::empty()),
+        Edit::Close,
+    )
+    .unwrap();
+    let now = Duration::from_secs(1);
+    let key = |host: &mut Host, code, text: Option<&str>| {
+        host.input
+            .route_shortcut_key(
+                stroke(code, text),
+                &mut host.view,
+                &mut host.field,
+                &keys,
+                now,
+            )
+            .unwrap()
+    };
+    let event = |host: &mut Host, event| {
+        host.input
+            .route_shortcut_event(&event, &mut host.view, &mut host.field, &keys, now)
+            .unwrap()
+    };
+    let modifiers = |host: &mut Host, mods: ModifiersState| {
+        event(host, WindowEvent::ModifiersChanged(mods.into()));
+    };
+
+    host.field.set_focused(false);
+    modifiers(&mut host, ModifiersState::CONTROL);
+    assert!(matches!(key(&mut host, KeyK, None), Consumed));
+    assert!(host.input.shortcut_deadline().is_some());
+    host.field.set_focused(true);
+    host.input.sync_keyboard_focus(&host.view, &mut host.field);
+    assert_eq!(host.input.shortcut_deadline(), None);
+    assert!(matches!(
+        key(&mut host, KeyF, Some("а")),
+        Text(TextInputResponse::Ignored)
+    ));
+    modifiers(&mut host, ModifiersState::empty());
+    key(&mut host, KeyQ, Some("е\u{301}"));
+    modifiers(&mut host, ModifiersState::CONTROL | ModifiersState::ALT);
+    key(&mut host, KeyQ, Some("@"));
+    assert_eq!(host.field.editor().text(), "е\u{301}@");
+    event(&mut host, WindowEvent::Ime(Ime::Enabled));
+    event(
+        &mut host,
+        WindowEvent::Ime(Ime::Preedit("東京".into(), None)),
+    );
+    modifiers(&mut host, ModifiersState::CONTROL);
+    for code in [KeyK, KeyF, KeyS] {
+        assert!(matches!(
+            key(&mut host, code, None),
+            Text(TextInputResponse::Ignored)
+        ));
+    }
+    assert_eq!(host.field.editor().display_text(), "е\u{301}@東京");
+    assert_eq!(host.input.shortcut_deadline(), None);
+    assert!(host.view.focus(MENU));
+    assert!(host.view.navigate(Navigation::Down).unwrap());
+    assert!(matches!(
+        event(&mut host, WindowEvent::Ime(Ime::Commit("東京".into()))),
+        Consumed
+    ));
+    assert!(!host.field.editor().is_focused());
+    assert_eq!(host.field.editor().text(), "е\u{301}@");
+    for code in [KeyK, KeyF, KeyS] {
+        assert!(matches!(key(&mut host, code, None), Consumed));
+    }
+    modifiers(&mut host, ModifiersState::empty());
+    assert!(matches!(key(&mut host, KeyQ, Some("й")), Consumed));
+    assert!(!host.view.model().closed);
+    assert_eq!(host.view.model().saves, 0);
+    assert!(matches!(key(&mut host, Escape, None), Ui));
+    modifiers(&mut host, ModifiersState::CONTROL);
+    assert!(matches!(key(&mut host, KeyK, Some("л")), Consumed));
+    assert!(matches!(key(&mut host, KeyF, Some("а")), Ui));
+    assert_eq!(host.view.model().saves, 1);
+    assert!(host.input.emit_frame(&mut Default::default(), 1).is_empty());
+}
+
+#[test]
 fn invalid_ime_and_rejected_text_stay_in_the_editor_and_modal_blur_rejects_late_commit() {
     use KeyCode::*;
     let mut host = Host::new();

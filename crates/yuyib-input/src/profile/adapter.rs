@@ -15,7 +15,9 @@ use super::{
 use crate::{WinitInputUpdate, WinitKeyboardAdapter};
 
 mod routing;
+mod shortcuts;
 pub use routing::{KeyStroke, KeyboardRoute, KeyboardTextInput, TextKeyFilter};
+pub use shortcuts::{KeyChord, MAX_SHORTCUTS, ShortcutError, ShortcutMap, ShortcutScope};
 
 /// A frame-buffered input profile for one window and one local player.
 ///
@@ -28,6 +30,7 @@ pub struct WinitProfileAdapter {
     focused: bool,
     modifiers: ModifiersState,
     text_keys: TextKeyFilter,
+    shortcuts: shortcuts::ShortcutState,
     raw: [[f32; 2]; 2],
     // Only active non-keyboard inputs are sampled. Keys retain the existing
     // many-to-one and repeat handling of WinitKeyboardAdapter.
@@ -46,6 +49,7 @@ impl WinitProfileAdapter {
             focused: true,
             modifiers: ModifiersState::empty(),
             text_keys: TextKeyFilter::default(),
+            shortcuts: shortcuts::ShortcutState::default(),
             raw: [[0.0; 2]; 2],
             samples: BTreeMap::new(),
             dirty: BTreeSet::new(),
@@ -87,6 +91,7 @@ impl WinitProfileAdapter {
     }
 
     fn reset_samples(&mut self) {
+        self.cancel_shortcut();
         self.text_keys.reset();
         self.raw = [[0.0; 2]; 2];
         self.samples.clear();
@@ -106,6 +111,7 @@ impl WinitProfileAdapter {
                 self.focused = *focused;
                 if !focused {
                     self.modifiers = ModifiersState::empty();
+                    self.shortcuts = shortcuts::ShortcutState::default();
                     self.release_keyboard();
                     self.reset_samples();
                 }

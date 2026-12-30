@@ -13,7 +13,8 @@ mod storage;
 mod tests;
 
 pub use adapter::{
-    KeyStroke, KeyboardRoute, KeyboardTextInput, TextKeyFilter, WinitProfileAdapter,
+    KeyChord, KeyStroke, KeyboardRoute, KeyboardTextInput, MAX_SHORTCUTS, ShortcutError,
+    ShortcutMap, ShortcutScope, TextKeyFilter, WinitProfileAdapter,
 };
 pub use controls::{GamepadButton, GamepadStick, InputControl, StickAxis, WheelDirection};
 

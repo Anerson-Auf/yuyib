@@ -20,6 +20,8 @@
 //! [`WinitUiAdapter::emit_frame`] and supplies an explicit [`UiDpiPolicy`].
 //! With a retained view and an editor use [`WinitProfileAdapter::route_keyboard_event`]
 //! as the single keyboard entry point. Keep pointer input on its usual path.
+//! For scoped shortcuts and two-stroke sequences, supply a [`ShortcutMap`]
+//! to [`WinitProfileAdapter::route_shortcut_event`] with the host's clock.
 //!
 //! # Свободная 3D-камера
 //!
@@ -57,9 +59,10 @@ pub use player_character::{
     PlayerCharacterControls3d, actions as player_actions,
 };
 pub use profile::{
-    GamepadButton, GamepadStick, INPUT_PROFILE_VERSION, InputControl, InputProfile, KeyStroke,
-    KeyboardRoute, KeyboardTextInput, MAX_ACTION_ID_BYTES, MAX_PROFILE_BINDINGS, MAX_PROFILE_BYTES,
-    ProfileError, StickAxis, TextKeyFilter, WheelDirection, WinitProfileAdapter,
+    GamepadButton, GamepadStick, INPUT_PROFILE_VERSION, InputControl, InputProfile, KeyChord,
+    KeyStroke, KeyboardRoute, KeyboardTextInput, MAX_ACTION_ID_BYTES, MAX_PROFILE_BINDINGS,
+    MAX_PROFILE_BYTES, MAX_SHORTCUTS, ProfileError, ShortcutError, ShortcutMap, ShortcutScope,
+    StickAxis, TextKeyFilter, WheelDirection, WinitProfileAdapter,
 };
 pub use virtual_stick::{VirtualStick2d, VirtualStickError2d};
 

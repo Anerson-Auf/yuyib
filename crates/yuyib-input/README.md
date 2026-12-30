@@ -93,6 +93,104 @@ cargo +1.101.0 test --locked -p yuyib-app --lib --features ui-text -j 1 text_inp
 реальное поле с Segoe UI. Он проверяет ввод Unicode, предварительный текст,
 подтверждение и отмену IME без создания окна.
 
+## Сочетания для окна и панели
+
+В [примере плана](examples/plan_shortcuts.rs) Ctrl+K, затем Ctrl+F находит
+слой. Enter выбирает найденную строку через `ActionMap`. В списке Ctrl+S
+сохраняет снимок выбранного слоя в памяти. Ctrl+K, затем Ctrl+P скрывает
+панель. Теперь Ctrl+S сохраняет состояние плана, а S без Ctrl доступна
+профилю. Список из 100 000 слоёв создаёт видимые строки и соседей для Tab.
+
+Для такой панели соберите `ShortcutMap<V::Action>` один раз. В обработчике
+Winit вызывайте `route_shortcut_event` с этой картой. Он использует тот же
+`ViewState::dispatch`, что и команды представления. Время `now` отсчитывайте
+от одной точки, например через `start.elapsed()`.
+
+```rust
+use std::time::Duration;
+use winit::{event::WindowEvent, keyboard::{KeyCode, ModifiersState}};
+use yuyib_input::{
+    KeyChord, KeyboardRoute, KeyboardTextInput, ShortcutError, ShortcutMap,
+    ShortcutScope::{Window, Within}, WinitProfileAdapter,
+};
+use yuyib_ui::{UiError, WidgetId, components::{View, ViewState}};
+
+#[derive(Clone)]
+enum Command { SavePlan, SaveLayer, TogglePanel, Find }
+
+fn bindings(list: WidgetId) -> Result<ShortcutMap<Command>, ShortcutError> {
+    let ctrl = |key| KeyChord::new(key, ModifiersState::CONTROL);
+    let mut keys = ShortcutMap::new(Duration::from_millis(750))?;
+    keys.bind(Window, ctrl(KeyCode::KeyS), Command::SavePlan)?;
+    keys.bind(Within(list), ctrl(KeyCode::KeyS), Command::SaveLayer)?;
+    let prefix = ctrl(KeyCode::KeyK);
+    keys.bind_sequence(Window, [prefix, ctrl(KeyCode::KeyP)], Command::TogglePanel)?;
+    keys.bind_sequence(Window, [prefix, ctrl(KeyCode::KeyF)], Command::Find)?;
+    Ok(keys)
+}
+
+fn route<V: View<Action = Command>, T: KeyboardTextInput>(
+    input: &mut WinitProfileAdapter, view: &mut ViewState<V>, field: &mut T,
+    keys: &ShortcutMap<Command>, event: &WindowEvent, now: Duration,
+) -> Result<KeyboardRoute<T::Response>, UiError> {
+    input.route_shortcut_event(event, view, field, keys, now)
+}
+```
+
+1. У меню, поля и штатной навигации сохраняется приоритет. Нажатия для IME,
+   мёртвые клавиши, Ctrl+Alt и правый Alt зарезервированы для системного
+   ввода. Привязка использует физический `KeyCode` и точные модификаторы.
+   Текст поля приходит из Winit, включая AltGr и составные символы.
+   Начало композиции снимает удержания клавиатуры в профиле. Удержания
+   мыши и геймпада сохраняются.
+2. Для первой клавиши проверяются видимый элемент с фокусом и его предки
+   от ближайшего к корню. Затем проверяется `Window`. Первая подходящая
+   область владеет всей последовательностью. Если продолжение не совпало,
+   вторая клавиша один раз обрабатывается как новое нажатие.
+3. Начало последовательности возвращает `KeyboardRoute::Consumed`.
+   Повторы и синтетические нажатия не запускают команды и не продлевают
+   ожидание. Отдельное нажатие Shift или Ctrl не завершает сочетание.
+   Отпускание клавиши по-прежнему снимает удержание профиля.
+   При ошибке `UiError` команда не передаётся профилю.
+4. `shortcut_deadline()` задаёт время пробуждения. На таймере вызовите
+   `expire_shortcut(now)`. При поступлении события время проверяется
+   автоматически. На границе таймаута и при ходе часов назад ожидание
+   снимается. Первая клавиша повторно не отправляется.
+5. Esc без Ctrl, Alt и Super отменяет ожидание. Смена фокуса, событие IME,
+   смена ревизии дерева и установка профиля тоже снимают ожидание.
+   После внешней смены фокуса вызовите `sync_keyboard_focus`. При замене
+   представления с теми же ключами вызовите `cancel_shortcut()`. Замена
+   карты или успешное добавление привязки учитывается на следующем событии.
+
+В карте до `MAX_SHORTCUTS` (256) команд. Каждую можно вызвать одним
+или двумя нажатиями.
+Адаптер хранит одно незавершённое сочетание без введённого текста. Таймаут
+от 1 мс до 10 с. `ShortcutError` различает `InvalidTimeout`, `Reserved`,
+`Duplicate`, `AmbiguousPrefix` и `Full`. В одной области нельзя одновременно
+назначить одиночную команду и начало последовательности на одну клавишу.
+Tab, Enter и пробел без Ctrl, Alt и Super остаются у навигации.
+
+Перед `input.replace_profile(next)` вызовите `keys.check_profile(&next)?`.
+`ProfileConflict(key)` означает пересечение привязки окна с клавишей
+профиля без модификаторов или только с Shift. Проверяются оба нажатия.
+Даже при установке без проверки вне фокуса UI выигрывает профиль.
+Типизированные команды представления не записываются в `yuyib.input`.
+
+`route_shortcut_key` принимает уже разобранный `KeyStroke`. В этом режиме
+хост сам распознаёт логические мёртвые клавиши и служебные клавиши IME.
+События IME, фокуса и модификаторов передавайте в `route_shortcut_event`.
+
+```sh
+cargo +1.101.0 run --locked -p yuyib-input --example plan_shortcuts -j 1
+cargo +1.101.0 run --locked --release -p yuyib-input --example plan_shortcuts -j 1 -- --bench
+cargo +1.101.0 test --locked -p yuyib-input --test keyboard_routing -j 1
+cargo +1.101.0 test --locked -p yuyib-app --lib --features ui-text -j 1 text_input::tests::routing
+```
+
+`--bench` заполняет карту до 256 команд и измеряет 100 000 нажатий Ctrl+S
+с отпусканием и 2 000 переключений панели с перестройкой дерева.
+Ввод воспроизводится без окна и системной отправки клавиш.
+
 ## Переназначение
 
 Начните с `InputProfile::default()` или перенесите клавиши из

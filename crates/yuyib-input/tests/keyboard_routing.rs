@@ -1,5 +1,8 @@
 //! Public keyboard routes used with the retained action map and a live profile.
 
+#[path = "keyboard_routing/shortcuts.rs"]
+mod shortcuts;
+
 use winit::{
     dpi::PhysicalPosition,
     event::{
@@ -32,12 +35,14 @@ const MENU: WidgetId = WidgetId::new(2);
 #[derive(Clone, Default, PartialEq)]
 struct Document {
     saves: usize,
+    searches: usize,
     invalid: bool,
 }
 
 #[derive(Clone)]
 enum Edit {
     Save,
+    Find,
     Invalid,
 }
 
@@ -47,6 +52,7 @@ impl View for Document {
     fn update(&mut self, action: Edit) {
         match action {
             Edit::Save => self.saves += 1,
+            Edit::Find => self.searches += 1,
             Edit::Invalid => self.invalid = true,
         }
     }

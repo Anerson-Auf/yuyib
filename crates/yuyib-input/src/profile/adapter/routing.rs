@@ -10,7 +10,7 @@ use yuyib_ui::{
     handle_keyboard_input,
 };
 
-use super::WinitProfileAdapter;
+use super::{KeyChord, WinitProfileAdapter, shortcuts::is_altgr};
 use crate::WinitUiAdapter;
 
 /// Public Winit key data for hosts that already decoded a window event.
@@ -81,7 +81,7 @@ impl TextKeyFilter {
         }
         // Releasing Alt during a shortcut must not turn its repeat into a
         // letter. AltGr may repeat, but only while the same chord is held.
-        let altgr = modifiers.control_key() && modifiers.alt_key();
+        let altgr = is_altgr(modifiers);
         let plain = !modifiers.control_key() && !modifiers.alt_key();
         let repeatable = !matches!(
             key.key,
@@ -142,18 +142,26 @@ pub enum KeyboardRoute<R> {
     State(R),
 }
 
+pub(super) enum Resolution<A> {
+    Pass,
+    Consume,
+    Dispatch(A),
+}
+
 impl WinitProfileAdapter {
     /// Cancel profile keys on an external focus transfer. For example a
     /// standalone text host can call this on editor focus gain without a
     /// retained view. Mouse, gamepad and modifier state stay intact.
     /// [`Self::emit_frame`] reports any resulting semantic changes.
     pub fn release_keyboard(&mut self) {
+        self.cancel_shortcut();
         self.keyboard.release_keys();
     }
 
     /// Call after focus changes outside event routing (pointer, accessibility,
     /// opening or closing a panel). Losing keyboard ownership releases its
     /// bindings at the next [`Self::emit_frame`], preserving other devices.
+    /// A change of focus owner or view revision also cancels a pending sequence.
     pub fn sync_keyboard_focus<V: View>(
         &mut self,
         view: &ViewState<V>,
@@ -166,8 +174,9 @@ impl WinitProfileAdapter {
         if !field.has_text_focus() {
             self.text_keys.reset();
         }
+        self.shortcuts.sync(view, field.has_text_focus());
         if modal || field.has_text_focus() || view.active().input().focused().is_some() {
-            self.release_keyboard();
+            self.keyboard.release_keys();
         }
     }
 
@@ -190,6 +199,15 @@ impl WinitProfileAdapter {
         if let Some(key) = KeyStroke::from_window_event(event) {
             return self.route_key(key, view, field, shortcut);
         }
+        self.route_keyboard_state(event, view, field)
+    }
+
+    pub(super) fn route_keyboard_state<V: View, T: KeyboardTextInput>(
+        &mut self,
+        event: &WindowEvent,
+        view: &mut ViewState<V>,
+        field: &mut T,
+    ) -> Result<KeyboardRoute<T::Response>, UiError> {
         match event {
             WindowEvent::Focused(_) | WindowEvent::ModifiersChanged(_) => {
                 self.handle_window_event(event);
@@ -203,9 +221,13 @@ impl WinitProfileAdapter {
                 self.sync_keyboard_focus(view, field);
                 Ok(KeyboardRoute::State(response))
             }
-            WindowEvent::Ime(_) => {
+            WindowEvent::Ime(ime) => {
                 self.sync_keyboard_focus(view, field);
                 self.text_keys.reset();
+                self.shortcuts.ime(
+                    ime,
+                    self.focused && !field.has_text_focus() && view.open_menu().is_none(),
+                );
                 if self.focused && field.has_text_focus() && view.open_menu().is_none() {
                     Ok(KeyboardRoute::Text(field.text_window_event(event)))
                 } else {
@@ -230,6 +252,21 @@ impl WinitProfileAdapter {
         field: &mut T,
         shortcut: impl FnOnce(&ViewState<V>, KeyCode, ModifiersState) -> Option<V::Action>,
     ) -> Result<KeyboardRoute<T::Response>, UiError> {
+        self.cancel_shortcut();
+        self.route_key_inner(key, view, field, false, |_, view, stroke| {
+            shortcut(view, stroke.key, stroke.modifiers)
+                .map_or(Resolution::Pass, Resolution::Dispatch)
+        })
+    }
+
+    pub(super) fn route_key_inner<V: View, T: KeyboardTextInput>(
+        &mut self,
+        key: KeyStroke<'_>,
+        view: &mut ViewState<V>,
+        field: &mut T,
+        blocked: bool,
+        resolve: impl FnOnce(&mut Self, &ViewState<V>, KeyChord) -> Resolution<V::Action>,
+    ) -> Result<KeyboardRoute<T::Response>, UiError> {
         use KeyboardRoute::{Consumed, Profile, Text, Ui};
         self.sync_keyboard_focus(view, field);
         if !self.focused {
@@ -251,23 +288,30 @@ impl WinitProfileAdapter {
             }
             return Ok(Consumed);
         }
-        let PhysicalKey::Code(code) = key.key else {
-            return Ok(Consumed);
-        };
         if key.synthetic || key.repeat {
             return Ok(Consumed);
         }
-        let modifiers = self.modifiers;
-        let chord = modifiers.control_key() || modifiers.alt_key() || modifiers.super_key();
+        let PhysicalKey::Code(code) = key.key else {
+            self.cancel_shortcut();
+            return Ok(Consumed);
+        };
+        if blocked {
+            self.cancel_shortcut();
+            return Ok(Consumed);
+        }
+        let stroke = KeyChord::new(code, self.modifiers);
         let focused = view.active().input().focused().is_some();
-        if !chord {
+        if !stroke.has_command_modifier() {
+            if code == KeyCode::Escape && self.cancel_shortcut() {
+                return Ok(Consumed);
+            }
             if let Some(nav) = navigation(code)
                 && view.navigate(nav)?
             {
                 return Ok(Ui);
             }
             if (modal || focused || code == KeyCode::Tab)
-                && let Some(input) = WinitUiAdapter::keyboard_input(code, modifiers)
+                && let Some(input) = WinitUiAdapter::keyboard_input(code, stroke.modifiers)
             {
                 let replies = view.route::<UiError>(|tree, layout, state| {
                     Ok(vec![handle_keyboard_input(tree, layout, state, input)?])
@@ -281,12 +325,16 @@ impl WinitProfileAdapter {
         if modal {
             return Ok(Consumed);
         }
-        if let Some(action) = shortcut(view, code, modifiers) {
-            view.dispatch(action)?;
-            self.sync_keyboard_focus(view, field);
-            return Ok(Ui);
+        match resolve(self, view, stroke) {
+            Resolution::Dispatch(action) => {
+                view.dispatch(action)?;
+                self.sync_keyboard_focus(view, field);
+                return Ok(Ui);
+            }
+            Resolution::Consume => return Ok(Consumed),
+            Resolution::Pass => {}
         }
-        if !focused && !chord && self.handle_key_code(code, key.state) {
+        if !focused && !stroke.has_command_modifier() && self.handle_key_code(code, key.state) {
             return Ok(Profile);
         }
         Ok(Consumed)
