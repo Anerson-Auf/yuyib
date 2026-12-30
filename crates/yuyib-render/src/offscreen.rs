@@ -5,8 +5,8 @@
 //! same depth format as [`crate::Renderer`], records passes through
 //! [`crate::RenderFrame`], then exposes [`Self::capture_rgba8`].
 //!
-//! HDR colour post-processing is intentionally **not** applied here: smoke and
-//! golden images capture the direct colour target (typically `Rgba8Unorm`).
+//! The default path captures the direct colour target. Enabling HDR uses the
+//! same colour resolve as the presentation surface, into a linear RGBA8 output.
 
 use std::{collections::HashMap, error::Error, fmt, sync::Arc};
 
@@ -17,9 +17,11 @@ use wgpu::{
 };
 
 use crate::{
-    ClearColor, DepthAttachment, GpuFrameTiming, GpuTimingError, GpuTimingMode, GpuTimingStats,
+    ClearColor, ColorLutError, ColorPostProcess, CookedColorLut, DepthAttachment, GpuColorLut,
+    GpuFrameTiming, GpuTimingError, GpuTimingMode, GpuTimingStats,
     MAX_CACHED_VIEWPORT_DEPTH_ATTACHMENTS, RenderDeviceId, RenderFrame, RenderViewport,
-    TextureReadbackError, TextureReadbackFormat, read_texture_rgba8, timing,
+    TextureReadbackError, TextureReadbackFormat, post_process::PostProcessState,
+    read_texture_rgba8, timing,
 };
 
 /// Default offscreen colour format for smoke / golden captures.
@@ -49,6 +51,7 @@ pub struct OffscreenRenderer {
     height: u32,
     color: wgpu::Texture,
     color_view: TextureView,
+    post_process: PostProcessState,
     depth: DepthAttachment,
     viewport_depths: HashMap<RenderViewport, Arc<DepthAttachment>>,
     anisotropic_filtering_supported: bool,
@@ -180,6 +183,7 @@ impl OffscreenRenderer {
             height,
             color,
             color_view,
+            post_process: PostProcessState::default(),
             depth,
             viewport_depths: HashMap::new(),
             anisotropic_filtering_supported,
@@ -231,6 +235,7 @@ impl OffscreenRenderer {
         self.color = color;
         self.color_view = color_view;
         self.depth = depth;
+        self.post_process.invalidate_targets();
         self.viewport_depths.clear();
         self.gpu_timings.reset();
         Ok(())
@@ -242,10 +247,49 @@ impl OffscreenRenderer {
         [self.width, self.height]
     }
 
-    /// Colour format of the offscreen target ([`OFFSCREEN_COLOR_FORMAT`]).
+    /// Final capture format. Use [`Self::color_target_format`] for scene pipelines.
     #[must_use]
     pub const fn color_format(&self) -> TextureFormat {
         OFFSCREEN_COLOR_FORMAT
+    }
+
+    /// Scene pipeline format. HDR rendering targets [`crate::HDR_SCENE_FORMAT`].
+    #[must_use]
+    pub const fn color_target_format(&self) -> TextureFormat {
+        self.post_process.target_format(OFFSCREEN_COLOR_FORMAT)
+    }
+
+    /// Enables the presentation renderer's HDR chain. The default is direct RGBA8.
+    /// Set this before creating pipelines. Disabling it also clears the selected LUT.
+    pub fn set_color_post_process(&mut self, config: Option<ColorPostProcess>) {
+        self.post_process.configure(config);
+    }
+
+    /// Current HDR presentation policy.
+    #[must_use]
+    pub const fn color_post_process(&self) -> Option<ColorPostProcess> {
+        self.post_process.config
+    }
+
+    /// Uploads one validated 3D cube. The returned handle survives resize and
+    /// post-process changes. Keep it to switch looks without resending texels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ColorLutError::DeviceLimit`] if the cube exceeds device limits.
+    pub fn upload_color_lut(&self, lut: &CookedColorLut) -> Result<GpuColorLut, ColorLutError> {
+        GpuColorLut::upload(self.device_id, &self.device, &self.queue, lut)
+    }
+
+    /// Selects the global LUT after parametric grading and before FXAA.
+    /// Passing `None` or disabling post-processing clears the selection.
+    ///
+    /// # Errors
+    ///
+    /// A foreign handle or disabled post-processing rejects a new look without
+    /// changing the current selection.
+    pub fn set_color_lut(&mut self, lut: Option<&GpuColorLut>) -> Result<(), ColorLutError> {
+        self.post_process.set_lut(self.device_id, lut)
     }
 
     /// Depth format paired with this offscreen target.
@@ -266,6 +310,10 @@ impl OffscreenRenderer {
     ///
     /// Does not present anything. Call [`Self::capture_rgba8`] afterwards (or
     /// use [`Self::render_and_capture_rgba8`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the frame serial would exceed `u64::MAX`.
     pub fn render_frame(&mut self, clear: ClearColor, record: impl FnOnce(&mut RenderFrame<'_>)) {
         self.frame_serial = self
             .frame_serial
@@ -276,6 +324,14 @@ impl OffscreenRenderer {
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("yuyib offscreen frame"),
             });
+        let format = self.color_target_format();
+        let (surface_view, color_lut_views) = self.post_process.prepare(
+            &self.device,
+            &self.queue,
+            [self.width, self.height],
+            OFFSCREEN_COLOR_FORMAT,
+            &self.color_view,
+        );
         let mut timing =
             self.gpu_timings
                 .begin(&mut encoder, self.frame_serial, [self.width, self.height]);
@@ -286,11 +342,12 @@ impl OffscreenRenderer {
                 queue: &self.queue,
                 encoder: &mut encoder,
                 timing: timing.slot.as_deref_mut(),
-                surface_view: &self.color_view,
+                color_lut_views,
+                surface_view,
                 width: self.width,
                 height: self.height,
                 viewport: RenderViewport::full([self.width, self.height]),
-                format: OFFSCREEN_COLOR_FORMAT,
+                format,
                 depth_view: &self.depth.view,
                 viewport_depths: &mut self.viewport_depths,
                 anisotropic_filtering_supported: self.anisotropic_filtering_supported,
@@ -299,6 +356,8 @@ impl OffscreenRenderer {
             frame.with_surface_pass(LoadOp::Clear(clear.into()), |_| {});
             record(&mut frame);
         }
+        self.post_process
+            .resolve(&mut encoder, &self.device, &self.color_view);
         if self.viewport_depths.len() > MAX_CACHED_VIEWPORT_DEPTH_ATTACHMENTS {
             self.viewport_depths.clear();
         }

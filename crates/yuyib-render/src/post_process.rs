@@ -6,7 +6,13 @@
 //! mapping. Keeping this ownership in the renderer means existing high-level
 //! scene renderers do not need a second draw API.
 
-use std::{error::Error, fmt};
+mod state;
+
+use std::{error::Error, fmt, sync::OnceLock};
+
+pub(crate) use state::PostProcessState;
+
+use crate::{GpuColorLut, color_lut::ViewLut};
 
 use wgpu::{
     BindGroup, BindGroupLayout, Buffer, ColorTargetState, ColorWrites, Device, FragmentState,
@@ -68,7 +74,11 @@ impl BloomConfig {
     ///
     /// Returns [`ColorPostProcessError::InvalidBloom`] unless every parameter is
     /// finite and non-negative, and `soft_knee` is in `0.0..=1.0`.
-    pub fn new(threshold: f32, soft_knee: f32, intensity: f32) -> Result<Self, ColorPostProcessError> {
+    pub fn new(
+        threshold: f32,
+        soft_knee: f32,
+        intensity: f32,
+    ) -> Result<Self, ColorPostProcessError> {
         validate_bloom(threshold, soft_knee, intensity)?;
         Ok(Self {
             threshold,
@@ -146,8 +156,8 @@ impl FxaaConfig {
 
 /// Display-referred colour grading applied after tone mapping (before FXAA).
 ///
-/// Parametric MVP (contrast / saturation / temperature / tint). A cooked 3D LUT
-/// asset path remains open; this look is intentionally cheap and editor-safe.
+/// Contrast, saturation, temperature and tint are applied before any
+/// [`GpuColorLut`] selected on the renderer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorGradeConfig {
     contrast: f32,
@@ -222,6 +232,7 @@ pub struct ColorPostProcess {
     bloom: Option<BloomConfig>,
     fxaa: Option<FxaaConfig>,
     grade: Option<ColorGradeConfig>,
+    preserve_alpha: bool,
 }
 
 impl ColorPostProcess {
@@ -239,6 +250,7 @@ impl ColorPostProcess {
             bloom: None,
             fxaa: None,
             grade: None,
+            preserve_alpha: false,
         })
     }
 
@@ -251,6 +263,7 @@ impl ColorPostProcess {
             bloom: None,
             fxaa: None,
             grade: None,
+            preserve_alpha: false,
         }
     }
 
@@ -342,6 +355,20 @@ impl ColorPostProcess {
     pub const fn without_color_grade(mut self) -> Self {
         self.grade = None;
         self
+    }
+
+    /// Keep scene alpha through the resolve and FXAA. RGB is treated as
+    /// straight colour. By default the original opaque output is preserved.
+    #[must_use]
+    pub const fn with_alpha_preservation(mut self, enabled: bool) -> Self {
+        self.preserve_alpha = enabled;
+        self
+    }
+
+    /// Whether the resolve keeps the input alpha instead of forcing opacity.
+    #[must_use]
+    pub const fn preserves_alpha(self) -> bool {
+        self.preserve_alpha
     }
 
     /// Linear multiplier applied before tone mapping.
@@ -443,6 +470,8 @@ pub(crate) struct PostProcessResources {
     fxaa: Option<FxaaResources>,
     parameters: Buffer,
     bind_group: BindGroup,
+    resolve_layout: BindGroupLayout,
+    lut_pipeline: OnceLock<RenderPipeline>,
     pipeline: RenderPipeline,
 }
 
@@ -504,8 +533,7 @@ impl PostProcessResources {
         let resolve_layout = resolve_bind_group_layout(device);
         let bloom_view = bloom_resources
             .as_ref()
-            .map(|bloom| &bloom.levels[0].view)
-            .unwrap_or(&hdr_view);
+            .map_or(&hdr_view, |bloom| &bloom.levels[0].view);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("yuyib colour post-process inputs"),
             layout: &resolve_layout,
@@ -524,40 +552,7 @@ impl PostProcessResources {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib colour post-process WGSL"),
-            source: wgpu::ShaderSource::Wgsl(POST_PROCESS_SHADER.into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuyib colour post-process pipeline layout"),
-            bind_group_layouts: &[Some(&resolve_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuyib colour post-process pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: VertexState {
-                module: &shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(FragmentState {
-                module: &shader,
-                entry_point: Some("fragment_main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                targets: &[Some(ColorTargetState {
-                    format: surface_format,
-                    blend: None,
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            primitive: PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = resolve_pipeline(device, surface_format, &resolve_layout, None);
         Self {
             width,
             height,
@@ -570,6 +565,8 @@ impl PostProcessResources {
             fxaa: fxaa_resources,
             parameters,
             bind_group,
+            resolve_layout,
+            lut_pipeline: OnceLock::new(),
             pipeline,
         }
     }
@@ -619,6 +616,7 @@ impl PostProcessResources {
         bytes[32..36].copy_from_slice(&grade.saturation.to_ne_bytes());
         bytes[36..40].copy_from_slice(&grade.temperature.to_ne_bytes());
         bytes[40..44].copy_from_slice(&grade.tint.to_ne_bytes());
+        bytes[44..48].copy_from_slice(&u32::from(config.preserves_alpha()).to_ne_bytes());
         queue.write_buffer(&self.parameters, 0, &bytes);
         if let (Some(bloom_cfg), Some(bloom)) = (config.bloom(), &self.bloom) {
             let mut extract = [0_u8; 16];
@@ -640,16 +638,39 @@ impl PostProcessResources {
         }
     }
 
+    fn draw_resolve(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        device: &Device,
+        lut: Option<&GpuColorLut>,
+    ) {
+        if let Some(lut) = lut {
+            let pipeline = self.lut_pipeline.get_or_init(|| {
+                resolve_pipeline(
+                    device,
+                    self.surface_format,
+                    &self.resolve_layout,
+                    Some(&lut.layout),
+                )
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, Some(&lut.bindings), &[]);
+        } else {
+            pass.set_pipeline(&self.pipeline);
+        }
+        pass.set_bind_group(0, Some(&self.bind_group), &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     pub(crate) fn resolve(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         device: &Device,
         surface_view: &TextureView,
-        config: ColorPostProcess,
+        lut: Option<&GpuColorLut>,
+        views: &[ViewLut],
     ) {
-        if config.bloom().is_some()
-            && let Some(bloom) = &self.bloom
-        {
+        if let Some(bloom) = &self.bloom {
             self.encode_bloom(encoder, device, bloom);
         }
         let resolve_target = self
@@ -670,13 +691,14 @@ impl PostProcessResources {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, Some(&self.bind_group), &[]);
-            pass.draw(0..3, 0..1);
+            self.draw_resolve(&mut pass, device, lut);
+            for view in views {
+                let area = view.viewport;
+                pass.set_scissor_rect(area.x(), area.y(), area.width(), area.height());
+                self.draw_resolve(&mut pass, device, view.lut.as_ref());
+            }
         }
-        if config.fxaa().is_some()
-            && let Some(fxaa) = &self.fxaa
-        {
+        if let Some(fxaa) = &self.fxaa {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("yuyib FXAA"),
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -1171,6 +1193,54 @@ fn bloom_upsample_layout(device: &Device) -> BindGroupLayout {
     })
 }
 
+fn resolve_pipeline(
+    device: &Device,
+    surface_format: TextureFormat,
+    resolve_layout: &BindGroupLayout,
+    lut_layout: Option<&BindGroupLayout>,
+) -> RenderPipeline {
+    let layouts = [Some(resolve_layout), lut_layout];
+    let (entry, groups) = if lut_layout.is_some() {
+        ("lut_main", &layouts[..])
+    } else {
+        ("fragment_main", &layouts[..1])
+    };
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("yuyib colour post-process WGSL"),
+        source: wgpu::ShaderSource::Wgsl(POST_PROCESS_SHADER.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("yuyib colour post-process pipeline layout"),
+        bind_group_layouts: groups,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("yuyib colour post-process pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vertex_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: Some(entry),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format: surface_format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        primitive: PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn resolve_bind_group_layout(device: &Device) -> BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("yuyib colour post-process layout"),
@@ -1222,12 +1292,14 @@ struct Parameters {
     grade_saturation: f32,
     grade_temperature: f32,
     grade_tint: f32,
-    _pad0: f32,
+    preserve_alpha: u32,
 };
 
 @group(0) @binding(0) var<uniform> parameters: Parameters;
 @group(0) @binding(1) var hdr_scene: texture_2d<f32>;
 @group(0) @binding(2) var bloom_tex: texture_2d<f32>;
+@group(1) @binding(0) var colour_lut: texture_3d<f32>;
+@group(1) @binding(1) var lut_sampler: sampler;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1265,10 +1337,10 @@ fn apply_grade(color: vec3<f32>) -> vec3<f32> {
     return clamp(graded, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-@fragment
-fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
+fn resolve_colour(input: VertexOutput) -> vec4<f32> {
     let pixel = vec2<i32>(input.position.xy);
-    var source = max(textureLoad(hdr_scene, pixel, 0).rgb, vec3<f32>(0.0));
+    let scene = textureLoad(hdr_scene, pixel, 0);
+    var source = max(scene.rgb, vec3<f32>(0.0));
     if (parameters.bloom_enabled != 0u) {
         let bloom_size = vec2<i32>(textureDimensions(bloom_tex, 0));
         let scene_size = vec2<i32>(textureDimensions(hdr_scene, 0));
@@ -1289,7 +1361,21 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (parameters.grade_enabled != 0u) {
         mapped = apply_grade(mapped);
     }
-    return vec4<f32>(mapped, 1.0);
+    return vec4<f32>(mapped, select(1.0, scene.a, parameters.preserve_alpha != 0u));
+}
+
+@fragment
+fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    return resolve_colour(input);
+}
+
+@fragment
+fn lut_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let c = resolve_colour(input);
+    let size = vec3<f32>(textureDimensions(colour_lut, 0));
+    // The closed unit cube spans the centres of the first and last texels.
+    let uvw = (clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * (size - 1.0) + 0.5) / size;
+    return vec4<f32>(textureSampleLevel(colour_lut, lut_sampler, uvw, 0.0).rgb, c.a);
 }
 ";
 
@@ -1334,7 +1420,8 @@ fn sample_rgb(uv: vec2<f32>) -> vec3<f32> {
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let texel = params.inv_resolution;
-    let rgb_m = sample_rgb(input.uv);
+    let center = textureSampleLevel(source_tex, source_sampler, input.uv, 0.0);
+    let rgb_m = center.rgb;
     let luma_m = luma(rgb_m);
     let luma_nw = luma(sample_rgb(input.uv + vec2<f32>(-texel.x, -texel.y)));
     let luma_ne = luma(sample_rgb(input.uv + vec2<f32>( texel.x, -texel.y)));
@@ -1359,7 +1446,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     if (luma_range < max(edge_threshold_min, luma_max * edge_threshold)) {
-        return vec4<f32>(rgb_m, 1.0);
+        return vec4<f32>(rgb_m, center.a);
     }
 
     let luma_l = (luma_nw + luma_ne + luma_sw + luma_se) * 0.25;
@@ -1387,7 +1474,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         rgb_out = rgb_a;
     }
     rgb_out = mix(rgb_m, rgb_out, blend);
-    return vec4<f32>(rgb_out, 1.0);
+    return vec4<f32>(rgb_out, center.a);
 }
 ";
 

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
+mod color_lut;
 mod frame_time;
 mod graph;
 mod offscreen;
@@ -15,6 +16,10 @@ mod post_process;
 mod readback;
 mod timing;
 
+pub use color_lut::{
+    COLOR_LUT_VERSION, ColorLutError, CookedColorLut, GpuColorLut, MAX_COLOR_LUT_BYTES,
+    MAX_COLOR_LUT_EDGE, MAX_COLOR_LUT_VIEWS,
+};
 pub use frame_time::FrameTimePercentiles;
 pub use timing::{
     GPU_TIMING_SLOTS, GpuFrameTiming, GpuPassTiming, GpuTimestampError, GpuTimingError,
@@ -224,8 +229,7 @@ pub struct Renderer {
     minimized: bool,
     reconfigure_pending: bool,
     state: RendererState,
-    color_post_process: Option<ColorPostProcess>,
-    post_process_resources: Option<post_process::PostProcessResources>,
+    post_process: post_process::PostProcessState,
     anisotropic_filtering_supported: bool,
     gpu_timings: timing::GpuTimer,
     frame_serial: u64,
@@ -663,6 +667,7 @@ pub struct RenderFrame<'frame> {
     queue: &'frame Queue,
     encoder: &'frame mut wgpu::CommandEncoder,
     timing: Option<&'frame mut timing::Slot>,
+    color_lut_views: Option<&'frame mut Vec<color_lut::ViewLut>>,
     surface_view: &'frame wgpu::TextureView,
     width: u32,
     height: u32,
@@ -768,6 +773,7 @@ impl RenderFrame<'_> {
             queue: self.queue,
             encoder: &mut *self.encoder,
             timing: self.timing.as_deref_mut(),
+            color_lut_views: self.color_lut_views.as_deref_mut(),
             surface_view: self.surface_view,
             width: self.width,
             height: self.height,
@@ -824,6 +830,7 @@ impl RenderFrame<'_> {
             queue: self.queue,
             encoder: &mut *self.encoder,
             timing: self.timing.as_deref_mut(),
+            color_lut_views: None,
             surface_view: target.color_view,
             width: target.size[0],
             height: target.size[1],
@@ -1099,8 +1106,7 @@ impl Renderer {
             } else {
                 RendererState::Ready
             },
-            color_post_process: None,
-            post_process_resources: None,
+            post_process: post_process::PostProcessState::default(),
             anisotropic_filtering_supported,
             gpu_timings,
             frame_serial: 0,
@@ -1140,6 +1146,7 @@ impl Renderer {
                 && [width, height] != [self.configuration.width, self.configuration.height])
         {
             self.gpu_timings.reset();
+            self.post_process.invalidate_targets();
         }
         self.minimized = minimized;
         if self.minimized {
@@ -1175,11 +1182,7 @@ impl Renderer {
     /// color post-processing is enabled.
     #[must_use]
     pub const fn color_target_format(&self) -> TextureFormat {
-        if self.color_post_process.is_some() {
-            HDR_SCENE_FORMAT
-        } else {
-            self.configuration.format
-        }
+        self.post_process.target_format(self.configuration.format)
     }
 
     /// Enables or disables renderer-owned HDR exposure and tone mapping.
@@ -1187,22 +1190,34 @@ impl Renderer {
     /// Set this before constructing cached render pipelines. Frame-local
     /// renderers automatically observe the active target format.
     pub fn set_color_post_process(&mut self, config: Option<ColorPostProcess>) {
-        let previous = self.color_post_process;
-        let target_format_changes = previous.is_some() != config.is_some();
-        let bloom_changes = previous.and_then(ColorPostProcess::bloom).is_some()
-            != config.and_then(ColorPostProcess::bloom).is_some();
-        let fxaa_changes = previous.and_then(ColorPostProcess::fxaa).is_some()
-            != config.and_then(ColorPostProcess::fxaa).is_some();
-        self.color_post_process = config;
-        if target_format_changes || bloom_changes || fxaa_changes {
-            self.post_process_resources = None;
-        }
+        self.post_process.configure(config);
     }
 
     /// Returns the active opt-in color post-processing policy.
     #[must_use]
     pub const fn color_post_process(&self) -> Option<ColorPostProcess> {
-        self.color_post_process
+        self.post_process.config
+    }
+
+    /// Uploads one validated 3D cube. The returned handle survives resize and
+    /// post-process changes. Keep it to switch looks without resending texels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ColorLutError::DeviceLimit`] if the cube exceeds device limits.
+    pub fn upload_color_lut(&self, lut: &CookedColorLut) -> Result<GpuColorLut, ColorLutError> {
+        GpuColorLut::upload(self.device_id, &self.device, &self.queue, lut)
+    }
+
+    /// Selects the global LUT after parametric grading and before FXAA.
+    /// Passing `None` or disabling post-processing clears the selection.
+    ///
+    /// # Errors
+    ///
+    /// A foreign handle or disabled post-processing rejects a new look without
+    /// changing the current selection.
+    pub fn set_color_lut(&mut self, lut: Option<&GpuColorLut>) -> Result<(), ColorLutError> {
+        self.post_process.set_lut(self.device_id, lut)
     }
 
     /// Returns whether the selected adapter reports active anisotropic sampling.
@@ -1223,11 +1238,14 @@ impl Renderer {
 
     /// Acquires one presentation texture, records passes, then submits and presents it.
     ///
+    /// # Panics
+    ///
+    /// Panics if the frame serial would exceed `u64::MAX`.
+    ///
     /// # Errors
     ///
     /// Returns [`SurfaceValidationError`] when WGPU rejects the active surface
     /// configuration during texture acquisition.
-    #[allow(clippy::too_many_lines)]
     pub fn render_frame(
         &mut self,
         clear: ClearColor,
@@ -1276,38 +1294,14 @@ impl Renderer {
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("yuyib frame"),
             });
-        if self.color_post_process.is_some()
-            && self
-                .post_process_resources
-                .as_ref()
-                .is_none_or(|resources| {
-                    !resources.matches(
-                        self.configuration.width,
-                        self.configuration.height,
-                        self.configuration.format,
-                        self.color_post_process
-                            .and_then(ColorPostProcess::bloom)
-                            .is_some(),
-                        self.color_post_process
-                            .and_then(ColorPostProcess::fxaa)
-                            .is_some(),
-                    )
-                })
-        {
-            self.post_process_resources = Some(post_process::PostProcessResources::new(
-                &self.device,
-                self.configuration.width,
-                self.configuration.height,
-                self.configuration.format,
-                self.color_post_process.and_then(ColorPostProcess::bloom),
-                self.color_post_process.and_then(ColorPostProcess::fxaa),
-            ));
-        }
-        if let (Some(config), Some(resources)) =
-            (self.color_post_process, &self.post_process_resources)
-        {
-            resources.write_parameters(&self.queue, config);
-        }
+        let color_format = self.color_target_format();
+        let (color_view, color_lut_views) = self.post_process.prepare(
+            &self.device,
+            &self.queue,
+            [self.configuration.width, self.configuration.height],
+            self.configuration.format,
+            &view,
+        );
         self.frame_serial = self
             .frame_serial
             .checked_add(1)
@@ -1318,21 +1312,13 @@ impl Renderer {
             [self.configuration.width, self.configuration.height],
         );
         {
-            let color_view = self
-                .post_process_resources
-                .as_ref()
-                .map_or(&view, post_process::PostProcessResources::hdr_view);
-            let color_format = if self.post_process_resources.is_some() {
-                HDR_SCENE_FORMAT
-            } else {
-                self.configuration.format
-            };
             let mut frame = RenderFrame {
                 device: &self.device,
                 device_id: self.device_id,
                 queue: &self.queue,
                 encoder: &mut encoder,
                 timing: timing.slot.as_deref_mut(),
+                color_lut_views,
                 surface_view: color_view,
                 width: self.configuration.width,
                 height: self.configuration.height,
@@ -1349,11 +1335,7 @@ impl Renderer {
             frame.with_surface_pass(LoadOp::Clear(clear.into()), |_| {});
             record(&mut frame);
         }
-        if let (Some(config), Some(resources)) =
-            (self.color_post_process, &self.post_process_resources)
-        {
-            resources.resolve(&mut encoder, &self.device, &view, config);
-        }
+        self.post_process.resolve(&mut encoder, &self.device, &view);
         timing.submit(encoder, &self.queue);
         self.window.pre_present_notify();
         self.queue.present(surface_texture);

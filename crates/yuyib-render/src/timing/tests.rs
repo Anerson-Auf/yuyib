@@ -245,7 +245,7 @@ fn nested_graph_ids_stay_distinct_during_real_hdr_resolve() -> Result<(), Box<dy
                 wgpu::LoadOp::Clear(wgpu::Color::RED),
                 |_| {},
             );
-            post.resolve(frame.encoder, frame.device, frame.surface_view, config);
+            post.resolve(frame.encoder, frame.device, frame.surface_view, None, &[]);
         },
     )?;
     let mut outer = RenderGraph::new();
