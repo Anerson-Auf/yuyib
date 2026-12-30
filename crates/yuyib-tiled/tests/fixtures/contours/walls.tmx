@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.10" orientation="orthogonal" renderorder="right-down" width="0" height="0" tilewidth="16" tileheight="8" infinite="1">
+ <tileset firstgid="1" name="tiles" tilewidth="16" tileheight="8" tilecount="1" columns="1">
+  <image source="atlas.png" width="16" height="8"/>
+ </tileset>
+ <layer id="1" name="ground" width="0" height="0">
+  <data encoding="csv"><chunk x="-3" y="-1" width="2" height="1">1,1</chunk></data>
+ </layer>
+ <objectgroup id="2" name="notes">
+  <object id="1" name="marker" x="0" y="0"><point/></object>
+ </objectgroup>
+ <group id="3" name="building" offsetx="-5.5" offsety="1.5">
+  <group id="4" name="room" offsetx="2" offsety="-4">
+   <objectgroup id="5" name="barriers" offsetx="1.25" offsety="0.25">
+    <object id="2" name="corner" x="-29.75" y="-3.75">
+     <polygon points="0,0 0,12 16,12 16,4 48,4 48,0"/>
+    </object>
+    <object id="3" name="divider" x="34.25" y="-3.75" visible="0">
+     <polyline points="0,0 0,8 16,8"/>
+    </object>
+    <object id="4" name="post" x="-45.75" y="12.25" width="16" height="4"/>
+   </objectgroup>
+  </group>
+ </group>
+</map>

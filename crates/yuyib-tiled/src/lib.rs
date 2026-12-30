@@ -7,6 +7,7 @@ mod chunk_cache;
 #[cfg(feature = "source-import")]
 mod chunks;
 mod collision;
+pub mod contours;
 pub mod cook;
 #[cfg(feature = "source-import")]
 mod encoding;
