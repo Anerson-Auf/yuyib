@@ -325,9 +325,8 @@ impl OffscreenRenderer {
                 label: Some("yuyib offscreen frame"),
             });
         let format = self.color_target_format();
-        let (surface_view, color_lut_views) = self.post_process.prepare(
+        let (surface_view, frame_effects) = self.post_process.prepare(
             &self.device,
-            &self.queue,
             [self.width, self.height],
             OFFSCREEN_COLOR_FORMAT,
             &self.color_view,
@@ -342,7 +341,7 @@ impl OffscreenRenderer {
                 queue: &self.queue,
                 encoder: &mut encoder,
                 timing: timing.slot.as_deref_mut(),
-                color_lut_views,
+                frame_effects,
                 surface_view,
                 width: self.width,
                 height: self.height,
@@ -357,7 +356,7 @@ impl OffscreenRenderer {
             record(&mut frame);
         }
         self.post_process
-            .resolve(&mut encoder, &self.device, &self.color_view);
+            .resolve(&mut encoder, &self.device, &self.queue, &self.color_view);
         if self.viewport_depths.len() > MAX_CACHED_VIEWPORT_DEPTH_ATTACHMENTS {
             self.viewport_depths.clear();
         }

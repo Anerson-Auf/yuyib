@@ -224,17 +224,15 @@ fn query_storage_is_fixed_and_abandoned_encoders_do_not_reserve_slots() -> Resul
 fn nested_graph_ids_stay_distinct_during_real_hdr_resolve() -> Result<(), Box<dyn Error>> {
     let mut gpu = timed(GpuTimingMode::FrameAndGraph)?;
     let config = crate::ColorPostProcess::filmic();
-    let post = gpu.with_raw_gpu(|device, queue| {
-        let post = crate::post_process::PostProcessResources::new(
+    let mut post = gpu.with_raw_gpu(|device, _| {
+        crate::post_process::PostProcessResources::new(
             device,
             512,
             288,
             gpu.color_format(),
             config.bloom(),
             config.fxaa(),
-        );
-        post.write_parameters(queue, config);
-        post
+        )
     });
     let mut inner = RenderGraph::new();
     let inner_id = inner.add_infallible_pass(
@@ -245,7 +243,14 @@ fn nested_graph_ids_stay_distinct_during_real_hdr_resolve() -> Result<(), Box<dy
                 wgpu::LoadOp::Clear(wgpu::Color::RED),
                 |_| {},
             );
-            post.resolve(frame.encoder, frame.device, frame.surface_view, None, &[]);
+            post.resolve(
+                frame.encoder,
+                frame.device,
+                frame.queue,
+                frame.surface_view,
+                config,
+                &crate::post_process::FrameEffects::default(),
+            );
         },
     )?;
     let mut outer = RenderGraph::new();

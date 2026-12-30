@@ -36,8 +36,9 @@ pub use offscreen::{
     OffscreenRenderer, OffscreenRendererInitError,
 };
 pub use post_process::{
-    BLOOM_LEVELS, BloomConfig, ColorGradeConfig, ColorPostProcess, ColorPostProcessError,
-    FxaaConfig, FxaaQuality, HDR_SCENE_FORMAT, MAX_EXPOSURE_EV, MIN_EXPOSURE_EV, ToneMapping,
+    BLOOM_LEVELS, BloomConfig, BloomError, BloomThresholdMode, ColorGradeConfig, ColorPostProcess,
+    ColorPostProcessError, FxaaConfig, FxaaQuality, HDR_SCENE_FORMAT, MAX_BLOOM_METER_SAMPLES,
+    MAX_BLOOM_VIEWS, MAX_EXPOSURE_EV, MIN_EXPOSURE_EV, ToneMapping,
 };
 pub use readback::{
     TEXTURE_READBACK_BYTES_PER_ROW_ALIGNMENT, TextureReadbackError, TextureReadbackFormat,
@@ -667,7 +668,7 @@ pub struct RenderFrame<'frame> {
     queue: &'frame Queue,
     encoder: &'frame mut wgpu::CommandEncoder,
     timing: Option<&'frame mut timing::Slot>,
-    color_lut_views: Option<&'frame mut Vec<color_lut::ViewLut>>,
+    frame_effects: Option<&'frame mut post_process::FrameEffects>,
     surface_view: &'frame wgpu::TextureView,
     width: u32,
     height: u32,
@@ -773,7 +774,7 @@ impl RenderFrame<'_> {
             queue: self.queue,
             encoder: &mut *self.encoder,
             timing: self.timing.as_deref_mut(),
-            color_lut_views: self.color_lut_views.as_deref_mut(),
+            frame_effects: self.frame_effects.as_deref_mut(),
             surface_view: self.surface_view,
             width: self.width,
             height: self.height,
@@ -830,7 +831,7 @@ impl RenderFrame<'_> {
             queue: self.queue,
             encoder: &mut *self.encoder,
             timing: self.timing.as_deref_mut(),
-            color_lut_views: None,
+            frame_effects: None,
             surface_view: target.color_view,
             width: target.size[0],
             height: target.size[1],
@@ -1295,9 +1296,8 @@ impl Renderer {
                 label: Some("yuyib frame"),
             });
         let color_format = self.color_target_format();
-        let (color_view, color_lut_views) = self.post_process.prepare(
+        let (color_view, frame_effects) = self.post_process.prepare(
             &self.device,
-            &self.queue,
             [self.configuration.width, self.configuration.height],
             self.configuration.format,
             &view,
@@ -1318,7 +1318,7 @@ impl Renderer {
                 queue: &self.queue,
                 encoder: &mut encoder,
                 timing: timing.slot.as_deref_mut(),
-                color_lut_views,
+                frame_effects,
                 surface_view: color_view,
                 width: self.configuration.width,
                 height: self.configuration.height,
@@ -1335,7 +1335,8 @@ impl Renderer {
             frame.with_surface_pass(LoadOp::Clear(clear.into()), |_| {});
             record(&mut frame);
         }
-        self.post_process.resolve(&mut encoder, &self.device, &view);
+        self.post_process
+            .resolve(&mut encoder, &self.device, &self.queue, &view);
         timing.submit(encoder, &self.queue);
         self.window.pre_present_notify();
         self.queue.present(surface_texture);

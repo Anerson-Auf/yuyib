@@ -214,7 +214,7 @@ fn surface_srgb_encoding_follows_the_linear_lut() -> Result<(), Box<dyn Error>> 
                 state.set_lut(lut.device_id(), selection)?;
                 let mut encoder =
                     device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-                let (scene, _) = state.prepare(&device, &queue, [7, 5], format, &view);
+                let (scene, _) = state.prepare(&device, [7, 5], format, &view);
                 let input = wgpu::Color {
                     r: 0.25,
                     g: 0.5,
@@ -234,7 +234,7 @@ fn surface_srgb_encoding_follows_the_linear_lut() -> Result<(), Box<dyn Error>> 
                     })],
                     ..Default::default()
                 });
-                state.resolve(&mut encoder, &device, &view);
+                state.resolve(&mut encoder, &device, &queue, &view);
                 queue.submit([encoder.finish()]);
                 let pixels = read_texture_rgba8(
                     &device,

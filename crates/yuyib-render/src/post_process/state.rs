@@ -1,15 +1,29 @@
 //! Both surface types use the same scene target, uniform updates and resolve.
 
 use super::{ColorPostProcess, HDR_SCENE_FORMAT, PostProcessResources};
-use crate::{ColorLutError, GpuColorLut, RenderDeviceId, color_lut::ViewLut};
+use crate::{ColorLutError, GpuColorLut, RenderDeviceId, RenderViewport, color_lut::ViewLut};
 use wgpu::{CommandEncoder, Device, Queue, TextureFormat, TextureView};
 
 #[derive(Default)]
 pub(crate) struct PostProcessState {
     pub(crate) config: Option<ColorPostProcess>,
     resources: Option<PostProcessResources>,
-    lut: Option<GpuColorLut>,
-    views: Vec<ViewLut>,
+    effects: FrameEffects,
+}
+
+#[derive(Default)]
+pub(crate) struct FrameEffects {
+    pub(super) lut: Option<GpuColorLut>,
+    pub(crate) lut_views: Vec<ViewLut>,
+    pub(super) bloom_enabled: bool,
+    pub(super) bloom_views: Vec<RenderViewport>,
+}
+
+impl FrameEffects {
+    fn clear_views(&mut self) {
+        self.bloom_views.clear();
+        self.lut_views.clear();
+    }
 }
 
 impl PostProcessState {
@@ -27,14 +41,14 @@ impl PostProcessState {
             self.invalidate_targets();
         }
         if config.is_none() {
-            self.lut = None;
+            self.effects.lut = None;
         }
         self.config = config;
     }
 
     pub(crate) fn invalidate_targets(&mut self) {
         self.resources = None;
-        self.views.clear();
+        self.effects.clear_views();
     }
 
     pub(crate) fn set_lut(
@@ -48,22 +62,21 @@ impl PostProcessState {
             }
             lut.check_device(device_id)?;
         }
-        self.lut = lut.cloned();
+        self.effects.lut = lut.cloned();
         Ok(())
     }
 
     pub(crate) fn prepare<'a>(
         &'a mut self,
         device: &Device,
-        queue: &Queue,
         [width, height]: [u32; 2],
         format: TextureFormat,
         output: &'a TextureView,
-    ) -> (&'a TextureView, Option<&'a mut Vec<ViewLut>>) {
+    ) -> (&'a TextureView, Option<&'a mut FrameEffects>) {
         let Some(config) = self.config else {
             return (output, None);
         };
-        self.views.clear();
+        self.effects.clear_views();
         let bloom = config.bloom();
         let fxaa = config.fxaa();
         if self
@@ -76,19 +89,20 @@ impl PostProcessState {
         let resources = self.resources.get_or_insert_with(|| {
             PostProcessResources::new(device, width, height, format, bloom, fxaa)
         });
-        resources.write_parameters(queue, config);
-        (resources.hdr_view(), Some(&mut self.views))
+        self.effects.bloom_enabled = bloom.is_some();
+        (resources.hdr_view(), Some(&mut self.effects))
     }
 
     pub(crate) fn resolve(
         &mut self,
         encoder: &mut CommandEncoder,
         device: &Device,
+        queue: &Queue,
         output: &TextureView,
     ) {
-        if let Some(resources) = &self.resources {
-            resources.resolve(encoder, device, output, self.lut.as_ref(), &self.views);
-            self.views.clear();
+        if let (Some(resources), Some(config)) = (&mut self.resources, self.config) {
+            resources.resolve(encoder, device, queue, output, config, &self.effects);
+            self.effects.clear_views();
         }
     }
 }

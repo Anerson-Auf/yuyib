@@ -143,7 +143,7 @@ pub(crate) struct ViewLut {
 impl RenderFrame<'_> {
     /// Overrides the global LUT in this viewport for one frame. Pass `None` to
     /// bypass the LUT here. Later rectangles win in overlaps. Each reads the
-    /// original scene. Bloom and FXAA remain frame-wide.
+    /// original scene. Use [`RenderFrame::add_bloom_view`] to isolate bloom.
     ///
     /// # Errors
     ///
@@ -151,8 +151,9 @@ impl RenderFrame<'_> {
     /// than [`MAX_COLOR_LUT_VIEWS`] overrides. Earlier overrides stay intact.
     pub fn set_view_color_lut(&mut self, lut: Option<&GpuColorLut>) -> Result<(), ColorLutError> {
         let views = self
-            .color_lut_views
+            .frame_effects
             .as_deref_mut()
+            .map(|effects| &mut effects.lut_views)
             .ok_or(ColorLutError::PostProcessDisabled)?;
         if let Some(lut) = lut {
             lut.check_device(self.device_id)?;
