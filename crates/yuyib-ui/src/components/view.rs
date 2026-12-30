@@ -54,10 +54,11 @@ impl<A> ViewLayer<A> {
     pub(super) fn build(
         element: Element<A>,
         size: Size,
-        input: UiInputState,
+        mut input: UiInputState,
     ) -> Result<Self, UiError> {
         let (tree, actions) = element.build()?;
         let layout = layout_with_input_state(&tree, size, &input)?;
+        input.reconcile_lists(&layout);
         Ok(Self {
             tree,
             actions,
@@ -375,7 +376,7 @@ impl<V: View> ViewState<V> {
     ///
     /// # Errors
     ///
-    /// Returns a failed menu layout or tab update.
+    /// Returns a failed menu layout, keyed list rebuild or tab update.
     pub fn navigate(&mut self, key: Navigation) -> Result<bool, UiError> {
         if key == Navigation::Escape {
             return Ok(self.dismiss());
@@ -414,6 +415,9 @@ impl<V: View> ViewState<V> {
                 }
             }
             return Ok(true);
+        }
+        if let Some(list) = self.base.focused_list(current) {
+            return self.navigate_list(list, key);
         }
         if !visible(&self.base.layout, current) {
             return Ok(false);

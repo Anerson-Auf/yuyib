@@ -39,14 +39,23 @@ impl UiInputState {
     /// For an ordinary scroll keep the state instead. A temporarily unmounted
     /// row can then regain focus by key when it reappears.
     pub fn reconcile(&mut self, layout: &UiLayout) {
+        self.reconcile_lists(layout);
         self.reconcile_controls(layout);
         self.scroll_offsets
             .retain(|id, _| layout.bounds.contains_key(id));
     }
 
+    pub(super) fn reconcile_lists(&mut self, layout: &UiLayout) {
+        self.keyed_lists.retain(|id, _| {
+            layout.bounds.contains_key(id) && layout.bounds.contains_key(&id.child("content"))
+        });
+    }
+
     pub(super) fn reconcile_controls(&mut self, layout: &UiLayout) {
         let enabled = |id: &WidgetId| layout.interactive.contains(id);
-        self.focused = self.focused.filter(enabled);
+        self.focused = self
+            .focused
+            .filter(|id| enabled(id) || self.keyed_lists.values().any(|list| list.suspended(*id)));
         self.pressed = self.pressed.filter(enabled);
         self.hovered = self.hovered.filter(enabled);
         self.scroll_drag = self

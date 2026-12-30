@@ -1138,6 +1138,7 @@ pub struct UiInputState {
     pressed: Option<WidgetId>,
     focused: Option<WidgetId>,
     scroll_offsets: BTreeMap<WidgetId, u32>,
+    keyed_lists: BTreeMap<WidgetId, components::MountedList>,
     scroll_drag: Option<ScrollThumbDrag>,
     inertia: Option<UiScrollInertia>,
     motion: Option<scroll_motion::Motion>,
@@ -2126,6 +2127,22 @@ pub fn handle_keyboard_input(
 pub enum UiError {
     /// Duplicate stable identifier.
     DuplicateWidgetId(WidgetId),
+    /// The stable order and the list geometry disagree on the row count.
+    ListLength {
+        /// Scroll view being built.
+        list: WidgetId,
+        /// Number of rows in the geometry.
+        expected: usize,
+        /// Number of stable keys supplied.
+        actual: usize,
+    },
+    /// A keyed row must be an enabled control with its record's ID.
+    InvalidListRow {
+        /// Required root widget ID.
+        expected: WidgetId,
+        /// ID supplied by the row builder.
+        actual: WidgetId,
+    },
     /// Non-container has children.
     NonContainerHasChildren(WidgetId),
     /// Widget limit exceeded.
@@ -2152,6 +2169,26 @@ impl std::fmt::Display for UiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DuplicateWidgetId(id) => write!(f, "duplicate UI widget ID {}", id.get()),
+            Self::ListLength {
+                list,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "UI list {} expects {expected} keys, got {actual}",
+                list.get()
+            ),
+            Self::InvalidListRow { expected, actual } if expected == actual => write!(
+                f,
+                "UI list row {} must be enabled and interactive",
+                expected.get()
+            ),
+            Self::InvalidListRow { expected, actual } => write!(
+                f,
+                "expected enabled interactive UI row {}, got widget {}",
+                expected.get(),
+                actual.get()
+            ),
             Self::NonContainerHasChildren(id) => {
                 write!(f, "non-container UI widget {} has children", id.get())
             }
