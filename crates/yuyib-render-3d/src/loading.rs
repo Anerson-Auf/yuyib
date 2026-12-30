@@ -2,6 +2,7 @@
 
 use std::{collections::HashSet, error::Error, fmt, path::Path, path::PathBuf, sync::Arc};
 
+use yuyib_2d::Texture;
 use yuyib_assets::{
     AssetLoadFailure, AssetLoadId, AssetLoadQueue, AssetLoadState, AssetLoadSubmitError,
     AssetLoadTakeError, Assets, CookCache, ImportDiagnostic, ImportError as RegistryImportError,
@@ -16,23 +17,24 @@ use yuyib_game_3d::{
     register_computed_model_bounds_3d, scene_bounds_3d,
 };
 use yuyib_gltf::{
-    GltfAssetImporter, ImportOptions, ImportedAsset, ImportedScene, NodeIndex,
-    import_scene_bytes_cached_at,
+    GltfAssetImporter, ImportOptions, ImportPolicy, ImportedAsset, ImportedScene, MeshSplitLimits,
+    MeshSplitReport, NodeIndex, StaticMeshSplitError, import_scene_bytes_cached_at,
 };
 use yuyib_model::{Model, ModelHandle, ModelMaterialPolicy, ModelMaterialPolicyError};
 use yuyib_model_assets::{
     ModelTextureBindings, ModelTextureLoadError, ModelTextureLoader, ModelTextureLoaderInitError,
     PreparedModelTextures,
 };
-use yuyib_2d::Texture;
 use yuyib_render_texture::TextureCache;
-use yuyib_scene::{SceneSelection, SceneSpawnError, SpawnedScene, spawn_scene};
+use yuyib_scene::{
+    SceneSelection, SceneSpawnError, SpawnedScene, spawn_scene, spawn_scene_with_model,
+};
 use yuyib_tasks::{TaskPool, TaskPoolConfig, TaskPoolCreateError};
 
 use crate::{
     Camera3d, DepthLoad, Game3dScene, Game3dSceneError, Game3dSceneStats, Game3dShading,
-    ModelUploadBudget3d, ModelUploadProgress3d, SkeletalTextureResources,
-    SkeletalVisibilityMask3d, TexturedSkeletalSceneRenderError, TexturedSkeletalSceneRenderer3d,
+    ModelUploadBudget3d, ModelUploadProgress3d, SkeletalTextureResources, SkeletalVisibilityMask3d,
+    TexturedSkeletalSceneRenderError, TexturedSkeletalSceneRenderer3d,
     TexturedSkeletalSceneUploadError,
 };
 use yuyib_gltf::AnimationSnapshot;
@@ -49,6 +51,7 @@ pub struct GltfSceneLoadConfig {
     semantic_collision: GltfSceneCollisionConfig3d,
     prepare_textures: bool,
     material_policy: Option<ModelMaterialPolicy>,
+    static_mesh_split: Option<MeshSplitLimits>,
     cook_cache: Option<CookCache>,
 }
 
@@ -120,11 +123,18 @@ impl GltfSceneLoadConfig {
         self
     }
 
-    /// Enables the M3 disk cook cache for imported glTF assets.
+    #[doc = include_str!("loading/static_split.md")]
+    #[must_use]
+    pub const fn with_static_mesh_split(mut self, limits: MeshSplitLimits) -> Self {
+        self.static_mesh_split = Some(limits);
+        self
+    }
+
+    /// Включает дисковый кэш импортированного glTF.
     ///
-    /// On a cache hit the worker skips glTF parse and reconstructs
-    /// [`ImportedAsset`] from the cooked blob. Cached hits currently carry an
-    /// empty import report (see `yuyib_gltf::import_scene_bytes_cached`).
+    /// При попадании в кэш загрузчик восстанавливает [`ImportedAsset`] вместе
+    /// с отчётом импорта. Политика материалов и разбиение применяются заново
+    /// после чтения и не входят в ключ кэша.
     #[must_use]
     pub fn with_cook_cache(mut self, cache: CookCache) -> Self {
         self.cook_cache = Some(cache);
@@ -143,6 +153,7 @@ impl Default for GltfSceneLoadConfig {
             semantic_collision: GltfSceneCollisionConfig3d::default(),
             prepare_textures: true,
             material_policy: None,
+            static_mesh_split: None,
             cook_cache: None,
         }
     }
@@ -626,6 +637,10 @@ impl GltfSceneLoad {
             .semantic_collision
             .validate()
             .map_err(GltfSceneLoadStartError::SemanticCollisionConfig)?;
+        if config.static_mesh_split.is_some() && config.import.policy == ImportPolicy::StaticPreview
+        {
+            return Err(GltfSceneLoadStartError::StaticPreviewWithSplit);
+        }
         let path = path.as_ref().to_owned();
         let asset_root = path
             .parent()
@@ -658,7 +673,7 @@ impl GltfSceneLoad {
                         maximum: max_source_bytes,
                     }));
                 }
-                let (imported, mut diagnostics) = if let Some(cache) = config.cook_cache.as_ref() {
+                let (mut imported, mut diagnostics) = if let Some(cache) = config.cook_cache.as_ref() {
                     let (imported, cache_hit) = import_scene_bytes_cached_at(
                         &bytes,
                         &asset_root,
@@ -688,22 +703,19 @@ impl GltfSceneLoad {
                         .map_err(GltfSceneLoadError::Import)?;
                     (imported_result.asset, imported_result.diagnostics)
                 };
+                drop(bytes);
                 reporter.advance(1);
 
                 let mut world = World::new();
                 let mut models = Assets::<Model>::new();
-                let spawned = spawn_scene(&mut world, &mut models, &imported, config.selection)
-                    .map_err(GltfSceneLoadError::Spawn)?;
+                let (spawned, static_mesh_split) = spawn_loaded_scene(
+                    &mut world,
+                    &mut models,
+                    &mut imported,
+                    &config,
+                    &mut diagnostics,
+                )?;
                 let model = spawned.model();
-                if let Some(policy) = &config.material_policy {
-                    let edited = models
-                        .get_mut(model)
-                        .ok_or(GltfSceneLoadError::MissingModel(model))?;
-                    let report = policy
-                        .apply(edited)
-                        .map_err(GltfSceneLoadError::MaterialPolicy)?;
-                    diagnostics.extend(report.into_diagnostics());
-                }
                 reporter.advance(1);
 
                 let bounds =
@@ -766,6 +778,7 @@ impl GltfSceneLoad {
                     prepared_textures,
                     skeletal_prepared,
                     imported_scene: imported.scene,
+                    static_mesh_split,
                     diagnostics,
                     gpu_ready: false,
                     publication_started: false,
@@ -833,6 +846,58 @@ impl GltfSceneLoad {
     pub fn worker_count(&self) -> usize {
         self.pool.config().workers()
     }
+}
+
+fn spawn_loaded_scene(
+    world: &mut World,
+    models: &mut Assets<Model>,
+    imported: &mut ImportedAsset,
+    config: &GltfSceneLoadConfig,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) -> Result<(SpawnedScene, Option<Box<MeshSplitReport>>), GltfSceneLoadError> {
+    let mut apply_policy = |policy: &ModelMaterialPolicy, model: &mut Model| {
+        let report = policy
+            .apply(model)
+            .map_err(GltfSceneLoadError::MaterialPolicy)?;
+        diagnostics.extend(report.into_diagnostics());
+        Ok::<_, GltfSceneLoadError>(())
+    };
+    let Some(limits) = config.static_mesh_split else {
+        let spawned = spawn_scene(world, models, imported, config.selection)
+            .map_err(GltfSceneLoadError::Spawn)?;
+        if let Some(policy) = &config.material_policy {
+            let model = models
+                .get_mut(spawned.model())
+                .ok_or(GltfSceneLoadError::MissingModel(spawned.model()))?;
+            apply_policy(policy, model)?;
+        }
+        return Ok((spawned, None));
+    };
+
+    // Правила с индексами относятся к исходным примитивам. Каждая часть
+    // наследует готовую привязку, в том числе для селекторов коллизий.
+    if let Some(policy) = &config.material_policy {
+        apply_policy(policy, &mut imported.model)?;
+    }
+    let report = imported
+        .split_static_primitives(limits)
+        .map_err(GltfSceneLoadError::StaticMeshSplit)?;
+    let peak = report.parts().iter().map(|p| p.bytes).max().unwrap_or(0);
+    diagnostics.push(ImportDiagnostic {
+        code: "gltf-static-mesh-split".to_owned(),
+        message: format!(
+            "{} source primitives, {} parts, {} geometry bytes, {} bytes in largest part, {} duplicate vertices",
+            report.source_primitives, report.parts().len(), report.output_bytes, peak,
+            report.duplicate_vertices
+        ),
+        severity: yuyib_assets::ImportDiagnosticSeverity::Info,
+    });
+
+    // Узлам нужен один общий дескриптор. Передаём большие буферы без клонирования.
+    let model = models.insert(std::mem::take(&mut imported.model));
+    let spawned = spawn_scene_with_model(world, model, imported, config.selection)
+        .map_err(GltfSceneLoadError::Spawn)?;
+    Ok((spawned, Some(Box::new(report))))
 }
 
 fn build_semantic_scene_colliders(
@@ -990,6 +1055,7 @@ pub struct LoadedGltfScene {
     /// Independent worker-prepared textures for skeletal animation preview.
     skeletal_prepared: Option<PreparedModelTextures>,
     imported_scene: ImportedScene,
+    static_mesh_split: Option<Box<MeshSplitReport>>,
     diagnostics: Vec<ImportDiagnostic>,
     gpu_ready: bool,
     publication_started: bool,
@@ -1117,7 +1183,17 @@ impl LoadedGltfScene {
         Ok(())
     }
 
-    /// Importer and material-policy diagnostics retained with the scene.
+    /// Отчёт о разбиении при загрузке. Без заданных лимитов возвращает `None`.
+    ///
+    /// [`MeshSplitReport::parts_for`] принимает исходный адрес. Для ручных
+    /// правок загруженной модели используйте поле `output` соответствующих
+    /// частей. [`MeshSplitReport::part`] возвращает обратное соответствие.
+    #[must_use]
+    pub fn static_mesh_split(&self) -> Option<&MeshSplitReport> {
+        self.static_mesh_split.as_deref()
+    }
+
+    /// Диагностика импорта, кэша, материалов и разбиения модели.
     #[must_use]
     pub fn diagnostics(&self) -> &[ImportDiagnostic] {
         &self.diagnostics
@@ -1720,6 +1796,8 @@ pub enum GltfSceneLoadStartError {
     ImporterRegistryConfig(ImporterRegistryConfigError),
     /// Semantic collision layers or limits are invalid.
     SemanticCollisionConfig(GltfSceneCollisionConfigError3d),
+    /// Предпросмотр отбрасывает сведения о скелете до проверки геометрии.
+    StaticPreviewWithSplit,
     /// External texture root is missing or invalid.
     TextureLoader(ModelTextureLoaderInitError),
     /// Worker threads could not be created.
@@ -1737,6 +1815,8 @@ impl fmt::Display for GltfSceneLoadStartError {
             Self::SemanticCollisionConfig(error) => {
                 write!(formatter, "invalid semantic collision config: {error}")
             }
+            Self::StaticPreviewWithSplit => formatter
+                .write_str("static mesh split cannot verify rigging discarded by StaticPreview"),
             Self::TextureLoader(error) => {
                 write!(formatter, "cannot create texture resolver: {error}")
             }
@@ -1751,6 +1831,7 @@ impl Error for GltfSceneLoadStartError {
         match self {
             Self::ImporterRegistryConfig(error) => Some(error),
             Self::SemanticCollisionConfig(error) => Some(error),
+            Self::StaticPreviewWithSplit => None,
             Self::TextureLoader(error) => Some(error),
             Self::TaskPool(error) => Some(error),
             Self::Submit(error) => Some(error),
@@ -1776,6 +1857,8 @@ pub enum GltfSceneLoadError {
     Import(RegistryImportError),
     /// Disk cook cache lookup, encode, or decode failed.
     Cook(String),
+    /// Вся сцена отклонена до создания узлов и публикации модели.
+    StaticMeshSplit(StaticMeshSplitError),
     /// Selected scene could not be represented in ECS.
     Spawn(SceneSpawnError),
     /// Scene bounds could not be calculated.
@@ -1827,6 +1910,7 @@ impl fmt::Display for GltfSceneLoadError {
             }
             Self::Import(error) => write!(formatter, "cannot import glTF scene: {error}"),
             Self::Cook(message) => write!(formatter, "glTF cook cache failed: {message}"),
+            Self::StaticMeshSplit(error) => write!(formatter, "cannot split static mesh: {error}"),
             Self::Spawn(error) => write!(formatter, "cannot spawn glTF scene: {error}"),
             Self::Bounds(error) => write!(formatter, "cannot calculate scene bounds: {error}"),
             Self::ModelBounds(error) => {
@@ -1868,6 +1952,7 @@ impl Error for GltfSceneLoadError {
             Self::RegisterImporter(error) => Some(error),
             Self::Import(error) => Some(error),
             Self::Cook(_) => None,
+            Self::StaticMeshSplit(error) => Some(error),
             Self::Spawn(error) => Some(error),
             Self::Bounds(error) => Some(error),
             Self::ModelBounds(error) => Some(error),
@@ -1910,6 +1995,9 @@ impl Error for LoadedGltfSceneRenderError {
 }
 
 #[cfg(test)]
+mod split_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1923,6 +2011,10 @@ mod tests {
             binary.extend(position.into_iter().flat_map(f32::to_le_bytes));
         }
         let json = br#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"street_level","children":[1]},{"name":"road_node","mesh":0}],"buffers":[{"byteLength":44}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":6},{"buffer":0,"byteOffset":8,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5123,"count":3,"type":"SCALAR"},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],"materials":[{"name":"road_surface"}],"meshes":[{"name":"road_mesh","primitives":[{"attributes":{"POSITION":1},"indices":0,"material":0}]}]}"#;
+        glb(json, binary)
+    }
+
+    pub(super) fn glb(json: &[u8], mut binary: Vec<u8>) -> Vec<u8> {
         let mut padded_json = json.to_vec();
         while !padded_json.len().is_multiple_of(4) {
             padded_json.push(b' ');

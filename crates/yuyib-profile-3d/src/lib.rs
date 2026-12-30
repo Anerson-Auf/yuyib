@@ -49,6 +49,7 @@ use yuyib_character_3d::{
     CharacterControllerStep3d, CharacterInput3d, CharacterSpawnOptions3d, CharacterSpawnReport3d,
 };
 use yuyib_game_3d::StaticSceneCollider3d;
+use yuyib_gltf::{MeshSplitLimits, MeshSplitReport};
 use yuyib_model_assets::ModelTextureLoaderInitError;
 use yuyib_physics::TriangleMesh3d;
 use yuyib_render::RenderFrame;
@@ -101,6 +102,42 @@ impl Game3dProfileConfig {
     #[must_use]
     pub fn with_load(mut self, load: GltfSceneLoadConfig) -> Self {
         self.load = load;
+        self
+    }
+
+    /// Включает [разбиение статических мешей](GltfSceneLoadConfig::with_static_mesh_split)
+    /// в текущей конфигурации загрузчика. Если нужна собственная конфигурация,
+    /// передайте её через [`Self::with_load`] перед этим вызовом.
+    ///
+    /// ```no_run
+    /// use std::{path::Path, time::Duration};
+    /// use yuyib_gltf::MeshSplitLimits;
+    /// use yuyib_model::MeshPrimitiveRef;
+    /// use yuyib_profile_3d::{Game3dProfile, Game3dProfileConfig};
+    ///
+    /// # fn load(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = Game3dProfileConfig::new(root).with_static_mesh_split(MeshSplitLimits {
+    ///     max_bytes_per_part: 1024 * 1024,
+    ///     ..Default::default()
+    /// });
+    /// let mut profile = Game3dProfile::new(config)?;
+    /// profile.start_gltf(root.join("grid.glb"))?;
+    /// profile.wait_ready(Duration::from_secs(30))?;
+    /// if let Some(report) = profile.static_mesh_split() {
+    ///     for part in report.parts_for(MeshPrimitiveRef::mesh(0)) {
+    ///         println!("{:?} {:?} {} bytes", part.output, part.triangles, part.bytes);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// В цикле приложения проверяйте [`Game3dProfile::poll`] вместо ожидания.
+    /// После загрузки задайте бюджет в [`Game3dProfile::prepare_for_frame`].
+    /// Пример `streamed_split` сверяет загрузку из файла и кэша с отрисовкой.
+    #[must_use]
+    pub fn with_static_mesh_split(mut self, limits: MeshSplitLimits) -> Self {
+        self.load = self.load.with_static_mesh_split(limits);
         self
     }
 
@@ -160,9 +197,8 @@ impl Game3dProfile {
     /// Returns [`Game3dProfileError`] when the task pool, environment, or scene
     /// cannot be created.
     pub fn new(config: Game3dProfileConfig) -> Result<Self, Game3dProfileError> {
-        let task_pool = Arc::new(
-            TaskPool::new(config.task_pool).map_err(Game3dProfileError::TaskPool)?,
-        );
+        let task_pool =
+            Arc::new(TaskPool::new(config.task_pool).map_err(Game3dProfileError::TaskPool)?);
         // `task_pool` is Copy; config is still fully usable below.
         Self::with_shared_pool(task_pool, config)
     }
@@ -244,8 +280,9 @@ impl Game3dProfile {
     pub fn start_gltf(&mut self, path: impl AsRef<Path>) -> Result<(), Game3dProfileError> {
         self.loaded = None;
         self.last_failure = None;
-        let loading = GltfSceneLoad::start_on(path, self.load_config.clone(), Arc::clone(&self.task_pool))
-            .map_err(Game3dProfileError::LoadStart)?;
+        let loading =
+            GltfSceneLoad::start_on(path, self.load_config.clone(), Arc::clone(&self.task_pool))
+                .map_err(Game3dProfileError::LoadStart)?;
         self.loading = Some(loading);
         Ok(())
     }
@@ -267,6 +304,11 @@ impl Game3dProfile {
         match progress.stage {
             GltfSceneLoadStage::Ready => match loading.take_ready() {
                 Ok(scene) => {
+                    // Дескриптор из нового хранилища может совпасть со старым,
+                    // даже если предыдущую сцену уже забрали через take_loaded.
+                    if scene.static_mesh_split().is_some() {
+                        self.scene.invalidate_model(scene.model());
+                    }
                     self.loaded = Some(scene);
                     self.loading = None;
                     Game3dProfileStatus::Ready
@@ -279,17 +321,16 @@ impl Game3dProfile {
                 }
             },
             GltfSceneLoadStage::Failed => {
-                let message = loading.failure().map_or_else(
-                    || "glTF scene load failed".to_owned(),
-                    ToString::to_string,
-                );
+                let message = loading
+                    .failure()
+                    .map_or_else(|| "glTF scene load failed".to_owned(), ToString::to_string);
                 self.last_failure = Some(message.clone());
                 self.loading = None;
                 Game3dProfileStatus::Failed { message }
             }
-            GltfSceneLoadStage::Queued | GltfSceneLoadStage::Reading | GltfSceneLoadStage::Processing => {
-                Game3dProfileStatus::Loading { progress }
-            }
+            GltfSceneLoadStage::Queued
+            | GltfSceneLoadStage::Reading
+            | GltfSceneLoadStage::Processing => Game3dProfileStatus::Loading { progress },
             GltfSceneLoadStage::Taken => Game3dProfileStatus::Idle,
         }
     }
@@ -307,10 +348,7 @@ impl Game3dProfile {
         loop {
             match self.poll() {
                 Game3dProfileStatus::Ready => {
-                    return self
-                        .loaded
-                        .as_ref()
-                        .ok_or(Game3dProfileError::NotReady);
+                    return self.loaded.as_ref().ok_or(Game3dProfileError::NotReady);
                 }
                 Game3dProfileStatus::Failed { message } => {
                     return Err(Game3dProfileError::LoadFailed { message });
@@ -357,6 +395,13 @@ impl Game3dProfile {
     /// Takes ownership of the loaded scene, leaving the profile Idle.
     pub fn take_loaded(&mut self) -> Option<LoadedGltfScene> {
         self.loaded.take()
+    }
+
+    /// Сводка и соответствие частей исходным примитивам готовой сцены.
+    /// Возвращает `None` до завершения загрузки и без разбиения.
+    #[must_use]
+    pub fn static_mesh_split(&self) -> Option<&MeshSplitReport> {
+        self.loaded()?.static_mesh_split()
     }
 
     /// Looks up a semantic collider layer on the loaded scene.

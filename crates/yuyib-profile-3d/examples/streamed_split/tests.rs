@@ -1,0 +1,98 @@
+use super::*;
+
+#[test]
+fn cache_keeps_the_source_and_recovery_replaces_the_report() -> Result {
+    let dir = fixture()?;
+    let path = dir.0.join("grid.glb");
+    fs::write(&path, grid::glb(2)?)?;
+    let cache = CookCache::new(dir.0.join("cache"));
+    let base = Game3dProfileConfig::new(&dir.0)
+        .with_load(GltfSceneLoadConfig::default().with_cook_cache(cache));
+    let limits = MeshSplitLimits {
+        max_indices_per_part: 6,
+        ..Default::default()
+    };
+    let mut profile = Game3dProfile::new(base.clone().with_static_mesh_split(limits))?;
+    profile.start_gltf(&path)?;
+    profile.wait_ready(TIMEOUT)?;
+    let split = profile.take_loaded().unwrap();
+    assert_eq!(split.static_mesh_split().unwrap().parts().len(), 4);
+    assert!(profile.static_mesh_split().is_none());
+    let mut plain = Game3dProfile::new(base.clone())?;
+    plain.start_gltf(&path)?;
+    let scene = plain.wait_ready(TIMEOUT)?;
+    assert!(
+        scene
+            .diagnostics()
+            .iter()
+            .any(|d| d.code == "gltf-cook-cache-hit")
+    );
+    assert!(scene.static_mesh_split().is_none());
+    assert_eq!(
+        scene.models().get(scene.model()).unwrap().meshes()[0]
+            .primitives()
+            .len(),
+        1
+    );
+
+    let mut limited = Game3dProfile::new(base.with_static_mesh_split(MeshSplitLimits {
+        max_parts: 1,
+        ..limits
+    }))?;
+    limited.start_gltf(&path)?;
+    assert!(matches!(limited.wait_ready(TIMEOUT),
+        Err(Game3dProfileError::LoadFailed { message }) if message.contains("max_parts")));
+    assert!(limited.loaded().is_none());
+    fs::write(&path, grid::glb(1)?)?;
+    limited.start_gltf(&path)?;
+    limited.wait_ready(TIMEOUT)?;
+    let parts = limited.static_mesh_split().unwrap().parts();
+    assert_eq!(parts.len(), 1);
+    assert!(!parts[0].remapped);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native GPU"]
+fn restart_does_not_inherit_partial_or_resident_geometry() -> Result {
+    let dir = fixture()?;
+    let path = dir.0.join("grid.glb");
+    let mut target = OffscreenRenderer::new(32, 32)?;
+    for shading in [Game3dShading::Lambert, Game3dShading::Pbr] {
+        let config = Game3dProfileConfig::new(&dir.0)
+            .with_scene(Game3dSceneConfig::default().with_shading(shading))
+            .with_load(GltfSceneLoadConfig::default().with_texture_preparation(false))
+            .with_static_mesh_split(MeshSplitLimits {
+                max_indices_per_part: 3,
+                ..Default::default()
+            });
+        let mut profile = Game3dProfile::new(config)?;
+        for (cells, frames) in [(1, 1), (2, 8), (1, 2)] {
+            fs::write(&path, grid::glb(cells)?)?;
+            profile.start_gltf(&path)?;
+            assert!(profile.static_mesh_split().is_none());
+            profile.wait_ready(TIMEOUT)?;
+            let parts = usize::from(cells).pow(2) * 2;
+            assert_eq!(profile.static_mesh_split().unwrap().parts().len(), parts);
+            for current in 1..=frames {
+                let mut step = None;
+                target.render_frame(yuyib_render::ClearColor::linear(0., 0., 0., 1.), |frame| {
+                    step = Some(profile.prepare_for_frame(frame, gpu::BUDGET));
+                });
+                let progress = step.unwrap()?;
+                assert_eq!(
+                    (progress.completed_primitives, progress.total_primitives),
+                    (current, parts),
+                    "{shading:?}, {cells}x{cells}"
+                );
+                assert_eq!(progress.ready, current == parts);
+            }
+            if cells == 2 {
+                let taken = profile.take_loaded().unwrap();
+                assert!(profile.static_mesh_split().is_none());
+                assert_eq!(taken.static_mesh_split().unwrap().parts().len(), parts);
+            }
+        }
+    }
+    Ok(())
+}
