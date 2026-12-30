@@ -429,7 +429,7 @@ impl<V: View> ViewState<V> {
         layer.input.focus(&layer.layout, id)
     }
 
-    pub(super) fn focus_list_row(
+    pub(super) fn commit_list_focus(
         &mut self,
         list: WidgetId,
         id: WidgetId,

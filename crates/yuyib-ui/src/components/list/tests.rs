@@ -397,6 +397,138 @@ fn clipped_panel(scrollable: bool) -> ViewState<Panel> {
 }
 
 #[test]
+fn focus_by_key_reaches_an_unmounted_record_in_one_revision() {
+    let mut view = screen(order(0..120_001));
+    let row = key(95_831);
+    assert!(!view.focus(row));
+    assert_eq!(view.active().layout().bounds(row), None);
+    let revision = view.revision();
+    assert!(view.focus_list_row(LIST, row).unwrap());
+    assert_eq!(view.revision(), revision + 1);
+    assert_eq!(view.model().activated, None);
+    assert_eq!(offset(&view), 95_832 * 24 - SIZE.height);
+    let focused = view
+        .active()
+        .visible_list_rows(LIST)
+        .find(|r| r.focused)
+        .unwrap();
+    assert_eq!(
+        (focused.id, focused.index, focused.count),
+        (row, 95_831, 120_001)
+    );
+    assert_eq!(focused.bounds.size.height, 24);
+    assert!(view.active().layout().paint_order().len() <= 10);
+    assert!(view.focus_list_row(LIST, row).unwrap());
+    assert_eq!(view.revision(), revision + 1);
+
+    view.update(|m| m.keys = order((0..120_001).rev())).unwrap();
+    assert!(view.navigate(Navigation::Home).unwrap());
+    assert!(view.focus_list_row(LIST, row).unwrap());
+    assert_eq!(offset(&view), 24_170 * 24 - SIZE.height);
+    press(&mut view, KeyboardInput::Enter);
+    assert_eq!(view.model().activated, Some(row));
+}
+
+#[test]
+fn focus_by_key_rejects_filtered_hidden_or_invalid_rows_without_losing_state() {
+    let mut view = screen(order(0..100));
+    view.update(|m| m.keys = order((0..100).step_by(2)))
+        .unwrap();
+    assert!(view.focus(key(2)));
+    view.update(|m| m.disabled = Some(key(80))).unwrap();
+    let input = view.active().input().clone();
+    let revision = view.revision();
+    assert!(!view.focus_list_row(LIST, key(3)).unwrap());
+    assert!(!view.focus_list_row(ROOT, key(80)).unwrap());
+    assert_eq!(
+        view.focus_list_row(LIST, key(80)),
+        Err(UiError::InvalidListRow {
+            expected: key(80),
+            actual: key(80),
+        })
+    );
+    assert_eq!(view.active().input(), &input);
+    assert_eq!(view.revision(), revision);
+    view.resize(Size::new(0, 0)).unwrap();
+    assert!(!view.focus_list_row(LIST, key(80)).unwrap());
+    view.resize(SIZE).unwrap();
+    assert_eq!(focused(&view), Some(key(2)));
+    view.update(|m| m.keys = ListKeys::default()).unwrap();
+    assert!(!view.focus_list_row(LIST, key(2)).unwrap());
+}
+
+#[test]
+fn focus_by_key_cancels_pending_click_and_motion_only_when_accepted() {
+    let mut view = screen(order(0..200));
+    let point = Point::new(8, 28);
+    view.route::<UiError>(|tree, layout, input| {
+        Ok(vec![handle_input(
+            tree,
+            layout,
+            input,
+            PointerInput::PrimaryDown(point),
+        )?])
+    })
+    .unwrap();
+    assert!(!view.focus_list_row(LIST, key(200)).unwrap());
+    assert_eq!(view.active().input().pressed(), Some(key(1)));
+    assert!(view.focus_list_row(LIST, key(99)).unwrap());
+    assert_eq!(view.active().input().pressed(), None);
+    view.route::<UiError>(|tree, layout, input| {
+        Ok(vec![handle_input(
+            tree,
+            layout,
+            input,
+            PointerInput::PrimaryUp(point),
+        )?])
+    })
+    .unwrap();
+    assert_eq!(view.model().activated, None);
+
+    view.set_scroll_inertia(Some(crate::UiScrollInertia::default()));
+    wheel(&mut view, 23);
+    assert!(!view.focus_list_row(LIST, key(200)).unwrap());
+    assert_eq!(view.active().input().scroll_inertia_target(), Some(LIST));
+    assert!(view.focus_list_row(LIST, key(17)).unwrap());
+    assert_eq!(view.active().input().scroll_inertia_target(), None);
+    assert_eq!(offset(&view), 17 * 24);
+    assert!(
+        !view
+            .advance_scroll(std::time::Duration::from_secs(1))
+            .unwrap()
+    );
+    assert_eq!(focused(&view), Some(key(17)));
+}
+
+#[test]
+fn focus_by_key_can_bring_an_entire_clipped_list_back_into_view() {
+    for scrollable in [true, false] {
+        let mut view = clipped_panel(scrollable);
+        view.route::<UiError>(|_, _, input| {
+            input.clear();
+            Ok(Vec::new())
+        })
+        .unwrap();
+        view.resize(Size::new(200, 12)).unwrap();
+        assert_eq!(view.active().visible_bounds(LIST), None);
+        let before = view.active().input().clone();
+        let revision = view.revision();
+        assert_eq!(view.focus_list_row(LIST, key(68)).unwrap(), scrollable);
+        if scrollable {
+            assert_eq!(view.revision(), revision + 1);
+            assert_eq!(view.active().input().focused(), Some(key(68)));
+            assert_eq!(
+                view.active().visible_bounds(key(68)).unwrap().size.height,
+                12
+            );
+        } else {
+            assert_eq!(view.revision(), revision);
+            assert_eq!(view.active().input(), &before);
+        }
+    }
+}
+
+#[test]
 fn pages_preserve_the_focused_slot_and_partial_row_until_an_edge() {
     let mut view = screen(order(0..32));
     wheel(&mut view, 247);

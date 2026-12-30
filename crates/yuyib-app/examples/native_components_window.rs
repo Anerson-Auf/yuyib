@@ -1,5 +1,6 @@
 //! Перемещение спрайта, выбор палитры и шага сетки в одном окне WGPU.
 //! Во вкладке палитры F2 меняет порядок, F3 оставляет нечётные номера.
+//! F6 возвращает фокус к выбранному образцу, если он остался в списке.
 //! Page Up и Page Down перемещают фокус на страницу. Enter применяет цвет.
 //! `cargo run -p yuyib-app --features ui-text --example native_components_window`
 
@@ -518,6 +519,14 @@ impl Demo {
         if self.view.model().palette && self.view.open_menu().is_none() {
             let order = &self.view.model().swatches;
             let next = match key {
+                Key::Named(NamedKey::F6) => {
+                    let selected = swatch_id(self.view.model().selected);
+                    let found = self.view.focus_list_row(LIST, selected)?;
+                    if found {
+                        self.grab = None;
+                    }
+                    return Ok(found);
+                }
                 Key::Named(NamedKey::F2) => {
                     Some(PaletteOrder::new(!order.reversed, order.filtered))
                 }
@@ -602,6 +611,7 @@ impl Demo {
                                     | KeyCode::Space
                                     | KeyCode::F2
                                     | KeyCode::F3
+                                    | KeyCode::F6
                             )
                         )
                 {
@@ -1364,6 +1374,18 @@ mod tests {
         assert!(demo.shortcut(&Key::Named(NamedKey::PageUp))?);
         check_rows(demo, 50_002, 50_000, 13);
         inspect(demo)?;
+        assert!(!demo.shortcut(&Key::Named(NamedKey::F6))?);
+        check_rows(demo, 50_002, 50_000, 13);
+        assert!(demo.shortcut(&Key::Named(NamedKey::F3))?);
+        assert!(demo.shortcut(&Key::Named(NamedKey::End))?);
+        let selected = swatch_id(50_001);
+        assert_eq!(demo.view.active().layout().bounds(selected), None);
+        let revision = demo.view.revision();
+        assert!(demo.shortcut(&Key::Named(NamedKey::F6))?);
+        assert_eq!(demo.view.revision(), revision + 1);
+        check_rows(demo, 50_001, 50_001, 0);
+        inspect(demo)?;
+        assert!(demo.shortcut(&Key::Named(NamedKey::F3))?);
         assert_eq!(demo.view.model().selected, 50_001);
         assert!(demo.shortcut(&Key::Named(NamedKey::ArrowDown))?);
         key(demo, KeyCode::Enter);
@@ -1384,8 +1406,9 @@ mod tests {
             click(&mut demo, SETTINGS);
             assert!(demo.view.active().visible_list_rows(LIST).next().is_none());
             let before = demo.view.active().input().clone();
-            for page in [NamedKey::PageUp, NamedKey::PageDown] {
-                assert!(!demo.shortcut(&Key::Named(page))?);
+            assert!(!demo.view.focus_list_row(LIST, swatch_id(49_998))?);
+            for command in [NamedKey::PageUp, NamedKey::PageDown, NamedKey::F6] {
+                assert!(!demo.shortcut(&Key::Named(command))?);
                 assert_eq!(demo.view.active().input(), &before);
             }
             assert!(!demo.shortcut(&Key::Named(NamedKey::F3))?);

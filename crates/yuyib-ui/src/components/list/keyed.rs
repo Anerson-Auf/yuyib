@@ -365,6 +365,28 @@ impl<A> ViewLayer<A> {
 }
 
 impl<V: View> ViewState<V> {
+    /// Reveal and focus a record by stable ID, even if its row is not mounted.
+    /// Use this for a search result or a host focus request. The current key
+    /// index determines the row after reordering. No activation is emitted.
+    ///
+    /// Returns false without changing the view for a missing list, filtered
+    /// key, open popup, zero viewport or unreachable destination. Use
+    /// [`Self::focus`] when scrolling to a hidden row is not desired.
+    ///
+    /// # Errors
+    ///
+    /// Propagates rendering and layout errors without publishing a partial scroll.
+    pub fn focus_list_row(&mut self, list: WidgetId, row: WidgetId) -> Result<bool, UiError> {
+        let layer = self.active();
+        let Some(mounted) = layer.input.keyed_lists.get(&list) else {
+            return Ok(false);
+        };
+        let Some(index) = mounted.keys.index_of(row) else {
+            return Ok(false);
+        };
+        self.reveal_list_row(mounted.list, row, index, layer.input.clone())
+    }
+
     /// Direct arrow, page, Home or End keys to a specific keyed list. With no
     /// visible focus, Down enters at the first visible row and Up at the last.
     /// Page keys start at the same respective edges and move by the number of
@@ -432,9 +454,25 @@ impl<V: View> ViewState<V> {
             _ => return Ok(false),
         };
         let id = mounted.keys.as_slice()[index];
+        drop(visible);
+        self.reveal_list_row(geometry, id, index, input)
+    }
+
+    fn reveal_list_row(
+        &mut self,
+        geometry: UniformList,
+        id: WidgetId,
+        index: usize,
+        mut input: UiInputState,
+    ) -> Result<bool, UiError> {
+        let list = geometry.id;
+        if self.size().width == 0 || self.size().height == 0 || !geometry.reveal(&mut input, index)
+        {
+            return Ok(false);
+        }
         input.clear_pointer();
-        geometry.reveal(&mut input, index);
-        let mut target = layer
+        let mut target = self
+            .active()
             .layout
             .bounds(list)
             .ok_or(UiError::UnknownLayoutWidget(list))?;
@@ -443,7 +481,6 @@ impl<V: View> ViewState<V> {
             .saturating_sub(input.scroll_offset(list));
         target.origin.y = target.origin.y.saturating_add(crate::to_i32(top));
         target.size.height = geometry.row.min(target.size.height.saturating_sub(top));
-        drop(visible);
-        self.focus_list_row(list, id, target, input)
+        self.commit_list_focus(list, id, target, input)
     }
 }

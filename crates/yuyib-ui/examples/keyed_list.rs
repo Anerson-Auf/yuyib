@@ -115,6 +115,7 @@ fn main() -> Result<(), UiError> {
     compare(&view, &ids, id(60_002), 5, id(60_001));
     ids.retain(|key| key.get().is_multiple_of(2));
     replace(&mut view, &ids)?;
+    assert!(!view.focus_list_row(LIST, id(60_001))?);
     compare(&view, &ids, id(60_002), 5, id(60_000));
     view.resize(Size::new(960, 222))?;
     for (row, within) in [(30, 6), (48, 10), (24, 5)] {
@@ -147,6 +148,13 @@ fn main() -> Result<(), UiError> {
         assert_eq!(view.active().input().scroll_offset(LIST), offset);
         peak = peak.max(view.active().layout().paint_order().len());
     }
+    let revision = view.revision();
+    assert!(!view.focus(id(95_831)));
+    assert!(view.focus_list_row(LIST, id(95_831))?);
+    assert_eq!(view.revision(), revision + 1);
+    compare(&view, &all, id(95_827), 3, id(95_831));
+    assert_eq!(view.model().selected, None);
+    peak = peak.max(view.active().layout().paint_order().len());
     assert!(peak <= 11);
     println!(
         "records={COUNT} index={indexed:?} viewport=360x117 max_nodes={peak} steps=1000 elapsed={elapsed:?}"
