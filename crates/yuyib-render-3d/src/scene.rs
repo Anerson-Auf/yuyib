@@ -240,7 +240,8 @@ impl Game3dSceneConfig {
         })
     }
 
-    /// Включает пакетную отрисовку совместимых непрозрачных мешей Lambert.
+    /// Объединяет совместимые меши Lambert и PBR, включая альфа-маски.
+    /// Полупрозрачные материалы сохраняют отдельные команды в порядке глубины.
     /// По умолчанию включена. Отключите для сравнения с одиночными командами.
     #[must_use]
     pub const fn with_instancing(mut self, enabled: bool) -> Self {
@@ -679,6 +680,7 @@ impl Game3dScene {
                         self.texture_loader.clone(),
                         self.config.pbr_blend_policy,
                         self.config.unbound_material_policy,
+                        self.config.instancing,
                     )
                 });
                 if let Some(prepared) = self.pending_prepared_models.remove(&model) {
@@ -889,6 +891,7 @@ impl Game3dScene {
                         self.texture_loader.clone(),
                         self.config.pbr_blend_policy,
                         self.config.unbound_material_policy,
+                        self.config.instancing,
                     )
                 });
                 if let Some(prepared) = pending_env {
@@ -1245,6 +1248,7 @@ impl From<PbrSceneRenderError> for Game3dSceneError {
 }
 
 struct PbrSceneRenderer {
+    instancing: bool,
     factor_renderer: PbrMeshRenderer3d,
     textured_renderer: TexturedPbrMeshRenderer3d,
     texture_loader: ModelTextureLoader,
@@ -1368,6 +1372,7 @@ enum PbrGpuPrimitive {
 
 #[derive(Clone, Copy)]
 struct FactorPbrRequest {
+    render_order: i32,
     model: ModelHandle,
     mesh_index: usize,
     primitive_index: usize,
@@ -1376,6 +1381,7 @@ struct FactorPbrRequest {
 
 #[derive(Clone, Copy)]
 struct TexturedPbrRequest {
+    render_order: i32,
     model: ModelHandle,
     mesh_index: usize,
     primitive_index: usize,
@@ -1389,8 +1395,10 @@ impl PbrSceneRenderer {
         texture_loader: ModelTextureLoader,
         blend_policy: PbrBlendPolicy3d,
         unbound_material_policy: UnboundMaterialPolicy3d,
+        instancing: bool,
     ) -> Self {
         Self {
+            instancing,
             factor_renderer: PbrMeshRenderer3d::new_for_frame(frame),
             textured_renderer: TexturedPbrMeshRenderer3d::new_for_frame(frame),
             texture_loader,
@@ -1645,61 +1653,45 @@ impl PbrSceneRenderer {
         }
         let shadow = self.directional_shadow.as_ref();
 
-        let mut depth_started = false;
-        for request in &factor_opaque_requests {
-            let (mesh, material, double_sided) = self.resolve_factor_draw(request)?;
-            let depth_load = if depth_started {
-                crate::DepthLoad::Load
-            } else {
-                crate::DepthLoad::Clear
-            };
-            let draw_stats = self.factor_renderer.draw_with_specular_ibl(
-                frame,
-                camera,
-                mesh,
-                request.model_matrix,
-                material,
-                lighting,
-                depth_load,
-                double_sided,
-                self.specular_ibl.as_ref(),
-                shadow,
-            )?;
-            depth_started = true;
-            stats.primitive_draws += 1;
-            stats.draw_calls += u64::from(draw_stats.draw_calls);
-            stats.triangles += u64::from(draw_stats.triangles);
-            stats.transient_uniform_buffer_allocations +=
-                u64::from(draw_stats.transient_uniform_buffer_allocations);
-            stats.render_passes += 1;
+        let mut pass = crate::pbr::OpaquePass {
+            camera,
+            lighting,
+            depth: crate::DepthLoad::Clear,
+            ibl: self.specular_ibl.as_ref(),
+            shadow,
+            instancing: self.instancing,
+        };
+        for requests in factor_opaque_requests.chunks(crate::pbr::PBR_BATCH_CAPACITY) {
+            let items = requests
+                .iter()
+                .map(|request| {
+                    self.resolve_factor_draw(request).map(|resolved| {
+                        crate::pbr::OpaqueItem::factor(
+                            resolved,
+                            request.model_matrix,
+                            request.render_order,
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            pass.factors(&self.factor_renderer, frame, &items, &mut stats)?;
+            pass.depth = crate::DepthLoad::Load;
         }
-        let opaque_draws = opaque_requests
-            .iter()
-            .map(|request| self.resolve_textured_draw(request))
-            .collect::<Result<Vec<_>, _>>()?;
-        for chunk in opaque_draws.chunks(512) {
-            let draw_stats = self.textured_renderer.draw_batch_with_specular_ibl(
+        for requests in opaque_requests.chunks(crate::pbr::PBR_BATCH_CAPACITY) {
+            let draws = requests
+                .iter()
+                .map(|request| self.resolve_textured_draw(request))
+                .collect::<Result<Vec<_>, _>>()?;
+            pass.textured(
+                &self.textured_renderer,
                 frame,
-                camera,
-                chunk,
-                lighting,
-                if depth_started {
-                    crate::DepthLoad::Load
-                } else {
-                    crate::DepthLoad::Clear
-                },
-                false,
-                self.specular_ibl.as_ref(),
-                shadow,
+                &draws,
+                |index| requests[index].render_order,
+                &mut stats,
             )?;
-            depth_started = true;
-            stats.primitive_draws += u64::try_from(chunk.len()).expect("batch length fits u64");
-            stats.draw_calls += u64::from(draw_stats.draw_calls);
-            stats.triangles += u64::from(draw_stats.triangles);
-            stats.transient_uniform_buffer_allocations +=
-                u64::from(draw_stats.transient_uniform_buffer_allocations);
-            stats.render_passes += 1;
+            pass.depth = crate::DepthLoad::Load;
         }
+        let mut depth_started = stats.render_passes != 0;
         if let Some(skybox) = self.skybox.as_ref() {
             let depth_load = if depth_started {
                 crate::DepthLoad::Load
@@ -1721,7 +1713,7 @@ impl PbrSceneRenderer {
             .iter()
             .map(|request| self.resolve_textured_draw(request))
             .collect::<Result<Vec<_>, _>>()?;
-        for chunk in transparent_draws.chunks(512) {
+        for chunk in transparent_draws.chunks(crate::pbr::PBR_BATCH_CAPACITY) {
             let draw_stats = self.textured_renderer.draw_batch_with_specular_ibl(
                 frame,
                 camera,
@@ -1814,6 +1806,7 @@ impl PbrSceneRenderer {
                                 let world_center =
                                     crate::transform_point(draw.model_matrix, *local_center);
                                 let request = TexturedPbrRequest {
+                                    render_order: draw.render_order,
                                     model: batch.model(),
                                     mesh_index,
                                     primitive_index,
@@ -1835,6 +1828,7 @@ impl PbrSceneRenderer {
                             } => {
                                 stats.promoted_blend_draws += u64::from(*promoted_from_blend);
                                 factor_opaque_requests.push(FactorPbrRequest {
+                                    render_order: draw.render_order,
                                     model: batch.model(),
                                     mesh_index,
                                     primitive_index,
@@ -1876,7 +1870,7 @@ impl PbrSceneRenderer {
             );
         } else if let Some(shadow) = self.directional_shadow.as_mut() {
             shadow
-                .update_light(frame.queue(), config, light_dir)
+                .update_light_for_frame(frame, config, light_dir)
                 .map_err(PbrSceneRenderError::Shadow)?;
         }
         let Some(shadow) = self.directional_shadow.as_ref() else {

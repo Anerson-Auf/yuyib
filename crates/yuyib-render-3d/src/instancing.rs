@@ -15,7 +15,7 @@ use super::{
     TexturedLitBatchDraw, lambert_rasterization, textured_material_layout, wgpu,
 };
 
-const PAGE: usize = super::TexturedLitMeshRenderer3d::DEFAULT_BATCH_CAPACITY;
+pub(super) const PAGE: usize = super::TexturedLitMeshRenderer3d::DEFAULT_BATCH_CAPACITY;
 const MAX_PAGES: usize = 128;
 const STRIDE: u64 = size_of::<LitMeshUniform>() as u64;
 const SHADER: &str = include_str!("instancing.wgsl");
@@ -124,14 +124,34 @@ impl LitSceneGpuPrimitive {
     }
 }
 
-#[derive(Default)]
-struct Pages {
+type Pages = InstancePages<LitMeshUniform>;
+
+pub(super) struct InstancePages<T> {
     buffers: Vec<wgpu::Buffer>,
     serial: Option<u64>,
     next: usize,
+    item: std::marker::PhantomData<fn() -> T>,
 }
 
-impl Pages {
+impl<T> Default for InstancePages<T> {
+    fn default() -> Self {
+        Self {
+            buffers: Vec::new(),
+            serial: None,
+            next: 0,
+            item: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: bytemuck::Pod> InstancePages<T> {
+    pub(super) fn supported(limits: &wgpu::Limits, attributes: u32) -> bool {
+        limits.max_vertex_buffers >= 2
+            && limits.max_vertex_attributes >= attributes
+            && limits.max_vertex_buffer_array_stride as usize >= size_of::<T>()
+            && limits.max_buffer_size >= (PAGE * size_of::<T>()) as u64
+    }
+
     // Все queue.write_buffer могут выполниться до первой команды. Даже две
     // камеры с одной матрицей должны получить разные диапазоны до submit.
     fn reserve(&mut self, serial: u64, count: usize) -> Option<(usize, usize)> {
@@ -154,25 +174,26 @@ impl Pages {
         Some((start / PAGE, start % PAGE))
     }
 
-    fn upload(
+    pub(super) fn upload(
         &mut self,
         frame: &RenderFrame<'_>,
-        items: &[LitMeshUniform],
+        items: &[T],
         stats: &mut SceneDrawStats,
     ) -> Option<(wgpu::Buffer, u64)> {
+        let stride = size_of::<T>() as u64;
         let (page, offset) = self.reserve(frame.frame_serial(), items.len())?;
         if page == self.buffers.len() {
             self.buffers
                 .push(frame.device().create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("yuyib Lambert instances"),
-                    size: PAGE as u64 * STRIDE,
+                    label: Some("yuyib mesh instances"),
+                    size: PAGE as u64 * stride,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
             stats.instance_buffer_allocations += 1;
         }
         let buffer = &self.buffers[page];
-        let offset = offset as u64 * STRIDE;
+        let offset = offset as u64 * stride;
         frame
             .queue()
             .write_buffer(buffer, offset, bytemuck::cast_slice(items));
@@ -199,10 +220,7 @@ impl LambertInstances {
     }
 
     fn supported(limits: &wgpu::Limits) -> bool {
-        limits.max_vertex_buffers >= 2
-            && limits.max_vertex_attributes >= 14
-            && u64::from(limits.max_vertex_buffer_array_stride) >= STRIDE
-            && limits.max_buffer_size >= PAGE as u64 * STRIDE
+        Pages::supported(limits, 14)
     }
 
     fn pipeline(&self, frame: &RenderFrame<'_>, item: Item<'_>) -> &wgpu::RenderPipeline {

@@ -9,6 +9,10 @@ use yuyib_render_texture::GpuTexture;
 
 use wgpu::util::DeviceExt;
 
+mod instances;
+use instances::Pipelines;
+pub(crate) use instances::{Item as OpaqueItem, OpaquePass};
+
 use crate::{
     Camera3d, CameraUniformRing, DepthLoad, GpuLitMesh, LambertLighting3d, LitMeshRenderer3d,
     LitMeshUploadError, MeshDrawStats, MeshRenderError, aligned_uniform_stride, all_finite,
@@ -155,8 +159,8 @@ impl From<LambertLighting3d> for PbrLighting3d {
 
 /// Validated metallic/roughness material factors for the built-in PBR preset.
 ///
-/// This first PBR slice evaluates a GGX/Smith/Schlick direct-light BRDF. It has
-/// L2 SH diffuse IBL and texture sampling; specular IBL remains unavailable.
+/// The preset combines direct GGX/Smith/Schlick lighting with diffuse SH and
+/// optional prefiltered specular image-based lighting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PbrMaterial3d {
     base_color: [f32; 4],
@@ -395,10 +399,7 @@ impl GpuPbrMesh {
 /// prefiltered cube + BRDF LUT at `@group(2)`; omit it to use the neutral
 /// black default (strength still comes from [`PbrLighting3d`]).
 pub struct PbrMeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    mirrored_pipeline: wgpu::RenderPipeline,
-    mirrored_double_sided_pipeline: wgpu::RenderPipeline,
+    pipelines: Pipelines,
     camera_uniforms: CameraUniformRing<PbrCameraUniform>,
     draw_uniforms: DrawUniforms<PbrDrawUniform>,
     neutral_specular_ibl: crate::GpuSpecularIbl3d,
@@ -540,22 +541,7 @@ impl PbrMeshRenderer3d {
         shadow: Option<&crate::GpuDirectionalShadow>,
     ) -> Result<MeshDrawStats, PbrMeshRenderError> {
         validate_alpha_phase(material.alpha_mode(), false)?;
-        if !lighting.specular_ibl_strength().is_finite() || lighting.specular_ibl_strength() < 0.0
-        {
-            return Err(PbrMeshRenderError::InvalidSpecularIblStrength);
-        }
-        let view_projection = camera
-            .view_projection(frame.draw_size())
-            .map_err(PbrMeshRenderError::Mesh)?;
-        let camera_uniform = PbrCameraUniform {
-            view_projection,
-            position: [
-                camera.position[0],
-                camera.position[1],
-                camera.position[2],
-                0.0,
-            ],
-        };
+        let camera_uniform = PbrCameraUniform::for_frame(frame, camera, lighting)?;
         let draw_uniform = PbrDrawUniform::new(model_matrix, material, lighting)?;
         let mirrored = crate::model_matrix_reverses_winding(model_matrix);
         let ibl_bind_group = specular_ibl
@@ -572,12 +558,7 @@ impl PbrMeshRenderer3d {
             .map_err(PbrMeshRenderError::Mesh)?;
         let (draw_group, draw_offset) = draws.binding(0);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(match (mirrored, double_sided) {
-                (false, false) => &self.pipeline,
-                (false, true) => &self.double_sided_pipeline,
-                (true, false) => &self.mirrored_pipeline,
-                (true, true) => &self.mirrored_double_sided_pipeline,
-            });
+            pass.set_pipeline(self.pipelines.single(false, double_sided, mirrored));
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             pass.set_bind_group(1, draw_group, &[draw_offset]);
             pass.set_bind_group(2, ibl_bind_group, &[]);
@@ -615,7 +596,7 @@ impl PbrMeshRenderer3d {
         let ibl_layout = crate::GpuSpecularIbl3d::bind_group_layout(device);
         let shadow_layout = crate::GpuDirectionalShadow::bind_group_layout(device);
         let camera_uniforms = CameraUniformRing::new(device, "yuyib PBR camera", &camera_layout);
-        let draw_uniforms = DrawUniforms::new(device, &draw_layout, TEXTURED_PBR_BATCH_CAPACITY);
+        let draw_uniforms = DrawUniforms::new(device, &draw_layout, PBR_BATCH_CAPACITY);
         let neutral_prepared = crate::PreparedSpecularIbl3d::neutral_black()
             .expect("neutral specular IBL packing is fixed");
         let neutral_specular_ibl =
@@ -635,65 +616,8 @@ impl PbrMeshRenderer3d {
             ],
             immediate_size: 0,
         });
-        let make_pipeline = |label, front_face, cull_mode| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(crate::LIT_VERTEX_LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
         Self {
-            pipeline: make_pipeline(
-                "yuyib PBR pipeline",
-                wgpu::FrontFace::Ccw,
-                Some(wgpu::Face::Back),
-            ),
-            double_sided_pipeline: make_pipeline(
-                "yuyib PBR double-sided pipeline",
-                wgpu::FrontFace::Ccw,
-                None,
-            ),
-            mirrored_pipeline: make_pipeline(
-                "yuyib PBR mirrored pipeline",
-                wgpu::FrontFace::Cw,
-                Some(wgpu::Face::Back),
-            ),
-            mirrored_double_sided_pipeline: make_pipeline(
-                "yuyib PBR mirrored double-sided pipeline",
-                wgpu::FrontFace::Cw,
-                None,
-            ),
+            pipelines: Pipelines::new(device, layout, shader, format, depth_format, false),
             camera_uniforms,
             draw_uniforms,
             neutral_specular_ibl,
@@ -800,7 +724,7 @@ pub struct TexturedPbrBatchDraw<'a> {
     pub double_sided: bool,
 }
 
-const TEXTURED_PBR_BATCH_CAPACITY: usize = 512;
+pub(crate) const PBR_BATCH_CAPACITY: usize = crate::instancing::PAGE;
 /// Immutable batch uniform slots rotated within one frame so opaque /
 /// transparent / chunked draws cannot overwrite each other before submit.
 const TEXTURED_PBR_BATCH_RING_SLOTS: usize = 8;
@@ -817,14 +741,7 @@ struct TexturedPbrBatchUniformSlot {
 /// [`PbrMeshRenderer3d`] avoids optional-texture branches in the cheap
 /// factor-only pipeline.
 pub struct TexturedPbrMeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
-    transparent_double_sided_pipeline: wgpu::RenderPipeline,
-    mirrored_pipeline: wgpu::RenderPipeline,
-    mirrored_double_sided_pipeline: wgpu::RenderPipeline,
-    mirrored_transparent_pipeline: wgpu::RenderPipeline,
-    mirrored_transparent_double_sided_pipeline: wgpu::RenderPipeline,
+    pipelines: Pipelines,
     batch_frame: Cell<Option<u64>>,
     camera_uniforms: CameraUniformRing<PbrCameraUniform>,
     draw_uniforms: DrawUniforms<PbrDrawUniform>,
@@ -1039,27 +956,13 @@ impl TexturedPbrMeshRenderer3d {
         if !normal_scale.is_finite() {
             return Err(PbrMeshRenderError::InvalidNormalScale);
         }
-        if !lighting.specular_ibl_strength().is_finite() || lighting.specular_ibl_strength() < 0.0
-        {
-            return Err(PbrMeshRenderError::InvalidSpecularIblStrength);
-        }
-        let view_projection = camera
-            .view_projection(frame.draw_size())
-            .map_err(PbrMeshRenderError::Mesh)?;
-        let camera_uniform = PbrCameraUniform {
-            view_projection,
-            position: [
-                camera.position[0],
-                camera.position[1],
-                camera.position[2],
-                0.0,
-            ],
-        };
-        let mut draw_uniform = PbrDrawUniform::new(model_matrix, material, lighting)?;
-        draw_uniform.material[2] = normal_scale;
+        let camera_uniform = PbrCameraUniform::for_frame(frame, camera, lighting)?;
         let mirrored = crate::model_matrix_reverses_winding(model_matrix);
-        draw_uniform.material[3] = if mirrored { -1.0 } else { 1.0 };
-        draw_uniform.emissive[3] = f32::from(material_binding.texture_presence.bits());
+        let draw_uniform = PbrDrawUniform::new(model_matrix, material, lighting)?.with_textures(
+            material_binding,
+            normal_scale,
+            mirrored,
+        );
         let camera_offset = self
             .camera_uniforms
             .write_for_frame(frame, camera_uniform)
@@ -1070,7 +973,7 @@ impl TexturedPbrMeshRenderer3d {
             .map_err(PbrMeshRenderError::Mesh)?;
         let (draw_group, draw_offset) = draws.binding(0);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(self.pipeline_for(transparent, double_sided, mirrored));
+            pass.set_pipeline(self.pipelines.single(transparent, double_sided, mirrored));
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             pass.set_bind_group(1, draw_group, &[draw_offset]);
             pass.set_bind_group(2, material_binding.bind_group.as_ref(), &[]);
@@ -1148,31 +1051,16 @@ impl TexturedPbrMeshRenderer3d {
         specular_ibl: Option<&crate::GpuSpecularIbl3d>,
         shadow: Option<&crate::GpuDirectionalShadow>,
     ) -> Result<MeshDrawStats, PbrMeshRenderError> {
-        if draws.len() > TEXTURED_PBR_BATCH_CAPACITY {
+        if draws.len() > PBR_BATCH_CAPACITY {
             return Err(PbrMeshRenderError::BatchTooLarge {
                 actual: draws.len(),
-                maximum: TEXTURED_PBR_BATCH_CAPACITY,
+                maximum: PBR_BATCH_CAPACITY,
             });
         }
         if draws.is_empty() {
             return Ok(MeshDrawStats::default());
         }
-        if !lighting.specular_ibl_strength().is_finite() || lighting.specular_ibl_strength() < 0.0
-        {
-            return Err(PbrMeshRenderError::InvalidSpecularIblStrength);
-        }
-        let view_projection = camera
-            .view_projection(frame.draw_size())
-            .map_err(PbrMeshRenderError::Mesh)?;
-        let camera_uniform = PbrCameraUniform {
-            view_projection,
-            position: [
-                camera.position[0],
-                camera.position[1],
-                camera.position[2],
-                0.0,
-            ],
-        };
+        let camera_uniform = PbrCameraUniform::for_frame(frame, camera, lighting)?;
         let uniforms = draws
             .iter()
             .map(|draw| {
@@ -1180,15 +1068,12 @@ impl TexturedPbrMeshRenderer3d {
                 if !draw.normal_scale.is_finite() {
                     return Err(PbrMeshRenderError::InvalidNormalScale);
                 }
-                let mut uniform = PbrDrawUniform::new(draw.model_matrix, draw.material, lighting)?;
-                uniform.material[2] = draw.normal_scale;
-                uniform.material[3] = if crate::model_matrix_reverses_winding(draw.model_matrix) {
-                    -1.0
-                } else {
-                    1.0
-                };
-                uniform.emissive[3] = f32::from(draw.binding.texture_presence.bits());
-                Ok(uniform)
+                let uniform = PbrDrawUniform::new(draw.model_matrix, draw.material, lighting)?;
+                Ok(uniform.with_textures(
+                    draw.binding,
+                    draw.normal_scale,
+                    crate::model_matrix_reverses_winding(draw.model_matrix),
+                ))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let camera_offset = self
@@ -1241,20 +1126,16 @@ impl TexturedPbrMeshRenderer3d {
                 );
                 (&overflow_bind_group, 1_u32)
             };
-        let ibl = specular_ibl.unwrap_or(&self.neutral_specular_ibl);
-        let shadow_map = shadow.unwrap_or(&self.neutral_shadow);
-        let environment_bind_group = create_textured_environment_bind_group(
-            frame.device(),
-            &self.environment_layout,
-            ibl,
-            shadow_map,
-        );
+        let environment_bind_group = self.environment(frame.device(), specular_ibl, shadow);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             pass.set_bind_group(3, &environment_bind_group, &[]);
             for (index, draw) in draws.iter().enumerate() {
                 let mirrored = crate::model_matrix_reverses_winding(draw.model_matrix);
-                pass.set_pipeline(self.pipeline_for(transparent, draw.double_sided, mirrored));
+                pass.set_pipeline(
+                    self.pipelines
+                        .single(transparent, draw.double_sided, mirrored),
+                );
                 let offset = u64::try_from(index)
                     .expect("batch capacity fits u64")
                     .saturating_mul(self.draw_uniform_stride);
@@ -1273,28 +1154,27 @@ impl TexturedPbrMeshRenderer3d {
         })
     }
 
+    fn environment(
+        &self,
+        device: &wgpu::Device,
+        ibl: Option<&crate::GpuSpecularIbl3d>,
+        shadow: Option<&crate::GpuDirectionalShadow>,
+    ) -> wgpu::BindGroup {
+        if ibl.is_none() && shadow.is_none() {
+            return self.neutral_environment_bind_group.clone();
+        }
+        create_textured_environment_bind_group(
+            device,
+            &self.environment_layout,
+            ibl.unwrap_or(&self.neutral_specular_ibl),
+            shadow.unwrap_or(&self.neutral_shadow),
+        )
+    }
+
     /// Explicit reset after submission. Never reset between passes in a frame.
     /// Normal callers can rely on the automatic frame serial check.
     pub fn reset_batch_uniform_ring(&self) {
         self.batch_uniform_ring_cursor.set(0);
-    }
-
-    fn pipeline_for(
-        &self,
-        transparent: bool,
-        double_sided: bool,
-        mirrored: bool,
-    ) -> &wgpu::RenderPipeline {
-        match (mirrored, transparent, double_sided) {
-            (false, false, false) => &self.pipeline,
-            (false, false, true) => &self.double_sided_pipeline,
-            (false, true, false) => &self.transparent_pipeline,
-            (false, true, true) => &self.transparent_double_sided_pipeline,
-            (true, false, false) => &self.mirrored_pipeline,
-            (true, false, true) => &self.mirrored_double_sided_pipeline,
-            (true, true, false) => &self.mirrored_transparent_pipeline,
-            (true, true, true) => &self.mirrored_transparent_double_sided_pipeline,
-        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1320,7 +1200,7 @@ impl TexturedPbrMeshRenderer3d {
         let environment_layout = textured_environment_bind_group_layout(device);
         let camera_uniforms =
             CameraUniformRing::new(device, "yuyib textured PBR camera", &camera_layout);
-        let draw_uniforms = DrawUniforms::new(device, &draw_layout, TEXTURED_PBR_BATCH_CAPACITY);
+        let draw_uniforms = DrawUniforms::new(device, &draw_layout, PBR_BATCH_CAPACITY);
         let draw_uniform_stride = aligned_uniform_stride(
             device.limits().min_uniform_buffer_offset_alignment,
             size_of::<PbrDrawUniform>() as u64,
@@ -1339,44 +1219,6 @@ impl TexturedPbrMeshRenderer3d {
             ],
             immediate_size: 0,
         });
-        let make_pipeline = |label, front_face, cull_mode, blend, depth_write_enabled| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(TEXTURED_PBR_VERTEX_LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(depth_write_enabled),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
         let neutral_prepared = crate::PreparedSpecularIbl3d::neutral_black()
             .expect("neutral specular IBL packing is fixed");
         let neutral_specular_ibl =
@@ -1388,8 +1230,7 @@ impl TexturedPbrMeshRenderer3d {
             &neutral_specular_ibl,
             &neutral_shadow,
         );
-        let batch_buffer_size =
-            draw_uniform_stride.saturating_mul(TEXTURED_PBR_BATCH_CAPACITY as u64);
+        let batch_buffer_size = draw_uniform_stride.saturating_mul(PBR_BATCH_CAPACITY as u64);
         let batch_uniform_ring = (0..TEXTURED_PBR_BATCH_RING_SLOTS)
             .map(|_| {
                 let buffer = uniform_buffer(
@@ -1408,62 +1249,7 @@ impl TexturedPbrMeshRenderer3d {
             })
             .collect();
         Self {
-            pipeline: make_pipeline(
-                "yuyib textured PBR pipeline",
-                wgpu::FrontFace::Ccw,
-                Some(wgpu::Face::Back),
-                wgpu::BlendState::REPLACE,
-                true,
-            ),
-            double_sided_pipeline: make_pipeline(
-                "yuyib textured PBR double-sided pipeline",
-                wgpu::FrontFace::Ccw,
-                None,
-                wgpu::BlendState::REPLACE,
-                true,
-            ),
-            transparent_pipeline: make_pipeline(
-                "yuyib textured PBR transparent pipeline",
-                wgpu::FrontFace::Ccw,
-                Some(wgpu::Face::Back),
-                wgpu::BlendState::ALPHA_BLENDING,
-                false,
-            ),
-            transparent_double_sided_pipeline: make_pipeline(
-                "yuyib textured PBR transparent double-sided pipeline",
-                wgpu::FrontFace::Ccw,
-                None,
-                wgpu::BlendState::ALPHA_BLENDING,
-                false,
-            ),
-            mirrored_pipeline: make_pipeline(
-                "yuyib textured PBR mirrored pipeline",
-                wgpu::FrontFace::Cw,
-                Some(wgpu::Face::Back),
-                wgpu::BlendState::REPLACE,
-                true,
-            ),
-            mirrored_double_sided_pipeline: make_pipeline(
-                "yuyib textured PBR mirrored double-sided pipeline",
-                wgpu::FrontFace::Cw,
-                None,
-                wgpu::BlendState::REPLACE,
-                true,
-            ),
-            mirrored_transparent_pipeline: make_pipeline(
-                "yuyib textured PBR mirrored transparent pipeline",
-                wgpu::FrontFace::Cw,
-                Some(wgpu::Face::Back),
-                wgpu::BlendState::ALPHA_BLENDING,
-                false,
-            ),
-            mirrored_transparent_double_sided_pipeline: make_pipeline(
-                "yuyib textured PBR mirrored transparent double-sided pipeline",
-                wgpu::FrontFace::Cw,
-                None,
-                wgpu::BlendState::ALPHA_BLENDING,
-                false,
-            ),
+            pipelines: Pipelines::new(device, layout, shader, format, depth_format, true),
             batch_frame: Cell::new(None),
             camera_uniforms,
             draw_uniforms,
@@ -1902,6 +1688,25 @@ struct PbrCameraUniform {
     position: [f32; 4],
 }
 
+impl PbrCameraUniform {
+    fn for_frame(
+        frame: &RenderFrame<'_>,
+        camera: Camera3d,
+        lighting: PbrLighting3d,
+    ) -> Result<Self, PbrMeshRenderError> {
+        if !lighting.specular_ibl_strength().is_finite() || lighting.specular_ibl_strength() < 0.0 {
+            return Err(PbrMeshRenderError::InvalidSpecularIblStrength);
+        }
+        let [x, y, z] = camera.position;
+        Ok(Self {
+            view_projection: camera
+                .view_projection(frame.draw_size())
+                .map_err(PbrMeshRenderError::Mesh)?,
+            position: [x, y, z, 0.0],
+        })
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PbrDrawUniform {
@@ -1917,18 +1722,33 @@ struct PbrDrawUniform {
 }
 
 impl PbrDrawUniform {
-    fn new(
-        model: [f32; 16],
-        material: PbrMaterial3d,
-        lighting: PbrLighting3d,
-    ) -> Result<Self, PbrMeshRenderError> {
+    fn with_textures(
+        mut self,
+        binding: &GpuTexturedPbrMaterial,
+        normal_scale: f32,
+        mirrored: bool,
+    ) -> Self {
+        self.material[2] = normal_scale;
+        self.material[3] = if mirrored { -1.0 } else { 1.0 };
+        self.emissive[3] = f32::from(binding.texture_presence.bits());
+        self
+    }
+
+    fn normals(model: [f32; 16]) -> Result<[f32; 12], PbrMeshRenderError> {
         if !all_finite(&model) {
             return Err(PbrMeshRenderError::Mesh(
                 MeshRenderError::InvalidModelMatrix,
             ));
         }
-        let normal_matrix =
-            inverse_transpose_3x3(model).ok_or(PbrMeshRenderError::NonInvertibleNormalMatrix)?;
+        inverse_transpose_3x3(model).ok_or(PbrMeshRenderError::NonInvertibleNormalMatrix)
+    }
+
+    fn new(
+        model: [f32; 16],
+        material: PbrMaterial3d,
+        lighting: PbrLighting3d,
+    ) -> Result<Self, PbrMeshRenderError> {
+        let normal_matrix = Self::normals(model)?;
         let direct = lighting.direct();
         let light = direct.light();
         let coefficients = lighting.diffuse_irradiance().coefficients();
@@ -1987,7 +1807,9 @@ fn validate_alpha_phase(
     }
 }
 
-const PBR_WGSL: &str = r"
+const PBR_WGSL: &str = concat!(
+    include_str!("pbr/instances.wgsl"),
+    r"
 const PI: f32 = 3.141592653589793;
 struct Camera { view_projection: mat4x4<f32>, position: vec4<f32>, };
 struct Draw {
@@ -2014,12 +1836,12 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec3<f32>, @location(1) normal: vec3<f32>,
 };
-@vertex fn vs_main(input: VertexInput) -> VertexOutput {
+fn transform_vertex(input: VertexInput, model: mat4x4<f32>, normals: mat3x3<f32>) -> VertexOutput {
     var output: VertexOutput;
-    let world = draw.model * vec4<f32>(input.position, 1.0);
+    let world = model * vec4<f32>(input.position, 1.0);
     output.clip_position = camera.view_projection * world;
     output.world_position = world.xyz;
-    output.normal = normalize(draw.normal_matrix * input.normal);
+    output.normal = normalize(normals * input.normal);
     return output;
 }
 fn distribution_ggx(n: vec3<f32>, h: vec3<f32>, roughness: f32) -> f32 {
@@ -2144,9 +1966,12 @@ fn sample_directional_shadow(world_position: vec3<f32>) -> f32 {
     }
     return vec4<f32>(direct + ibl_diffuse + ibl_specular + draw.emissive.rgb, draw.base_color.a);
 }
-";
+"
+);
 
-const TEXTURED_PBR_WGSL: &str = r"
+const TEXTURED_PBR_WGSL: &str = concat!(
+    include_str!("pbr/instances.wgsl"),
+    r"
 const PI: f32 = 3.141592653589793;
 struct Camera { view_projection: mat4x4<f32>, position: vec4<f32>, };
 struct Draw {
@@ -2192,14 +2017,14 @@ struct VertexOutput {
     @location(5) metallic_roughness_tex_coord: vec2<f32>,
     @location(6) emissive_tex_coord: vec2<f32>,
 };
-@vertex fn vs_main(input: VertexInput) -> VertexOutput {
+fn transform_vertex(input: VertexInput, model: mat4x4<f32>, normals: mat3x3<f32>) -> VertexOutput {
     var output: VertexOutput;
-    let world = draw.model * vec4<f32>(input.position, 1.0);
-    let n = normalize(draw.normal_matrix * input.normal);
+    let world = model * vec4<f32>(input.position, 1.0);
+    let n = normalize(normals * input.normal);
     let texture_flags = u32(draw.emissive.w + 0.5);
     var tangent = vec3<f32>(1.0, 0.0, 0.0);
     if ((texture_flags & 2u) != 0u) {
-        let raw_tangent = (draw.model * vec4<f32>(input.tangent.xyz, 0.0)).xyz;
+        let raw_tangent = (model * vec4<f32>(input.tangent.xyz, 0.0)).xyz;
         tangent = normalize(raw_tangent - n * dot(n, raw_tangent));
     }
     output.clip_position = camera.view_projection * world;
@@ -2370,7 +2195,8 @@ fn sample_directional_shadow(world_position: vec3<f32>) -> f32 {
     }
     return vec4<f32>(direct + ibl_diffuse + ibl_specular + emissive, base_color.a);
 }
-";
+"
+);
 
 #[cfg(test)]
 mod tests {

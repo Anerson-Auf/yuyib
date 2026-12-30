@@ -424,6 +424,11 @@ fn snap_axis(value: f32, cell: f32) -> f32 {
     }
 }
 
+struct ShadowBinding {
+    params_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
 /// GPU directional shadow map + sampling bind group.
 pub struct GpuDirectionalShadow {
     resolution: u32,
@@ -438,8 +443,9 @@ pub struct GpuDirectionalShadow {
     /// Per-cascade render attachments.
     layer_views: [wgpu::TextureView; DIRECTIONAL_SHADOW_MAX_CASCADES as usize],
     sampler: wgpu::Sampler,
-    params_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    bindings: Vec<ShadowBinding>,
+    active: usize,
+    sample_frame: Option<u64>,
 }
 
 impl GpuDirectionalShadow {
@@ -468,12 +474,14 @@ impl GpuDirectionalShadow {
         config: DirectionalShadowConfig,
         light_direction_toward_scene: [f32; 3],
     ) -> Result<Self, DirectionalShadowError> {
-        Self::create_with(
+        let mut map = Self::create_with(
             frame.device(),
             frame.queue(),
             config,
             light_direction_toward_scene,
-        )
+        )?;
+        map.sample_frame = Some(frame.frame_serial());
+        Ok(map)
     }
 
     /// Map edge length in texels.
@@ -510,7 +518,7 @@ impl GpuDirectionalShadow {
     /// Bind group for factor-only PBR `@group(3)` (map + compare sampler + params).
     #[must_use]
     pub const fn bind_group(&self) -> &wgpu::BindGroup {
-        &self.bind_group
+        &self.bindings.as_slice()[self.active].bind_group
     }
 
     /// Depth array view for PBR sampling.
@@ -528,7 +536,8 @@ impl GpuDirectionalShadow {
 
     /// Rewrites light view-projections and sampling params in place.
     ///
-    /// The depth texture is kept; callers must re-draw casters after this.
+    /// Call between submissions, before drawing any casters or receivers.
+    /// Within a frame use [`Self::update_light_for_frame`] for each view.
     ///
     /// # Errors
     ///
@@ -540,6 +549,58 @@ impl GpuDirectionalShadow {
         config: DirectionalShadowConfig,
         light_direction_toward_scene: [f32; 3],
     ) -> Result<(), DirectionalShadowError> {
+        let params = self.prepare_light(config, light_direction_toward_scene)?;
+        queue.write_buffer(self.params_buffer(), 0, bytemuck::bytes_of(&params));
+        self.sample_frame = None;
+        Ok(())
+    }
+
+    /// Обновляет матрицы света для очередной камеры в том же кадре.
+    /// Сразу после обновления запишите проход теней и отрисовку его получателей.
+    /// Карта глубины общая, параметры выборки сохраняются до отправки кадра.
+    ///
+    /// # Errors
+    ///
+    /// Отклоняет неверное направление, смену разрешения или числа каскадов.
+    pub fn update_light_for_frame(
+        &mut self,
+        frame: &RenderFrame<'_>,
+        config: DirectionalShadowConfig,
+        light_direction_toward_scene: [f32; 3],
+    ) -> Result<(), DirectionalShadowError> {
+        let params = self.prepare_light(config, light_direction_toward_scene)?;
+        let serial = frame.frame_serial();
+        // Записи очереди выполнятся до проходов всех камер. Для уже записанной
+        // камеры сохраняем неизменяемую привязку, включая первый вид после create.
+        let next = if self.sample_frame.is_some_and(|previous| previous != serial) {
+            0
+        } else {
+            self.active + 1
+        };
+        if next == self.bindings.len() {
+            let binding = Self::create_binding(frame.device(), &self.array_view, &self.sampler);
+            if next == crate::CAMERA_UNIFORM_RING_CAPACITY {
+                // Команды WGPU удерживают старую привязку до завершения прохода.
+                self.bindings[self.active] = binding;
+            } else {
+                self.bindings.push(binding);
+                self.active = next;
+            }
+        } else {
+            self.active = next;
+        }
+        self.sample_frame = Some(serial);
+        frame
+            .queue()
+            .write_buffer(self.params_buffer(), 0, bytemuck::bytes_of(&params));
+        Ok(())
+    }
+
+    fn prepare_light(
+        &mut self,
+        config: DirectionalShadowConfig,
+        light_direction_toward_scene: [f32; 3],
+    ) -> Result<ShadowSampleUniform, DirectionalShadowError> {
         if config.resolution != self.resolution || config.cascade_count() != self.cascade_count {
             return Err(DirectionalShadowError::InvalidResolution);
         }
@@ -550,18 +611,13 @@ impl GpuDirectionalShadow {
         self.focus_center = config.focus_center();
         self.cascade_half_extents = cascade_half_extents(config);
         self.depth_bias = config.depth_bias;
-        queue.write_buffer(
-            &self.params_buffer,
-            0,
-            bytemuck::bytes_of(&sample_uniform(
-                &light_view_projs,
-                cascade_count,
-                self.resolution,
-                config.depth_bias,
-                true,
-            )),
-        );
-        Ok(())
+        Ok(sample_uniform(
+            &light_view_projs,
+            cascade_count,
+            self.resolution,
+            config.depth_bias,
+            true,
+        ))
     }
 
     pub(crate) fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -612,7 +668,7 @@ impl GpuDirectionalShadow {
 
     fn with_enabled(self, device: &wgpu::Device, queue: &wgpu::Queue, enabled: bool) -> Self {
         queue.write_buffer(
-            &self.params_buffer,
+            self.params_buffer(),
             0,
             bytemuck::bytes_of(&sample_uniform(
                 &self.light_view_projs,
@@ -699,32 +755,8 @@ impl GpuDirectionalShadow {
             config.depth_bias,
             enabled,
         );
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib directional shadow params"),
-            size: size_of::<ShadowSampleUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&params_buffer, 0, bytemuck::bytes_of(&uniform));
-        let layout = Self::bind_group_layout(device);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib directional shadow bind group"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&array_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let binding = Self::create_binding(device, &array_view, &sampler);
+        queue.write_buffer(&binding.params_buffer, 0, bytemuck::bytes_of(&uniform));
         Ok(Self {
             resolution: config.resolution,
             depth_bias: config.depth_bias,
@@ -736,9 +768,46 @@ impl GpuDirectionalShadow {
             array_view,
             layer_views,
             sampler,
+            bindings: vec![binding],
+            active: 0,
+            sample_frame: None,
+        })
+    }
+
+    fn create_binding(
+        device: &wgpu::Device,
+        array_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> ShadowBinding {
+        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("yuyib directional shadow params"),
+            size: size_of::<ShadowSampleUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let layout = Self::bind_group_layout(device);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuyib directional shadow bind group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        ShadowBinding {
             params_buffer,
             bind_group,
-        })
+        }
     }
 
     pub(crate) const fn compare_sampler(&self) -> &wgpu::Sampler {
@@ -746,7 +815,7 @@ impl GpuDirectionalShadow {
     }
 
     pub(crate) const fn params_buffer(&self) -> &wgpu::Buffer {
-        &self.params_buffer
+        &self.bindings.as_slice()[self.active].params_buffer
     }
 
     /// Byte size of the shadow sampling uniform (cascade VPs + params).
@@ -1193,6 +1262,52 @@ mod tests {
         DirectionalShadowConfig, DirectionalShadowError, DirectionalShadowPolicy,
         light_orthographic_view_projection,
     };
+
+    #[test]
+    #[ignore = "requires a Vulkan or DX12 adapter"]
+    fn shadow_bindings_are_unique_within_a_frame_and_bounded_across_frames() {
+        use yuyib_render::{ClearColor, OffscreenRenderer};
+
+        let mut target = OffscreenRenderer::new(32, 32).unwrap();
+        let mut map = None;
+        let config = DirectionalShadowConfig::new(32, [0.0; 3], [2.0; 3], 0.001)
+            .unwrap()
+            .with_far_cascade([10.0; 3])
+            .unwrap();
+        let light = [0.2, -1.0, -0.5];
+        let mut first = None;
+        for _ in 0..2 {
+            target.render_frame(ClearColor::linear(0.0, 0.0, 0.0, 1.0), |frame| {
+                let mut buffers = Vec::new();
+                for i in 0..crate::CAMERA_UNIFORM_RING_CAPACITY + 2 {
+                    let config = config.with_focus_center([i as f32, 0.0, 0.0]).unwrap();
+                    let shadow = if let Some(ref mut shadow) = map {
+                        super::GpuDirectionalShadow::update_light_for_frame(
+                            shadow, frame, config, light,
+                        )
+                        .unwrap();
+                        shadow
+                    } else {
+                        map.insert(
+                            super::GpuDirectionalShadow::create_for_frame(frame, config, light)
+                                .unwrap(),
+                        )
+                    };
+                    assert!(!buffers.contains(shadow.params_buffer()));
+                    buffers.push(shadow.params_buffer().clone());
+                    assert!(shadow.bindings.len() <= crate::CAMERA_UNIFORM_RING_CAPACITY);
+                    let before = shadow.light_view_proj();
+                    assert_eq!(
+                        shadow.update_light_for_frame(frame, config, [0.0; 3]),
+                        Err(DirectionalShadowError::InvalidLightDirection)
+                    );
+                    assert_eq!(before, shadow.light_view_proj());
+                    assert_eq!(buffers.last(), Some(shadow.params_buffer()));
+                }
+                assert_eq!(first.get_or_insert_with(|| buffers[0].clone()), &buffers[0]);
+            });
+        }
+    }
 
     #[test]
     fn rejects_non_pow2_resolution() {
