@@ -2,10 +2,12 @@
 //!
 //! The crate intentionally starts with one texture per draw batch. [`SpriteDraw`]
 //! values are sorted stably by `layer`, then converted to instance data. When
-//! several textures appear in one frame, submit them together through
-//! [`SpriteRenderer::draw_prepared_batches`] so instance uploads cannot race
-//! render passes on the shared buffer. Set [`PreparedSpriteBatch::clip`] to
-//! restrict an individual layer without rebuilding its instances or atlas UVs.
+//! several textures appear in one phase, submit them together through
+//! [`SpriteRenderer::draw_prepared_batches`] for a single upload and pass.
+//! Set [`PreparedSpriteBatch::clip`] to restrict a layer without rebuilding
+//! its instances or atlas UVs.
+//! Apply [`LightRenderer2d`] after the world batches and before the HUD to add
+//! ambient light, coloured point lights and shadows from opaque tile walls.
 //!
 //! # Example
 //!
@@ -32,10 +34,8 @@
 //! # Limits and caveats
 //!
 //! - A call to [`SpriteRenderer::draw`] accepts exactly one GPU texture. Submit
-//!   several textures in one frame via [`SpriteRenderer::draw_prepared_batches`].
-//!   Do not interleave `queue.write_buffer` of a shared instance buffer with
-//!   multiple surface passes before `queue.submit` — every pass may observe only
-//!   the last upload. Prefer one atlas texture when a single draw call matters.
+//!   several textures in one pass via [`SpriteRenderer::draw_prepared_batches`].
+//!   Each additional pass needs its own camera and instance storage.
 //! - The renderer provides stable ordering *within a batch* by integer `layer`.
 //!   It cannot order draws across separate calls or phases.
 //! - Sprites are alpha blended and have no depth buffer. `layer` is the explicit
@@ -53,6 +53,12 @@ use yuyib_2d::{
 };
 use yuyib_image::DecodedImage;
 use yuyib_render::{RenderFrame, RenderViewport, Renderer, wgpu};
+
+mod lighting;
+pub use lighting::{
+    LightRenderer2d, Lighting2d, LightingBudget2d, LightingError2d, LightingStats2d, PointLight2d,
+    ShadowRect2d,
+};
 
 /// Retained, GPU-native vector meshes and an instance-based scene facade.
 ///
@@ -436,12 +442,48 @@ pub struct SpriteDrawStats {
 pub struct SpriteRenderer {
     pipeline: wgpu::RenderPipeline,
     texture_bind_group_layout: wgpu::BindGroupLayout,
-    camera_bind_group: wgpu::BindGroup,
-    camera_buffer: wgpu::Buffer,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
-    instance_buffer: Option<wgpu::Buffer>,
-    instance_capacity: u32,
+    uploads: [Option<SpriteUpload>; 2],
+    serial: Option<u64>,
+    next_upload: usize,
+}
+
+struct SpriteUpload {
+    camera: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    instances: wgpu::Buffer,
+}
+
+impl SpriteUpload {
+    fn new(device: &wgpu::Device, pipeline: &wgpu::RenderPipeline, required: u32) -> Self {
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("yuyib sprite camera"),
+            size: size_of::<[f32; 16]>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuyib sprite camera bind group"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera.as_entire_binding(),
+            }],
+        });
+        let capacity = required.checked_next_power_of_two().unwrap_or(required);
+        let instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("yuyib sprite instances"),
+            size: u64::from(capacity) * size_of::<GpuSpriteInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            camera,
+            bind_group,
+            instances,
+        }
+    }
 }
 
 impl SpriteRenderer {
@@ -531,10 +573,8 @@ impl SpriteRenderer {
 
     /// Records one alpha-blended indexed instanced pass over the current frame.
     ///
-    /// Prefer [`Self::draw_prepared_batches`] when submitting more than one
-    /// texture in the same frame: repeated [`Self::draw`] calls that each
-    /// `queue.write_buffer` the shared instance storage before `queue.submit`
-    /// can make every pass observe only the last upload.
+    /// Use [`Self::draw_prepared_batches`] for several textures in one phase.
+    /// A later HUD pass can reuse the renderer with a different camera.
     ///
     /// `batch.texture()` must match `texture.asset()`. An empty or fully clipped
     /// batch performs no buffer update and emits no render pass.
@@ -543,11 +583,6 @@ impl SpriteRenderer {
     ///
     /// Returns [`SpriteRenderError`] for mismatched assets, invalid camera data,
     /// or an instance count beyond WGPU's `u32` draw range.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if internal renderer state is inconsistent: a non-empty
-    /// prepared batch without its required dynamic instance buffer.
     pub fn draw(
         &mut self,
         frame: &mut RenderFrame<'_>,
@@ -563,11 +598,9 @@ impl SpriteRenderer {
     /// Each [`PreparedSpriteBatch::clip`] is intersected with the current
     /// viewport. Empty intersections skip the batch, including its upload.
     ///
-    /// Instance data is packed into non-overlapping regions of the shared
-    /// instance buffer with a single `queue.write_buffer` before the pass.
-    /// That ordering is required: `queue.write_buffer` is not part of the
-    /// command encoder, so write→pass→write→pass→submit lets every pass see
-    /// only the last write.
+    /// Instance data is uploaded once per call. The first two non-empty calls
+    /// per frame reuse separate buffers, typically for world and HUD. Further
+    /// calls use transient storage until submission.
     ///
     /// # Errors
     ///
@@ -618,24 +651,38 @@ impl SpriteRenderer {
             return Ok(SpriteDrawStats::default());
         }
 
-        frame
-            .queue()
-            .write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&projection));
-        self.ensure_instance_capacity(frame.device(), total);
-        let instance_buffer = self
-            .instance_buffer
+        // All queue writes precede every encoded pass. Never overwrite the
+        // world's camera or instances when drawing an unlit HUD in this frame.
+        if self.serial != Some(frame.frame_serial()) {
+            self.serial = Some(frame.frame_serial());
+            self.next_upload = 0;
+        }
+        let mut transient = None;
+        let slot = self
+            .uploads
+            .get_mut(self.next_upload)
+            .unwrap_or(&mut transient);
+        self.next_upload += 1;
+        let bytes = bytemuck::cast_slice(&packed);
+        if slot
             .as_ref()
-            .expect("a non-empty sprite batch creates an instance buffer");
+            .is_some_and(|upload| upload.instances.size() < bytes.len() as u64)
+        {
+            *slot = None;
+        }
+        let upload =
+            slot.get_or_insert_with(|| SpriteUpload::new(frame.device(), &self.pipeline, total));
         frame
             .queue()
-            .write_buffer(instance_buffer, 0, bytemuck::cast_slice(&packed));
+            .write_buffer(&upload.camera, 0, bytemuck::cast_slice(&projection));
+        frame.queue().write_buffer(&upload.instances, 0, bytes);
 
         let draw_calls = u32::try_from(ranges.len()).unwrap_or(u32::MAX);
         frame.with_surface_pass(wgpu::LoadOp::Load, |pass| {
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_bind_group(0, &upload.bind_group, &[]);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, instance_buffer.slice(..));
+            pass.set_vertex_buffer(1, upload.instances.slice(..));
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             let mut active_clip = viewport;
             for (texture, clip, instances) in ranges {
@@ -691,20 +738,6 @@ impl SpriteRenderer {
                     },
                 ],
             });
-        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib sprite camera"),
-            size: size_of::<[f32; 16]>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib sprite camera bind group"),
-            layout: &camera_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("yuyib instanced sprite WGSL"),
             source: wgpu::ShaderSource::Wgsl(SPRITE_WGSL.into()),
@@ -759,12 +792,11 @@ impl SpriteRenderer {
         Self {
             pipeline,
             texture_bind_group_layout,
-            camera_bind_group,
-            camera_buffer,
             vertex_buffer,
             index_buffer,
-            instance_buffer: None,
-            instance_capacity: 0,
+            uploads: [None, None],
+            serial: None,
+            next_upload: 0,
         }
     }
 
@@ -873,20 +905,6 @@ impl SpriteRenderer {
             view,
             sampler,
         })
-    }
-
-    fn ensure_instance_capacity(&mut self, device: &wgpu::Device, required: u32) {
-        if required <= self.instance_capacity {
-            return;
-        }
-        let capacity = required.checked_next_power_of_two().unwrap_or(required);
-        self.instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib sprite instances"),
-            size: u64::from(capacity) * size_of::<GpuSpriteInstance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        self.instance_capacity = capacity;
     }
 }
 
@@ -1527,7 +1545,7 @@ mod tests {
                             renderer.draw(frame, camera, &tiles, &skipped).unwrap(),
                             SpriteDrawStats::default()
                         );
-                        assert!(renderer.instance_buffer.is_none());
+                        assert!(renderer.uploads.iter().all(Option::is_none));
                         let stats = renderer
                             .draw_prepared_batches(
                                 frame,
