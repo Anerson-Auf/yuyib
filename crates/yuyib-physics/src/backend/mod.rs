@@ -164,7 +164,7 @@ impl Default for CharacterMoveConfig2d {
     }
 }
 
-/// Result of [`RapierDynamicsWorld2d::move_kinematic_character`] (feature `rapier2d`).
+/// Результат `RapierDynamicsWorld2d::move_kinematic_character` при включённой `rapier2d`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterMoveResult2d {
     /// World-space translation applied this move.
@@ -517,6 +517,26 @@ pub enum DynamicsBackendError2d {
     NonPositiveExtent,
     /// A direction/axis vector had near-zero length.
     DegenerateAxis,
+    /// Число исходных точек вне диапазона от трёх до `max`.
+    #[cfg(feature = "rapier2d")]
+    ConvexPointCount {
+        /// Включая повторы и внутренние точки.
+        count: usize,
+        /// Предел на одну оболочку.
+        max: usize,
+    },
+    /// Выпуклая оболочка вырождена или теряет форму в координатах мира.
+    #[cfg(feature = "rapier2d")]
+    ConvexHullFailed,
+    /// Координата оболочки или отрезка превышает `RapierDynamicsWorld2d::MAX_GEOMETRY_COORDINATE`.
+    #[cfg(feature = "rapier2d")]
+    GeometryOutOfRange,
+    /// Для точного ответа нужно проверить больше листьев BVH.
+    #[cfg(feature = "rapier2d")]
+    RayCandidateLimit {
+        /// Бюджет запроса до применения фильтров.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for DynamicsBackendError2d {
@@ -537,6 +557,21 @@ impl fmt::Display for DynamicsBackendError2d {
             Self::NonFiniteInput => f.write_str("2d dynamics input must be finite"),
             Self::NonPositiveExtent => f.write_str("2d dynamics extent must be positive"),
             Self::DegenerateAxis => f.write_str("2d dynamics axis must be non-zero"),
+            #[cfg(feature = "rapier2d")]
+            Self::ConvexPointCount { count, max } => {
+                write!(
+                    f,
+                    "2d convex hull requires 3..={max} input points, got {count}"
+                )
+            }
+            #[cfg(feature = "rapier2d")]
+            Self::ConvexHullFailed => f.write_str("degenerate 2d convex hull"),
+            #[cfg(feature = "rapier2d")]
+            Self::GeometryOutOfRange => f.write_str("2d geometry coordinate out of range"),
+            #[cfg(feature = "rapier2d")]
+            Self::RayCandidateLimit { limit } => {
+                write!(f, "2d ray exceeded the {limit} candidate limit")
+            }
         }
     }
 }

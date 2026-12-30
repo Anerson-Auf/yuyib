@@ -1,5 +1,12 @@
 //! Rapier 2D adapter for [`super::DynamicsBackend2d`].
 
+mod convex;
+#[cfg(test)]
+mod convex_tests;
+#[cfg(test)]
+mod query_tests;
+mod raycast;
+
 use std::collections::HashSet;
 
 use rapier2d::control::{CharacterLength, KinematicCharacterController};
@@ -18,6 +25,7 @@ use super::{
 };
 
 /// Rapier-backed 2D dynamics world used by the M4.13 facade path.
+#[doc = include_str!("rapier2d_backend/convex.md")]
 pub struct RapierDynamicsWorld2d {
     gravity: [f32; 2],
     default_dt: f32,
@@ -43,8 +51,10 @@ impl RapierDynamicsWorld2d {
     pub fn new(config: DynamicsWorldConfig2d) -> Result<Self, DynamicsBackendError2d> {
         let gravity = require_finite2(config.gravity)?;
         let default_dt = require_positive_2d(config.default_dt)?;
-        let mut integration_parameters = IntegrationParameters::default();
-        integration_parameters.dt = default_dt;
+        let integration_parameters = IntegrationParameters {
+            dt: default_dt,
+            ..IntegrationParameters::default()
+        };
         Ok(Self {
             gravity,
             default_dt,
@@ -62,6 +72,27 @@ impl RapierDynamicsWorld2d {
         })
     }
 
+    fn insert_body(
+        &mut self,
+        origin: [f32; 2],
+        builder: RigidBodyBuilder,
+        shape: ColliderBuilder,
+    ) -> BodyId2d {
+        let body = self
+            .bodies
+            .insert(builder.translation(Vector::from_array(origin)));
+        let handle = self
+            .colliders
+            .insert_with_parent(shape, body, &mut self.bodies);
+        // Запросы видят форму сразу. Список изменений и события пар принадлежат PhysicsPipeline.
+        self.broad_phase.set_aabb(
+            &self.integration_parameters,
+            handle,
+            self.colliders[handle].compute_aabb(),
+        );
+        body_id_from_handle(body)
+    }
+
     /// Inserts a fixed axis-aligned cuboid collider.
     ///
     /// # Errors
@@ -76,15 +107,11 @@ impl RapierDynamicsWorld2d {
         let center = require_finite2(center)?;
         let hx = require_positive_2d(half_extents[0])?;
         let hy = require_positive_2d(half_extents[1])?;
-        let body = self.bodies.insert(
-            RigidBodyBuilder::fixed().translation(Vector::new(center[0], center[1])),
-        );
-        self.colliders.insert_with_parent(
+        Ok(self.insert_body(
+            center,
+            RigidBodyBuilder::fixed(),
             ColliderBuilder::cuboid(hx, hy),
-            body,
-            &mut self.bodies,
-        );
-        Ok(body_id_from_handle(body))
+        ))
     }
 
     /// Inserts a dynamic ball with zero initial velocity.
@@ -99,15 +126,11 @@ impl RapierDynamicsWorld2d {
     ) -> Result<BodyId2d, DynamicsBackendError2d> {
         let center = require_finite2(center)?;
         let radius = require_positive_2d(radius)?;
-        let body = self.bodies.insert(
-            RigidBodyBuilder::dynamic().translation(Vector::new(center[0], center[1])),
-        );
-        self.colliders.insert_with_parent(
+        Ok(self.insert_body(
+            center,
+            RigidBodyBuilder::dynamic(),
             ColliderBuilder::ball(radius),
-            body,
-            &mut self.bodies,
-        );
-        Ok(body_id_from_handle(body))
+        ))
     }
 
     /// Inserts a dynamic axis-aligned cuboid with zero initial velocity.
@@ -124,15 +147,11 @@ impl RapierDynamicsWorld2d {
         let center = require_finite2(center)?;
         let hx = require_positive_2d(half_extents[0])?;
         let hy = require_positive_2d(half_extents[1])?;
-        let body = self.bodies.insert(
-            RigidBodyBuilder::dynamic().translation(Vector::new(center[0], center[1])),
-        );
-        self.colliders.insert_with_parent(
+        Ok(self.insert_body(
+            center,
+            RigidBodyBuilder::dynamic(),
             ColliderBuilder::cuboid(hx, hy),
-            body,
-            &mut self.bodies,
-        );
-        Ok(body_id_from_handle(body))
+        ))
     }
 
     /// Inserts a dynamic Y-axis capsule (`half_height` is the cylindrical half-length).
@@ -149,15 +168,11 @@ impl RapierDynamicsWorld2d {
         let center = require_finite2(center)?;
         let half_height = require_positive_2d(half_height)?;
         let radius = require_positive_2d(radius)?;
-        let body = self.bodies.insert(
-            RigidBodyBuilder::dynamic().translation(Vector::new(center[0], center[1])),
-        );
-        self.colliders.insert_with_parent(
+        Ok(self.insert_body(
+            center,
+            RigidBodyBuilder::dynamic(),
             ColliderBuilder::capsule_y(half_height, radius),
-            body,
-            &mut self.bodies,
-        );
-        Ok(body_id_from_handle(body))
+        ))
     }
 
     /// Sets the linear velocity of a dynamic or kinematic body.
@@ -221,15 +236,11 @@ impl RapierDynamicsWorld2d {
         } else {
             RigidBodyBuilder::kinematic_velocity_based()
         };
-        let body = self
-            .bodies
-            .insert(builder.translation(Vector::new(center[0], center[1])));
-        self.colliders.insert_with_parent(
+        Ok(self.insert_body(
+            center,
+            builder,
             ColliderBuilder::cuboid(hx, hy).friction(1.2),
-            body,
-            &mut self.bodies,
-        );
-        Ok(body_id_from_handle(body))
+        ))
     }
 
     /// Sets the next translation for a **position-based** kinematic body.
@@ -271,6 +282,17 @@ impl RapierDynamicsWorld2d {
             .get_mut(handle)
             .ok_or(DynamicsBackendError2d::UnknownBody(body))?;
         rigid.set_translation(Vector::new(translation[0], translation[1]), true);
+        for &handle in rigid.colliders() {
+            let collider = &mut self.colliders[handle];
+            if let Some(local) = collider.position_wrt_parent().copied() {
+                collider.set_position(*rigid.position() * local);
+                self.broad_phase.set_aabb(
+                    &self.integration_parameters,
+                    handle,
+                    collider.compute_aabb(),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -288,17 +310,11 @@ impl RapierDynamicsWorld2d {
         let center = require_finite2(center)?;
         let half_height = require_positive_2d(half_height)?;
         let radius = require_positive_2d(radius)?;
-        let body = self.bodies.insert(
-            RigidBodyBuilder::kinematic_position_based()
-                .translation(Vector::new(center[0], center[1]))
-                .lock_rotations(),
-        );
-        self.colliders.insert_with_parent(
+        Ok(self.insert_body(
+            center,
+            RigidBodyBuilder::kinematic_position_based().lock_rotations(),
             ColliderBuilder::capsule_y(half_height, radius).friction(0.0),
-            body,
-            &mut self.bodies,
-        );
-        Ok(body_id_from_handle(body))
+        ))
     }
 
     /// Inserts a fixed one-way platform cuboid (land from above; jump through from below).
@@ -327,7 +343,7 @@ impl RapierDynamicsWorld2d {
 
     /// Moves a kinematic character capsule/shape with Rapier's character controller.
     ///
-    /// Refreshes query geometry, excludes the character rigid body and sensors,
+    /// Respects collision groups, excludes the character rigid body and sensors,
     /// and filters one-way platforms when `config.vertical_filter > 0` (going up)
     /// or when the character centre is clearly below the platform.
     ///
@@ -349,30 +365,24 @@ impl RapierDynamicsWorld2d {
         }
         let handle =
             handle_from_body_id(body).ok_or(DynamicsBackendError2d::UnknownBody(body))?;
-        if self.bodies.get(handle).is_none() {
-            return Err(DynamicsBackendError2d::UnknownBody(body));
-        }
-
-        self.refresh_broad_phase();
-
-        let (character_pos, shape_handle) = {
-            let rigid = self
-                .bodies
-                .get(handle)
-                .ok_or(DynamicsBackendError2d::UnknownBody(body))?;
-            let collider_handle = *rigid
-                .colliders()
-                .first()
-                .ok_or(DynamicsBackendError2d::UnknownBody(body))?;
-            (*rigid.position(), collider_handle)
-        };
+        let rigid = self
+            .bodies
+            .get(handle)
+            .ok_or(DynamicsBackendError2d::UnknownBody(body))?;
+        let character_pos = *rigid.position();
+        let character = rigid
+            .colliders()
+            .first()
+            .and_then(|&id| self.colliders.get(id))
+            .ok_or(DynamicsBackendError2d::UnknownBody(body))?;
 
         let character_center = [character_pos.translation.x, character_pos.translation.y];
         let going_up = config.vertical_filter > 0.0;
-        let one_way = self.one_way_bodies.clone();
+        let one_way = &self.one_way_bodies;
 
         let filter = QueryFilter {
             flags: QueryFilterFlags::EXCLUDE_SENSORS,
+            groups: Some(character.collision_groups()),
             exclude_rigid_body: Some(handle),
             predicate: Some(&|_: ColliderHandle, collider| {
                 let Some(parent) = collider.parent() else {
@@ -411,6 +421,7 @@ impl RapierDynamicsWorld2d {
             normal_nudge_factor: 1.0e-4,
         };
 
+        let mut steep = false;
         let movement = {
             let queries = self.broad_phase.as_query_pipeline(
                 self.narrow_phase.query_dispatcher(),
@@ -418,19 +429,49 @@ impl RapierDynamicsWorld2d {
                 &self.colliders,
                 filter,
             );
-            let shape = self
-                .colliders
-                .get(shape_handle)
-                .ok_or(DynamicsBackendError2d::UnknownBody(body))?
-                .shape();
-            controller.move_shape(
+            let desired = Vector::from_array(desired_translation);
+            let mut mirrored_steep = None;
+            let movement = controller.move_shape(
                 dt,
                 &queries,
-                shape,
+                character.shape(),
                 &character_pos,
-                Vector::new(desired_translation[0], desired_translation[1]),
-                |_| {},
-            )
+                desired,
+                |event| {
+                    let normal = event.hit.normal1;
+                    let angle = Vector::Y.angle_to(normal);
+                    if normal.y > 0.0 && angle.abs() >= config.max_slope_climb_angle {
+                        steep = true;
+                        if angle < 0.0 && desired.y <= 0.0 {
+                            mirrored_steep.get_or_insert(event);
+                        }
+                    }
+                },
+            );
+            // Rapier 0.34 сравнивает знаковый angle_to с положительным порогом.
+            // При отрицательном угле задаём KCC режим стены только для остатка
+            // движения. Подъём по предыдущему тайлу сохраняем без имитации прыжка.
+            if let Some(hit) = mirrored_steep {
+                let wall = KinematicCharacterController {
+                    max_slope_climb_angle: -std::f32::consts::FRAC_PI_2,
+                    min_slope_slide_angle: -std::f32::consts::FRAC_PI_2,
+                    ..controller
+                };
+                let mut remaining = hit.translation_remaining;
+                remaining.y = remaining.y.min(0.0);
+                let mut tail = wall.move_shape(
+                    dt,
+                    &queries,
+                    character.shape(),
+                    &hit.character_pos,
+                    remaining,
+                    |_| {},
+                );
+                tail.translation += hit.translation_applied;
+                tail
+            } else {
+                movement
+            }
         };
 
         let new_translation = [
@@ -442,24 +483,10 @@ impl RapierDynamicsWorld2d {
         Ok(CharacterMoveResult2d {
             translation: [movement.translation.x, movement.translation.y],
             grounded: movement.grounded,
-            sliding_down_slope: movement.is_sliding_down_slope,
+            sliding_down_slope: steep
+                && movement.is_sliding_down_slope
+                && movement.translation.y < 0.0,
         })
-    }
-
-    fn refresh_broad_phase(&mut self) {
-        let modified = self.colliders.take_modified();
-        if modified.is_empty() {
-            return;
-        }
-        let mut events = Vec::new();
-        self.broad_phase.update(
-            &self.integration_parameters,
-            &self.colliders,
-            &self.bodies,
-            &modified,
-            &[],
-            &mut events,
-        );
     }
 
     /// Inserts a fixed sensor cuboid (trigger volume — no collision response).
@@ -475,15 +502,11 @@ impl RapierDynamicsWorld2d {
         let center = require_finite2(center)?;
         let hx = require_positive_2d(half_extents[0])?;
         let hy = require_positive_2d(half_extents[1])?;
-        let body = self.bodies.insert(
-            RigidBodyBuilder::fixed().translation(Vector::new(center[0], center[1])),
-        );
-        self.colliders.insert_with_parent(
+        Ok(self.insert_body(
+            center,
+            RigidBodyBuilder::fixed(),
             ColliderBuilder::cuboid(hx, hy).sensor(true),
-            body,
-            &mut self.bodies,
-        );
-        Ok(body_id_from_handle(body))
+        ))
     }
 
     /// Inserts a fixed sensor ball (trigger volume).
@@ -498,15 +521,11 @@ impl RapierDynamicsWorld2d {
     ) -> Result<BodyId2d, DynamicsBackendError2d> {
         let center = require_finite2(center)?;
         let radius = require_positive_2d(radius)?;
-        let body = self.bodies.insert(
-            RigidBodyBuilder::fixed().translation(Vector::new(center[0], center[1])),
-        );
-        self.colliders.insert_with_parent(
+        Ok(self.insert_body(
+            center,
+            RigidBodyBuilder::fixed(),
             ColliderBuilder::ball(radius).sensor(true),
-            body,
-            &mut self.bodies,
-        );
-        Ok(body_id_from_handle(body))
+        ))
     }
 
     /// Enables or disables continuous collision detection on a body.
@@ -775,6 +794,13 @@ impl RapierDynamicsWorld2d {
     pub fn collect_contact_pairs(&self) -> Vec<ContactPair2d> {
         let mut pairs = Vec::new();
         for contact_pair in self.narrow_phase.contact_pairs() {
+            let Some(active) = contact_pair
+                .manifolds
+                .iter()
+                .find(|m| !m.data.solver_contacts.is_empty())
+            else {
+                continue;
+            };
             let Some(collider_a) = self.colliders.get(contact_pair.collider1) else {
                 continue;
             };
@@ -793,6 +819,12 @@ impl RapierDynamicsWorld2d {
             let mut body_a = body_id_from_handle(parent_a);
             let mut body_b = body_id_from_handle(parent_b);
             let (magnitude, normal) = contact_pair.max_impulse();
+            // При касании без импульса max_impulse возвращает нулевой вектор.
+            let normal = if magnitude == 0.0 {
+                active.data.normal
+            } else {
+                normal
+            };
             let mut normal = [normal.x, normal.y];
             if (body_a.index(), body_a.generation()) > (body_b.index(), body_b.generation()) {
                 core::mem::swap(&mut body_a, &mut body_b);
