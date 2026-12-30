@@ -22,8 +22,9 @@ pub struct CameraCut2d {
 impl CameraCut2d {
     /// Starts a blend lasting `duration_seconds` (> 0).
     ///
-    /// Non-finite inputs or non-positive duration yield a finished cut that
-    /// snaps to `to_*` immediately.
+    /// Invalid input or non-positive duration yields an immediate cut. Invalid
+    /// destination coordinates or zoom fall back to the corresponding source
+    /// value, then to the origin and unit zoom.
     #[must_use]
     pub fn new(
         from_position: [f32; 2],
@@ -32,31 +33,39 @@ impl CameraCut2d {
         to_zoom: f32,
         duration_seconds: f32,
     ) -> Self {
-        let valid = from_position.iter().chain(to_position.iter()).all(|v| v.is_finite())
-            && from_zoom.is_finite()
-            && to_zoom.is_finite()
-            && from_zoom > 0.0
-            && to_zoom > 0.0
+        let valid_position = |p: [f32; 2]| p.into_iter().all(f32::is_finite);
+        let valid_zoom = |z: f32| z.is_finite() && z > 0.0;
+        if valid_position(from_position)
+            && valid_position(to_position)
+            && valid_zoom(from_zoom)
+            && valid_zoom(to_zoom)
             && duration_seconds.is_finite()
-            && duration_seconds > 0.0;
-        if valid {
-            Self {
+            && duration_seconds > 0.0
+        {
+            return Self {
                 from_position,
                 to_position,
                 from_zoom,
                 to_zoom,
                 duration: duration_seconds,
                 elapsed: 0.0,
-            }
-        } else {
-            Self {
-                from_position: to_position,
-                to_position,
-                from_zoom: to_zoom.max(1.0),
-                to_zoom: to_zoom.max(1.0),
-                duration: 0.0,
-                elapsed: 0.0,
-            }
+            };
+        }
+        let position = [to_position, from_position]
+            .into_iter()
+            .find(|&p| valid_position(p))
+            .unwrap_or([0.0; 2]);
+        let zoom = [to_zoom, from_zoom]
+            .into_iter()
+            .find(|&z| valid_zoom(z))
+            .unwrap_or(1.0);
+        Self {
+            from_position: position,
+            to_position: position,
+            from_zoom: zoom,
+            to_zoom: zoom,
+            duration: 0.0,
+            elapsed: 0.0,
         }
     }
 
@@ -95,11 +104,12 @@ impl CameraCut2d {
         let t = self.progress();
         // Smoothstep ease-in-out for cinematic feel without a curve table.
         let eased = t * t * (3.0 - 2.0 * t);
-        let position = [
-            self.from_position[0] + (self.to_position[0] - self.from_position[0]) * eased,
-            self.from_position[1] + (self.to_position[1] - self.from_position[1]) * eased,
-        ];
-        let zoom = self.from_zoom + (self.to_zoom - self.from_zoom) * eased;
+        // A difference of opposite finite f32 coordinates can overflow.
+        let weight = f64::from(eased);
+        #[allow(clippy::cast_possible_truncation)]
+        let blend = |a: f32, b: f32| ((1.0 - weight) * f64::from(a) + weight * f64::from(b)) as f32;
+        let position = std::array::from_fn(|i| blend(self.from_position[i], self.to_position[i]));
+        let zoom = blend(self.from_zoom, self.to_zoom);
         (position, zoom)
     }
 }
@@ -199,10 +209,8 @@ impl CameraDirector2d {
         let _ = self.follow.tick(dt_seconds);
         if let Some(cut) = self.cut.as_mut() {
             let (position, zoom) = cut.tick(dt_seconds);
-            if let Some(base) = self.follow.base_pixels_per_unit() {
-                if base.is_finite() && base > 0.0 && zoom.is_finite() && zoom > 0.0 {
-                    camera.pixels_per_unit = base * zoom;
-                }
+            if let Some(scale) = self.follow.with_zoom(zoom).effective_pixels_per_unit() {
+                camera.pixels_per_unit = scale;
             }
             camera.position = position;
             if cut.is_finished() {
@@ -229,6 +237,38 @@ mod tests {
     use super::{CameraCut2d, CameraDirector2d};
     use crate::camera_follow::CameraFollow2d;
     use yuyib_render_2d::Camera2d;
+
+    #[test]
+    fn hard_cut_keeps_fractional_zoom() {
+        let mut cut = CameraCut2d::hard([3.0, -7.0], 0.25);
+        assert!(cut.is_finished());
+        assert_eq!(cut.tick(0.0), ([3.0, -7.0], 0.25));
+    }
+
+    #[test]
+    fn invalid_cut_destination_uses_last_finite_pose() {
+        let mut cut = CameraCut2d::new([5.0, 3.0], [f32::NAN, 4.0], 0.75, f32::INFINITY, 0.4);
+        assert_eq!(cut.tick(0.0), ([5.0, 3.0], 0.75));
+        let mut hard = CameraCut2d::hard([f32::INFINITY, 1.0], f32::NAN);
+        assert_eq!(hard.tick(0.0), ([0.0; 2], 1.0));
+    }
+
+    #[test]
+    fn blending_large_opposite_positions_preserves_midpoint_and_end() {
+        let mut cut = CameraCut2d::new([-f32::MAX, 1.0], [f32::MAX, -1.0], 1.0e20, 0.5, 1.0);
+        assert_eq!(cut.tick(0.5).0, [0.0; 2]);
+        assert_eq!(cut.tick(0.5), ([f32::MAX, -1.0], 0.5));
+    }
+
+    #[test]
+    fn invalid_zoom_cannot_replace_the_last_drawable_scale() {
+        let follow = CameraFollow2d::new().with_base_pixels_per_unit(32.0);
+        let mut director = CameraDirector2d::new(follow);
+        let mut camera = Camera2d::new([0.0; 2], 8.0);
+        director.begin_cut(CameraCut2d::hard([11.0, 4.0], f32::MAX));
+        director.apply(&mut camera, [0.0; 2], [0.0; 2], 0.0, None);
+        assert_eq!(camera, Camera2d::new([11.0, 4.0], 8.0));
+    }
 
     #[test]
     fn cut_blends_toward_target() {

@@ -534,18 +534,22 @@ impl CameraFollow2d {
         }
         self.write_zoom(camera);
         let mut ideal = self.ideal_position(target, velocity);
-        if let (Some(bounds), Some(surface)) = (self.bounds, surface_size) {
-            if surface[0] > 0
-                && surface[1] > 0
-                && camera.pixels_per_unit.is_finite()
-                && camera.pixels_per_unit > 0.0
-            {
-                let half = [
-                    surface[0] as f32 / camera.pixels_per_unit * 0.5,
-                    surface[1] as f32 / camera.pixels_per_unit * 0.5,
-                ];
-                ideal = bounds.clamp_camera_center(ideal, half);
-            }
+        if let (Some(bounds), Some(surface)) = (self.bounds, surface_size)
+            && surface[0] > 0
+            && surface[1] > 0
+            && camera.pixels_per_unit.is_finite()
+            && camera.pixels_per_unit > 0.0
+        {
+            let half = [
+                surface[0] as f32 / camera.pixels_per_unit * 0.5,
+                surface[1] as f32 / camera.pixels_per_unit * 0.5,
+            ];
+            ideal = bounds.clamp_camera_center(ideal, half);
+            // A resize or zoom can put the previous centre outside the new
+            // legal range. Smooth between two positions in the same bounds.
+            runtime.position = runtime
+                .position
+                .map(|p| bounds.clamp_camera_center(p, half));
         }
         let position = runtime.smooth_toward(ideal, self.smoothing, dt_seconds);
         camera.position = position;
@@ -661,6 +665,32 @@ mod tests {
         let mut camera = Camera2d::new([1.0, 2.0], 1.0);
         CameraFollow2d::disabled().apply(&mut camera, [99.0, 99.0]);
         assert_eq!(camera.position, [1.0, 2.0]);
+    }
+
+    #[test]
+    fn smooth_follow_reclamps_the_previous_center_on_resize() {
+        let bounds = WorldBounds2d::new([0.0; 2], [400.0, 300.0]).unwrap();
+        let follow = CameraFollow2d::new()
+            .with_bounds(bounds)
+            .with_smoothing(2.0);
+        let mut runtime = CameraFollowRuntime2d::new();
+        let mut camera = Camera2d::default();
+        for (size, expected) in [
+            ([40, 20], [20.0, 10.0]),
+            ([160, 120], [80.0, 60.0]),
+            ([800, 600], [200.0, 150.0]),
+        ] {
+            follow.apply_cinematic(
+                &mut runtime,
+                &mut camera,
+                [0.0; 2],
+                [0.0; 2],
+                0.016,
+                Some(size),
+            );
+            assert_eq!(camera.position, expected);
+            assert_eq!(runtime.position(), Some(expected));
+        }
     }
 
     #[test]
