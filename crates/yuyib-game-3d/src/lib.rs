@@ -34,11 +34,14 @@
 //! assert_eq!(extracted.model_count(), 1);
 //! ```
 
+#![doc = include_str!("scene_state/guide.md")]
 #![forbid(unsafe_code)]
 
 mod navigation;
+mod scene_state;
 
 pub use navigation::*;
+pub use scene_state::*;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -446,9 +449,10 @@ pub fn set_parent_3d(
     }
 
     let mut ancestor = parent;
+    let mut visited = HashSet::new();
     loop {
-        if ancestor == child {
-            return Err(TransformHierarchyError::Cycle { entity: child });
+        if ancestor == child || !visited.insert(ancestor) {
+            return Err(TransformHierarchyError::Cycle { entity: ancestor });
         }
         let Some(next_parent) = world.get::<Parent3d>(ancestor).copied() else {
             break;
@@ -616,23 +620,22 @@ pub fn propagate_world_transforms(
         }
     }
 
-    let mut resolved = HashMap::new();
-    let mut resolving = HashSet::new();
-    for entity in &entities {
-        resolve_world_transform(*entity, &nodes, &mut resolved, &mut resolving)?;
-    }
-
+    let resolved = resolve_transforms(
+        entities.iter().copied(),
+        |entity| {
+            let node = nodes
+                .get(&entity)
+                .ok_or(TransformHierarchyError::MissingEntity { entity })?;
+            let local = validate_local_transform(node.local).map_err(|reason| {
+                TransformHierarchyError::InvalidLocalTransform { entity, reason }
+            })?;
+            Ok((node.parent, local))
+        },
+        |entity| TransformHierarchyError::Cycle { entity },
+        |entity| TransformHierarchyError::InvalidWorldTransform { entity },
+    )?;
     for entity in entities {
-        let transform = *resolved
-            .get(&entity)
-            .ok_or(TransformHierarchyError::MissingEntity { entity })?;
-        let mut entity_world = world.entity_mut(entity);
-        entity_world.insert(transform);
-        if let Some(render_transform) = transform.as_render_transform() {
-            entity_world.insert(render_transform);
-        } else {
-            entity_world.remove::<Transform3d>();
-        }
+        write_world_transform(world, entity, resolved[&entity]);
     }
     Ok(TransformPropagationStats {
         updated: resolved.len(),
@@ -640,52 +643,68 @@ pub fn propagate_world_transforms(
     })
 }
 
-fn resolve_world_transform(
-    entity: Entity,
-    nodes: &HashMap<Entity, HierarchyNode>,
-    resolved: &mut HashMap<Entity, WorldTransform3d>,
-    resolving: &mut HashSet<Entity>,
-) -> Result<WorldTransform3d, TransformHierarchyError> {
-    if let Some(transform) = resolved.get(&entity) {
-        return Ok(*transform);
-    }
-    if !resolving.insert(entity) {
-        return Err(TransformHierarchyError::Cycle { entity });
-    }
-    let node = nodes
-        .get(&entity)
-        .ok_or(TransformHierarchyError::MissingEntity { entity })?;
-    let local = validate_local_transform(entity, node.local)?;
-    let world_transform = if let Some(parent) = node.parent {
-        let parent_transform = resolve_world_transform(parent, nodes, resolved, resolving)?;
-        compose_world_transform(entity, parent_transform, local)?
+fn write_world_transform(world: &mut World, entity: Entity, transform: WorldTransform3d) {
+    let mut target = world.entity_mut(entity);
+    target.insert(transform);
+    if let Some(render_transform) = transform.as_render_transform() {
+        target.insert(render_transform);
     } else {
-        local
-    };
-    resolving.remove(&entity);
-    resolved.insert(entity, world_transform);
-    Ok(world_transform)
+        target.remove::<Transform3d>();
+    }
+}
+
+// Both live entities and persisted GUIDs can form deep, reverse-ordered chains.
+// Walk each unresolved path on the heap and compose from the first known ancestor.
+fn resolve_transforms<K: Copy + Eq + std::hash::Hash, E>(
+    keys: impl ExactSizeIterator<Item = K>,
+    read: impl Fn(K) -> Result<(Option<K>, WorldTransform3d), E>,
+    cycle: impl Fn(K) -> E,
+    invalid_world: impl Fn(K) -> E,
+) -> Result<HashMap<K, WorldTransform3d>, E> {
+    let mut resolved = HashMap::with_capacity(keys.len());
+    let mut visiting = HashSet::new();
+    let mut path = Vec::new();
+    for mut key in keys {
+        let mut ancestor = loop {
+            if let Some(done) = resolved.get(&key) {
+                break Some(*done);
+            }
+            if !visiting.insert(key) {
+                return Err(cycle(key));
+            }
+            let (parent, local) = read(key)?;
+            path.push((key, local));
+            let Some(parent) = parent else {
+                break None;
+            };
+            key = parent;
+        };
+        while let Some((id, local)) = path.pop() {
+            let transform = if let Some(parent) = ancestor {
+                compose_world_transform(parent, local).ok_or_else(|| invalid_world(id))?
+            } else {
+                local
+            };
+            visiting.remove(&id);
+            resolved.insert(id, transform);
+            ancestor = Some(transform);
+        }
+    }
+    Ok(resolved)
 }
 
 fn validate_local_transform(
-    entity: Entity,
     local: HierarchyLocalTransform,
-) -> Result<WorldTransform3d, TransformHierarchyError> {
+) -> Result<WorldTransform3d, &'static str> {
     match local {
-        HierarchyLocalTransform::Trs(local) => validate_trs_local_transform(entity, local),
+        HierarchyLocalTransform::Trs(local) => validate_trs_local_transform(local),
         HierarchyLocalTransform::Matrix(local) => {
             let column_major = local.column_major();
             if !all_finite(&column_major) {
-                return Err(TransformHierarchyError::InvalidLocalTransform {
-                    entity,
-                    reason: "matrix components must be finite",
-                });
+                return Err("matrix components must be finite");
             }
             if !is_affine_matrix(column_major) {
-                return Err(TransformHierarchyError::InvalidLocalTransform {
-                    entity,
-                    reason: "matrix must be affine with final row [0, 0, 0, 1]",
-                });
+                return Err("matrix must be affine with final row [0, 0, 0, 1]");
             }
             Ok(WorldTransform3d {
                 column_major,
@@ -695,50 +714,40 @@ fn validate_local_transform(
     }
 }
 
-fn validate_trs_local_transform(
-    entity: Entity,
-    local: LocalTransform3d,
-) -> Result<WorldTransform3d, TransformHierarchyError> {
+fn validate_trs_local_transform(local: LocalTransform3d) -> Result<WorldTransform3d, &'static str> {
     if !all_finite(&local.translation) || !all_finite(&local.rotation) || !all_finite(&local.scale)
     {
-        return Err(TransformHierarchyError::InvalidLocalTransform {
-            entity,
-            reason: "translation, rotation and scale must be finite",
-        });
+        return Err("translation, rotation and scale must be finite");
     }
     if local.scale.contains(&0.0) {
-        return Err(TransformHierarchyError::InvalidLocalTransform {
-            entity,
-            reason: "scale components must not be zero",
-        });
+        return Err("scale components must not be zero");
     }
-    let rotation = normalize_quaternion(local.rotation).ok_or(
-        TransformHierarchyError::InvalidLocalTransform {
-            entity,
-            reason: "quaternion rotation must have non-zero finite length",
-        },
-    )?;
+    let rotation = normalize_quaternion(local.rotation)
+        .ok_or("quaternion rotation must have non-zero finite length")?;
     let transform = Transform3d {
         translation: local.translation,
         rotation,
         scale: local.scale,
     };
+    let column_major = transform_matrix(transform);
+    if !all_finite(&column_major) {
+        return Err("local matrix must be finite");
+    }
     Ok(WorldTransform3d {
-        column_major: transform_matrix(transform),
+        column_major,
         trs: Some(transform),
     })
 }
 
 fn compose_world_transform(
-    entity: Entity,
     parent: WorldTransform3d,
     local: WorldTransform3d,
-) -> Result<WorldTransform3d, TransformHierarchyError> {
+) -> Option<WorldTransform3d> {
     let column_major = multiply_matrix(parent.column_major, local.column_major);
     if !all_finite(&column_major) || !is_affine_matrix(column_major) {
-        return Err(TransformHierarchyError::InvalidWorldTransform { entity });
+        return None;
     }
-    Ok(WorldTransform3d {
+    Some(WorldTransform3d {
         column_major,
         trs: decompose_trs(column_major),
     })
