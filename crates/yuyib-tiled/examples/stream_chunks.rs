@@ -17,7 +17,7 @@ use yuyib_assets::AssetLoader;
 use yuyib_tiled::{
     TiledRegion,
     cook::chunks::{
-        ChunkMap, MAX_WINDOW_SIDE,
+        ChunkAtlasSet, ChunkMap, MAX_WINDOW_SIDE,
         stream::{ChunkDelivery, ChunkStream},
     },
 };
@@ -128,11 +128,11 @@ fn main() -> Result<()> {
     let mut stream = map.into_stream();
     let mut reference = ChunkMap::open(File::open(path)?)?;
     // Второй читатель нужен только для сверки с синхронным API.
-    let atlas = stream.take_atlas();
-    if reference.take_atlas() != atlas {
+    let atlases = stream.take_atlases();
+    if reference.take_atlases() != atlases {
         return Err("stream and reference atlases disagree".into());
     }
-    if let Some(image) = &atlas {
+    for image in atlases.iter().flat_map(ChunkAtlasSet::images) {
         println!(
             "png_bytes={} pixels={:?}",
             image.png.len(),

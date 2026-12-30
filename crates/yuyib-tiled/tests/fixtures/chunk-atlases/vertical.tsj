@@ -1,0 +1,6 @@
+{
+  "type": "tileset", "name": "vertical", "tilewidth": 8, "tileheight": 8,
+  "tilecount": 2, "columns": 1, "margin": 1, "spacing": 1,
+  "image": "tall.png", "imagewidth": 10, "imageheight": 19,
+  "tiles": [{"id": 1, "properties": [{"name": "solid", "type": "bool", "value": true}]}]
+}

@@ -10,7 +10,10 @@ use std::{
     },
 };
 
-use super::super::ATLAS_PACK;
+use super::super::{
+    ATLAS_PACK,
+    atlases::{MULTI, VIEW},
+};
 use super::{
     AssetLoadSubmitError, BOTH, ChunkError, ChunkJob, ChunkMap, ChunkStream, ChunkStreamError,
     LEFT, PACK, PAGE, RIGHT, TiledRegion, no_submit, ready,
@@ -88,17 +91,24 @@ impl Seek for Slow {
 }
 
 fn gated(page: usize) -> (ChunkMap<Slow>, Gate) {
+    gated_pack(PACK, 2, page)
+}
+
+fn gated_pack(bytes_in: &'static [u8], pages: usize, page: usize) -> (ChunkMap<Slow>, Gate) {
     let (notify, entered) = mpsc::sync_channel(1);
     let (release, wait) = mpsc::sync_channel(1);
     let bytes = Arc::new(AtomicUsize::new(0));
     let map = ChunkMap::open(Slow {
-        file: Cursor::new(PACK),
-        pause_at: PACK.len() - 2 * PAGE + page * PAGE,
+        file: Cursor::new(bytes_in),
+        pause_at: bytes_in.len() - pages * PAGE + page * PAGE,
         gate: Some((notify, wait)),
         bytes: Arc::clone(&bytes),
     })
     .unwrap();
-    assert_eq!(bytes.swap(0, Ordering::SeqCst), PACK.len() - 2 * PAGE);
+    assert_eq!(
+        bytes.swap(0, Ordering::SeqCst),
+        bytes_in.len() - pages * PAGE
+    );
     (
         map,
         Gate {
@@ -306,4 +316,83 @@ fn one_open_and_one_atlas_across_synchronous_loads_and_worker_handoffs() {
     }
     assert_eq!(atlas.image_uri, "atlas.png");
     assert_eq!(atlas.image_pixel_size, [16, 8]);
+}
+
+#[test]
+fn atlas_set_is_available_during_io_and_never_reread_on_a_camera_move() {
+    let mut host = pool();
+    let (mut reader, gate) = gated_pack(MULTI, 4, 2);
+    let buffers = reader
+        .atlases()
+        .unwrap()
+        .images()
+        .iter()
+        .map(|image| image.png.as_ptr())
+        .collect::<Vec<_>>();
+    reader.load(TiledRegion::new([-2, -1], [2, 2])).unwrap();
+    assert_eq!(gate.bytes.swap(0, Ordering::SeqCst), 2 * PAGE);
+    let mut stream = reader.into_stream();
+    let request = stream.request(VIEW).unwrap();
+    dispatch(&mut stream, &mut host);
+    gate.entered.recv().unwrap();
+    assert!(stream.take_atlas().is_none());
+    let set = stream.take_atlases().unwrap();
+    assert!(stream.atlases().is_none());
+    assert_eq!(
+        set.images()
+            .iter()
+            .map(|i| i.png.as_ptr())
+            .collect::<Vec<_>>(),
+        buffers
+    );
+    gate.release.send(Action::Read).unwrap();
+    flush(&mut host);
+    let window = ready(&mut stream);
+    assert_eq!(window.request, request);
+    assert_eq!(window.frame.stats.cache_hits, 2);
+    assert_eq!(gate.bytes.swap(0, Ordering::SeqCst), 2 * PAGE);
+    let mut reference = ChunkMap::open(Cursor::new(MULTI)).unwrap();
+    assert_eq!(window.frame.map, reference.load(VIEW).unwrap().map);
+    for region in [
+        TiledRegion::new([0, -1], [2; 2]),
+        TiledRegion::new([9999; 2], [4; 2]),
+        VIEW,
+    ] {
+        stream.request(region).unwrap();
+        dispatch(&mut stream, &mut host);
+        flush(&mut host);
+        let frame = ready(&mut stream).frame;
+        assert_eq!(frame.map, reference.load(region).unwrap().map);
+        assert_eq!(frame.stats.read_bytes, 0);
+        assert_eq!(gate.bytes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn stale_job_cannot_restore_the_previous_maps_images() {
+    let mut host = pool();
+    let (old, gate) = gated_pack(MULTI, 4, 0);
+    let mut stream = old.into_stream();
+    stream.request(VIEW).unwrap();
+    dispatch(&mut stream, &mut host);
+    gate.entered.recv().unwrap();
+    assert_eq!(stream.atlases().unwrap().images().len(), 2);
+    let (next, meter) = gated_pack(ATLAS_PACK, 2, 2);
+    let new_generation = stream.replace_map(next).unwrap();
+    assert_eq!(stream.atlas().unwrap().image_uri, "atlas.png");
+    let requested = stream.request(BOTH).unwrap();
+    gate.release.send(Action::Read).unwrap();
+    flush(&mut host);
+    dispatch(&mut stream, &mut host);
+    flush(&mut host);
+    let visible = ready(&mut stream);
+    assert_eq!(visible.request, requested);
+    assert_eq!(visible.request.generation, new_generation);
+    assert_eq!(stream.stats().discarded, 1);
+    assert_eq!(meter.bytes.load(Ordering::SeqCst), 2 * PAGE);
+    assert_eq!(stream.take_atlases().unwrap().images().len(), 1);
+    stream.replace_map(gated_pack(MULTI, 4, 4).0).unwrap();
+    assert_eq!(stream.atlases().unwrap().images().len(), 2);
+    stream.close();
+    assert!(stream.atlases().is_none());
 }

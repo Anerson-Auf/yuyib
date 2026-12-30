@@ -1,6 +1,7 @@
 //! Seekable cooked maps with and without source importers.
 
 mod atlas;
+mod atlases;
 mod integrity;
 #[cfg(feature = "source-import")]
 mod scale;

@@ -11,7 +11,7 @@ use yuyib_tiled::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn main() -> Result<()> {
+fn arguments() -> Result<(PathBuf, TiledRegion)> {
     let mut args = env::args_os().skip(1);
     let path = args.next().map_or_else(
         || PathBuf::from("target/map-delivery/chunks.ypack"),
@@ -33,6 +33,11 @@ fn main() -> Result<()> {
             [next()?.parse()?, next()?.parse()?],
         )
     };
+    Ok((path, window))
+}
+
+fn main() -> Result<()> {
+    let (path, window) = arguments()?;
     let start = Instant::now();
     let mut reader = ChunkMap::open_with_limits(
         File::open(path)?,
@@ -42,22 +47,29 @@ fn main() -> Result<()> {
         },
     )?;
     println!("chunks={} open={:?}", reader.chunk_count(), start.elapsed());
+    let embedded = reader.take_atlases();
     let start = Instant::now();
-    let embedded = reader.take_atlas();
     let frame = reader.load(window)?;
-    if let Some(atlas) = embedded {
-        if frame.map.image_uri() != atlas.image_uri
-            || frame.map.image_pixel_size() != atlas.image_pixel_size
-        {
-            return Err("window does not reference the embedded atlas".into());
+    let elapsed = start.elapsed();
+    if let Some(set) = &embedded {
+        for tileset in frame.map.tilesets() {
+            if set
+                .get(tileset.image_uri())
+                .map(|image| image.image_pixel_size)
+                != Some(tileset.image_pixel_size())
+            {
+                return Err("window does not reference the embedded atlas".into());
+            }
         }
-        println!(
-            "png_bytes={} pixels={:?}",
-            atlas.png.len(),
-            atlas.image_pixel_size
-        );
+        for image in set.images() {
+            println!(
+                "png_bytes={} pixels={:?}",
+                image.png.len(),
+                image.image_pixel_size
+            );
+        }
     }
-    println!("first={:?} {:?}", start.elapsed(), frame.stats);
+    println!("first={elapsed:?} {:?}", frame.stats);
     let size = window.size.map(f64::from);
     let center = std::array::from_fn(|i| f64::from(window.origin[i]) + size[i] / 2.0);
     let start = Instant::now();
@@ -74,19 +86,32 @@ fn main() -> Result<()> {
 
     // Размеров атласов достаточно, чтобы проверить привязку без GPU.
     let mut textures = Assets::new();
-    let mut handles = Vec::new();
-    for atlas in frame.map.tilesets() {
-        let [w, h] = atlas.image_pixel_size();
-        let texture = textures.insert(Texture::new(TextureSize::new(w, h)?));
-        handles.push((atlas.image_uri().to_owned(), texture));
-    }
-    let handles: Vec<_> = handles
-        .iter()
-        .map(|(uri, handle)| (uri.as_str(), *handle))
-        .collect();
-    let bound = frame
-        .map
-        .bind_textures_with_world_tile_size(&handles, [1.0; 2])?;
+    let bound = if let Some(set) = embedded {
+        let mut handles = Vec::new();
+        for image in set.images() {
+            let [w, h] = image.image_pixel_size;
+            handles.push(textures.insert(Texture::new(TextureSize::new(w, h)?)));
+        }
+        let bindings = set.texture_bindings(&handles)?;
+        println!("unique={} tilesets={}", handles.len(), bindings.len());
+        frame
+            .map
+            .bind_textures_with_world_tile_size(&bindings, [1.0; 2])?
+    } else {
+        let mut handles = Vec::new();
+        for atlas in frame.map.tilesets() {
+            let [w, h] = atlas.image_pixel_size();
+            let texture = textures.insert(Texture::new(TextureSize::new(w, h)?));
+            handles.push((atlas.image_uri().to_owned(), texture));
+        }
+        let handles: Vec<_> = handles
+            .iter()
+            .map(|(uri, handle)| (uri.as_str(), *handle))
+            .collect();
+        frame
+            .map
+            .bind_textures_with_world_tile_size(&handles, [1.0; 2])?
+    };
     let grid = bound.tile_map().grid();
     let nav = TileNavGrid2d::from_collision(grid, bound.collision())?;
     let blocked = bound

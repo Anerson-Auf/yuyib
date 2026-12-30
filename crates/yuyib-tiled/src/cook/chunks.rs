@@ -1,5 +1,6 @@
 #![doc = include_str!("chunks/README.md")]
 
+mod atlases;
 #[cfg(feature = "source-import")]
 mod build;
 mod embedded;
@@ -8,8 +9,12 @@ mod page;
 pub mod stream;
 mod window;
 
+pub use atlases::{
+    ChunkAtlasLimits, ChunkAtlasSet, MAX_ATLAS_IMAGES, MAX_ATLAS_PIXELS, MAX_ATLAS_SIDE,
+    MAX_TOTAL_PNG_BYTES, MULTI_ATLAS_DIRECTORY_SCHEMA,
+};
 #[cfg(feature = "source-import")]
-pub use build::{cook_chunk_atlas_pack, cook_chunk_pack};
+pub use build::{cook_chunk_atlas_pack, cook_chunk_atlases_pack, cook_chunk_pack};
 pub use embedded::ChunkAtlas;
 
 use std::{
@@ -186,22 +191,44 @@ impl<R: Read + Seek> ChunkMap<R> {
     /// # Errors
     /// Некорректный индекс, превышение бюджета, ошибка манифеста или ввода.
     pub fn open_with_limits(reader: R, limits: ChunkLimits) -> Result<Self> {
-        Self::open_with_png_limit(reader, limits, super::atlas::MAX_PNG_BYTES)
+        Self::open_with_png_limit(reader, limits, MAX_TOTAL_PNG_BYTES)
     }
 
-    /// Ограничивает также размер сжатого PNG до выделения его буфера.
+    /// Ограничивает суммарную длину PNG до выделения их буферов.
     /// Ноль разрешает только пакеты без PNG. Общий предел файла включает PNG.
     ///
     /// # Errors
-    /// Как [`Self::open_with_limits`]. Больший бюджет не повышает
+    /// Как [`Self::open_with_limits`]. Каждый PNG по-прежнему ограничен
     /// [`MAX_PNG_BYTES`](super::atlas::MAX_PNG_BYTES).
     pub fn open_with_png_limit(
-        mut reader: R,
+        reader: R,
         limits: ChunkLimits,
         max_png_bytes: usize,
     ) -> Result<Self> {
+        Self::open_with_atlas_limits(
+            reader,
+            limits,
+            ChunkAtlasLimits {
+                max_png_bytes,
+                // The original single-image API delegated the pixel budget to the host.
+                max_pixels: usize::MAX,
+                ..ChunkAtlasLimits::default()
+            },
+        )
+    }
+
+    /// Ограничивает также число, сжатый объём и сумму площадей изображений.
+    /// Явный предел пикселей применяется и к старому пакету с одним PNG.
+    ///
+    /// # Errors
+    /// Ошибки [`Self::open_with_limits`], неверные ссылки или превышение бюджетов атласов.
+    pub fn open_with_atlas_limits(
+        mut reader: R,
+        limits: ChunkLimits,
+        atlas_limits: ChunkAtlasLimits,
+    ) -> Result<Self> {
         limit("chunk cache bytes", limits.cache_bytes, MAX_CACHE_BYTES)?;
-        let (catalog, objects) = index::open(&mut reader, limits, max_png_bytes)?;
+        let (catalog, objects) = index::open(&mut reader, limits, atlas_limits)?;
         Ok(Self {
             reader,
             catalog,
@@ -211,16 +238,27 @@ impl<R: Read + Seek> ChunkMap<R> {
         })
     }
 
-    /// Проверенный сжатый атлас, если он встроен и ещё не передан приложению.
+    /// Встроенные изображения и соответствие тайлсетам, пока набор не передан приложению.
+    #[must_use]
+    pub fn atlases(&self) -> Option<&ChunkAtlasSet> {
+        self.catalog.atlases.as_ref()
+    }
+
+    /// Однократно передаёт все PNG без копирования. Работает и с одним тайлсетом.
+    pub fn take_atlases(&mut self) -> Option<ChunkAtlasSet> {
+        self.catalog.atlases.take()
+    }
+
+    /// Возвращает встроенный атлас только для карты с одним тайлсетом.
     #[must_use]
     pub fn atlas(&self) -> Option<&ChunkAtlas> {
-        self.catalog.atlas.as_ref()
+        self.atlases()?.as_single()
     }
 
     /// Передаёт PNG без копирования и повторного чтения. После [`Self::into_stream`]
     /// незабранный атлас доступен через [`stream::ChunkStream::take_atlas`].
     pub fn take_atlas(&mut self) -> Option<ChunkAtlas> {
-        self.catalog.atlas.take()
+        ChunkAtlasSet::take_single(&mut self.catalog.atlases)
     }
 
     /// Число непустых чанков во всём пакете.

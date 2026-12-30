@@ -50,15 +50,22 @@ fn png_is_required_exactly_once_and_only_after_a_v2_directory() {
         "unexpected record",
     );
     reject(
-        &altered(|e| e[1].artifact.manifest.key.schema_version = 3),
+        &altered(|e| e[1].artifact.manifest.key.schema_version = 4),
         "key path",
+    );
+    reject(
+        &altered(|e| {
+            e[1].artifact.manifest.key.schema_version = 4;
+            e[1].relative_path = e[1].artifact.manifest.key.relative_path();
+        }),
+        "unsupported chunk directory schema",
     );
     reject(
         &altered(|e| {
             e[1].artifact.manifest.key.schema_version = 3;
             e[1].relative_path = e[1].artifact.manifest.key.relative_path();
         }),
-        "unsupported chunk directory schema",
+        "expected multiple tilesets",
     );
     let mut old = entries();
     old.insert(2, records().remove(2));

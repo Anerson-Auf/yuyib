@@ -1,0 +1,211 @@
+//! YDIR 3 stores one pair of indices per distinct image URI. Reconstruct the
+//! canonical table from the stamped YMAP and compare all links before any PNG I/O.
+
+use std::{
+    collections::BTreeMap,
+    io::{Read, Seek, SeekFrom},
+};
+
+use super::{
+    super::{ChunkError::Invalid, ImportedTiledMap, Record, embedded},
+    ChunkAtlas, ChunkAtlasSet, MAX_ATLAS_PIXELS, MAX_ATLAS_SIDE, Result, limit,
+};
+use yuyib_assets::{CookManifest, content_hash_blake3};
+
+struct Image {
+    uri: String,
+    size: [u32; 2],
+    hash: String,
+}
+
+pub(in crate::cook::chunks) struct Layout {
+    images: Vec<Image>,
+    bindings: Vec<(String, usize)>,
+    links: Vec<u8>,
+}
+
+impl Layout {
+    pub(in crate::cook::chunks) fn new(
+        map: &ImportedTiledMap,
+        scene: &CookManifest,
+        max_pixels: usize,
+    ) -> Result<Self> {
+        if map.tilesets().len() < 2 {
+            return Err(Invalid("expected multiple tilesets for the atlas table"));
+        }
+        // YMAP has checked that equal URIs have equal sizes. The stamped
+        // manifest contains sorted, unique dependencies and their fingerprints.
+        let mut names: BTreeMap<_, _> = map
+            .tilesets()
+            .iter()
+            .map(|set| (set.image_uri(), set.image_pixel_size()))
+            .collect();
+        let mut images: Vec<Image> = Vec::new();
+        let mut indices = BTreeMap::new();
+        let mut links = vec![
+            0,
+            u8::try_from(names.len()).map_err(|_| Invalid("atlas URI count"))?,
+        ];
+        let mut pixels = 0usize;
+        for (slot, (uri, hash)) in scene
+            .dependencies
+            .iter()
+            .zip(&scene.dependency_fingerprints)
+            .enumerate()
+        {
+            let Some(size) = names.remove(uri.as_str()) else {
+                continue; // An external tileset, needed only during import.
+            };
+            let index = if let Some(index) = images.iter().position(|i| i.hash == *hash) {
+                if images[index].size != size {
+                    return Err(Invalid("conflicting sizes for shared chunk PNG"));
+                }
+                index
+            } else {
+                let [w, h] = size.map(|v| v as usize);
+                limit("PNG side", w.max(h), MAX_ATLAS_SIDE)?;
+                pixels = pixels.saturating_add(w.saturating_mul(h));
+                limit("atlas pixels", pixels, max_pixels.min(MAX_ATLAS_PIXELS))?;
+                images.push(Image {
+                    uri: uri.clone(),
+                    size,
+                    hash: hash.clone(),
+                });
+                images.len() - 1
+            };
+            indices.insert(uri.as_str(), index);
+            links.push(u8::try_from(slot).map_err(|_| Invalid("atlas dependency index"))?);
+            links.push(u8::try_from(index).map_err(|_| Invalid("atlas record index"))?);
+        }
+        if !names.is_empty() {
+            return Err(Invalid(
+                "chunk atlas URI missing from template dependencies",
+            ));
+        }
+        if scene.dependencies.len() - indices.len() > map.tilesets().len() {
+            return Err(Invalid("too many external tileset dependencies"));
+        }
+        links[0] = u8::try_from(images.len()).map_err(|_| Invalid("atlas image count"))?;
+        let bindings = map
+            .tilesets()
+            .iter()
+            .map(|set| {
+                let uri = set.image_uri();
+                (uri.to_owned(), indices[uri])
+            })
+            .collect();
+        Ok(Self {
+            images,
+            bindings,
+            links,
+        })
+    }
+
+    #[cfg(feature = "source-import")]
+    pub(in crate::cook::chunks) fn check_inputs(
+        &self,
+        inputs: &crate::cook::cache::Inputs<'_>,
+    ) -> Result<()> {
+        // build_artifact already required every stamped dependency. Check the
+        // whole set before copying compressed data into the YPack entries.
+        let source = |image: &Image| inputs[image.uri.as_str()].bytes;
+        super::ChunkAtlasLimits::default()
+            .check_lengths(self.images.iter().map(|image| source(image).len()))?;
+        for image in &self.images {
+            embedded::check_source(image.size, source(image))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "source-import")]
+    pub(in crate::cook::chunks) fn encode(
+        self,
+        inputs: &crate::cook::cache::Inputs<'_>,
+    ) -> (Vec<u8>, Vec<yuyib_assets::CookedArtifact>) {
+        let entries = self
+            .images
+            .into_iter()
+            .map(|image| yuyib_assets::CookedArtifact {
+                bytes: inputs[image.uri.as_str()].bytes.to_vec(),
+                manifest: crate::cook::atlas::atlas_manifest(image.hash),
+            })
+            .collect();
+        (self.links, entries)
+    }
+
+    pub(in crate::cook::chunks) fn check<'a>(
+        &self,
+        data: &'a [u8],
+        records: &[Record],
+    ) -> Result<&'a [u8]> {
+        if self.images.len() != records.len() {
+            return Err(Invalid("PNG record count does not match the template"));
+        }
+        let rest = data
+            .strip_prefix(self.links.as_slice())
+            .ok_or(Invalid("chunk atlas links do not match the template"))?;
+        if self
+            .images
+            .iter()
+            .zip(records)
+            .any(|(image, record)| image.hash != record.hash)
+        {
+            return Err(Invalid(
+                "chunk PNG order or fingerprint does not match the template",
+            ));
+        }
+        Ok(rest)
+    }
+
+    pub(in crate::cook::chunks) fn read(
+        self,
+        reader: &mut (impl Read + Seek),
+        records: &[Record],
+    ) -> Result<ChunkAtlasSet> {
+        // Preflight even the last image before allocating the first full PNG.
+        // Reuse every byte of the probe during the bounded payload read.
+        const HEADER: usize = 33;
+        const END: &[u8; 12] = b"\0\0\0\0IEND\xae\x42\x60\x82";
+        let mut headers = Vec::with_capacity(records.len());
+        for (image, record) in self.images.iter().zip(records) {
+            if record.len <= HEADER + 12 + END.len() {
+                return Err(Invalid("truncated chunk PNG"));
+            }
+            reader.seek(SeekFrom::Start(record.offset))?;
+            let mut header = [0; HEADER];
+            reader.read_exact(&mut header)?;
+            embedded::check_header(image.size, &header)?;
+            reader.seek(SeekFrom::Start(
+                record.offset + (record.len - END.len()) as u64,
+            ))?;
+            let mut end = [0; END.len()];
+            reader.read_exact(&mut end)?;
+            if &end != END {
+                return Err(Invalid("invalid chunk PNG end"));
+            }
+            headers.push(header);
+        }
+        let mut images = Vec::with_capacity(records.len());
+        for ((image, record), header) in self.images.into_iter().zip(records).zip(headers) {
+            let mut png = vec![0; record.len];
+            png[..HEADER].copy_from_slice(&header);
+            let end = record.len - END.len();
+            png[end..].copy_from_slice(END);
+            reader.seek(SeekFrom::Start(record.offset + HEADER as u64))?;
+            reader.read_exact(&mut png[HEADER..end])?;
+            if content_hash_blake3(&png) != record.hash {
+                return Err(Invalid("PNG checksum mismatch"));
+            }
+            embedded::check_png(image.size, &png)?;
+            images.push(ChunkAtlas {
+                image_uri: image.uri,
+                image_pixel_size: image.size,
+                png,
+            });
+        }
+        Ok(ChunkAtlasSet {
+            images,
+            bindings: self.bindings,
+        })
+    }
+}

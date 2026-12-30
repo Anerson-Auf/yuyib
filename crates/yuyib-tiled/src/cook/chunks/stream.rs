@@ -9,7 +9,9 @@ use std::{
     task::Poll,
 };
 
-use super::{ChunkAtlas, ChunkError, ChunkFrame, ChunkMap, TiledRegion, Window, WindowLimits};
+use super::{
+    ChunkAtlas, ChunkAtlasSet, ChunkError, ChunkFrame, ChunkMap, TiledRegion, Window, WindowLimits,
+};
 use worker::{Flight, Worker};
 
 pub use error::ChunkStreamError;
@@ -60,7 +62,7 @@ pub struct ChunkStreamStats {
 
 /// Одна задача в пуле и один последний запрос. Пул и видимая карта принадлежат хосту.
 pub struct ChunkStream<R> {
-    atlas: Option<ChunkAtlas>,
+    atlases: Option<ChunkAtlasSet>,
     flight: Option<Flight>,
     worker: Option<Arc<Mutex<Worker<R>>>>,
     limits: WindowLimits,
@@ -77,7 +79,7 @@ impl<R: Read + Seek + Send + 'static> ChunkMap<R> {
     #[must_use]
     pub fn into_stream(mut self) -> ChunkStream<R> {
         ChunkStream {
-            atlas: self.take_atlas(),
+            atlases: self.take_atlases(),
             flight: None,
             limits: WindowLimits::from_reader(&self),
             worker: Some(Worker::shared(self, 1)),
@@ -92,17 +94,28 @@ impl<R: Read + Seek + Send + 'static> ChunkMap<R> {
 }
 
 impl<R: Read + Seek + Send + 'static> ChunkStream<R> {
-    /// Сжатый атлас текущего поколения, если приложение ещё не забрало его.
+    /// Все изображения текущего поколения остаются доступны при занятом читателе.
+    #[must_use]
+    pub fn atlases(&self) -> Option<&ChunkAtlasSet> {
+        self.atlases.as_ref()
+    }
+
+    /// Передаёт набор без копирования. После [`Self::replace_map`] заберите новый набор.
+    pub fn take_atlases(&mut self) -> Option<ChunkAtlasSet> {
+        self.atlases.take()
+    }
+
+    /// Сжатый атлас текущего поколения только для карты с одним тайлсетом.
     /// Атлас остаётся на стороне хоста, опрос не захватывает блокировку читателя.
     #[must_use]
     pub fn atlas(&self) -> Option<&ChunkAtlas> {
-        self.atlas.as_ref()
+        self.atlases()?.as_single()
     }
 
     /// Передаёт атлас без копирования. После [`Self::replace_map`] заберите
     /// текстуру нового поколения и примените её вместе с его первым окном.
     pub fn take_atlas(&mut self) -> Option<ChunkAtlas> {
-        self.atlas.take()
+        ChunkAtlasSet::take_single(&mut self.atlases)
     }
 
     /// Поколение текущей карты.
@@ -159,7 +172,7 @@ impl<R: Read + Seek + Send + 'static> ChunkStream<R> {
         self.cancel();
         self.generation = generation;
         self.last = None;
-        self.atlas = reader.take_atlas();
+        self.atlases = reader.take_atlases();
         self.limits = WindowLimits::from_reader(&reader);
         self.worker = Some(Worker::shared(reader, generation));
         Ok(generation)
@@ -279,7 +292,7 @@ impl<R: Read + Seek + Send + 'static> ChunkStream<R> {
         self.cancel();
         self.flight = None;
         self.worker = None;
-        self.atlas = None;
+        self.atlases = None;
     }
 
     fn deliver(

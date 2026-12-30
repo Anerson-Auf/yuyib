@@ -45,6 +45,40 @@ assert_eq!(atlas.png, png);
 # }
 ```
 
+Для нескольких тайлсетов используйте [`chunks::cook_chunk_atlases_pack`].
+Хост передаёт все зависимости по URI. В примере один тайлсет задан в TSX,
+второй в TSJ. `window.tmj` и `window.tmx` дают одинаковые окна. Команды
+загрузки и привязка текстур без импортёров приведены в [chunks].
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use yuyib_assets::ImportSource;
+use yuyib_tiled::{TiledImportLimits, cook::chunks::{ChunkMap, cook_chunk_atlases_pack}};
+# macro_rules! fixture {
+#     ($name:literal) => {
+#         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chunk-atlases/", $name))
+#     };
+# }
+# let map = fixture!("window.tmx");
+# let tsx = fixture!("horizontal.tsx");
+# let tsj = fixture!("vertical.tsj");
+# let wide = fixture!("wide.png");
+# let tall = fixture!("tall.png");
+let inputs = [
+    ImportSource::new("horizontal.tsx", tsx),
+    ImportSource::new("vertical.tsj", tsj),
+    ImportSource::new("wide.png", wide),
+    ImportSource::new("tall.png", tall),
+];
+let pack = cook_chunk_atlases_pack(
+    ImportSource::new("window.tmx", map), &inputs, TiledImportLimits::default(),
+)?;
+let reader = ChunkMap::open(std::io::Cursor::new(pack))?;
+assert_eq!(reader.atlases().ok_or("missing atlases")?.images().len(), 2);
+# Ok(())
+# }
+```
+
 ## Карта в памяти
 
 `MapCooker` реализует `yuyib_assets::AssetCooker`. Функции `encode_map` и

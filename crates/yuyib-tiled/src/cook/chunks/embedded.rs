@@ -1,11 +1,11 @@
-//! The only extra YDIR field is the PNG dependency's index in the YMAP manifest.
-//! An optional external tileset remains a build input, never a runtime file.
+//! YDIR 2 binds a single PNG by its dependency index in YMAP.
+//! The framing checks below are shared with the multi-image directory.
 
 use super::{ChunkError::Invalid, ImportedTiledMap, Result};
 use crate::cook::atlas;
 use yuyib_assets::CookManifest;
 
-/// Сжатая текстура одного тайлсета, общая для всех окон карты.
+/// Сжатая текстура одного или нескольких тайлсетов, общая для всех окон карты.
 /// Хост проверяет свой бюджет декодирования, CRC и фактический размер пикселей.
 #[derive(Debug, Eq, PartialEq)]
 pub struct ChunkAtlas {
@@ -52,16 +52,21 @@ pub(super) fn source<'a>(
         return Err(Invalid("unexpected chunk atlas input"));
     }
     super::limit("PNG bytes", png.len(), atlas::MAX_PNG_BYTES)?;
-    // Reject damage in the input before creating a new fingerprint for it.
-    inspect_png(tileset.image_pixel_size(), png, |block, expected| {
+    check_source(tileset.image_pixel_size(), png)?;
+    Ok(png)
+}
+
+#[cfg(feature = "source-import")]
+pub(super) fn check_source(size: [u32; 2], png: &[u8]) -> Result<()> {
+    // Reject damaged input before publishing a freshly stamped atlas.
+    inspect_png(size, png, |block, expected| {
         let mut crc = flate2::Crc::new();
         crc.update(block);
         if crc.sum().to_be_bytes() != expected {
             return Err(Invalid("PNG source CRC mismatch"));
         }
         Ok(())
-    })?;
-    Ok(png)
+    })
 }
 
 #[cfg(feature = "source-import")]
@@ -104,13 +109,7 @@ pub(super) fn check_png(size: [u32; 2], png: &[u8]) -> Result<()> {
     inspect_png(size, png, |_, _| Ok(()))
 }
 
-// PNG 3, sections 5.3 and 11.2. CRC covers the type and data, excluding length.
-// Keep zero-length IDATs in the sequence, but require some data overall.
-fn inspect_png(
-    size: [u32; 2],
-    png: &[u8],
-    check: impl Fn(&[u8], [u8; 4]) -> Result<()>,
-) -> Result<()> {
+pub(super) fn check_header(size: [u32; 2], png: &[u8]) -> Result<()> {
     atlas::check_png_header(size, png)?;
     if size.iter().any(|&v| v == 0 || v > i32::MAX as u32) {
         return Err(Invalid("PNG dimensions out of range"));
@@ -122,6 +121,17 @@ fn inspect_png(
         | [8 | 16, 2 | 4 | 6, 0, 0, 0 | 1] => {}
         _ => return Err(Invalid("invalid PNG header parameters")),
     }
+    Ok(())
+}
+
+// PNG 3, sections 5.3 and 11.2. CRC covers the type and data, excluding length.
+// Keep zero-length IDATs in the sequence, but require some data overall.
+fn inspect_png(
+    size: [u32; 2],
+    png: &[u8],
+    check: impl Fn(&[u8], [u8; 4]) -> Result<()>,
+) -> Result<()> {
+    check_header(size, png)?;
     let chunks = &png[8..];
     let mut rest = chunks;
     let mut image_bytes = None;
