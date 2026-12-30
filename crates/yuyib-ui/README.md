@@ -31,4 +31,4 @@ cargo test --locked -p yuyib-ui --lib
 cargo test --locked -p yuyib-app --features ui --lib textured_ui_tests -- --include-ignored
 ```
 
-Статус для редактора `CodeOnly`. Политику движения выбирает хост в Rust. См. также [изображения и обрезку](../yuyib-ui-render/README.md).
+Целевой режим редактора `CodeOnly`. Политику движения выбирает хост в Rust. См. также [изображения и обрезку](../yuyib-ui-render/README.md).

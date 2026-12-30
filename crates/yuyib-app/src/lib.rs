@@ -18,7 +18,9 @@ use std::{error::Error, fmt};
 
 use yuyib_core::{FrameInfo, Runtime};
 #[cfg(feature = "ui")]
-use yuyib_input::{UiDpiPolicy, WinitUiAdapter, WinitUiError, WinitUiUpdate};
+use yuyib_input::WinitUiUpdate;
+#[cfg(feature = "ui")]
+pub use yuyib_input::{UiDpiPolicy, WinitUiAdapter, WinitUiError};
 #[cfg(feature = "webview")]
 use yuyib_platform::winit::event_loop::EventLoopProxy;
 use yuyib_platform::{

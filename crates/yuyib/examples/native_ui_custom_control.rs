@@ -15,8 +15,9 @@
 use std::{cell::Cell, error::Error, rc::Rc};
 
 use yuyib::{
-    app::{Application, ApplicationUi, NativeUiTextConfig, RenderLoop},
-    input::{UiDpiPolicy, WinitUiAdapter},
+    app::{
+        Application, ApplicationUi, NativeUiTextConfig, RenderLoop, UiDpiPolicy, WinitUiAdapter,
+    },
     platform::WindowConfig,
     render::ClearColor,
     ui::{

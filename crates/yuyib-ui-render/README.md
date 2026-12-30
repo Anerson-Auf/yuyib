@@ -41,4 +41,8 @@ cargo test --locked -p yuyib-ui-render --lib -- --include-ignored
 cargo test --locked -p yuyib-app --features ui-text --lib textured_ui_tests -- --include-ignored
 ```
 
-[Пример](examples/textured_ui.rs) проверяет пиксели двух размеров панели на Vulkan или DX12. Три кадра дают 3, 0 и 1 загрузку. Тест перекрытия глифов на Windows использует Segoe UI. Статус для редактора `CodeOnly`. Ключи и источники задаёт хост в Rust.
+[Пример](examples/textured_ui.rs) проверяет пиксели двух размеров панели на Vulkan или DX12. Три кадра дают 3, 0 и 1 загрузку. Тест перекрытия глифов на Windows использует Segoe UI.
+
+[Галерея](../yuyib/examples/native_ui_gallery.rs) использует тот же проход через `ApplicationUi`. Для проверки без окна выполните `cargo test --locked -p yuyib --no-default-features --features ui --example native_ui_gallery -- --include-ignored`.
+
+Целевой режим редактора `CodeOnly`. Ключи и источники задаёт хост в Rust. Настройка через инспектор и запись в сцену не предусмотрены.
