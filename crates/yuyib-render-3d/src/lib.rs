@@ -10273,20 +10273,11 @@ impl Error for StandardRenderError {
 /// the three padded columns in the returned value.
 #[allow(clippy::many_single_char_names)] // Conventional cofactor notation keeps the matrix derivation auditable.
 fn inverse_transpose_3x3(model: [f32; 16]) -> Option<[f32; 12]> {
-    let basis = [
+    // Products of three f32 values fit in f64 even at extreme scene scales.
+    let [a, b, c, d, e, f, g, h, i] = [
         model[0], model[4], model[8], model[1], model[5], model[9], model[2], model[6], model[10],
-    ];
-    let basis_scale = basis.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
-    if !basis_scale.is_finite() || basis_scale == 0.0 {
-        return None;
-    }
-
-    // Test invertibility after factoring out the basis' absolute scale. An
-    // absolute determinant epsilon rejects perfectly valid unit conversions:
-    // a uniform 0.001 scale has determinant 1e-9 even though its condition
-    // number is one. The normalized determinant instead measures the shape of
-    // the basis and still rejects genuinely collapsed or ill-conditioned axes.
-    let [a, b, c, d, e, f, g, h, i] = basis.map(|value| value / basis_scale);
+    ]
+    .map(f64::from);
     let c00 = e * i - f * h;
     let c01 = f * g - d * i;
     let c02 = d * h - e * g;
@@ -10296,25 +10287,23 @@ fn inverse_transpose_3x3(model: [f32; 16]) -> Option<[f32; 12]> {
     let c20 = b * f - c * e;
     let c21 = c * d - a * f;
     let c22 = a * e - b * d;
-    let normalized_determinant = a * c00 + b * c01 + c * c02;
-    if !normalized_determinant.is_finite() || normalized_determinant.abs() <= f32::EPSILON {
+    let determinant = a * c00 + b * c01 + c * c02;
+
+    // Compare the reciprocal infinity-norm condition number with f32 precision.
+    // A long grid strip can have a tiny determinant and still have useful normals.
+    let norm = (a.abs() + b.abs() + c.abs())
+        .max(d.abs() + e.abs() + f.abs())
+        .max(g.abs() + h.abs() + i.abs());
+    let adj_norm = (c00.abs() + c10.abs() + c20.abs())
+        .max(c01.abs() + c11.abs() + c21.abs())
+        .max(c02.abs() + c12.abs() + c22.abs());
+    if !determinant.is_finite() || determinant.abs() <= f64::from(f32::EPSILON) * norm * adj_norm {
         return None;
     }
-    let reciprocal = normalized_determinant.recip() / basis_scale;
-    let matrix = [
-        c00 * reciprocal,
-        c10 * reciprocal,
-        c20 * reciprocal,
-        0.0,
-        c01 * reciprocal,
-        c11 * reciprocal,
-        c21 * reciprocal,
-        0.0,
-        c02 * reciprocal,
-        c12 * reciprocal,
-        c22 * reciprocal,
-        0.0,
-    ];
+    let reciprocal = determinant.recip();
+    #[allow(clippy::cast_possible_truncation)] // The GPU uses f32. Check the narrowed values below.
+    let matrix = [c00, c10, c20, 0.0, c01, c11, c21, 0.0, c02, c12, c22, 0.0]
+        .map(|value| (value * reciprocal) as f32);
     all_finite(&matrix).then_some(matrix)
 }
 
@@ -10820,6 +10809,64 @@ mod tests {
 
         assert!(normal_matrix.iter().all(|value| value.is_finite()));
         assert!((normal_matrix[0] - 1_660.197).abs() < 0.01);
+    }
+
+    #[test]
+    fn normal_matrix_accepts_long_grid_strips_and_reflections() {
+        for [x, y, z] in [[0.027, 0.004, 128.0], [-256.0, 0.004, 0.027]] {
+            let matrix = inverse_transpose_3x3([
+                x, 0., 0., 0., 0., y, 0., 0., 0., 0., z, 0., 2., 0.002, 64., 1.,
+            ])
+            .expect("a thin grid strip has independent, finite axes");
+            for (scale, inverse) in [(x, matrix[0]), (y, matrix[5]), (z, matrix[10])] {
+                assert!((scale * inverse - 1.).abs() <= 2. * f32::EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn normal_matrix_rejects_nearly_parallel_basis_columns_at_any_scale() {
+        for s in [1.0, 0.000_1, 1.0e12] {
+            assert!(
+                inverse_transpose_3x3([
+                    s,
+                    0.,
+                    0.,
+                    0.,
+                    s,
+                    s * 1.0e-8,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    s,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    1.,
+                ])
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn normal_matrix_is_stable_across_large_and_small_scene_units() {
+        for s in [1.0e-25, 1.0e25] {
+            let matrix = inverse_transpose_3x3([
+                0., s, 0., 0., -s, 0., 0., 0., s, 0., s, 0., 0., 0., 0., 1.,
+            ])
+            .expect("a rotated and sheared model has independent axes");
+            for (index, expected) in [(1, 1.), (4, -1.), (6, 1.), (10, 1.)] {
+                assert!((s * matrix[index] - expected).abs() <= 2. * f32::EPSILON);
+            }
+        }
+        let s = f32::from_bits(1);
+        assert!(
+            inverse_transpose_3x3([s, 0., 0., 0., 0., s, 0., 0., 0., 0., s, 0., 0., 0., 0., 1.,])
+                .is_none()
+        );
     }
 
     #[test]
