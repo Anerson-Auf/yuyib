@@ -8,6 +8,15 @@ use yuyib_model::{Mesh, MeshPrimitive};
 use yuyib_render_3d::{LitSceneRenderError, PbrSceneRenderError};
 
 #[test]
+fn generated_panels_load_beside_the_executable() -> Result<()> {
+    let root = asset_root()?;
+    assert_eq!(std::env::current_exe()?.parent(), Some(root.as_path()));
+    let sample = Sample::new()?;
+    let mut scene = new_scene(Game3dShading::Lambert)?;
+    sample.queue(&mut scene, sample.panels[0])
+}
+
+#[test]
 #[ignore = "requires a Vulkan or DX12 adapter"]
 fn lambert_must_not_report_ready_for_unusable_vertex_streams() -> Result<()> {
     use yuyib_model::{Material, MaterialIndex, ModelTexture, ModelTextureIndex, TextureBinding};

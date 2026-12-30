@@ -27,6 +27,15 @@ use fixture::{HEIGHT, Sample, WIDTHS, new_scene};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const BLACK: ClearColor = ClearColor::linear(0.0, 0.0, 0.0, 1.0);
 
+// All models use generated textures. The executable can run without the source tree.
+fn asset_root() -> Result<std::path::PathBuf> {
+    let mut root = std::env::current_exe()?;
+    if !root.pop() {
+        return Err("cannot determine the example directory".into());
+    }
+    Ok(root)
+}
+
 fn viewport(i: usize) -> RenderViewport {
     RenderViewport::new(WIDTHS[..i].iter().sum(), 0, WIDTHS[i], HEIGHT).unwrap()
 }

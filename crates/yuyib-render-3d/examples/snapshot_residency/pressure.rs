@@ -190,8 +190,9 @@ pub fn verify(gpu: &mut OffscreenRenderer, route: Game3dShading) -> Result<()> {
         stops,
     } = Track::new()?;
     let config = Game3dSceneConfig::default().with_shading(route);
-    let mut scene = Game3dScene::new(env!("CARGO_MANIFEST_DIR"), config)?;
-    let mut direct = Game3dScene::new(env!("CARGO_MANIFEST_DIR"), config)?;
+    let root = crate::asset_root()?;
+    let mut scene = Game3dScene::new(&root, config)?;
+    let mut direct = Game3dScene::new(root, config)?;
     let zones = stops
         .iter()
         .map(|(x, ids)| {

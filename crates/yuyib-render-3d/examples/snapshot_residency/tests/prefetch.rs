@@ -48,7 +48,7 @@ fn optional_material_errors_leave_the_camera_drawable_and_do_not_claim_slots() -
             if debug {
                 config = config.with_unbound_material_policy(UnboundMaterialPolicy3d::DebugMagenta);
             }
-            let mut scene = Game3dScene::new(env!("CARGO_MANIFEST_DIR"), config)?;
+            let mut scene = Game3dScene::new(crate::asset_root()?, config)?;
             let views = snapshot(&mut scene, &models, &[visible])?;
             let count = 2 + usize::from(debug);
             let limits = SnapshotUploadBudget3d {

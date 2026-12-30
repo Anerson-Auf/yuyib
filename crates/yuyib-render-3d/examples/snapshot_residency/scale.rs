@@ -18,7 +18,7 @@ const PER_FRAME: usize = 32;
 
 pub fn measure(target: &mut OffscreenRenderer, route: Game3dShading) -> Result<()> {
     let mut scene = Game3dScene::new(
-        env!("CARGO_MANIFEST_DIR"),
+        crate::asset_root()?,
         Game3dSceneConfig::default().with_shading(route),
     )?;
     let mut models = Assets::new();

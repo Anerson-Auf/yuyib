@@ -43,7 +43,7 @@ impl Sample {
     }
 
     pub fn queue(&self, scene: &mut Game3dScene, model: ModelHandle) -> Result<()> {
-        let loader = ModelTextureLoader::new(env!("CARGO_MANIFEST_DIR"))?;
+        let loader = ModelTextureLoader::new(crate::asset_root()?)?;
         let decoded = loader.prepare(self.models.get(model).ok_or("missing fixture")?)?;
         scene.queue_prepared_model(model, decoded);
         Ok(())
@@ -110,7 +110,7 @@ pub fn new_scene(route: Game3dShading) -> Result<Game3dScene> {
     let config = Game3dSceneConfig::default()
         .with_shading(route)
         .with_lighting(Game3dLighting::Fixed(light));
-    let mut scene = Game3dScene::new(env!("CARGO_MANIFEST_DIR"), config)?;
+    let mut scene = Game3dScene::new(crate::asset_root()?, config)?;
     if route == Game3dShading::Pbr {
         scene.set_directional_shadow(DirectionalShadowPolicy::new(
             512,
