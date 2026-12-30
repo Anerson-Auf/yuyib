@@ -110,10 +110,54 @@ pub(super) struct Tilesets<'a> {
 }
 
 pub(super) fn tilesets(mut input: Reader<'_>) -> Result<Tilesets<'_>> {
+    let mut base = 0u32;
+    let sets = read_tilesets(&mut input, |uri, size, tile, words| {
+        let origins = region_origins(words);
+        let count = u32::try_from(origins.len()).map_err(|_| Invalid("region count"))?;
+        let set = ImportedTiledTileset2d::new(uri, size, origins.collect(), tile, base);
+        base += count;
+        Ok(set)
+    })?;
+    Ok(Tilesets {
+        sets,
+        width: super::cell_bytes(base as usize),
+        input,
+    })
+}
+
+// Inspect even unselected floors without materializing any region or cell arrays.
+pub(super) fn level_images(
+    mut input: Reader<'_>,
+    tile: [u32; 2],
+) -> Result<Vec<(String, [u32; 2])>> {
+    read_tilesets(&mut input, |uri, size, region, words| {
+        if words.is_empty() || size.contains(&0) {
+            return Err(Invalid("empty world tileset"));
+        }
+        if [region.width(), region.height()] != tile {
+            return Err(Invalid("LDtk region size does not match level grid"));
+        }
+        for origin in region_origins(words) {
+            validate::region(origin, region, size)?;
+        }
+        Ok((uri, size))
+    })
+}
+
+fn region_origins(words: &[[u8; 4]]) -> impl ExactSizeIterator<Item = PixelPoint> + '_ {
+    words.as_chunks::<2>().0.iter().map(|&[x, y]| PixelPoint {
+        x: u32::from_le_bytes(x),
+        y: u32::from_le_bytes(y),
+    })
+}
+
+fn read_tilesets<T>(
+    input: &mut Reader<'_>,
+    mut make: impl FnMut(String, [u32; 2], TextureSize, &[[u8; 4]]) -> Result<T>,
+) -> Result<Vec<T>> {
     let atlases = input.count()?;
     limit("tilesets", atlases, MAX_TILESETS)?;
-    let mut region_base = 0;
-    let tilesets = input.list(atlases, 24, |r| {
+    input.list(atlases, 24, |r| {
         let uri_len = r.count()?;
         limit("image URI bytes", uri_len, MAX_URI)?;
         let image_uri = r.text(uri_len)?;
@@ -122,26 +166,8 @@ pub(super) fn tilesets(mut input: Reader<'_>) -> Result<Tilesets<'_>> {
         let region_size = TextureSize::new(w, h).map_err(|_| Invalid("atlas region size"))?;
         let count = r.count()?;
         r.budget.regions(count)?;
-        let region_origins = r.list(count, 8, |r| {
-            Ok(PixelPoint {
-                x: r.word()?,
-                y: r.word()?,
-            })
-        })?;
-        let atlas = ImportedTiledTileset2d {
-            image_uri,
-            image_pixel_size,
-            region_size,
-            region_origins,
-            region_base,
-        };
-        region_base += count as u32;
-        Ok(atlas)
-    })?;
-    Ok(Tilesets {
-        sets: tilesets,
-        width: super::cell_bytes(region_base as usize),
-        input,
+        let words = r.take(count * 8)?.as_chunks::<4>().0;
+        make(image_uri, image_pixel_size, region_size, words)
     })
 }
 

@@ -1,12 +1,17 @@
 #![cfg_attr(feature = "source-import", doc = include_str!("world/README.md"))]
 #![cfg_attr(
     not(feature = "source-import"),
-    doc = "Открытие мира `LDtk` из [`LdtkWorldPack`] без исходного проекта и внешних документов."
+    doc = "Открытие мира `LDtk` без исходного проекта и внешних документов."
 )]
+#![doc = include_str!("world/atlases.md")]
 
+mod atlases;
 mod bind;
 mod pack;
 
+#[cfg(feature = "source-import")]
+pub use atlases::cook_ldtk_world_with_atlases;
+pub use atlases::{LdtkAtlasWorldPack, MAX_WORLD_ATLAS_ENTRIES};
 pub use bind::{LdtkLevelLayers2d, LdtkLevelPoint2d, LoadedLdtkLevels2d};
 #[cfg(feature = "source-import")]
 pub use pack::cook_ldtk_world;

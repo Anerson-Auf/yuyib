@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
+use yuyib_2d::{PixelPoint, TextureSize};
+
 use crate::{
     ImportedTiledMap, ImportedTiledObject2d, MAX_POLYGON_POINTS, MAX_POLYLINE_POINTS,
     MAX_TILE_ANIM_FRAMES, MAX_TILED_LAYER_OBJECTS, TiledObjectShape2d as Shape, TiledPropertyValue,
@@ -63,6 +65,15 @@ fn finite(pair: [f32; 2]) -> bool {
     pair.into_iter().all(f32::is_finite)
 }
 
+pub(super) fn region(origin: PixelPoint, size: TextureSize, [w, h]: [u32; 2]) -> Result<()> {
+    if origin.x.checked_add(size.width()).is_none_or(|x| x > w)
+        || origin.y.checked_add(size.height()).is_none_or(|y| y > h)
+    {
+        return Err(Invalid("region outside atlas"));
+    }
+    Ok(())
+}
+
 pub(super) fn map(map: &ImportedTiledMap) -> Result<()> {
     let area = grid_area(map.tile_origin, map.grid, map.visual_layers.len())?;
     if map.tile_pixel_size.contains(&0) || map.solid.len() != area {
@@ -91,19 +102,8 @@ pub(super) fn map(map: &ImportedTiledMap) -> Result<()> {
             return Err(Invalid("conflicting image dimensions for one URI"));
         }
         budget.regions(atlas.region_origins.len())?;
-        let [w, h] = atlas.image_pixel_size;
-        for origin in &atlas.region_origins {
-            if origin
-                .x
-                .checked_add(atlas.region_size.width())
-                .is_none_or(|x| x > w)
-                || origin
-                    .y
-                    .checked_add(atlas.region_size.height())
-                    .is_none_or(|y| y > h)
-            {
-                return Err(Invalid("region outside atlas"));
-            }
+        for &origin in &atlas.region_origins {
+            region(origin, atlas.region_size, atlas.image_pixel_size)?;
         }
     }
 

@@ -39,6 +39,14 @@ cargo run --locked -p yuyib-tiled --no-default-features --example load_maps -- t
 по размерам тестовых текстур без окна. При повреждении пакета процесс
 завершается с ошибкой.
 
+Чтобы упаковать и этажи `LDtk`, и все их PNG, запустите `ldtk_atlases`.
+Второму процессу нужен только `atlas-floors.ypack`.
+
+```sh
+cargo run --locked -p yuyib-tiled --example ldtk_atlases -- build target/ldtk-atlases
+cargo run --locked -p yuyib-tiled --no-default-features --example ldtk_atlases -- load target/ldtk-atlases
+```
+
 Для конечной карты с несколькими тайлсетами укажите `--atlases` перед
 каталогом в обоих примерах. Получится автономный `finite.ypack` с двумя PNG.
 Команды и порядок привязки приведены в [`cook::atlas`].
@@ -92,6 +100,8 @@ cargo run --locked -p yuyib-tiled --no-default-features --example stream_chunks 
   для разбиения вогнутых стен и запуска `tiled_contours` без импортёров.
 - [`cook::world::LdtkWorldPack`] читает раскладку мира версии 1 и выбирает
   этажи по `iid`. Текстуры для привязки этажей предоставляет хост.
+- [`cook::world::LdtkAtlasWorldPack`] читает мир с PNG. При переходах
+  один дескриптор обслуживает все ссылки на одинаковое изображение.
 
 Пример чтения файла с атласом из уже ограниченного буфера.
 
@@ -116,7 +126,7 @@ fn load(bytes: &[u8]) -> Result<AtlasMap, Box<dyn std::error::Error>> {
 Перед чтением ограничьте размер файла. Для одной пары карта и PNG используйте
 [`cook::atlas::MAX_PACK_BYTES`], для набора [`cook::atlas::MAX_ATLASES_PACK_BYTES`],
 для мира [`cook::world::MAX_WORLD_PACK_BYTES`].
-Метод `LdtkWorldPack::open_with_limits` позволяет уменьшить бюджеты.
+В обоих вариантах мира метод `open_with_limits` позволяет уменьшить бюджеты.
 
 | Данные | Предел |
 | --- | --- |
@@ -125,6 +135,7 @@ fn load(bytes: &[u8]) -> Result<AtlasMap, Box<dyn std::error::Error>> {
 | Конечная карта с набором PNG | 12 байт заголовка, `1 МиБ` индекса, YMAP до `32 МиБ`, до 64 PNG суммарно до `32 МиБ` |
 | Бесконечная карта Tiled | `96 МиБ`, до 16 384 чанков по 32 × 32 тайла и 64 PNG суммарно до `32 МиБ`, кэш чанков до `32 МиБ` |
 | Мир `LDtk` | `32 МиБ`, 64 этажа, индекс до `512 КиБ` и раскладка до `128 КиБ` |
+| Изображения внутри мира | До 64 PNG и 16 777 216 пикселей в том же бюджете файла |
 | Один этаж | `8 МиБ`, 1 048 576 визуальных ячеек |
 | Одна привязка мира | 8 этажей, `12 МиБ` YMAP, 4 194 304 визуальные ячейки |
 

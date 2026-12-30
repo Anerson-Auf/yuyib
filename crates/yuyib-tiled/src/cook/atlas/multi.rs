@@ -7,25 +7,18 @@ use super::{
 };
 use crate::{
     ImportedTiledMap, TILED_ID,
-    bounds::{MAX_CELLS, bounded_list},
+    bounds::MAX_CELLS,
     cook::{
         MAP_COOKER_ID, MapCookError, Result,
         chunks::{ChunkError, Layout},
         decode, limit,
         manifest::manifest_hash,
-        pack::Entry,
+        pack::{self, Record},
     },
 };
 use MapCookError::{Invalid, Truncated};
-use serde::{
-    Deserialize, Deserializer,
-    de::{MapAccess, Visitor, value::MapAccessDeserializer},
-};
-use std::{collections::BTreeMap, fmt, marker::PhantomData};
-use yuyib_assets::{
-    CookManifest, YPACK_FORMAT_ID, YPACK_FORMAT_VERSION, YPACK_MAGIC, YPackError,
-    content_hash_blake3,
-};
+use std::collections::BTreeMap;
+use yuyib_assets::content_hash_blake3;
 
 /// Индекс одной карты и до 64 уникальных PNG.
 pub const MAX_ATLASES_INDEX_BYTES: usize = 1024 * 1024;
@@ -70,12 +63,35 @@ pub struct MultiAtlasMap {
 }
 
 // The shared layout and PNG checks operate on in-memory slices here.
-fn atlas_error(error: ChunkError) -> MapCookError {
+pub(in crate::cook) fn atlas_error(error: ChunkError) -> MapCookError {
     match error {
         ChunkError::Map(error) => error,
         ChunkError::Invalid(reason) | ChunkError::Chunk { reason, .. } => Invalid(reason),
         ChunkError::Io(_) => Truncated,
     }
+}
+
+#[cfg(feature = "source-import")]
+pub(in crate::cook) fn check_inputs(
+    source: yuyib_assets::ImportSource<'_>,
+    inputs: &[yuyib_assets::ImportSource<'_>],
+) -> Result<()> {
+    limit("atlas inputs", inputs.len(), crate::cook::MAX_TILESETS * 2)?;
+    crate::cook::manifest::check_uri(source.uri())?;
+    let mut total = 0usize;
+    for input in inputs {
+        if input.uri() == source.uri() {
+            return Err(MapCookError::DuplicateDependency(input.uri().to_owned()));
+        }
+        limit(
+            "atlas input bytes",
+            input.bytes().len(),
+            super::MAX_PNG_BYTES,
+        )?;
+        total = total.saturating_add(input.bytes().len());
+        limit("total atlas input bytes", total, 64 * 1024 * 1024)?;
+    }
+    Ok(())
 }
 
 /// Собирает стандартный `YPack` из конечной TMX или Tiled JSON и точного
@@ -91,24 +107,10 @@ pub fn cook_atlases_pack(
     inputs: &[yuyib_assets::ImportSource<'_>],
     limits: crate::TiledImportLimits,
 ) -> Result<Vec<u8>> {
-    use crate::cook::{MAX_TILESETS, MapSelection, cache};
+    use crate::cook::{MapSelection, cache};
     use yuyib_assets::encode_ypack;
 
-    limit("atlas inputs", inputs.len(), MAX_TILESETS * 2)?;
-    crate::cook::manifest::check_uri(source.uri())?;
-    let mut total = 0usize;
-    for input in inputs {
-        if input.uri() == source.uri() {
-            return Err(MapCookError::DuplicateDependency(input.uri().to_owned()));
-        }
-        limit(
-            "atlas input bytes",
-            input.bytes().len(),
-            super::MAX_PNG_BYTES,
-        )?;
-        total = total.saturating_add(input.bytes().len());
-        limit("total atlas input bytes", total, 64 * 1024 * 1024)?;
-    }
+    check_inputs(source, inputs)?;
     let (cooked, index) =
         cache::cook_with_optional_cache(None, source, MapSelection::Tiled, inputs, limits)?;
     let scene = cooked.artifact;
@@ -139,100 +141,24 @@ pub fn cook_atlases_pack(
     Ok(pack)
 }
 
-// Serde also accepts positional arrays for structs. YPack v1 requires named
-// fields in both the root object and each entry. Keep duplicate-key checks.
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct Fields<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a YPack index object with named fields")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-            }
+pub(in crate::cook) fn png_records<'a>(
+    records: &'a [Record<'a>],
+    limits: AtlasLimits,
+) -> Result<BTreeMap<&'a str, &'a [u8]>> {
+    let mut images = BTreeMap::new();
+    for record in records {
+        if record.manifest.key.cooker_id != ATLAS_COOKER_ID {
+            continue;
         }
-
-        d.deserialize_map(Fields(PhantomData))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Index {
-    format: String,
-    format_version: u32,
-    #[serde(deserialize_with = "entries")]
-    entries: Vec<Object<Entry>>,
-}
-
-fn entries<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Object<Entry>>, D::Error> {
-    bounded_list(d, MAX_ATLAS_IMAGES + 1, "too many finite map records")
-        .map(Option::unwrap_or_default)
-}
-
-struct Record<'a> {
-    manifest: CookManifest,
-    hash: String,
-    data: &'a [u8],
-}
-
-// Validate the physical layout independently of tileset order. The entire
-// payload must be covered once, without gaps, overlap or ignored suffixes.
-fn records(bytes: &[u8], limits: AtlasPackLimits) -> Result<Vec<Record<'_>>> {
-    limit(
-        "atlas pack bytes",
-        bytes.len(),
-        limits.max_pack_bytes.min(MAX_ATLASES_PACK_BYTES),
-    )?;
-    let (header, body) = bytes.split_first_chunk::<HEADER_BYTES>().ok_or(Truncated)?;
-    if &header[..4] != YPACK_MAGIC || header[4..8] != YPACK_FORMAT_VERSION.to_le_bytes() {
-        return Err(Invalid("incompatible ypack header"));
-    }
-    let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    limit(
-        "pack index bytes",
-        len,
-        limits.max_index_bytes.min(MAX_ATLASES_INDEX_BYTES),
-    )?;
-    let (metadata, payload) = body.split_at_checked(len).ok_or(Truncated)?;
-    let Object(index): Object<Index> = serde_json::from_slice(metadata)
-        .map_err(|e| MapCookError::Pack(YPackError::Format(e.to_string())))?;
-    if index.format != YPACK_FORMAT_ID || index.format_version != YPACK_FORMAT_VERSION {
-        return Err(Invalid("incompatible atlas pack index"));
-    }
-    let mut spans = Vec::with_capacity(index.entries.len());
-    for Object(entry) in index.entries {
-        spans.push(entry.parts().map_err(Invalid)?);
-    }
-    spans.sort_unstable_by_key(|(span, _)| span.offset);
-    let mut result = Vec::with_capacity(spans.len());
-    let mut remaining = payload;
-    for (span, manifest) in spans {
-        if span.offset != (payload.len() - remaining.len()) as u64 || span.len == 0 {
-            return Err(Invalid("invalid atlas pack range"));
+        if record.manifest != atlas_manifest(record.hash.clone()) {
+            return Err(Invalid("incompatible atlas manifest"));
         }
-        let (data, rest) = remaining.split_at_checked(span.len).ok_or(Truncated)?;
-        remaining = rest;
-        result.push(Record {
-            manifest,
-            hash: span.hash,
-            data,
-        });
+        if images.insert(record.hash.as_str(), record.data).is_some() {
+            return Err(Invalid("duplicate PNG record"));
+        }
     }
-    if !remaining.is_empty() {
-        return Err(Invalid("trailing atlas pack bytes"));
-    }
-    Ok(result)
+    limits.check_lengths(images.values().map(|png| png.len()))?;
+    Ok(images)
 }
 
 /// Читает конечную карту и все изображения из одного буфера без исходников.
@@ -254,9 +180,16 @@ pub fn decode_atlases_pack_with_limits(
     bytes: &[u8],
     limits: AtlasPackLimits,
 ) -> Result<MultiAtlasMap> {
-    let records = records(bytes, limits)?;
+    limit(
+        "atlas pack bytes",
+        bytes.len(),
+        limits.max_pack_bytes.min(MAX_ATLASES_PACK_BYTES),
+    )?;
+    let records = pack::records::<{ MAX_ATLAS_IMAGES + 1 }>(
+        bytes,
+        limits.max_index_bytes.min(MAX_ATLASES_INDEX_BYTES),
+    )?;
     let mut scene = None;
-    let mut images = BTreeMap::new();
     for record in &records {
         let key = &record.manifest.key;
         match key.cooker_id.as_str() {
@@ -270,21 +203,12 @@ pub fn decode_atlases_pack_with_limits(
                     limits.max_map_bytes.min(MAX_MAP),
                 )?;
             }
-            ATLAS_COOKER_ID => {
-                if record.manifest != atlas_manifest(record.hash.clone()) {
-                    return Err(Invalid("incompatible atlas manifest"));
-                }
-                if images.insert(record.hash.as_str(), record.data).is_some() {
-                    return Err(Invalid("duplicate PNG record"));
-                }
-            }
+            ATLAS_COOKER_ID => {}
             _ => return Err(Invalid("expected only a Tiled YMAP and its PNG records")),
         }
     }
     let scene = scene.ok_or(Invalid("missing Tiled YMAP"))?;
-    limits
-        .atlases
-        .check_lengths(images.values().map(|png| png.len()))?;
+    let images = png_records(&records, limits.atlases)?;
     for record in &records {
         if content_hash_blake3(record.data) != record.hash {
             return Err(Invalid("finite atlas record checksum mismatch"));

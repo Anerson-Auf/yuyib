@@ -1,6 +1,9 @@
 #![doc = include_str!("atlas/README.md")]
 
 mod multi;
+#[cfg(feature = "source-import")]
+pub(super) use multi::check_inputs;
+pub(super) use multi::{atlas_error, png_records};
 
 pub use crate::cook::chunks::{
     ChunkAtlas as AtlasImage, ChunkAtlasLimits as AtlasLimits, ChunkAtlasSet as AtlasSet,
@@ -68,7 +71,7 @@ pub(super) fn atlas_manifest(content_hash: String) -> CookManifest {
 }
 
 #[cfg(feature = "source-import")]
-fn entry(artifact: CookedArtifact) -> YPackEntry {
+pub(super) fn entry(artifact: CookedArtifact) -> YPackEntry {
     YPackEntry {
         relative_path: artifact.manifest.key.relative_path(),
         artifact,

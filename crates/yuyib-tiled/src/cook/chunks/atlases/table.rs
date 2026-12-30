@@ -19,6 +19,44 @@ struct Image {
     hash: String,
 }
 
+#[derive(Default)]
+struct Images {
+    unique: Vec<Image>,
+    pixels: usize,
+}
+
+impl Images {
+    fn index(
+        &mut self,
+        uri: &str,
+        hash: &str,
+        size: [u32; 2],
+        max_pixels: usize,
+        size_conflict: &'static str,
+    ) -> Result<usize> {
+        if let Some(index) = self.unique.iter().position(|i| i.hash == hash) {
+            if self.unique[index].size != size {
+                return Err(Invalid(size_conflict));
+            }
+            return Ok(index);
+        }
+        let [w, h] = size.map(|v| v as usize);
+        limit("PNG side", w.max(h), MAX_ATLAS_SIDE)?;
+        self.pixels = self.pixels.saturating_add(w.saturating_mul(h));
+        limit(
+            "atlas pixels",
+            self.pixels,
+            max_pixels.min(MAX_ATLAS_PIXELS),
+        )?;
+        self.unique.push(Image {
+            uri: uri.to_owned(),
+            size,
+            hash: hash.to_owned(),
+        });
+        Ok(self.unique.len() - 1)
+    }
+}
+
 pub(in crate::cook) struct Layout {
     images: Vec<Image>,
     bindings: Vec<(String, usize)>,
@@ -80,6 +118,31 @@ impl Layout {
         )
     }
 
+    // A world binds each distinct URI once. Individual maps can then resolve
+    // different tileset orders against the same handle table.
+    pub(in crate::cook) fn from_world(
+        names: BTreeMap<String, ([u32; 2], String)>,
+        max_pixels: usize,
+    ) -> Result<Self> {
+        let mut images = Images::default();
+        let mut bindings = Vec::with_capacity(names.len());
+        for (uri, (size, hash)) in names {
+            let index = images.index(
+                &uri,
+                &hash,
+                size,
+                max_pixels,
+                "conflicting sizes for shared world PNG",
+            )?;
+            bindings.push((uri, index));
+        }
+        Ok(Self {
+            images: images.unique,
+            bindings,
+            links: Vec::new(),
+        })
+    }
+
     fn build(
         sets: &[ImportedTiledTileset2d],
         scene: &CookManifest,
@@ -99,13 +162,12 @@ impl Layout {
                 return Err(Invalid("conflicting image dimensions for one URI"));
             }
         }
-        let mut images: Vec<Image> = Vec::new();
+        let mut images = Images::default();
         let mut indices = BTreeMap::new();
         let mut links = vec![
             0,
             u8::try_from(names.len()).map_err(|_| Invalid("atlas URI count"))?,
         ];
-        let mut pixels = 0usize;
         for (slot, (uri, hash)) in scene
             .dependencies
             .iter()
@@ -115,23 +177,7 @@ impl Layout {
             let Some(size) = names.remove(uri.as_str()) else {
                 continue; // An external tileset, needed only during import.
             };
-            let index = if let Some(index) = images.iter().position(|i| i.hash == *hash) {
-                if images[index].size != size {
-                    return Err(Invalid(size_conflict));
-                }
-                index
-            } else {
-                let [w, h] = size.map(|v| v as usize);
-                limit("PNG side", w.max(h), MAX_ATLAS_SIDE)?;
-                pixels = pixels.saturating_add(w.saturating_mul(h));
-                limit("atlas pixels", pixels, max_pixels.min(MAX_ATLAS_PIXELS))?;
-                images.push(Image {
-                    uri: uri.clone(),
-                    size,
-                    hash: hash.clone(),
-                });
-                images.len() - 1
-            };
+            let index = images.index(uri, hash, size, max_pixels, size_conflict)?;
             indices.insert(uri.as_str(), index);
             links.push(u8::try_from(slot).map_err(|_| Invalid("atlas dependency index"))?);
             links.push(u8::try_from(index).map_err(|_| Invalid("atlas record index"))?);
@@ -142,7 +188,7 @@ impl Layout {
         if scene.dependencies.len() - indices.len() > sets.len() {
             return Err(Invalid("too many external tileset dependencies"));
         }
-        links[0] = u8::try_from(images.len()).map_err(|_| Invalid("atlas image count"))?;
+        links[0] = u8::try_from(images.unique.len()).map_err(|_| Invalid("atlas image count"))?;
         let bindings = sets
             .iter()
             .map(|set| {
@@ -151,7 +197,7 @@ impl Layout {
             })
             .collect();
         Ok(Self {
-            images,
+            images: images.unique,
             bindings,
             links,
         })
@@ -161,16 +207,19 @@ impl Layout {
     pub(in crate::cook) fn check_inputs(
         &self,
         inputs: &crate::cook::cache::Inputs<'_>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         // build_artifact already required every stamped dependency. Check the
         // whole set before copying compressed data into the YPack entries.
         let source = |image: &Image| inputs[image.uri.as_str()].bytes;
         super::ChunkAtlasLimits::default()
             .check_lengths(self.images.iter().map(|image| source(image).len()))?;
+        let mut bytes = 0;
         for image in &self.images {
-            embedded::check_source(image.size, source(image))?;
+            let png = source(image);
+            embedded::check_source(image.size, png)?;
+            bytes += png.len();
         }
-        Ok(())
+        Ok(bytes)
     }
 
     #[cfg(feature = "source-import")]
@@ -189,8 +238,7 @@ impl Layout {
         (self.links, entries)
     }
 
-    // A finite map has no directory. Its stamped dependencies define the
-    // complete binding table, irrespective of physical record order.
+    // YMAP fingerprints define every link independently of record order.
     pub(in crate::cook) fn check_images<'a>(
         self,
         pngs: &BTreeMap<&str, &'a [u8]>,
