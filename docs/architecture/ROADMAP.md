@@ -33,7 +33,7 @@
 | 3D/glTF/animation | Загрузка готовых частей статической сцены без GLB, отчёт импорта из кэша, тени от текущей позы | Совместимость материалов и редактирование анимации |
 | 3D rendering | [Сравнение с эталоном и метки времени GPU](https://github.com/Anerson-Auf/yuyib/pull/18), [инстансинг и два каскада](https://github.com/Anerson-Auf/yuyib/pull/19) | Исходная уличная сцена, бюджет 1080p, TAA и GTAO |
 | Shader API | not as planned | high-level effects/material templates |
-| Physics | [Кэш тайлов и запросы фигур 2D](https://github.com/Anerson-Auf/yuyib/pull/16), [перенос персонажа вращающейся опорой в Rapier 3D](https://github.com/Anerson-Auf/yuyib/pull/19) | Настройка физики в редакторе и обмен импульсами с динамическими телами |
+| Physics | [Кэш тайлов и запросы фигур 2D](https://github.com/Anerson-Auf/yuyib/pull/16), [наклонные опоры и обмен импульсами в Rapier 3D](https://github.com/Anerson-Auf/yuyib/pull/19) | Настройка параметров физики в редакторе |
 | Navigation | [Общая цель для нескольких этажей](../site/src/guides/levels-2d.md#один-выход-для-многих-объектов), [проверка зазора для круга](https://github.com/Anerson-Auf/yuyib/pull/16) | Навигация по произвольным поверхностям |
 | Gameplay | Интерактивные объекты, задания, [ветвление из JSON](../site/src/guides/dialogue-assets.md) | Сохранение активного сеанса, проверка действий на сервере |
 | Native UI | Компоненты, [виртуализация по ключу](https://github.com/Anerson-Auf/yuyib/pull/18), [текст, UI Automation и буфер обмена](https://github.com/Anerson-Auf/yuyib/pull/17) | Полный проход с диктором и системной IME |
@@ -351,11 +351,23 @@ cargo test -p yuyib-game-2d --features rapier2d --lib rapier_tiles
 выполняет запросы к активному миру в `FixedUpdate`. Проверены уклоны,
 ступени, потолок и перенос при одновременном смещении и вращении платформы
 вокруг Y. За один тик поворачивайте опору меньше чем на пол-оборота.
-Наклон опоры не поддерживается. При блокировке дуги или исчерпании
-лимита запросов позиция и опора сохраняются.
-Пример `physics_3d_lowlevel --query-bench` измеряет перемещение капсул.
+Чтобы задать наклон, передайте центр и единичный кватернион в
+`set_next_kinematic_transform` до шага мира. Капсула остаётся вертикальной.
+Если уклон превысил допустимый, персонаж теряет опору. При блокировке
+дуги или исчерпании лимита запросов позиция и опора сохраняются.
+
+Для обмена импульсами с динамическими телами вызовите
+`RapierCharacter3d::step_with_impulses` с изменяемым миром и настройками
+`RapierImpulseConfig3d`. Обычный `step` пропускает динамические тела.
+Пример ниже измеряет перемещение 256 капсул на вращающейся опоре
+без наклона и с наклоном до 0,55 рад. Отдельная серия проверяет передачу
+импульса в 256 парах из капсулы и куба. Каждая серия длится 60 тиков.
+
+```sh
+cargo run --release -p yuyib --no-default-features --features three-d,physics-rapier --example physics_3d_lowlevel -- --query-bench
+```
+
 На рёбрах и ступенях траектории контроллеров могут различаться.
-Остаётся реализовать обмен импульсами с динамическими телами.
 
 Definition of Done: static/kinematic/dynamic bodies, box/sphere/capsule/convex,
 triggers/contacts, filters, CCD, joints, moving platforms и slope-aware character
