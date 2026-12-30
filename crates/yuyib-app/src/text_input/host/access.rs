@@ -11,7 +11,7 @@ use yuyib_ui_text::{
     accessibility::{
         TextSnapshot,
         accesskit::{Action, ActionRequest},
-        windows::{QUEUE_CAPACITY, WindowsTextAdapter},
+        windows::{QUEUE_CAPACITY, WindowRequest, WindowsTextAdapter},
     },
 };
 
@@ -19,8 +19,13 @@ use super::{
     ActiveEventLoop, Field, NativeTextInput, Rect, RefCell, TextHost, TextInputResponse,
     TextSurface,
 };
-use crate::{NativeUiTextError, WindowsTextAccess, WindowsTextError};
+use crate::{
+    ApplicationError, ApplicationUi, ApplicationUiError, NativeUiTextError, UiAccessError,
+    WindowsTextAccess, WindowsTextError,
+};
 
+mod controls;
+pub(super) use controls::validate_controls;
 pub(in crate::text_input) mod group;
 #[cfg(test)]
 mod tests;
@@ -47,12 +52,14 @@ pub(super) struct Provider {
     config: WindowsTextAccess,
     proxy: EventLoopProxy<()>,
     adapter: Option<WindowsTextAdapter>,
+    controls: Option<controls::Controls>,
     redraw: bool,
 }
 
 impl Provider {
     pub(super) fn new(config: WindowsTextAccess, proxy: EventLoopProxy<()>) -> Self {
         Self {
+            controls: config.controls.then(controls::Controls::default),
             config,
             proxy,
             adapter: None,
@@ -85,15 +92,29 @@ impl Provider {
         }
     }
 
+    fn snapshot(
+        &mut self,
+        surface: &mut impl TextSurface,
+        clip: Rect,
+        ui: Option<&mut ApplicationUi>,
+    ) -> Result<WindowSnapshot, ApplicationUiError> {
+        let mut snapshot = surface
+            .snapshot(&self.config.label, clip)
+            .map_err(WindowsTextError::Snapshot)?;
+        if let Some(controls) = &mut self.controls {
+            controls.append(ui.ok_or(UiAccessError::MissingUi)?, clip, &mut snapshot)?;
+        }
+        Ok(snapshot)
+    }
+
     fn attach(
         &mut self,
         window: &PlatformWindow,
         surface: &mut impl TextSurface,
         clip: Rect,
-    ) -> Result<(), WindowsTextError> {
-        let initial = surface
-            .snapshot(&self.config.label, clip)
-            .map_err(WindowsTextError::Snapshot)?;
+        ui: Option<&mut ApplicationUi>,
+    ) -> Result<(), ApplicationUiError> {
+        let initial = self.snapshot(surface, clip, ui)?;
         let proxy = self.proxy.clone();
         let adapter = WindowsTextAdapter::attach(Arc::clone(window.raw()), initial, move || {
             let _ = proxy.send_event(());
@@ -108,11 +129,13 @@ impl Provider {
         &mut self,
         surface: &mut impl TextSurface,
         clip: Rect,
-    ) -> Result<(), WindowsTextError> {
+        ui: Option<&mut ApplicationUi>,
+    ) -> Result<(), ApplicationUiError> {
+        if self.adapter.is_none() {
+            return Ok(());
+        }
+        let snapshot = self.snapshot(surface, clip, ui)?;
         if let Some(adapter) = &mut self.adapter {
-            let snapshot = surface
-                .snapshot(&self.config.label, clip)
-                .map_err(WindowsTextError::Snapshot)?;
             // Raising UIA events can re-enter native code. Release the field borrow first.
             adapter.publish(snapshot);
             self.redraw = self.hidden();
@@ -229,6 +252,18 @@ impl Request<'_> {
 }
 
 impl<S: TextSurface> TextHost<S> {
+    pub(super) fn refresh_controls(&mut self, events: &ActiveEventLoop) {
+        if !events.exiting()
+            && let Some(provider) = &self.access
+            && provider.adapter.is_some()
+            && let Some(controls) = &provider.controls
+            && let Some(ui) = &self.app.application.ui
+            && controls.changed(ui, self.clip.size)
+        {
+            self.sync_field(events);
+        }
+    }
+
     pub(super) fn idle_hidden(&mut self, events: &ActiveEventLoop) {
         // A hidden HWND need not receive WM_PAINT. Coalesce pending edits into
         // one frame. After a resize the first draw only reconfigures WGPU.
@@ -269,8 +304,13 @@ impl<S: TextSurface> TextHost<S> {
             self.sync_field(events);
             return;
         }
-        if let Err(error) = access.attach(&window, &mut self.surface, self.clip) {
-            self.app.fail(events, error.into());
+        if let Err(error) = access.attach(
+            &window,
+            &mut self.surface,
+            self.clip,
+            self.app.application.ui.as_mut(),
+        ) {
+            self.app.fail(events, ApplicationError::Ui(error));
             return;
         }
         if !access.hidden() {
@@ -284,6 +324,10 @@ impl<S: TextSurface> TextHost<S> {
     }
 
     pub(super) fn dispatch_access(&mut self, events: &ActiveEventLoop) {
+        self.refresh_controls(events);
+        if events.exiting() {
+            return;
+        }
         if let Some(provider) = &mut self.access
             && let Some(adapter) = &provider.adapter
         {
@@ -299,7 +343,7 @@ impl<S: TextSurface> TextHost<S> {
             let Some(adapter) = &provider.adapter else {
                 break;
             };
-            let (snapshot, request) = match adapter.next_checked_request() {
+            let request = match adapter.next_window_request() {
                 Ok(Some(request)) => request,
                 Ok(None) => break,
                 Err(error) => {
@@ -307,14 +351,42 @@ impl<S: TextSurface> TextHost<S> {
                     continue;
                 }
             };
-            let result = self.surface.action(Request {
-                snapshot: &snapshot,
-                request: &request,
-                hidden: provider.hidden(),
-                has_focus: adapter.window().has_focus(),
-            });
+            let hidden = provider.hidden();
+            let has_focus = adapter.window().has_focus();
+            let result = match request {
+                WindowRequest::Text(snapshot, request) => self
+                    .surface
+                    .action(Request {
+                        snapshot: &snapshot,
+                        request: &request,
+                        hidden,
+                        has_focus,
+                    })
+                    .map_err(WindowsTextError::Action)
+                    .map_err(ApplicationUiError::from),
+                WindowRequest::Control(request) => {
+                    let (Some(controls), Some(ui)) =
+                        (&provider.controls, &mut self.app.application.ui)
+                    else {
+                        provider.reject(WindowsTextError::Control(UiAccessError::MissingUi));
+                        continue;
+                    };
+                    controls.apply(
+                        ui,
+                        &mut self.surface,
+                        self.clip.size,
+                        &request,
+                        hidden,
+                        has_focus,
+                    )
+                }
+            };
             match result {
-                Err(error) => provider.reject(WindowsTextError::Action(error)),
+                Err(ApplicationUiError::TextAccess(error)) => provider.reject(error),
+                Err(error) => {
+                    self.app.fail(events, ApplicationError::Ui(error));
+                    break;
+                }
                 Ok(false) => {}
                 Ok(true) => {
                     self.redraw();

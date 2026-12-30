@@ -33,7 +33,7 @@ impl NativeTextGroup {
         replies.push((entry.instance, response));
     }
 
-    fn switch(&mut self, next: Option<usize>, replies: &mut Replies) {
+    pub(super) fn switch(&mut self, next: Option<usize>, replies: &mut Replies) {
         let old = self.active();
         if old == next {
             return;

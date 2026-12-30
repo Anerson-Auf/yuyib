@@ -23,7 +23,7 @@ use winit::{
 
 use super::{AccessError, TextSnapshot, TreeId, WindowSnapshot};
 
-/// Maximum pending UI Automation requests per window, shared by its fields.
+/// Maximum pending UI Automation requests per window across fields and controls.
 pub const QUEUE_CAPACITY: usize = 16;
 
 /// A host supplied a window unsuitable for installing a UI Automation provider.
@@ -63,22 +63,44 @@ impl ActivationHandler for Source {
 
 type FieldRequest = (Arc<TextSnapshot>, ActionRequest);
 
+/// One action addressed to a published editor or retained control.
+pub enum WindowRequest {
+    /// Validate the selection and text revision before editing.
+    Text(Arc<TextSnapshot>, ActionRequest),
+    /// Resolve the node in the same retained layout that produced it.
+    Control(ActionRequest),
+}
+
+impl WindowRequest {
+    fn into_text(self) -> Result<FieldRequest, AccessError> {
+        match self {
+            Self::Text(snapshot, request) => Ok((snapshot, request)),
+            Self::Control(_) => Err(AccessError::WrongTarget),
+        }
+    }
+}
+
 struct Pending {
-    target: FieldRequest,
+    target: WindowRequest,
     window: Weak<WindowSnapshot>,
 }
 
 impl Pending {
-    fn checked(self, current: &Arc<WindowSnapshot>) -> Result<FieldRequest, AccessError> {
-        let (snapshot, request) = &self.target;
+    fn checked(self, current: &Arc<WindowSnapshot>) -> Result<WindowRequest, AccessError> {
         // A delayed Focus on C must not undo a Tab from A to B. The contents
         // of C can be unchanged across both sessions. Keep only a weak link
         // to the publication so queued actions never retain unrelated editors.
-        if (request.action == Action::Focus && !self.window.ptr_eq(&Arc::downgrade(current)))
-            || !current
-                .field(request.target_node)
-                .is_some_and(|field| Arc::ptr_eq(field, snapshot))
-        {
+        let current_window = self.window.ptr_eq(&Arc::downgrade(current));
+        let valid = match &self.target {
+            WindowRequest::Text(snapshot, request) => {
+                (request.action != Action::Focus || current_window)
+                    && current
+                        .field(request.target_node)
+                        .is_some_and(|field| Arc::ptr_eq(field, snapshot))
+            }
+            WindowRequest::Control(_) => current_window,
+        };
+        if !valid {
             return Err(AccessError::StaleSnapshot);
         }
         Ok(self.target)
@@ -97,13 +119,29 @@ impl<W: FnMut()> ActionHandler for Actions<W> {
         let window = self.source.current();
         // This callback can run on a UIA worker. Never call the editor from
         // here or wait for room in the host's queue.
-        if request.target_tree == TreeId::ROOT
-            && let Some(field) = window.field(request.target_node)
-            && !matches!(&request.data, Some(ActionData::Value(text)) if text.len() > field.max_bytes())
+        let target = if request.target_tree != TreeId::ROOT {
+            None
+        } else if let Some(field) = window.field(request.target_node) {
+            if matches!(&request.data, Some(ActionData::Value(text)) if text.len() > field.max_bytes())
+            {
+                None
+            } else {
+                Some(WindowRequest::Text(Arc::clone(field), request))
+            }
+        } else if request.data.is_none()
+            && window
+                .control(request.target_node)
+                .is_some_and(|node| node.supports_action(request.action))
+        {
+            Some(WindowRequest::Control(request))
+        } else {
+            None
+        };
+        if let Some(target) = target
             && self
                 .sender
                 .try_send(Pending {
-                    target: (Arc::clone(field), request),
+                    target,
                     window: Arc::downgrade(&window),
                 })
                 .is_ok()
@@ -200,9 +238,10 @@ impl WindowsTextAdapter {
     /// Dequeues one request and the snapshot against which to validate it.
     /// Call [`TextSnapshot::apply`] or the native field's action handler.
     /// For groups use [`Self::next_checked_request`] to reject stale focus.
+    /// For windows with controls use [`Self::next_window_request`].
     #[must_use]
     pub fn next_request(&self) -> Option<(Arc<TextSnapshot>, ActionRequest)> {
-        self.receiver.try_recv().ok().map(|pending| pending.target)
+        self.receiver.try_recv().ok()?.target.into_text().ok()
     }
 
     /// Dequeues one action for the current field. Publish changes before
@@ -212,6 +251,18 @@ impl WindowsTextAdapter {
     /// # Errors
     /// Returns [`AccessError::StaleSnapshot`] for a superseded request.
     pub fn next_checked_request(&self) -> Result<Option<FieldRequest>, AccessError> {
+        self.next_window_request()?
+            .map(WindowRequest::into_text)
+            .transpose()
+    }
+
+    /// Dequeues one editor or control request on the owning window thread.
+    /// Republish changes before draining the next action.
+    ///
+    /// # Errors
+    /// A superseded control, focus or editor request returns
+    /// [`AccessError::StaleSnapshot`] without acting on another target.
+    pub fn next_window_request(&self) -> Result<Option<WindowRequest>, AccessError> {
         self.receiver
             .try_recv()
             .ok()
@@ -224,6 +275,54 @@ impl WindowsTextAdapter {
     pub fn take_dropped(&self) -> usize {
         self.dropped.swap(0, Ordering::Relaxed)
     }
+}
+
+#[test]
+fn control_actions_require_the_exact_publication_enabled_target_and_empty_payload() {
+    use super::tests::{button, request};
+    use std::num::NonZeroU32;
+    let mut window = WindowSnapshot::new("Слои").unwrap();
+    let active = window
+        .push_control(NonZeroU32::MIN, button(), true)
+        .unwrap();
+    let mut locked = button();
+    locked.set_disabled();
+    let disabled = window
+        .push_control(NonZeroU32::new(2).unwrap(), locked, false)
+        .unwrap();
+    let source = Source(Arc::new(Mutex::new(Arc::new(window))));
+    let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+    let mut actions = Actions {
+        source: source.clone(),
+        sender,
+        dropped: Arc::new(AtomicUsize::new(0)),
+        wake: || {},
+    };
+    let mut click = request(Action::Click, None);
+    click.target_node = disabled;
+    actions.do_action(click.clone());
+    click.target_node = active;
+    let mut invalid = click.clone();
+    invalid.action = Action::SetValue;
+    actions.do_action(invalid);
+    let mut invalid = click.clone();
+    invalid.data = Some(ActionData::Value("bad".into()));
+    actions.do_action(invalid);
+    assert_eq!(actions.dropped.load(Ordering::Relaxed), 3);
+    assert!(receiver.try_recv().is_err());
+    actions.do_action(click.clone());
+    assert!(
+        matches!(receiver.try_recv().unwrap().checked(&source.current()), Ok(WindowRequest::Control(r)) if r == click)
+    );
+    click.action = Action::Focus;
+    actions.do_action(click);
+    let mut newer = WindowSnapshot::new("Слои").unwrap();
+    newer.push_control(NonZeroU32::MIN, button(), true).unwrap();
+    *source.0.lock().unwrap() = Arc::new(newer);
+    assert!(matches!(
+        receiver.try_recv().unwrap().checked(&source.current()),
+        Err(AccessError::StaleSnapshot)
+    ));
 }
 
 #[test]
@@ -256,11 +355,17 @@ fn callback_bounds_the_queue_and_preserves_the_request_snapshot() {
     assert_eq!(wakes.get(), QUEUE_CAPACITY + 1);
     actions.do_action(set("次"));
     assert_eq!(wakes.get(), QUEUE_CAPACITY + 2);
-    let (first, action) = receiver.try_recv().unwrap().checked(&view).unwrap();
+    let (first, action) = receiver
+        .try_recv()
+        .unwrap()
+        .checked(&view)
+        .unwrap()
+        .into_text()
+        .unwrap();
     first.apply(&mut field, &action).unwrap();
     *source.0.lock().unwrap() = Arc::new(snapshot(&field).unwrap().into());
     assert_eq!(source.current().field(FIELD).unwrap().text(), "次");
-    let (old, action) = receiver.try_recv().unwrap().target;
+    let (old, action) = receiver.try_recv().unwrap().target.into_text().unwrap();
     assert_eq!(old.text(), "初");
     assert_eq!(
         old.apply(&mut field, &action),
@@ -323,6 +428,8 @@ fn callback_checks_each_budget_and_rejects_focus_from_an_old_window() {
         .try_recv()
         .unwrap()
         .checked(&source.current())
+        .unwrap()
+        .into_text()
         .unwrap();
     assert!(Arc::ptr_eq(&target, &note));
 }

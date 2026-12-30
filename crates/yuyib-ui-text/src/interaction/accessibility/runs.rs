@@ -16,7 +16,7 @@ struct Cell {
     right: f64,
 }
 
-fn valid(rect: Rect) -> bool {
+pub(super) fn valid(rect: Rect) -> bool {
     rect.x0 <= rect.x1
         && rect.y0 <= rect.y1
         && [rect.x0, rect.x1, rect.y0, rect.y1]

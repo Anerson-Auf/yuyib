@@ -12,7 +12,8 @@ use crate::{
 
 impl Application {
     /// Runs one named group of editable controls on the application HWND.
-    /// Requires `windows-accessibility`. The provider only exposes this group.
+    /// Requires `windows-accessibility`. Use [`WindowsTextAccess::with_ui_controls`]
+    /// to include the active retained UI alongside these editors.
     ///
     /// `bounds` receives the stable key, physical client size and current DPI
     /// scale at startup and on resize or scale changes. Return physical pixels.
@@ -173,5 +174,11 @@ where
         let mut replies = Replies::new();
         self.group.borrow_mut().apply(request, &mut replies)?;
         Ok(self.notify(replies))
+    }
+
+    fn blur_for_control(&mut self) {
+        let mut replies = Replies::new();
+        self.group.borrow_mut().switch(None, &mut replies);
+        self.notify(replies);
     }
 }

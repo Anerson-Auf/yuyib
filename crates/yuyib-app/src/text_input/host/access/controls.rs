@@ -1,0 +1,278 @@
+use std::{collections::BTreeMap, num::NonZeroU32};
+
+use yuyib_input::UiDpiPolicy;
+use yuyib_ui::{
+    KeyboardInput, Rect, Size, UiInputState, WidgetId, WidgetKind, handle_keyboard_input,
+};
+use yuyib_ui_text::accessibility::{
+    AccessError, MAX_WINDOW_CONTROLS, WindowSnapshot,
+    accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId},
+};
+
+use crate::{
+    ApplicationUi, ApplicationUiError, UiAccessError, WindowsTextAccess, WindowsTextError,
+    text_input::accessibility::physical,
+};
+
+#[cfg(test)]
+mod tests;
+
+impl ApplicationUi {
+    /// Stable UI Automation ID derived from the application's widget key.
+    /// Distinct from the ASCII keys of [`crate::NativeTextGroup`] fields.
+    #[must_use]
+    pub fn automation_id(id: WidgetId) -> String {
+        format!("ui:{:016x}", id.get())
+    }
+}
+
+impl WindowsTextAccess {
+    /// Maximum number of mounted widgets, including noninteractive containers.
+    pub const MAX_MOUNTED_WIDGETS: usize = 4096;
+    /// Maximum number of simultaneously visible retained controls per HWND.
+    pub const MAX_VISIBLE_CONTROLS: usize = MAX_WINDOW_CONTROLS;
+    /// Maximum UTF-8 bytes in a visible button, checkbox or switch label.
+    pub const MAX_CONTROL_LABEL_BYTES: usize = 256;
+}
+
+pub(in crate::text_input::host) fn validate_controls(
+    ui: Option<&ApplicationUi>,
+) -> Result<(), UiAccessError> {
+    let ui = ui.ok_or(UiAccessError::MissingUi)?;
+    let input = ui.input.as_ref().ok_or(UiAccessError::MissingInput)?;
+    if input.adapter.dpi_policy() != UiDpiPolicy::PhysicalPixels {
+        return Err(UiAccessError::LogicalCoordinates);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct View {
+    revision: u64,
+    size: Size,
+    scroll: u64,
+    focused: Option<WidgetId>,
+    active: bool,
+}
+
+impl View {
+    fn current(ui: &ApplicationUi, size: Size) -> Option<Self> {
+        let state = &ui.input.as_ref()?.state;
+        Some(Self {
+            revision: ui.tree_revision,
+            size,
+            scroll: state.scroll_layout_fingerprint(),
+            focused: state.focused(),
+            active: ui.is_active(),
+        })
+    }
+}
+
+struct Registration {
+    role: Role,
+    instance: NonZeroU32,
+    node: NodeId,
+    enabled: bool,
+}
+
+/// Only live registrations survive a publication. An old UIA object cannot
+/// address a different row, even when a virtual list later reuses the same key.
+#[derive(Default)]
+pub(super) struct Controls {
+    serial: u32,
+    visible: BTreeMap<WidgetId, Registration>,
+    view: Option<View>,
+}
+
+impl Controls {
+    pub(super) fn changed(&self, ui: &ApplicationUi, size: Size) -> bool {
+        self.view != View::current(ui, size)
+    }
+
+    pub(super) fn append(
+        &mut self,
+        ui: &mut ApplicationUi,
+        clip: Rect,
+        window: &mut WindowSnapshot,
+    ) -> Result<(), ApplicationUiError> {
+        validate_controls(Some(ui))?;
+        let size = clip.size;
+        if !ui.is_active() || size.width == 0 || size.height == 0 {
+            self.visible.clear();
+            self.view = View::current(ui, size);
+            return Ok(());
+        }
+        // Check a new model before measuring it. Even a very wide column
+        // cannot force the provider to allocate a stack for all its children.
+        if self.view.is_none_or(|old| {
+            !old.active
+                || old.revision != ui.tree_revision
+                || old.size.width == 0
+                || old.size.height == 0
+        }) {
+            let mut pending = vec![ui.tree().root()];
+            let mut remaining = WindowsTextAccess::MAX_MOUNTED_WIDGETS - 1;
+            while let Some(widget) = pending.pop() {
+                remaining = remaining
+                    .checked_sub(widget.children().len())
+                    .ok_or(UiAccessError::TreeLimit)?;
+                pending.extend(widget.children());
+            }
+        }
+        let input = ui.input.as_mut().ok_or(UiAccessError::MissingInput)?;
+        if window.has_text_focus() && input.state.focused().is_some() {
+            input.state.clear();
+        }
+        let focused = input.state.focused();
+        let composing = window.is_composing();
+        ui.layout_for(size)?;
+        let layout = ui
+            .cached_layout()
+            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        let viewport = physical(clip);
+        let mut serial = self.serial;
+        let mut visible = BTreeMap::new();
+        let mut pending = vec![ui.tree().root()];
+        while let Some(widget) = pending.pop() {
+            let enabled = widget.enabled() && !composing;
+            pending.extend(widget.children().iter().rev());
+            let (role, label, checked) = match widget.kind() {
+                WidgetKind::Button(name) => (Role::Button, name, None),
+                WidgetKind::Checkbox(name, value) => (Role::CheckBox, name, Some(*value)),
+                WidgetKind::Toggle(name, value) => (Role::Switch, name, Some(*value)),
+                _ => continue,
+            };
+            let id = widget.id();
+            let bounds = layout
+                .bounds(id)
+                .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+            let mut bounds = physical(bounds).intersect(viewport);
+            if let Some(clip) = layout.clip(id) {
+                bounds = bounds.intersect(physical(clip));
+            }
+            if bounds.is_empty() {
+                continue;
+            }
+            if visible.len() == MAX_WINDOW_CONTROLS {
+                return Err(UiAccessError::ControlLimit.into());
+            }
+            if label.len() > WindowsTextAccess::MAX_CONTROL_LABEL_BYTES
+                || label.trim().is_empty()
+                || label.contains('\0')
+            {
+                return Err(UiAccessError::InvalidLabel(id).into());
+            }
+            let instance = match self.visible.get(&id).filter(|old| old.role == role) {
+                Some(old) => old.instance,
+                None => {
+                    if serial >= i32::MAX as u32 {
+                        return Err(UiAccessError::IdentityExhausted.into());
+                    }
+                    serial += 1;
+                    NonZeroU32::new(serial).ok_or(UiAccessError::IdentityExhausted)?
+                }
+            };
+            let mut node = Node::new(role);
+            node.set_label(label.as_str());
+            node.set_author_id(ApplicationUi::automation_id(id));
+            node.set_bounds(bounds);
+            if let Some(value) = checked {
+                node.set_toggled(value.into());
+            }
+            if !enabled {
+                node.set_disabled();
+            }
+            let node = window
+                .push_control(instance, node, enabled && focused == Some(id))
+                .map_err(WindowsTextError::Snapshot)?;
+            visible.insert(
+                id,
+                Registration {
+                    role,
+                    instance,
+                    node,
+                    enabled,
+                },
+            );
+        }
+        self.serial = serial;
+        self.visible = visible;
+        self.view = View::current(ui, size);
+        Ok(())
+    }
+
+    pub(super) fn apply(
+        &self,
+        ui: &mut ApplicationUi,
+        surface: &mut impl super::TextSurface,
+        size: Size,
+        request: &ActionRequest,
+        hidden: bool,
+        has_focus: bool,
+    ) -> Result<bool, ApplicationUiError> {
+        self.dispatch(ui, size, request, hidden, has_focus)?;
+        // Release the editor only after validating the exact target. A stale
+        // or disabled node must never cancel an editing session.
+        if request.action == Action::Focus {
+            surface.blur_for_control();
+        }
+        Ok(true)
+    }
+
+    fn dispatch(
+        &self,
+        ui: &mut ApplicationUi,
+        size: Size,
+        request: &ActionRequest,
+        hidden: bool,
+        has_focus: bool,
+    ) -> Result<(), ApplicationUiError> {
+        let active = !hidden && has_focus;
+        let isolated_click = hidden && !has_focus && request.action == Action::Click;
+        if !active && !isolated_click {
+            return Err(UiAccessError::InactiveWindow.into());
+        }
+        if self.changed(ui, size) || !ui.is_active() {
+            return Err(WindowsTextError::Action(AccessError::StaleSnapshot).into());
+        }
+        if request.target_tree != TreeId::ROOT
+            || request.data.is_some()
+            || !matches!(request.action, Action::Click | Action::Focus)
+        {
+            return Err(WindowsTextError::Action(AccessError::UnsupportedAction).into());
+        }
+        let (&id, _) = self
+            .visible
+            .iter()
+            .find(|(_, target)| target.enabled && target.node == request.target_node)
+            .ok_or(WindowsTextError::Action(AccessError::WrongTarget))?;
+        let input = ui.input.as_mut().ok_or(UiAccessError::MissingInput)?;
+        if input.adapter.pending_len() != 0 || input.pending_error.is_some() {
+            return Err(UiAccessError::InputPending.into());
+        }
+        let (_, _, layout) = ui
+            .layout
+            .as_ref()
+            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        // Invoke and Toggle activate a specific target without moving either
+        // keyboard focus or the editor's selection. Only Focus changes owners.
+        let mut isolated = UiInputState::default();
+        let state = if request.action == Action::Focus {
+            &mut input.state
+        } else {
+            &mut isolated
+        };
+        if !state.focus(layout, id) {
+            return Err(WindowsTextError::Action(AccessError::WrongTarget).into());
+        }
+        if request.action == Action::Focus {
+            return Ok(());
+        }
+        let response = handle_keyboard_input(&ui.tree, layout, state, KeyboardInput::Enter)
+            .map_err(ApplicationUiError::Layout)?;
+        if response.target() != Some(id) {
+            return Err(WindowsTextError::Action(AccessError::WrongTarget).into());
+        }
+        ui.dispatch_responses(&[response], size)
+    }
+}

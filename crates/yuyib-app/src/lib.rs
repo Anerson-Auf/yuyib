@@ -82,7 +82,7 @@ pub use text_input::{NativeTextInput, TextInputResponse};
 #[path = "text_input/windows.rs"]
 mod windows_text;
 #[cfg(all(windows, feature = "windows-accessibility"))]
-pub use windows_text::{WindowsTextAccess, WindowsTextError};
+pub use windows_text::{UiAccessError, WindowsTextAccess, WindowsTextError};
 
 /// Render scheduling policy for a high-level application.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -851,8 +851,9 @@ impl Error for NativeUiTextError {
 /// [`UiLayout::clip`] from `ScrollView` (WGPU scissor). Customise rectangle
 /// chrome via [`Self::with_visual_style`]; for full paint control use
 /// [`Self::extract_draw_list`] / [`Self::extract_image_draw_list`] and a
-/// host-owned [`UiRenderer`] (or custom textured pass). IME, accessibility and
-/// custom GPU render ordering remain lower-level host responsibilities.
+/// host-owned [`UiRenderer`] (or custom textured pass). With
+/// `windows-accessibility`, `run_with_accessible_ui` exposes retained buttons,
+/// checkboxes and switches to Windows UI Automation.
 /// [`Widget::custom`] can use [`Self::with_behaviors`] for detailed events and
 /// [`Self::with_custom_paint`] for retained, bounded rectangle paint.
 #[cfg(feature = "ui")]
@@ -863,6 +864,8 @@ pub struct ApplicationUi {
     visuals: UiVisualStyle,
     /// Cached layout keyed by presentation size and scroll fingerprint.
     layout: Option<(UiSize, u64, UiLayout)>,
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    tree_revision: u64,
     renderer: Option<UiRenderer>,
     #[cfg(feature = "ui-text")]
     text: Option<ApplicationUiText>,
@@ -874,7 +877,14 @@ pub struct ApplicationUi {
 }
 
 #[cfg(feature = "ui")]
-type UiResponseCallback = Box<dyn FnMut(&UiResponse)>;
+type UiRebuildCallback =
+    Box<dyn FnMut(&[UiResponse], &mut UiInputState, UiSize) -> Result<Option<UiTree>, UiError>>;
+
+#[cfg(feature = "ui")]
+enum UiResponseCallback {
+    Observe(Box<dyn FnMut(&UiResponse)>),
+    Rebuild(UiRebuildCallback),
+}
 
 #[cfg(feature = "ui")]
 struct ApplicationUiInput {
@@ -1369,6 +1379,8 @@ impl ApplicationUi {
             limits: UiRenderLimits::default(),
             visuals: UiVisualStyle::default(),
             layout: None,
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            tree_revision: 0,
             renderer: None,
             #[cfg(feature = "ui-text")]
             text: None,
@@ -1446,14 +1458,22 @@ impl ApplicationUi {
     /// (used by dialogue overlays that rebuild per node). Keyboard focus is
     /// also cleared.
     pub fn replace_tree(&mut self, tree: UiTree) {
+        self.install_tree(tree);
+        if let Some(input) = &mut self.input {
+            input.state.clear();
+        }
+    }
+
+    fn install_tree(&mut self, tree: UiTree) {
         self.tree = tree;
         self.layout = None;
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
         #[cfg(feature = "ui-text")]
         if let Some(text) = &mut self.text {
             text.invalidate_frame_caches();
-        }
-        if let Some(input) = &mut self.input {
-            input.state.clear();
         }
     }
 
@@ -1487,14 +1507,45 @@ impl ApplicationUi {
     /// response reference: it cannot borrow window or GPU internals.
     #[must_use]
     pub fn with_winit_input(
-        mut self,
+        self,
         adapter: WinitUiAdapter,
         on_response: impl FnMut(&UiResponse) + 'static,
+    ) -> Self {
+        self.with_input_callback(adapter, UiResponseCallback::Observe(Box::new(on_response)))
+    }
+
+    /// Routes input through the ordinary response path and lets the model
+    /// replace its retained tree. Use the same handler for Winit and UI
+    /// Automation. Resolve [`yuyib_ui::components::ActionMap`] against the
+    /// current tree. Return `Some` after a change, e.g. [`yuyib_ui::UiAction::Toggled`].
+    ///
+    /// Each nonempty batch comes from one tree. Resolve all events against
+    /// its bindings before replacing them. The callback also receives the
+    /// live input state and physical viewport for virtual lists. The new
+    /// tree is installed before painting, retaining focus and scroll by ID.
+    #[must_use]
+    pub fn with_rebuilding_input(
+        self,
+        adapter: WinitUiAdapter,
+        on_batch: impl FnMut(
+            &[UiResponse],
+            &mut UiInputState,
+            UiSize,
+        ) -> Result<Option<UiTree>, UiError>
+        + 'static,
+    ) -> Self {
+        self.with_input_callback(adapter, UiResponseCallback::Rebuild(Box::new(on_batch)))
+    }
+
+    fn with_input_callback(
+        mut self,
+        adapter: WinitUiAdapter,
+        on_response: UiResponseCallback,
     ) -> Self {
         self.input = Some(ApplicationUiInput {
             adapter,
             state: yuyib_ui::UiInputState::default(),
-            on_response: Box::new(on_response),
+            on_response,
             pending_error: None,
         });
         self
@@ -1654,7 +1705,6 @@ impl ApplicationUi {
             tree,
             layout,
             input,
-            behaviors,
             ..
         } = self;
         let Some(input) = input else {
@@ -1668,11 +1718,35 @@ impl ApplicationUi {
             .adapter
             .emit_frame(tree, layout, &mut input.state)
             .map_err(ApplicationUiError::Input)?;
-        for response in &responses {
-            if let Some(behaviors) = behaviors.as_mut() {
+        self.dispatch_responses(&responses, size)
+    }
+
+    fn dispatch_responses(
+        &mut self,
+        responses: &[UiResponse],
+        size: UiSize,
+    ) -> Result<(), ApplicationUiError> {
+        let Some(input) = &mut self.input else {
+            return Ok(());
+        };
+        for response in responses {
+            if let Some(behaviors) = self.behaviors.as_mut() {
                 behaviors.dispatch(response);
             }
-            (input.on_response)(response);
+            if let UiResponseCallback::Observe(callback) = &mut input.on_response {
+                callback(response);
+            }
+        }
+        if !responses.is_empty()
+            && let UiResponseCallback::Rebuild(callback) = &mut input.on_response
+            && let Some(tree) =
+                callback(responses, &mut input.state, size).map_err(ApplicationUiError::Layout)?
+        {
+            self.install_tree(tree);
+            self.layout_for(size)?;
+            if let (Some(input), Some((_, _, layout))) = (&mut self.input, &self.layout) {
+                input.state.reconcile(layout);
+            }
         }
         Ok(())
     }

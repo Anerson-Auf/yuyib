@@ -74,6 +74,28 @@ impl Application {
         self.run_field(input, bounds, on_response, Some(access))
     }
 
+    /// Runs the retained UI with Windows UI Automation on the application HWND.
+    /// Exposes visible buttons, checkboxes and switches. The existing Winit
+    /// handler receives their actions. Use [`crate::WindowsTextAccess::with_ui_controls`]
+    /// on the field or group entry point when the window also has editors.
+    ///
+    /// # Errors
+    /// Returns [`ApplicationUiError::TextAccess`] for missing input, incompatible
+    /// coordinates, invalid names, control budget or provider errors, as well
+    /// as the ordinary errors of [`Self::run`].
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    pub fn run_with_accessible_ui(
+        self,
+        access: crate::WindowsTextAccess,
+    ) -> Result<(), ApplicationError> {
+        self.run_with_accessible_text_group(
+            NativeTextGroup::new(),
+            access.with_ui_controls(),
+            |_, _, _| Rect::default(),
+            |_, _, _| {},
+        )
+    }
+
     fn run_field(
         self,
         input: NativeTextInput,
@@ -112,6 +134,11 @@ impl Application {
             crate::WindowsTextAccess,
         >,
     ) -> Result<(), ApplicationError> {
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        if access.as_ref().is_some_and(|config| config.controls) {
+            access::validate_controls(self.ui.as_ref())
+                .map_err(crate::WindowsTextError::Control)?;
+        }
         let mut previous = self.on_render.take();
         self.on_render = Some(Box::new(move |frame| {
             if let Some(callback) = &mut previous {
@@ -253,6 +280,8 @@ trait TextSurface {
     ) -> Result<access::WindowSnapshot, access::AccessError>;
     #[cfg(all(windows, feature = "windows-accessibility"))]
     fn action(&mut self, request: access::Request<'_>) -> Result<bool, access::AccessError>;
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn blur_for_control(&mut self);
 }
 
 impl<B, F: FnMut(&TextEditor, TextInputResponse)> Single<B, F> {
@@ -327,6 +356,17 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextSurface 
         let response = request.apply(&mut self.field.borrow_mut())?;
         Ok(self.respond(response))
     }
+
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn blur_for_control(&mut self) {
+        if self.field.borrow().input.has_text_focus() {
+            let mut field = self.field.borrow_mut();
+            field.keys.reset();
+            let response = field.input.set_focused(false);
+            drop(field);
+            self.respond(response);
+        }
+    }
 }
 
 impl<S: TextSurface> TextHost<S> {
@@ -342,9 +382,13 @@ impl<S: TextSurface> TextHost<S> {
         self.surface.sync_ime(window.raw(), self.clip);
         #[cfg(all(windows, feature = "windows-accessibility"))]
         if let Some(access) = &mut self.access
-            && let Err(error) = access.publish(&mut self.surface, self.clip)
+            && let Err(error) = access.publish(
+                &mut self.surface,
+                self.clip,
+                self.app.application.ui.as_mut(),
+            )
         {
-            self.app.fail(_events, error.into());
+            self.app.fail(_events, ApplicationError::Ui(error));
         }
     }
 
@@ -467,6 +511,8 @@ impl<S: TextSurface> ApplicationHandler for TextHost<S> {
         if !consumed && !events.exiting() {
             self.app.window_event(events, id, event);
         }
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        self.refresh_controls(events);
         if let Some(error) = self.surface.take_failure() {
             self.app.fail(
                 events,
@@ -480,6 +526,8 @@ impl<S: TextSurface> ApplicationHandler for TextHost<S> {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        self.refresh_controls(events);
         #[cfg(all(windows, feature = "windows-accessibility"))]
         if self.access.as_ref().is_some_and(access::Provider::hidden) && !events.exiting() {
             self.idle_hidden(events);

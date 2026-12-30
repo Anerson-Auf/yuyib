@@ -18,7 +18,7 @@ use crate::{TextEditError, TextEditor, TextSelection};
 
 mod runs;
 mod window;
-pub use window::{FieldIdentity, MAX_WINDOW_FIELDS, WindowSnapshot};
+pub use window::{FieldIdentity, MAX_WINDOW_CONTROLS, MAX_WINDOW_FIELDS, WindowSnapshot};
 #[cfg(test)]
 mod tests;
 #[cfg(all(windows, feature = "windows-accessibility"))]
@@ -41,11 +41,11 @@ pub enum AccessError {
     InvalidLayout,
     /// AccessKit encodes each grapheme's UTF-8 length in one byte.
     GraphemeTooLong,
-    /// The editor changed after the request was generated.
+    /// The editor or window changed after the request was generated.
     StaleSnapshot,
     /// The request addresses a different tree or control.
     WrongTarget,
-    /// The action or its payload is not supported by this field.
+    /// The action or its payload is not supported by this target.
     UnsupportedAction,
     /// An offset splits a grapheme or lies outside the specified text run.
     InvalidPosition,
@@ -58,13 +58,13 @@ pub enum AccessError {
 impl fmt::Display for AccessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidLabel => "an accessible field needs a nonempty label without NUL",
+            Self::InvalidLabel => "an accessible element needs a nonempty label without NUL",
             Self::InvalidGeometry => "invalid accessibility clip or pixel scale",
             Self::InvalidLayout => "layout does not match the edited text",
             Self::GraphemeTooLong => "a grapheme exceeds the 255-byte AccessKit limit",
-            Self::StaleSnapshot => "the text snapshot is stale",
-            Self::WrongTarget => "the request targets a different field",
-            Self::UnsupportedAction => "invalid text action or payload",
+            Self::StaleSnapshot => "the accessibility snapshot is stale",
+            Self::WrongTarget => "invalid accessibility target",
+            Self::UnsupportedAction => "invalid accessibility action or payload",
             Self::InvalidPosition => "invalid text run or grapheme boundary",
             Self::Composing => "the IME is composing text",
             Self::Edit(error) => return error.fmt(f),

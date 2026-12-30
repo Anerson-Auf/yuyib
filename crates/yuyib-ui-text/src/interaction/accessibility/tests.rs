@@ -29,6 +29,129 @@ pub(super) fn request(action: Action, data: Option<ActionData>) -> ActionRequest
     }
 }
 
+pub(super) fn button() -> Node {
+    let mut button = Node::new(Role::Button);
+    button.set_label("Применить");
+    button.set_bounds(Rect::new(1.0, 3.0, 201.0, 31.0));
+    button
+}
+
+#[test]
+fn window_combines_editors_and_controls_without_aliasing_targets_or_focus() {
+    use std::num::NonZeroU32;
+    let one = NonZeroU32::MIN;
+    let mut field = editor("🚀");
+    let mut window = WindowSnapshot::from(snapshot(&field).unwrap());
+    assert!(window.has_text_focus());
+    assert_eq!(
+        window.push_control(one, button(), true),
+        Err(AccessError::WrongTarget)
+    );
+    let id = window.push_control(one, button(), false).unwrap();
+    assert!(window.field(id).is_none());
+    assert!(window.control(FIELD).is_none());
+    let tree = Tree::new(window.tree(), true);
+    assert_eq!(tree.state().focus().unwrap().document_range().text(), "🚀");
+    assert!(window.control(id).unwrap().supports_action(Action::Click));
+    field.set_preedit("東京", Some((0, 6))).unwrap();
+    let mut preview = WindowSnapshot::new("Слои").unwrap();
+    preview
+        .push(named(&field, 1, "note", true).unwrap())
+        .unwrap();
+    assert_eq!(preview.push_control(one, button(), false), Ok(id));
+    assert!(preview.is_composing());
+    let node = preview.control(id).unwrap();
+    assert!(
+        node.is_disabled()
+            && !node.supports_action(Action::Click)
+            && !node.supports_action(Action::Focus)
+    );
+    let tree = Tree::new(preview.tree(), true);
+    assert_eq!(tree.state().focus().unwrap().author_id(), Some("note"));
+    let mut control = WindowSnapshot::new("Слои").unwrap();
+    assert_eq!(control.push_control(one, button(), true), Ok(id));
+    assert!(!control.has_text_focus());
+    assert_eq!(
+        Tree::new(control.tree(), true)
+            .state()
+            .focus()
+            .unwrap()
+            .role(),
+        Role::Button
+    );
+    assert_eq!(control.update_from(&window).nodes.len(), 1);
+    assert_eq!(control.update_from(&preview).nodes.len(), 2);
+}
+
+#[test]
+fn control_registrations_validate_geometry_roles_budget_and_actions() {
+    use std::num::NonZeroU32;
+    let mut window = WindowSnapshot::new("Слои").unwrap();
+    let one = NonZeroU32::MIN;
+    let mut invalid = button();
+    invalid.set_bounds(Rect::new(4.0, 0.0, f64::NAN, 1.0));
+    assert_eq!(
+        window.push_control(one, invalid, false),
+        Err(AccessError::InvalidGeometry)
+    );
+    let mut invalid = button();
+    invalid.set_label("x\0y");
+    assert_eq!(
+        window.push_control(one, invalid, false),
+        Err(AccessError::InvalidLabel)
+    );
+    for role in [Role::CheckBox, Role::Switch, Role::TextInput] {
+        assert_eq!(
+            window.push_control(one, Node::new(role), false),
+            Err(AccessError::WrongTarget)
+        );
+    }
+    let mut parent = button();
+    parent.set_hidden();
+    assert_eq!(
+        window.push_control(one, parent.clone(), false),
+        Err(AccessError::WrongTarget)
+    );
+    parent.clear_hidden();
+    parent.push_child(ROOT);
+    assert_eq!(
+        window.push_control(one, parent, false),
+        Err(AccessError::WrongTarget)
+    );
+    assert_eq!(
+        window.push_control(NonZeroU32::MAX, button(), false),
+        Err(AccessError::WrongTarget)
+    );
+    let mut disabled = button();
+    disabled.add_action(Action::SetValue);
+    disabled.set_disabled();
+    assert_eq!(
+        window.push_control(one, disabled.clone(), true),
+        Err(AccessError::WrongTarget)
+    );
+    let id = window.push_control(one, disabled, false).unwrap();
+    assert!(
+        !window
+            .control(id)
+            .unwrap()
+            .supports_action(Action::SetValue)
+    );
+    assert_eq!(
+        window.push_control(one, button(), false),
+        Err(AccessError::WrongTarget)
+    );
+    for n in 2..=MAX_WINDOW_CONTROLS as u32 {
+        window
+            .push_control(n.try_into().unwrap(), button(), false)
+            .unwrap();
+    }
+    assert_eq!(
+        window.push_control((i32::MAX as u32).try_into().unwrap(), button(), false),
+        Err(AccessError::WrongTarget)
+    );
+    assert_eq!(window.tree().nodes.len(), 1 + MAX_WINDOW_CONTROLS);
+}
+
 pub(super) fn named(
     field: &TextEditor,
     instance: u32,

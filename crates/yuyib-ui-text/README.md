@@ -37,7 +37,7 @@ fn run(field: NativeTextInput) -> Result<(), ApplicationError> {
 Для каждого поля Windows предоставляет `TextPattern` и `ValuePattern`.
 Клиент может читать текст, перемещать каретку, выделять графемы
 и менять всё значение. `ReplaceSelectedText` доступен в API AccessKit.
-Остальные виджеты и дочерние окна в это дерево не входят. UI Automation
+По умолчанию провайдер публикует только поля этого окна. UI Automation
 видит отображаемое значение вместе с предварительным вводом IME.
 Не включайте провайдер для секретных данных.
 
@@ -107,6 +107,68 @@ fn properties(name: NativeTextInput, note: NativeTextInput) -> Result<(), Box<dy
 Группу задаёт приложение в коде. Встроенный Inspector пока не создаёт
 такие поля. Статус `yuyib.application` в Editor остаётся `Unavailable`.
 
+## Кнопки и переключатели ApplicationUi
+
+Для панели без полей вызовите `Application::run_with_accessible_ui`.
+В окне с редакторами передайте `WindowsTextAccess::new("Слои").with_ui_controls()`
+в метод запуска поля или группы. Оба варианта используют один провайдер
+на HWND. Он берёт подписи и значения из `UiTree`, а границы из того же
+`UiLayout`, что и отрисовка. Укажите `UiDpiPolicy::PhysicalPixels`.
+
+`Invoke` кнопки и `Toggle` флажка или переключателя попадают в обычный
+обработчик `UiResponse`. В `with_rebuilding_input` обновите модель и верните
+дерево для отрисовки. Сначала разберите весь пакет ответов через `ActionMap`
+исходного дерева, затем обновите привязки. Фокус и смещения прокрутки
+сохраняются по `WidgetId`.
+
+```rust
+use yuyib_app::{Application, ApplicationUi, NativeUiTextConfig, WindowsTextAccess};
+use yuyib_input::{UiDpiPolicy, WinitUiAdapter};
+use yuyib_ui::{WidgetId, components::{checkbox, column}};
+
+fn panel(font: NativeUiTextConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let view = |grid| column(WidgetId::new(1))
+        .child(checkbox(WidgetId::new(2), "Сетка", grid, |value| value))
+        .build();
+    let (tree, mut actions) = view(false)?;
+    let adapter = WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels)?;
+    let ui = ApplicationUi::new(tree).with_text(font)?
+        .with_rebuilding_input(adapter, move |events, _, _| {
+            let Some(grid) = events.iter().rev().find_map(|e| actions.resolve(e))
+                else { return Ok(None) };
+            let (next, bindings) = view(grid)?;
+            actions = bindings;
+            Ok(Some(next))
+        });
+    Application::new().ui(ui).run_with_accessible_ui(
+        WindowsTextAccess::new("Вид").on_rejected(|e| eprintln!("{e}"))
+    )?;
+    Ok(())
+}
+```
+
+`ApplicationUi::automation_id(id)` возвращает `ui:` и 16 шестнадцатеричных
+цифр. Выбирайте ключ записи независимо от подписи и позиции. Пока видны
+тот же ключ и роль, `RuntimeId` сохраняется. Смена роли, удаление,
+полное отсечение и отключение панели выводят старый узел из дерева.
+Частично видимые границы обрезаются по окну и области прокрутки.
+Для `UniformList` передавайте в `rows` состояние ввода из обработчика.
+Строки за границами области просмотра остаются вне UI Automation.
+
+Провайдер публикует плоский список полей, кнопок, флажков и переключателей.
+В Windows роль `Switch` представлена кнопкой с `TogglePattern`. Подписи,
+изображения, пользовательские виджеты, полосы прокрутки и дочерние окна
+отдельных узлов не получают. Действия сохраняют выделение редактора.
+Лишь явный `Focus` в активном окне переводит фокус на элемент. Во время
+композиции IME элементы временно недоступны. Обычная клавиатурная навигация
+по группе полей остаётся отдельной.
+
+Для своего цикла добавьте в `WindowSnapshot` поля, затем листовые узлы
+через `push_control` с уникальным номером от 1 до 2 147 483 647.
+После удаления выдайте новый номер. Читайте `next_window_request` на потоке
+окна и различайте `WindowRequest::Text` и `WindowRequest::Control`.
+После каждого изменения публикуйте новый снимок до следующей команды.
+
 ## Ошибки и ограничения
 
 - Пустое имя, имя из пробелов или имя с NUL возвращает `InvalidLabel`
@@ -124,10 +186,19 @@ fn properties(name: NativeTextInput, note: NativeTextInput) -> Result<(), Box<dy
   256 байт UTF-8. Лимиты редактора не должны превышать значения по умолчанию.
   `TextGroupError` различает `InvalidId`, `DuplicateId`, `UnknownId`, `FieldLimit`,
   `BudgetExceeded`, `FocusConflict`, `Unavailable` и `Snapshot(error)`.
-- На все поля окна приходится 16 мест в очереди. За одно пробуждение хост
+- Панель ограничена 4096 смонтированными виджетами, в том числе контейнерами,
+  и 256 видимыми элементами управления. Непустая подпись без NUL занимает
+  до 256 байт UTF-8. `WindowsTextError::Control` содержит `UiAccessError`
+  с причиной отказа. `MissingUi`, `MissingInput` и `LogicalCoordinates`
+  указывают на настройку приложения. `TreeLimit`, `ControlLimit`,
+  `InvalidLabel(id)` и `IdentityExhausted` прерывают построение снимка.
+  `InputPending` означает, что сначала нужно обработать ввод Winit.
+  `InactiveWindow` сообщает об отсутствии системного фокуса в обычном
+  режиме или о запросе фокуса в скрытом тестовом окне.
+- Поля и элементы управления делят 16 мест в очереди. За одно пробуждение хост
   разбирает до 16 запросов. `on_rejected` получает `Dropped(n)` при переполнении,
   отсутствии цели или слишком большом значении. `Action(StaleSnapshot)` означает
-  смену снимка поля, а для запроса фокуса ещё и смену снимка окна.
+  смену снимка поля. Для фокуса и команд панели важен весь снимок окна.
   `Action(InvalidPosition)` сообщает о неверной границе, `Action(Composing)`
   о занятом IME выделении. Ответ UIA асинхронный.
   Подтверждайте результат повторным чтением.
@@ -144,6 +215,10 @@ cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --exam
 cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_text_access -j 1 -- --ime
 cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_text_group -j 1
 cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_text_group -j 1 -- --ime
+cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_ui_access -j 1
+cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_ui_access -j 1 -- --text
+cargo +1.101.0 run --locked -p yuyib-app --features windows-accessibility --example native_ui_access -j 1 -- --ime
+cargo +1.101.0 test --locked --release -p yuyib-app --features windows-accessibility --lib -j 1 control_update_cost -- --ignored --nocapture
 cargo +1.101.0 run --locked -p yuyib-ui-text --features windows-accessibility --example windows_text_access -j 1
 cargo +1.101.0 test --locked -p yuyib-app --features windows-accessibility --lib -j 1 selection_paints_only_its_field -- --ignored
 cargo +1.101.0 test --locked --release -p yuyib-app --features windows-accessibility --lib -j 1 selection_snapshot_cost -- --ignored --nocapture
@@ -176,3 +251,10 @@ IME в скрытом окне не включается. На клиент от
 после выделения, смены фокуса, скрытия и удаления полей.
 `group_update_cost` измеряет выделение и переходы по Tab вместе с обновлением
 дерева на восьми полях по 64 байта и по 16 КиБ без вызовов COM и отрисовки.
+
+`native_ui_access` вызывает `Invoke` и два `Toggle`, сверяет размер кнопки
+после изменения ширины и доступность трёх строк из 100 000 после прокрутки.
+В режиме `--text` клиент проверяет сохранение текста и выделения.
+В режиме `--ime` команда `Toggle` возвращает `UIA_E_ELEMENTNOTENABLED`.
+`control_update_cost` измеряет перестроение списка, раскладку и обновление
+снимка для десяти видимых строк без COM и GPU.

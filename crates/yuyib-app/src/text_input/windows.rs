@@ -1,19 +1,21 @@
 use std::{error::Error, fmt, ops::ControlFlow, time::Duration};
 
 use yuyib_platform::winit::window::Window;
+use yuyib_ui::WidgetId;
 use yuyib_ui_text::accessibility::{AccessError, windows::AttachError};
 
 use crate::{ApplicationError, ApplicationUiError};
 
 type HiddenCallback = Box<dyn FnMut(&Window) -> ControlFlow<(), Duration>>;
 
-/// Windows UI Automation for one named field or group of an [`Application`](crate::Application).
+/// Windows UI Automation for fields or retained controls of an [`Application`](crate::Application).
 ///
 /// The normal window is shown after provider installation. The name and the
 /// displayed value, including any IME preview, are readable by UI Automation.
 /// Do not enable this on a password or other sensitive field.
 pub struct WindowsTextAccess {
     pub(crate) label: String,
+    pub(crate) controls: bool,
     pub(crate) hidden: Option<HiddenCallback>,
     pub(crate) rejected: Option<Box<dyn FnMut(WindowsTextError)>>,
 }
@@ -25,9 +27,20 @@ impl WindowsTextAccess {
     pub fn new(label: impl Into<String>) -> Self {
         Self {
             label: label.into(),
+            controls: false,
             hidden: None,
             rejected: None,
         }
+    }
+
+    /// Also expose the active [`ApplicationUi`](crate::ApplicationUi) buttons,
+    /// checkboxes and switches alongside the editors on this HWND.
+    /// Requires a physical-pixel Winit input adapter and nonempty control labels.
+    /// A live IME composition makes these controls temporarily unavailable.
+    #[must_use]
+    pub fn with_ui_controls(mut self) -> Self {
+        self.controls = true;
+        self
     }
 
     /// Observes invalid, stale or dropped assistive actions on the UI thread,
@@ -44,9 +57,9 @@ impl WindowsTextAccess {
     /// Poll the client without blocking in the event loop's idle phase. Return
     /// `Continue(delay)` for the next wake or `Break(())` to exit.
     ///
-    /// The caller can start with an editing session on synthetic data. Only
-    /// selection and value changes are accepted in that session. This mode
-    /// never grants keyboard focus, enables IME or activates a visible window.
+    /// Use synthetic data. The client can edit a preselected field or invoke
+    /// opted-in controls. This mode never grants keyboard focus, enables IME
+    /// or activates a visible window.
     #[must_use]
     pub fn with_hidden_window(
         mut self,
@@ -54,6 +67,53 @@ impl WindowsTextAccess {
     ) -> Self {
         self.hidden = Some(Box::new(poll));
         self
+    }
+}
+
+/// Configuration, snapshot and dispatch errors for retained controls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UiAccessError {
+    /// No retained UI was installed on the application.
+    MissingUi,
+    /// The retained UI has no response handler.
+    MissingInput,
+    /// The input adapter must use the same physical pixels as the renderer.
+    LogicalCoordinates,
+    /// A visible control name is blank, contains NUL or exceeds the UTF-8 budget.
+    InvalidLabel(WidgetId),
+    /// Too many widgets in a mounted tree.
+    TreeLimit,
+    /// Too many controls intersect the viewport.
+    ControlLimit,
+    /// All 31-bit registration numbers have been used for this window.
+    IdentityExhausted,
+    /// The HWND lacks native focus or the caller requested focus on a hidden window.
+    InactiveWindow,
+    /// Native input may change the layout before the next frame.
+    InputPending,
+}
+
+impl fmt::Display for UiAccessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingUi => "install ApplicationUi before enabling control access",
+            Self::MissingInput => "accessible controls require a Winit input handler",
+            Self::LogicalCoordinates => "accessible controls require UiDpiPolicy::PhysicalPixels",
+            Self::InvalidLabel(id) => return write!(f, "invalid label on control {id:?}"),
+            Self::TreeLimit => "mounted widget budget exceeded",
+            Self::ControlLimit => "visible control budget exceeded",
+            Self::IdentityExhausted => "control registration space exhausted",
+            Self::InactiveWindow => "control action requires an active window",
+            Self::InputPending => "native UI input is still pending",
+        })
+    }
+}
+
+impl Error for UiAccessError {}
+
+impl From<UiAccessError> for ApplicationUiError {
+    fn from(error: UiAccessError) -> Self {
+        Self::TextAccess(WindowsTextError::Control(error))
     }
 }
 
@@ -66,6 +126,8 @@ pub enum WindowsTextError {
     Snapshot(AccessError),
     /// A native or assistive edit was rejected without changing the value.
     Action(AccessError),
+    /// A retained control was misconfigured or its action could not run.
+    Control(UiAccessError),
     /// Number of missing targets, oversized values or excess requests.
     Dropped(usize),
     /// The isolated window became visible or received native keyboard focus.
@@ -78,6 +140,7 @@ impl fmt::Display for WindowsTextError {
             Self::Attach(error) => write!(f, "UI Automation attachment failed: {error}"),
             Self::Snapshot(error) => write!(f, "UI Automation snapshot failed: {error}"),
             Self::Action(error) => write!(f, "UI Automation action rejected: {error}"),
+            Self::Control(error) => write!(f, "UI Automation control error: {error}"),
             Self::Dropped(count) => write!(
                 f,
                 "UI Automation dropped {count} invalid or excess requests"
@@ -94,8 +157,15 @@ impl Error for WindowsTextError {
         match self {
             Self::Attach(error) => Some(error),
             Self::Snapshot(error) | Self::Action(error) => Some(error),
+            Self::Control(error) => Some(error),
             Self::Dropped(_) | Self::Activated => None,
         }
+    }
+}
+
+impl From<WindowsTextError> for ApplicationUiError {
+    fn from(error: WindowsTextError) -> Self {
+        Self::TextAccess(error)
     }
 }
 

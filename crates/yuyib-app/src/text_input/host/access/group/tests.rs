@@ -250,6 +250,77 @@ fn tab_cancels_preedit_and_an_old_repeat_cannot_edit_the_next_field() {
 }
 
 #[test]
+fn retained_control_focus_releases_only_the_current_editor_at_fractional_dpi() {
+    use super::super::controls::Controls;
+    use crate::ApplicationUi;
+    use yuyib_input::{UiDpiPolicy, WinitUiAdapter};
+    use yuyib_ui::{
+        Dimension, LayoutConstraints, WidgetId,
+        components::{button, column},
+    };
+    use yuyib_ui_text::accessibility::accesskit::Role;
+
+    let group = Rc::new(RefCell::new(group()));
+    let previous = view(&mut group.borrow_mut(), "name");
+    let mut replies = Vec::new();
+    let mut surface = GroupSurface {
+        group: Rc::clone(&group),
+        bounds: |key: &str, size: Size, scale: f64| Rect {
+            origin: Point::new(0, (if key == "name" { 40.0 } else { 120.0 } * scale) as i32),
+            size: Size::new(size.width, 72),
+        },
+        on_response: |_: &mut NativeTextGroup, key: &str, response| {
+            replies.push((key.to_owned(), response))
+        },
+    };
+    surface.resize(CLIENT, 1.5);
+    let (tree, _) = column(WidgetId::new(0))
+        .child(
+            button(WidgetId::new(1), "Вид", ()).with_constraints(
+                LayoutConstraints::auto()
+                    .with_width(Dimension::Fill)
+                    .with_height(Dimension::Points(32)),
+            ),
+        )
+        .build()
+        .unwrap();
+    let mut ui = ApplicationUi::new(tree).with_winit_input(
+        WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels).unwrap(),
+        |_| {},
+    );
+    let mut controls = Controls::default();
+    let mut initial = surface.snapshot("Слои", CLIENT).unwrap();
+    controls.append(&mut ui, CLIENT, &mut initial).unwrap();
+    let tree = initial.tree();
+    let (id, button) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Button)
+        .unwrap();
+    assert_eq!(
+        button.bounds().unwrap().width(),
+        f64::from(CLIENT.size.width)
+    );
+    assert_eq!(button.bounds().unwrap().height(), 32.);
+    assert_eq!(tree.focus, previous.field_node());
+    let request = ActionRequest {
+        action: Action::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: *id,
+        data: None,
+    };
+    controls
+        .apply(&mut ui, &mut surface, CLIENT.size, &request, false, true)
+        .unwrap();
+    let mut next = surface.snapshot("Слои", CLIENT).unwrap();
+    controls.append(&mut ui, CLIENT, &mut next).unwrap();
+    assert_eq!(next.tree().focus, *id);
+    assert_eq!(group.borrow().focused(), None);
+    assert!(matches!(replies.as_slice(), [(key, TextInputResponse::Blurred)] if key == "name"));
+    assert_eq!(group.borrow().get("note").unwrap().editor().text(), "אב");
+}
+
+#[test]
 fn resize_dpi_hit_and_clipping_use_one_physical_viewport() {
     let group = Rc::new(RefCell::new(group()));
     let mut surface = GroupSurface {
