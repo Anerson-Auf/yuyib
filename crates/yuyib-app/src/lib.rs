@@ -69,6 +69,11 @@ use yuyib_webview::{
 #[cfg(feature = "ui")]
 pub use yuyib_ui_render::{UiDrawList, UiImageDrawList, UiVisualStyle};
 
+#[cfg(feature = "ui-text")]
+mod text_input;
+#[cfg(feature = "ui-text")]
+pub use text_input::{NativeTextInput, TextInputResponse};
+
 /// Render scheduling policy for a high-level application.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RenderLoop {

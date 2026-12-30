@@ -57,6 +57,7 @@ pub struct SelectionRect {
 #[derive(Clone, Copy, Debug)]
 pub struct TextLayout<'a> {
     text: &'a ShapedText,
+    editing: Option<&'a [usize]>,
     x: f32,
     y: f32,
 }
@@ -66,7 +67,12 @@ impl ShapedText {
     /// Returns `None` if either coordinate is non-finite.
     #[must_use]
     pub fn layout_at(&self, x: f32, y: f32) -> Option<TextLayout<'_>> {
-        (x.is_finite() && y.is_finite()).then_some(TextLayout { text: self, x, y })
+        (x.is_finite() && y.is_finite()).then_some(TextLayout {
+            text: self,
+            editing: None,
+            x,
+            y,
+        })
     }
 }
 
@@ -117,8 +123,13 @@ impl LineMap {
         }
     }
 
-    fn clusters<'a>(&'a self, line: &'a PositionedLine) -> impl Iterator<Item = Cluster<'a>> {
-        line.glyphs
+    fn clusters<'a>(
+        &'a self,
+        line: &'a PositionedLine,
+        editing: Option<&'a [usize]>,
+    ) -> impl Iterator<Item = Cluster> {
+        let mut parts = line
+            .glyphs
             .chunk_by(|a, b| a.text_range == b.text_range)
             .enumerate()
             .map(|(index, group)| {
@@ -130,23 +141,63 @@ impl LineMap {
                     right = right.max(glyph.x).max(end);
                 }
                 Cluster {
-                    bytes: &group[0].text_range,
+                    bytes: group[0].text_range.clone(),
                     left,
                     right,
                     rtl: self.cluster_rtl.get(index).copied().unwrap_or(line.rtl),
                 }
             })
+            .flat_map(move |cluster| cluster.stops(editing))
+            .peekable();
+        std::iter::from_fn(move || {
+            let mut cluster = parts.next()?;
+            // A font can shape one grapheme as several distinct clusters.
+            if editing.is_some() {
+                while let Some(part) = parts.next_if(|item| item.bytes == cluster.bytes) {
+                    cluster.left = cluster.left.min(part.left);
+                    cluster.right = cluster.right.max(part.right);
+                }
+            }
+            Some(cluster)
+        })
     }
 }
 
-struct Cluster<'a> {
-    bytes: &'a Range<usize>,
+#[derive(Clone)]
+struct Cluster {
+    bytes: Range<usize>,
     left: f32,
     right: f32,
     rtl: bool,
 }
 
-impl Cluster<'_> {
+impl Cluster {
+    // Like cosmic-text, approximate interior ligature stops by dividing its
+    // advance among graphemes. A renderer-only layout keeps the original cluster.
+    fn stops(self, editing: Option<&[usize]>) -> impl Iterator<Item = Self> {
+        let parts = editing.and_then(|stops| {
+            let first = stops
+                .partition_point(|&i| i <= self.bytes.start)
+                .checked_sub(1)?;
+            let last = stops.partition_point(|&i| i < self.bytes.end);
+            stops.get(first..=last).filter(|slice| slice.len() >= 2)
+        });
+        let count = parts.map_or(1, |slice| slice.len() - 1);
+        (0..count).map(move |i| {
+            let Some(stops) = parts else {
+                return self.clone();
+            };
+            let part = if self.rtl { count - i - 1 } else { i };
+            let edge = |n: usize| self.left + (self.right - self.left) * (n as f32 / count as f32);
+            Self {
+                bytes: stops[i]..stops[i + 1],
+                left: edge(part),
+                right: edge(part + 1),
+                rtl: self.rtl,
+            }
+        })
+    }
+
     fn edge(&self, affinity: TextAffinity) -> (usize, f32) {
         let end = affinity.before();
         let byte = if end {
@@ -163,7 +214,66 @@ impl Cluster<'_> {
     }
 }
 
-impl TextLayout<'_> {
+impl<'a> TextLayout<'a> {
+    pub(crate) fn for_editor(mut self, stops: &'a [usize]) -> Self {
+        self.editing = Some(stops);
+        self
+    }
+
+    pub(crate) fn adjacent_line(&self, mut index: usize, forward: bool) -> Option<&PositionedLine> {
+        loop {
+            index = if forward {
+                index + 1
+            } else {
+                index.checked_sub(1)?
+            };
+            let line = self.text.lines.get(index)?;
+            // Extremely narrow wrapping may put only the zero-width mark
+            // of the previous row's cluster on a row of its own.
+            if line.glyphs.is_empty()
+                || line.width > 0.0
+                || index == 0
+                || self.text.line_maps[index].bytes.start
+                    >= self.text.line_maps[index - 1].bytes.end
+            {
+                return Some(line);
+            }
+        }
+    }
+
+    pub(crate) fn horizontal(&self, caret: TextCaret, right: bool) -> Option<TextCaret> {
+        let index = caret.line_index;
+        let line = &self.text.lines[index];
+        let mut target: Option<TextCaret> = None;
+        for cluster in self.text.line_maps[index].clusters(line, self.editing) {
+            if cluster.left == cluster.right && line.width > 0.0 {
+                continue;
+            }
+            let affinity = TextAffinity::from_before(right != cluster.rtl);
+            let (byte, x) = cluster.edge(affinity);
+            let next = self.position(index, byte, affinity, x);
+            if (right && next.x > caret.x && target.is_none_or(|t| next.x < t.x))
+                || (!right && next.x < caret.x && target.is_none_or(|t| next.x > t.x))
+            {
+                target = Some(next);
+            }
+        }
+        if target.is_some() {
+            return target;
+        }
+        let first = right != line.rtl;
+        let next = self.adjacent_line(index, first)?;
+        self.hit_test(
+            if first != next.rtl {
+                f32::MIN
+            } else {
+                f32::MAX
+            },
+            self.y + next.top,
+        )
+        .map(|h| h.caret)
+    }
+
     fn position(
         &self,
         line_index: usize,
@@ -201,7 +311,7 @@ impl TextLayout<'_> {
             }
             // Glyph wrapping can split one cluster across runs. Keep its first
             // start and last visible end, ignoring a detached zero-width mark.
-            for cluster in map.clusters(line) {
+            for cluster in map.clusters(line, self.editing) {
                 if byte_index == cluster.bytes.start && after.is_none() {
                     let (_, x) = cluster.edge(TextAffinity::After);
                     after = Some(self.position(index, byte_index, TextAffinity::After, x));
@@ -239,7 +349,10 @@ impl TextLayout<'_> {
         let top = self.y + line.top;
         let mut nearest: Option<TextCaret> = None;
         let mut inside = false;
-        for cluster in map.clusters(line) {
+        for cluster in map.clusters(line, self.editing) {
+            if cluster.left == cluster.right && line.width > 0.0 {
+                continue;
+            }
             let left = self.x + cluster.left;
             let right = self.x + cluster.right;
             let on_right = x >= left.midpoint(right);
@@ -262,7 +375,9 @@ impl TextLayout<'_> {
             self.position(index, map.bytes.start, TextAffinity::After, map.empty_x)
         });
         let maps = &self.text.line_maps;
-        if (index > 0 && maps[index - 1].bytes.end > map.bytes.start)
+        if caret.byte_index < map.bytes.start
+            || caret.byte_index > map.bytes.end
+            || (index > 0 && maps[index - 1].bytes.end > map.bytes.start)
             || maps
                 .get(index + 1)
                 .is_some_and(|next| next.bytes.start < map.bytes.end)
@@ -296,7 +411,7 @@ impl TextLayout<'_> {
                 width: right - left,
                 height: line.height,
             };
-            for cluster in map.clusters(line) {
+            for cluster in map.clusters(line, self.editing) {
                 if cluster.left == cluster.right {
                     continue;
                 }
