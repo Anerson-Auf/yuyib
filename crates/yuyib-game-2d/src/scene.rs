@@ -372,6 +372,7 @@ impl Game2dScene {
     }
 
     /// Cull and sort against the target view without uploading textures or drawing.
+    /// Maps with [`crate::TileQueryCache2d`] skip empty cells through their occupancy index.
     ///
     /// # Errors
     /// Rejects invalid camera data and over-budget sprite or tile extraction.

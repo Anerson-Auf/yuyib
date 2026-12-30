@@ -73,12 +73,17 @@ pub struct TileCellChange2d {
 }
 
 /// Только фактические изменения. Список можно передать редактору без копии карты.
+/// Для нескольких операций между запросами передавайте каждый результат в
+/// [`crate::TileQueryCache2d::apply_changes`] в порядке выполнения.
 #[derive(Clone, Debug)]
 pub struct TileChanges2d {
     /// Стабильный ID изменённого уровня.
     pub level_id: String,
     changes: Arc<[TileCellChange2d]>,
     reversed: bool,
+    // ID и размеры могут совпадать у разных загрузок и ветвей истории.
+    pub(crate) previous: [Arc<()>; 2],
+    pub(crate) current: Arc<()>,
 }
 
 impl TileChanges2d {
@@ -117,13 +122,24 @@ impl LoadedLevel {
             level_id: self.level.id.clone(),
             changes,
             reversed,
+            previous: [
+                Arc::clone(&self.level.map.cell_version),
+                Arc::clone(&self.level.collision.cell_version),
+            ],
+            current: Arc::default(),
         };
+        if result.changes.is_empty() {
+            return result;
+        }
         for change in result.cells() {
             // Сетка и атлас после регистрации неизменяемы. Все индексы проверены до записи.
             let index = self.level.index_of(change.cell).expect("validated cell");
             self.level.map.tiles[index] = change.after.tile;
             self.level.collision.solid[index] = change.after.solid;
         }
+        self.level.map.cell_version = Arc::clone(&result.current);
+        self.level.collision.cell_version = Arc::clone(&result.current);
+        self.last_changes = Some(result.clone());
         result
     }
 

@@ -216,7 +216,7 @@ mod tests {
         let path = nav.find_path([0, 1], [2, 1]).expect("path");
         assert_eq!(path.first().copied(), Some([0, 1]));
         assert_eq!(path.last().copied(), Some([2, 1]));
-        assert!(!path.iter().any(|cell| *cell == [1, 1]));
+        assert!(!path.contains(&[1, 1]));
     }
 
     #[test]

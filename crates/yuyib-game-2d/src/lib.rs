@@ -6,6 +6,9 @@
 //! Extraction is deliberately CPU-only. GPU uploads and render passes remain
 //! the responsibility of `yuyib-render-2d`.
 //!
+//! Add [`TileQueryCache2d`] to a map or level entity to index occupied cells
+//! for camera extraction, regional collision queries and kinematic steps.
+//!
 //! # Painter-order guarantee
 //!
 //! Sprites are sorted by ascending [`Sprite2d::layer`]. Equal layers use the
@@ -35,6 +38,7 @@
 
 mod animator;
 mod batch;
+mod cache;
 mod composer;
 mod levels;
 mod nav;
@@ -50,6 +54,10 @@ pub use animator::{
 pub use batch::{
     SpriteBatch2d, SpriteBatch2dConfig, SpriteBatch2dConfigError, SpriteBatch2dError,
     SpriteBatch2dStats, SpriteInstance2d,
+};
+pub use cache::{
+    TileCacheError2d, TileCacheLimits2d, TileCacheStats2d, TileQueryCache2d,
+    extract_tile_collisions_in_2d,
 };
 pub use composer::{TileMapComposer2d, TileMapComposerError2d, TileStamp2d};
 pub use levels::{
@@ -69,7 +77,7 @@ pub use yuyib_animation::{
     AnimationError, AnimationSet, AnimationStateDef, AnimationStateMachine, PlayOutcome,
 };
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use yuyib_2d::{
     AnimationAdvance, SpriteAnimation, SpriteAnimationState, TextureHandle, TextureRegion,
@@ -767,6 +775,8 @@ pub struct TileMap2d {
     tile_size: [f32; 2],
     regions: Vec<TextureRegion>,
     tiles: Vec<Option<u32>>,
+    // Clones share a stamp only while the private grid is unchanged.
+    cell_version: Arc<()>,
     flips: Vec<TileFlip2d>,
     /// Top-left world position of tile `(0, 0)` (authored, pre-parallax).
     pub position: [f32; 2],
@@ -826,6 +836,7 @@ impl TileMap2d {
             regions,
             flips: vec![TileFlip2d::NONE; tiles.len()],
             tiles,
+            cell_version: Arc::default(),
             position: [0.0; 2],
             parallax_factor: [1.0, 1.0],
             layer: 0,
@@ -1229,6 +1240,8 @@ impl std::error::Error for TileChunkConfigError {}
 /// Failure while extracting a chunked tile-map snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TileChunkExtractError {
+    /// The optional spatial index rejected the map or request.
+    Cache(TileCacheError2d),
     /// A visible map would emit more draws than configured.
     DrawLimitExceeded {
         /// Configured maximum number of draws.
@@ -1241,6 +1254,12 @@ impl std::fmt::Display for TileChunkExtractError {
     }
 }
 impl std::error::Error for TileChunkExtractError {}
+
+impl From<TileCacheError2d> for TileChunkExtractError {
+    fn from(error: TileCacheError2d) -> Self {
+        Self::Cache(error)
+    }
+}
 
 impl TileMap2d {
     #[allow(clippy::cast_precision_loss)]
@@ -1295,14 +1314,29 @@ type TileSource<'a> = (
 );
 type TileSourceFilter = Or<(With<TileMap2d>, With<TileLevels2d>)>;
 
-fn tile_source(
-    (entity, map, collision, levels): TileSource<'_>,
-) -> Option<(Entity, &TileMap2d, Option<&TileCollision2d>)> {
+struct SelectedTiles<'a> {
+    entity: Entity,
+    map: &'a TileMap2d,
+    collision: Option<&'a TileCollision2d>,
+    changes: Option<&'a TileChanges2d>,
+}
+
+fn tile_source((entity, map, collision, levels): TileSource<'_>) -> Option<SelectedTiles<'_>> {
     if let Some(levels) = levels {
         let level = levels.active()?;
-        Some((entity, &level.map, Some(&level.collision)))
+        Some(SelectedTiles {
+            entity,
+            map: &level.map,
+            collision: Some(&level.collision),
+            changes: levels.last_changes(),
+        })
     } else {
-        Some((entity, map?, collision))
+        Some(SelectedTiles {
+            entity,
+            map: map?,
+            collision,
+            changes: None,
+        })
     }
 }
 
@@ -1310,13 +1344,15 @@ fn tile_source(
 ///
 /// The returned draws preserve the same global order as [`extract_tiles_2d`]:
 /// layer, entity, row, then column. Use [`extract_tiles_2d`] for small maps or
-/// when a hard extraction limit is unnecessary. This function does not stream
-/// GPU resources, generate collision, or retain chunk residency between calls.
+/// when a hard extraction limit is unnecessary. Maps with [`TileQueryCache2d`]
+/// use its fixed 32 × 32 occupancy masks instead of the traversal chunk size.
+/// The same draw limit applies across all maps.
 ///
 /// # Errors
 ///
 /// Returns [`TileChunkExtractError::DrawLimitExceeded`] before returning an
 /// unbounded snapshot when the configured draw maximum would be exceeded.
+/// Errors from an attached index are reported as [`TileChunkExtractError::Cache`].
 pub fn extract_tiles_chunked_2d(
     world: &mut World,
     viewport: TileViewport2d,
@@ -1332,19 +1368,44 @@ fn extract_view_tiles(
     mask: ViewMask,
 ) -> Result<ExtractedTiles2d, TileChunkExtractError> {
     let mut ordered = Vec::new();
-    let mut query = world.query_filtered::<(TileSource, Option<&ViewMask>), TileSourceFilter>();
-    for (entity, map, _) in query
-        .iter(world)
-        .filter(|(_, member)| mask.sees(*member))
-        .filter_map(|(source, _)| tile_source(source))
-    {
+    let mut query = world.query_filtered::<
+        (TileSource, Option<&ViewMask>, Option<&mut TileQueryCache2d>),
+        TileSourceFilter,
+    >();
+    for (source, member, cache) in query.iter_mut(world) {
+        if !mask.sees(member) {
+            continue;
+        }
+        let Some(source) = tile_source(source) else {
+            continue;
+        };
+        let SelectedTiles { entity, map, .. } = source;
         if !map.visible {
             continue;
         }
         let draw_origin = map.draw_origin_for_camera(viewport.origin);
+        if cache.is_some() {
+            cache::validate_region(viewport)?;
+            cache::validate_map(map, draw_origin)?;
+        }
         let Some((first, last)) = map.visible_range(viewport, draw_origin) else {
             continue;
         };
+        let mut emit = |column, row| {
+            if let Some(draw) = map.draw_at(column, row, draw_origin) {
+                if ordered.len() == config.max_draws {
+                    return Err(TileChunkExtractError::DrawLimitExceeded {
+                        maximum: config.max_draws,
+                    });
+                }
+                ordered.push((draw.layer, entity.to_bits(), row, column, draw));
+            }
+            Ok(())
+        };
+        if let Some(mut cache) = cache {
+            cache.visit(&source, cache::Cells::Visual, (first, last), emit)?;
+            continue;
+        }
         let first_chunk = [first[0] / config.size[0], first[1] / config.size[1]];
         let last_chunk = [last[0] / config.size[0], last[1] / config.size[1]];
         for chunk_row in first_chunk[1]..=last_chunk[1] {
@@ -1355,15 +1416,7 @@ fn extract_view_tiles(
                 let column_end = last[0].min((chunk_column + 1).saturating_mul(config.size[0]) - 1);
                 for row in row_start..=row_end {
                     for column in column_start..=column_end {
-                        let Some(draw) = map.draw_at(column, row, draw_origin) else {
-                            continue;
-                        };
-                        if ordered.len() == config.max_draws {
-                            return Err(TileChunkExtractError::DrawLimitExceeded {
-                                maximum: config.max_draws,
-                            });
-                        }
-                        ordered.push((draw.layer, entity.to_bits(), row, column, draw));
+                        emit(column, row)?;
                     }
                 }
             }
@@ -1383,7 +1436,7 @@ fn extract_view_tiles(
 pub fn extract_tiles_2d(world: &mut World, viewport: TileViewport2d) -> ExtractedTiles2d {
     let mut ordered = Vec::new();
     let mut query = world.query_filtered::<(TileSource, Option<&ViewMask>), TileSourceFilter>();
-    for (entity, map, _) in query
+    for SelectedTiles { entity, map, .. } in query
         .iter(world)
         .filter(|(_, member)| ViewMask::ALL.sees(*member))
         .filter_map(|(source, _)| tile_source(source))
@@ -1445,6 +1498,7 @@ impl TileMap2d {
 #[derive(Component, Clone, Debug, Eq, PartialEq)]
 pub struct TileCollision2d {
     solid: Vec<bool>,
+    cell_version: Arc<()>,
 }
 impl TileCollision2d {
     /// Creates validated collision flags for `grid`.
@@ -1461,7 +1515,10 @@ impl TileCollision2d {
                 actual: solid.len(),
             });
         }
-        Ok(Self { solid })
+        Ok(Self {
+            solid,
+            cell_version: Arc::default(),
+        })
     }
 
     /// Row-major solid flags.
@@ -1524,6 +1581,8 @@ impl Default for TileCollisionLimits {
 /// Collision extraction failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TileCollisionExtractError {
+    /// Invalid region, grid or cache budget.
+    Cache(TileCacheError2d),
     /// Extraction would exceed its configured rectangle budget.
     LimitExceeded {
         /// Configured maximum rectangle count.
@@ -1537,6 +1596,12 @@ impl std::fmt::Display for TileCollisionExtractError {
 }
 impl std::error::Error for TileCollisionExtractError {}
 
+impl From<TileCacheError2d> for TileCollisionExtractError {
+    fn from(error: TileCacheError2d) -> Self {
+        Self::Cache(error)
+    }
+}
+
 /// Extracts all marked solid cells into deterministic world-space AABBs.
 ///
 /// Ordering is entity ID, row, column and is deliberately independent of
@@ -1546,44 +1611,13 @@ impl std::error::Error for TileCollisionExtractError {}
 /// # Errors
 ///
 /// Returns [`TileCollisionExtractError::LimitExceeded`] when the configured
-/// rectangle budget would be exceeded.
+/// rectangle budget would be exceeded. A [`TileQueryCache2d`] on the entity
+/// also enforces its whole-map build and traversal budgets.
 pub fn extract_tile_collisions_2d(
     world: &mut World,
     limits: TileCollisionLimits,
 ) -> Result<Vec<TileCollisionRect2d>, TileCollisionExtractError> {
-    let mut rectangles = Vec::new();
-    let mut query = world.query_filtered::<TileSource, TileSourceFilter>();
-    for (entity, map, collision) in query.iter(world).filter_map(tile_source) {
-        let Some(collision) = collision else {
-            continue;
-        };
-        for row in 0..map.grid[1] {
-            for column in 0..map.grid[0] {
-                let index =
-                    usize::try_from(u64::from(row) * u64::from(map.grid[0]) + u64::from(column))
-                        .unwrap_or(usize::MAX);
-                if collision.is_solid(index) {
-                    if rectangles.len() == limits.max_rectangles {
-                        return Err(TileCollisionExtractError::LimitExceeded {
-                            maximum: limits.max_rectangles,
-                        });
-                    }
-                    rectangles.push(TileCollisionRect2d {
-                        entity,
-                        column,
-                        row,
-                        origin: [
-                            map.edge(0, map.position[0], column),
-                            map.edge(1, map.position[1], row),
-                        ],
-                        size: map.tile_size,
-                    });
-                }
-            }
-        }
-    }
-    rectangles.sort_by_key(|rect| (rect.entity.to_bits(), rect.row, rect.column));
-    Ok(rectangles)
+    cache::all_collisions(world, limits)
 }
 
 /// Bounded policy shared by tile-collision conversion and kinematic movement.
@@ -1610,7 +1644,8 @@ impl TileKinematicAabbLimits2d {
         })
     }
 
-    /// Returns the maximum solid tiles accepted for one movement query.
+    /// Returns the maximum number of candidates for one movement query.
+    /// Without [`TileQueryCache2d`] every solid tile is a candidate.
     #[must_use]
     pub const fn max_static_colliders(self) -> usize {
         self.physics.max_static_colliders()
@@ -1815,11 +1850,11 @@ pub fn build_tile_static_colliders_2d(
 
 /// Extracts a bounded tile snapshot and resolves one kinematic AABB against it.
 ///
-/// This high-level adapter owns no persistent physics state: it takes the
-/// current `TileMap2d`/`TileCollision2d` ECS data, builds immutable static
-/// boxes, executes the generic physics resolver, and maps contacts back to
-/// source tiles. It never adds physics components to map entities or makes
-/// `yuyib-physics` depend on tile maps.
+/// Maps with [`TileQueryCache2d`] contribute only candidates in the swept
+/// region, including the contact gap. Other maps contribute all solid cells.
+/// The collider budget applies to their combined snapshot. Equal-distance
+/// contacts keep entity, row and column order. Physics keys are local to
+/// this snapshot, including the key in an initial overlap error.
 ///
 /// # Errors
 ///
@@ -1832,8 +1867,11 @@ pub fn resolve_kinematic_tilemap_aabb_2d(
     desired_delta: Vec2,
     limits: TileKinematicAabbLimits2d,
 ) -> Result<TileKinematicAabbMove2d, TileKinematicAabbError2d> {
-    let rectangles = extract_tile_collisions_2d(
+    let rectangles = cache::movement_candidates(
         world,
+        center,
+        aabb,
+        desired_delta,
         TileCollisionLimits {
             max_rectangles: limits.max_static_colliders(),
         },
@@ -2045,7 +2083,8 @@ impl std::error::Error for KinematicSpriteControllerError2d {
 /// back to the sprite. It has no wall clock, keyboard binding or camera policy:
 /// applications own those choices and submit semantic [`SpriteMoveInput2d`].
 ///
-/// For a custom collision snapshot, a spatial cache, or a non-sprite actor,
+/// Attach [`TileQueryCache2d`] to large maps to limit collision candidates
+/// to the movement area. For a custom snapshot or a non-sprite actor,
 /// call [`resolve_kinematic_tilemap_aabb_2d`] (medium level) or
 /// `yuyib_physics::resolve_kinematic_aabb_2d` (low level) directly.
 ///

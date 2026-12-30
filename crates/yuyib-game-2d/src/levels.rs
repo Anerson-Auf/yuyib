@@ -115,11 +115,13 @@ impl TileLevel2d {
 struct LoadedLevel {
     level: TileLevel2d,
     history: edit::History,
+    last_changes: Option<TileChanges2d>,
 }
 
 /// Набор загруженных карт с независимой историей правок.
 /// В ECS отрисовка и коллизии читают активный уровень прямо из компонента.
 /// Он имеет приоритет над отдельной картой на той же сущности даже без выбора.
+/// Для больших карт добавьте [`crate::TileQueryCache2d`] на ту же сущность.
 ///
 /// ```
 /// # use yuyib_2d::{PixelPoint, Texture, TextureRegion, TextureSize};
@@ -186,6 +188,7 @@ impl TileLevels2d {
         self.levels.push(LoadedLevel {
             level,
             history: edit::History::default(),
+            last_changes: None,
         });
         Ok(())
     }
@@ -200,6 +203,10 @@ impl TileLevels2d {
     #[must_use]
     pub fn active(&self) -> Option<&TileLevel2d> {
         self.active.map(|index| &self.levels[index].level)
+    }
+
+    pub(super) fn last_changes(&self) -> Option<&TileChanges2d> {
+        self.levels[self.active?].last_changes.as_ref()
     }
 
     pub(super) fn active_map_mut(&mut self) -> Option<&mut TileMap2d> {
