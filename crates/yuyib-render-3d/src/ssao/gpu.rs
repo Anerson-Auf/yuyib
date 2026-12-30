@@ -285,8 +285,9 @@ pub(crate) struct PreparedSsao<'a> {
 impl PreparedSsao<'_> {
     pub(crate) fn draw(self, frame: &mut RenderFrame<'_>, has_geometry: bool) {
         let Self { gpu, offset } = self;
-        // An empty viewport can still carry depth from an earlier frame.
-        if !has_geometry && gpu.blur.is_some() {
+        // Without a geometry pass the depth attachment may still belong to
+        // a previous frame. Neither SSAO mode should shade the current layer.
+        if !has_geometry {
             return;
         }
         let depth = gpu.depth.bind(frame.device(), frame.camera_depth_view());

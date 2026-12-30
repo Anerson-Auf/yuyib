@@ -317,6 +317,30 @@ fn exercise(backend: OffscreenBackend) -> Result<()> {
     resize_and_release(&mut gpu)
 }
 
+fn on_native_backends(check: fn(&mut OffscreenRenderer) -> Result<()>) -> Result<()> {
+    for backend in [
+        #[cfg(target_os = "windows")]
+        OffscreenBackend::Dx12,
+        OffscreenBackend::Vulkan,
+    ] {
+        let mut gpu = renderer(backend, GpuTimingMode::Disabled)?;
+        check(&mut gpu)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and, on Windows, DX12"]
+fn two_cameras_preserve_each_others_depth_and_colour() -> Result<()> {
+    on_native_backends(super::views::check)
+}
+
+#[test]
+#[ignore = "requires Vulkan and, on Windows, DX12"]
+fn empty_pbr_preserves_2d_after_the_last_camera() -> Result<()> {
+    on_native_backends(super::transition::check)
+}
+
 #[test]
 #[ignore = "requires a Vulkan adapter with allocator reports"]
 fn vulkan() -> Result<()> {

@@ -24,8 +24,14 @@ use yuyib_render_3d::{
     Game3dSceneStats, Game3dShading, LambertLighting3d, PbrLighting3d, SsaoPolicy,
 };
 
+#[path = "ssao_bilateral/pixels.rs"]
+mod pixels;
 #[path = "ssao_bilateral/quality.rs"]
 mod quality;
+#[path = "ssao_bilateral/transition.rs"]
+mod transition;
+#[path = "ssao_bilateral/views.rs"]
+mod views;
 
 #[cfg(test)]
 #[path = "ssao_bilateral/tests.rs"]
@@ -177,10 +183,28 @@ fn capture(gpu: &mut OffscreenRenderer, scene: &mut Scene) -> Result<CapturedFra
     Ok(frame)
 }
 
-fn measure(gpu: &mut OffscreenRenderer, scene: &mut Scene, name: &str) -> Result<()> {
+fn measure(
+    gpu: &mut OffscreenRenderer,
+    name: &str,
+    mut draw: impl FnMut(&mut OffscreenRenderer) -> Result<u64>,
+) -> Result<()> {
     const WARMUP: usize = 24;
     const SAMPLES: usize = 120;
+    // Image comparisons may have filled every timestamp slot. Reset marks
+    // pending maps for discard, but polling retires them before the next draw.
     gpu.reset_gpu_timings();
+    if gpu.gpu_timing_stats().pending_frames != 0 {
+        gpu.with_raw_gpu(|device, _| {
+            device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(TIMEOUT),
+            })
+        })?;
+        while gpu.poll_gpu_timing()?.is_some() {}
+        if gpu.gpu_timing_stats().pending_frames != 0 {
+            return Err("Не освобождены слоты измерения GPU".into());
+        }
+    }
     let timed = matches!(
         gpu.gpu_timing_stats().status,
         GpuTimingStatus::Active { .. }
@@ -190,7 +214,7 @@ fn measure(gpu: &mut OffscreenRenderer, scene: &mut Scene, name: &str) -> Result
     let deadline = Instant::now() + TIMEOUT;
     for i in 0..WARMUP + SAMPLES {
         let start = Instant::now();
-        let serial = record(gpu, scene)?;
+        let serial = draw(gpu)?;
         if i >= WARMUP {
             cpu.push(start.elapsed());
         }
@@ -278,7 +302,7 @@ fn main() -> Result<()> {
         for (name, policy) in ["off", "linear", "bilateral"].into_iter().zip(policies()?) {
             scene.renderer.set_ssao(policy);
             if [width, height] == FULL {
-                measure(&mut gpu, &mut scene, name)?;
+                measure(&mut gpu, name, |gpu| record(gpu, &mut scene))?;
             }
             let frame = capture(&mut gpu, &mut scene)?;
             if let Some(path) = &dir {
@@ -291,5 +315,7 @@ fn main() -> Result<()> {
         }
         quality::compare(&frames[0], &frames[1], &frames[2])?;
     }
-    Ok(())
+    transition::measure(&mut gpu)?;
+    views::check(&mut gpu)?;
+    transition::check(&mut gpu)
 }
