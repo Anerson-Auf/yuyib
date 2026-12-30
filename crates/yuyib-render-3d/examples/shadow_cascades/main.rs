@@ -1,10 +1,12 @@
 //! Измерение двух каскадов в движении без внешних ресурсов и окна.
 
 mod checks;
+mod options;
 mod street;
-use std::time::Instant;
+use options::{HELP, Options, USAGE};
+use std::{process::ExitCode, time::Instant};
 use street::{H, Street, W, dual, views};
-use yuyib_render::{OffscreenRenderer, wgpu};
+use yuyib_render::OffscreenRenderer;
 use yuyib_render_3d::DirectionalShadowPolicy;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -56,22 +58,35 @@ fn measure(target: &mut OffscreenRenderer) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let mut target = OffscreenRenderer::new(W, 2 * H)?;
-    let info = target.with_raw_gpu(|device, _| device.adapter_info());
-    println!("backend={:?} type={:?}", info.backend, info.device_type);
-    let mut bench = false;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "--bench" => bench = true,
-            "--vulkan" => assert_eq!(info.backend, wgpu::Backend::Vulkan),
-            "--dx12" => assert_eq!(info.backend, wgpu::Backend::Dx12),
-            _ => return Err(format!("unknown option {arg}").into()),
+fn main() -> ExitCode {
+    let options = match Options::parse(std::env::args_os().skip(1)) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            println!("{USAGE}\n{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("{error}\n{USAGE}\nСправка по флагам доступна через --help.");
+            return ExitCode::from(2);
+        }
+    };
+    match run(options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
         }
     }
+}
+
+fn run(options: Options) -> Result<()> {
+    let mut target = OffscreenRenderer::new(W, 2 * H)?;
+    let info = target.with_raw_gpu(|device, _| device.adapter_info());
+    options.check(info.backend)?;
+    println!("backend={:?} type={:?}", info.backend, info.device_type);
     verify(&mut target, false)?;
     verify(&mut target, true)?;
-    if bench {
+    if options.bench {
         measure(&mut target)?;
     }
     Ok(())
