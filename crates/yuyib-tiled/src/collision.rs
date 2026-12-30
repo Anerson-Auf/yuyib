@@ -1,6 +1,6 @@
 use std::{error::Error, fmt};
 
-use crate::{ImportedTiledMap, ImportedTiledVisualLayer2d, layers};
+use crate::{ImportedTiledMap, ImportedTiledVisualLayer2d, bounds};
 
 const MAX_NAME_BYTES: usize = 256;
 
@@ -187,8 +187,8 @@ impl ImportedTiledMap {
 
 fn check_limits(visual_layers: usize, cells: usize) -> Result<(), Failure> {
     for (field, actual, limit) in [
-        ("visual layers", visual_layers, layers::MAX_LAYERS),
-        ("cells", cells, layers::MAX_CELLS),
+        ("visual layers", visual_layers, bounds::MAX_LAYERS),
+        ("cells", cells, bounds::MAX_CELLS),
     ] {
         if actual > limit {
             return Err(Failure::Limit {
@@ -273,8 +273,8 @@ mod tests {
 
     #[test]
     fn grid_limit_is_inclusive_even_for_manually_assembled_maps() {
-        let limit = layers::MAX_CELLS;
-        assert_eq!(check_limits(layers::MAX_LAYERS, limit), Ok(()));
+        let limit = bounds::MAX_CELLS;
+        assert_eq!(check_limits(bounds::MAX_LAYERS, limit), Ok(()));
         for actual in [limit + 1, usize::MAX] {
             assert_eq!(
                 check_limits(1, actual),

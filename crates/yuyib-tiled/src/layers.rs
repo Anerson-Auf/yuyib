@@ -1,11 +1,11 @@
 //! Normalize group transforms before resolving tile IDs or object geometry.
 
-use super::{RawLayer, TiledImportError, TiledImportLimits, validate_layer_name};
+use super::{
+    RawLayer, TiledImportError, TiledImportLimits, bounds::MAX_LAYERS, validate_layer_name,
+};
 use TiledImportError::Unsupported;
 
 pub(super) const MAX_DEPTH: usize = 16;
-pub(super) const MAX_LAYERS: usize = 1024;
-pub(super) const MAX_CELLS: usize = 16 * 1024 * 1024;
 
 pub(super) fn flatten(
     layers: Vec<RawLayer>,

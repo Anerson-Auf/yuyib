@@ -97,6 +97,13 @@ fn external_project_matches_single_map_imports_and_standard_pack_entries() {
         pack.layout(),
         &importer.import_world_layout(source).unwrap()
     );
+    let shipped =
+        LdtkWorldPack::open(include_bytes!("../fixtures/cooked-v1/floors.ypack")).unwrap();
+    assert_eq!(shipped.layout(), pack.layout());
+    for iid in [LOWER, UPPER] {
+        assert_eq!(shipped.depth(iid), pack.depth(iid));
+        assert_eq!(shipped.map(iid).unwrap(), pack.map(iid).unwrap());
+    }
     assert_eq!(pack.layout().levels[0].neighbours[0].level_iid, UPPER);
     assert_eq!(pack.layout().levels[1].neighbours[0].dir, "<");
     assert_eq!(pack.depth(LOWER), Some(-1));

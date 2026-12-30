@@ -2,14 +2,20 @@
 //! Текстура хранится в сжатом виде. Декодирование пикселей и назначение
 //! дескрипторов остаются у хоста. Имена в манифесте не открываются как пути.
 
-use super::{MAP_COOKER_ID, MapCookError, MapSelection, Result, cook_map, decode_artifact, limit};
-use crate::{ImportedTiledMap, TiledImportLimits};
+use super::{MAP_COOKER_ID, MapCookError, Result, decode_artifact, limit};
+use crate::ImportedTiledMap;
+#[cfg(feature = "source-import")]
+use crate::{
+    TiledImportLimits,
+    cook::{MapSelection, cook_map},
+};
 use serde::Deserialize;
 use yuyib_assets::{
-    CookKey, CookManifest, CookedArtifact, ImportSource, YPACK_FORMAT_VERSION, YPACK_MAGIC,
-    YPackDecodeLimits, YPackEntry, YPackError, content_hash_blake3, decode_ypack_with_limits,
-    encode_ypack, options_hash_blake3,
+    CookKey, CookManifest, YPACK_FORMAT_VERSION, YPACK_MAGIC, YPackDecodeLimits, YPackEntry,
+    YPackError, content_hash_blake3, decode_ypack_with_limits, options_hash_blake3,
 };
+#[cfg(feature = "source-import")]
+use yuyib_assets::{CookedArtifact, ImportSource, encode_ypack};
 
 const ATLAS_COOKER_ID: &str = "yuyib.tiled.atlas";
 const HEADER_BYTES: usize = 12;
@@ -50,6 +56,7 @@ fn atlas_manifest(png: &[u8]) -> CookManifest {
     }
 }
 
+#[cfg(feature = "source-import")]
 fn entry(artifact: CookedArtifact) -> YPackEntry {
     YPackEntry {
         relative_path: artifact.manifest.key.relative_path(),
@@ -85,6 +92,7 @@ fn check_pair(
     Ok(())
 }
 
+#[cfg(feature = "source-import")]
 /// Собирает стандартный ypack с картой YMAP и её единственным атласом.
 /// Передайте логическое имя из Tiled в `atlas.uri()`. Ввод и вывод в памяти.
 ///

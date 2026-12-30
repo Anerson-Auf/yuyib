@@ -6,10 +6,9 @@ use super::{Completion, Request, Shared, TiledStreamError, TiledStreamFrame, Til
 use crate::{
     ExternalTilesetBytes, ImportedTiledMap, ImporterOutput, MapPlan, TiledImportError,
     TiledImportLimits, TiledRegion,
+    bounds::MAX_CELLS,
     chunks::{self, ChunkData},
-    encoding, estimate_cpu_bytes,
-    layers::MAX_CELLS,
-    parse_map_document, prepare_map,
+    encoding, estimate_cpu_bytes, parse_map_document, prepare_map,
     tileset::ResolvedTileset,
 };
 use TiledImportError::Unsupported;

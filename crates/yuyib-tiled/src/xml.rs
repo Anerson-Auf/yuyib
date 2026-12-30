@@ -58,8 +58,8 @@ pub(crate) fn parse_tmx_map(
             .max_objects_per_layer
             .min(objects::MAX_TILED_LAYER_OBJECTS),
         area,
-        cells: super::layers::MAX_CELLS,
-        layers: super::layers::MAX_LAYERS,
+        cells: super::bounds::MAX_CELLS,
+        layers: super::bounds::MAX_LAYERS,
     };
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().name() == "tileset" {

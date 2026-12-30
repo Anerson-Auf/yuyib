@@ -1,24 +1,34 @@
-#![doc = include_str!("cook/README.md")]
+#![cfg_attr(feature = "source-import", doc = include_str!("cook/README.md"))]
+#![cfg_attr(
+    not(feature = "source-import"),
+    doc = "Чтение YMAP и проверка манифестов без исходников. См. [atlas] и [world]."
+)]
 
 pub mod atlas;
+#[cfg(feature = "source-import")]
 mod cache;
 mod decode;
 mod encode;
+mod manifest;
 mod validate;
 pub mod world;
 
-pub use cache::{CookedMap, MapSelection, cook_map, cook_map_cached, decode_artifact};
+#[cfg(feature = "source-import")]
+pub use cache::{CookedMap, MapSelection, cook_map, cook_map_cached};
+pub use manifest::decode_artifact;
 
 use std::{error::Error, fmt};
-use yuyib_assets::{AssetCooker, CookCacheError, CookContext, CookerIdentity};
+#[cfg(feature = "source-import")]
+use yuyib_assets::CookCacheError;
+use yuyib_assets::{AssetCooker, CookContext, CookerIdentity};
 
-use crate::{
-    ImportedTiledMap, TiledImportError, TiledImportLimitsError, TiledObjectAlignment2d as Alignment,
-};
+use crate::{ImportedTiledMap, TiledObjectAlignment2d as Alignment};
+#[cfg(feature = "source-import")]
+use crate::{TiledImportError, TiledImportLimitsError};
 
 /// Версия двоичного представления карты.
 pub const MAP_COOK_SCHEMA: u32 = 1;
-/// Идентификатор общего формата готовых карт Tiled и LDtk.
+/// Идентификатор общего формата готовых карт Tiled и `LDtk`.
 pub const MAP_COOKER_ID: &str = "yuyib.tiled.map";
 /// Верхняя граница размера одного артефакта вместе с заголовком.
 pub const MAX_COOKED_MAP_BYTES: usize = 128 * 1024 * 1024;
@@ -48,7 +58,7 @@ const MAX_OBJECT_PROPERTIES: usize = 256;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
 const MAX_STRING: usize = 65_536;
 const MAX_URI: usize = 4096;
-const MAX_ANIMATIONS: usize = MAX_TILESETS * crate::tileset::MAX_ANIMATED_TILES;
+const MAX_ANIMATIONS: usize = MAX_TILESETS * crate::MAX_ANIMATED_TILES;
 const MAX_BIND_ITEMS: usize = 4 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, MapCookError>;
@@ -73,14 +83,19 @@ pub enum MapCookError {
         /// Верхняя граница включительно.
         limit: usize,
     },
+    #[cfg(feature = "source-import")]
     /// Хост не передал данные обязательной зависимости.
     MissingDependency(String),
+    #[cfg(feature = "source-import")]
     /// Один URI указан несколько раз.
     DuplicateDependency(String),
+    #[cfg(feature = "source-import")]
     /// Неверные параметры импорта.
     Limits(TiledImportLimitsError),
+    #[cfg(feature = "source-import")]
     /// Ошибка исходного документа.
     Import(TiledImportError),
+    #[cfg(feature = "source-import")]
     /// Ошибка штатного кэша.
     Cache(CookCacheError),
     /// Ошибка формата или целостности пакета.
@@ -99,10 +114,15 @@ impl fmt::Display for MapCookError {
                 actual,
                 limit,
             } => write!(f, "map {field} {actual} exceeds limit {limit}"),
+            #[cfg(feature = "source-import")]
             Self::MissingDependency(uri) => write!(f, "missing map dependency {uri:?}"),
+            #[cfg(feature = "source-import")]
             Self::DuplicateDependency(uri) => write!(f, "duplicate map dependency {uri:?}"),
+            #[cfg(feature = "source-import")]
             Self::Limits(error) => error.fmt(f),
+            #[cfg(feature = "source-import")]
             Self::Import(error) => error.fmt(f),
+            #[cfg(feature = "source-import")]
             Self::Cache(error) => error.fmt(f),
             Self::Pack(error) => error.fmt(f),
         }
@@ -112,8 +132,11 @@ impl fmt::Display for MapCookError {
 impl Error for MapCookError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            #[cfg(feature = "source-import")]
             Self::Limits(error) => Some(error),
+            #[cfg(feature = "source-import")]
             Self::Import(error) => Some(error),
+            #[cfg(feature = "source-import")]
             Self::Cache(error) => Some(error),
             Self::Pack(error) => Some(error),
             _ => None,
@@ -167,10 +190,10 @@ impl AssetCooker<ImportedTiledMap, Vec<u8>> for MapCooker {
     }
 }
 
-/// Сохраняет карту без манифеста. Для дискового кэша см. [cook_map_cached].
+/// Сохраняет карту без манифеста. Для дискового кэша см. `cook_map_cached` при включённом `source-import`.
 ///
 /// # Errors
-/// Возвращает [MapCookError] при нарушении бюджета или инвариантов карты.
+/// Возвращает [`MapCookError`] при нарушении бюджета или инвариантов карты.
 pub fn encode_map(map: &ImportedTiledMap) -> Result<Vec<u8>> {
     MapCooker::default().cook(map, &CookContext::default())
 }
@@ -178,7 +201,7 @@ pub fn encode_map(map: &ImportedTiledMap) -> Result<Vec<u8>> {
 /// Восстанавливает карту только из байтов. Привязка текстур остаётся у хоста.
 ///
 /// # Errors
-/// Возвращает [MapCookError] при несовместимой версии, повреждении или превышении бюджета.
+/// Возвращает [`MapCookError`] при несовместимой версии, повреждении или превышении бюджета.
 pub fn decode_map(bytes: &[u8]) -> Result<ImportedTiledMap> {
     decode::map(bytes, None)
 }

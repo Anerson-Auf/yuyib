@@ -4,15 +4,18 @@ mod tile;
 
 pub use tile::TiledObjectAlignment2d;
 
+use crate::BoundTiledMap2d;
 use std::fmt;
 
-use super::encoding::bounded_list;
+#[cfg(feature = "source-import")]
+use super::bounds::bounded_list;
+#[cfg(feature = "source-import")]
 use serde::{Deserialize, Deserializer};
 use yuyib_game_2d::TileFlip2d;
 
-use super::{
-    BoundTiledMap2d, RawProperty, ResolvedTileset, TiledImportError, TiledImportLimits, TiledRegion,
-};
+#[cfg(feature = "source-import")]
+use super::{RawProperty, ResolvedTileset, TiledImportError, TiledImportLimits, TiledRegion};
+#[cfg(feature = "source-import")]
 use TiledImportError::Unsupported;
 
 /// Absolute per-layer allocation limit during Tiled document decoding.
@@ -406,6 +409,7 @@ pub fn world_from_tiled_px(
     (center, size)
 }
 
+#[cfg(feature = "source-import")]
 #[derive(Debug, Deserialize)]
 pub(super) struct RawObject {
     pub(super) visible: Option<bool>,
@@ -445,20 +449,24 @@ pub(super) struct RawObject {
     pub(super) properties: Option<Vec<RawProperty>>,
 }
 
+#[cfg(feature = "source-import")]
 #[derive(Debug, Deserialize, Clone)]
 pub(super) struct RawPoint {
     pub(super) x: f32,
     pub(super) y: f32,
 }
 
+#[cfg(feature = "source-import")]
 fn deserialize_gid<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     u32::deserialize(d).map(Some)
 }
 
+#[cfg(feature = "source-import")]
 fn deserialize_points<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<RawPoint>>, D::Error> {
     bounded_list(d, MAX_PATH_POINTS, "Tiled path exceeds vertex limit")
 }
 
+#[cfg(feature = "source-import")]
 pub(super) fn deserialize_objects<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Vec<RawObject>>, D::Error> {
@@ -469,14 +477,17 @@ pub(super) fn deserialize_objects<'de, D: Deserializer<'de>>(
     )
 }
 
+#[cfg(feature = "source-import")]
 pub(super) struct ObjectIndex(Vec<IndexedLayer>);
 
+#[cfg(feature = "source-import")]
 struct IndexedLayer {
     metadata: ImportedTiledObjectLayer2d,
     offset: [f64; 2],
     entries: Vec<([f64; 2], ImportedTiledObject2d)>,
 }
 
+#[cfg(feature = "source-import")]
 impl ObjectIndex {
     pub(super) fn new(
         layers: &[super::RawLayer],
@@ -571,6 +582,7 @@ impl ObjectIndex {
     }
 }
 
+#[cfg(feature = "source-import")]
 fn check_position(object: &ImportedTiledObject2d) -> Result<(), TiledImportError> {
     let (min, size) = object.bounds_px();
     if (0..2)
@@ -581,6 +593,7 @@ fn check_position(object: &ImportedTiledObject2d) -> Result<(), TiledImportError
     Ok(())
 }
 
+#[cfg(feature = "source-import")]
 fn intersects_window(
     object: &ImportedTiledObject2d,
     local: [f64; 2],
@@ -624,6 +637,7 @@ fn intersects_window(
 
 // Intersect the segment's parameter interval with each half-open axis.
 // A single point of contact counts only on the left and top edges.
+#[cfg(feature = "source-import")]
 fn segment_intersects(a: [f64; 2], b: [f64; 2], limit: [f64; 2]) -> bool {
     let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
     for axis in 0..2 {
@@ -647,6 +661,7 @@ fn segment_intersects(a: [f64; 2], b: [f64; 2], limit: [f64; 2]) -> bool {
             }))
 }
 
+#[cfg(feature = "source-import")]
 fn convert_object(
     raw: &RawObject,
     limits: &TiledImportLimits,
@@ -766,6 +781,7 @@ fn path_bounds(points_px: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
     ([min_x, min_y], [max_x, max_y])
 }
 
+#[cfg(feature = "source-import")]
 fn convert_properties(
     raw: &[RawProperty],
     limits: &TiledImportLimits,
@@ -811,6 +827,7 @@ fn convert_properties(
     Ok(out)
 }
 
+#[cfg(feature = "source-import")]
 /// Parses TMX `points="x,y x,y ..."` into relative path vertices.
 pub(super) fn parse_tmx_points(text: &str) -> Result<Vec<RawPoint>, TiledImportError> {
     let mut points = Vec::new();

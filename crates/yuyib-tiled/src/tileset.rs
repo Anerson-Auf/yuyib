@@ -3,7 +3,10 @@
 use yuyib_2d::{PixelPoint, TextureSize};
 use yuyib_assets::ImportDependencyKind;
 
-use super::{RawTile, TiledImportError, TiledImportLimits, TiledObjectAlignment2d};
+use super::{
+    MAX_ANIMATED_TILES, MAX_TILE_ANIM_FRAMES, RawTile, TiledImportError, TiledImportLimits,
+    TiledObjectAlignment2d,
+};
 
 /// Host-supplied external tileset document (`uri` as written in map `source`).
 #[derive(Clone, Copy, Debug)]
@@ -346,11 +349,6 @@ fn build_resolved(
         external_source_uri,
     })
 }
-
-/// Max frames per Tiled tile animation.
-pub(super) const MAX_TILE_ANIM_FRAMES: usize = 64;
-/// Max animated tiles per tileset.
-pub(super) const MAX_ANIMATED_TILES: usize = 256;
 
 fn tile_has_solid(tile: &RawTile) -> bool {
     tile.properties

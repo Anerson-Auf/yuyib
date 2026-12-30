@@ -2,23 +2,26 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use yuyib_assets::{
-    AssetImporter, CookKey, CookManifest, CookedArtifact, ImportSource, YPACK_FORMAT_VERSION,
-    YPACK_MAGIC, YPackDecodeLimits, YPackEntry, YPackError, content_hash_blake3,
-    decode_ypack_with_limits, encode_ypack,
+    CookKey, CookedArtifact, YPACK_FORMAT_VERSION, YPACK_MAGIC, YPackDecodeLimits, YPackError,
+    content_hash_blake3, decode_ypack_with_limits,
 };
+#[cfg(feature = "source-import")]
+use yuyib_assets::{CookManifest, ImportSource, YPackEntry, encode_ypack};
 
 use super::{
-    Directory, LdtkWorldPack, LevelRecord, MAX_LAYOUT_BYTES, MAX_LEVEL_BYTES,
-    MAX_WORLD_DOCUMENT_BYTES, MAX_WORLD_LEVELS, MAX_WORLD_PACK_BYTES, Result, WORLD_SCHEMA,
-    WorldError, check_grid,
+    Directory, LdtkWorldPack, LevelRecord, MAX_LAYOUT_BYTES, MAX_LEVEL_BYTES, MAX_WORLD_LEVELS,
+    MAX_WORLD_PACK_BYTES, Result, WORLD_SCHEMA, WorldError, check_grid,
+};
+#[cfg(feature = "source-import")]
+use crate::{
+    ExternalLdtkLevelBytes, TiledImportLimits,
+    cook::{MapSelection, cache, world::MAX_WORLD_DOCUMENT_BYTES},
+    ldtk::WorldProject,
 };
 use crate::{
-    ExternalLdtkLevelBytes, LdtkLevelPlacement2d, LdtkProjectImporter, TiledImportLimits,
-    cook::{
-        MAP_COOK_SCHEMA, MAP_COOKER_ID, MapCookError, MapSelection, cache, decode, limit,
-        valid_hash,
-    },
-    ldtk::{WORLD_LEVEL_CELLS, WorldProject},
+    LdtkLevelPlacement2d,
+    cook::{MAP_COOK_SCHEMA, MAP_COOKER_ID, MapCookError, decode, limit, manifest, valid_hash},
+    layout::{self, WORLD_LEVEL_CELLS},
 };
 
 const DIRECTORY_ID: &str = "yuyib.ldtk.world";
@@ -29,6 +32,7 @@ const WORLD_PACK_LIMITS: YPackDecodeLimits = YPackDecodeLimits {
     max_artifact_bytes: MAX_WORLD_PACK_BYTES,
 };
 
+#[cfg(feature = "source-import")]
 /// Собирает стандартный ypack с раскладкой и отдельными записями YMAP.
 /// Исходный проект разбирается один раз. Файлы и кэш не изменяются.
 ///
@@ -40,7 +44,7 @@ pub fn cook_ldtk_world(
     limits: TiledImportLimits,
 ) -> Result<Vec<u8>> {
     let limits = limits.validate().map_err(MapCookError::Limits)?;
-    cache::check_uri(source.uri())?;
+    manifest::check_uri(source.uri())?;
     limit(
         "world source bytes",
         source.bytes().len(),
@@ -139,10 +143,9 @@ impl Directory {
 
     fn read(artifact: &CookedArtifact) -> Result<Self> {
         let key = &artifact.manifest.key;
-        let importer = LdtkProjectImporter::default().descriptor();
         if key.schema_version != WORLD_SCHEMA
-            || key.importer_id != importer.id()
-            || key.importer_version != importer.version()
+            || key.importer_id != layout::NAME
+            || key.importer_version != layout::VERSION
             || key.cooker_version != env!("CARGO_PKG_VERSION")
         {
             return Err(WorldError::Invalid(
@@ -223,7 +226,7 @@ impl LdtkWorldPack {
                     "level key or fingerprint does not match iid",
                 )));
             }
-            let hash = cache::manifest_hash(&artifact.manifest).map_err(failure)?;
+            let hash = manifest::manifest_hash(&artifact.manifest).map_err(failure)?;
             let (header, _) = decode::header(&artifact.bytes, Some(&hash)).map_err(failure)?;
             if header.tile_origin != [0, 0] {
                 return Err(failure(MapCookError::Invalid(
@@ -261,7 +264,7 @@ struct Span {
 fn entry_ranges<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Vec<Span>, D::Error> {
-    crate::encoding::bounded_list(d, MAX_WORLD_LEVELS + 1, "too many world pack entries")
+    crate::bounds::bounded_list(d, MAX_WORLD_LEVELS + 1, "too many world pack entries")
         .map(Option::unwrap_or_default)
 }
 

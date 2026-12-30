@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::{
     ImportedTiledMap, ImportedTiledObject2d, MAX_POLYGON_POINTS, MAX_POLYLINE_POINTS,
-    MAX_TILED_LAYER_OBJECTS, TiledObjectShape2d as Shape, TiledPropertyValue, layers::MAX_CELLS,
-    tileset::MAX_TILE_ANIM_FRAMES,
+    MAX_TILE_ANIM_FRAMES, MAX_TILED_LAYER_OBJECTS, TiledObjectShape2d as Shape, TiledPropertyValue,
+    bounds::MAX_CELLS,
 };
 
 use super::{

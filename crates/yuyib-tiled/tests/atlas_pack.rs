@@ -10,13 +10,9 @@ use yuyib_tiled::{
     },
 };
 
-const TINY_PNG: &[u8] = &[
-    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0xFC, 0xCF, 0xC0, 0x50,
-    0x0F, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xA9, 0x8C, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-];
+#[path = "support/atlas.rs"]
+mod atlas;
+use atlas::{TINY_PNG, TMX};
 
 const MAP: &[u8] = br#"{
   "type":"map","orientation":"orthogonal","infinite":false,
@@ -26,14 +22,6 @@ const MAP: &[u8] = br#"{
   "layers":[{"type":"tilelayer","name":"floor","width":2,"height":1,"data":[1,1]},
             {"type":"tilelayer","name":"walls","width":2,"height":1,"data":[0,1]}]
 }"#;
-const TMX: &[u8] =
-    br#"<map orientation="orthogonal" width="2" height="1" tilewidth="1" tileheight="1">
- <tileset firstgid="1" name="tiles" tilewidth="1" tileheight="1" tilecount="1" columns="1">
-  <image source="tiles.png" width="1" height="1"/>
- </tileset>
- <layer name="floor" width="2" height="1"><data encoding="csv">1,1</data></layer>
- <layer name="walls" width="2" height="1"><data encoding="csv">0,1</data></layer>
-</map>"#;
 
 fn cook(png: &[u8]) -> Result<Vec<u8>, MapCookError> {
     cook_atlas_pack(
@@ -53,6 +41,10 @@ fn tmx_and_json_are_portable_in_either_entry_order() {
     )
     .unwrap();
     assert_eq!(json, cook(TINY_PNG).unwrap());
+    assert_eq!(
+        xml.as_slice(),
+        include_bytes!("fixtures/cooked-v1/plan.ypack")
+    );
     for bytes in [json, xml] {
         let mut entries = decode_ypack(&bytes).unwrap();
         assert_eq!(entries.len(), 2);

@@ -1,9 +1,14 @@
-#![doc = include_str!("world/README.md")]
+#![cfg_attr(feature = "source-import", doc = include_str!("world/README.md"))]
+#![cfg_attr(
+    not(feature = "source-import"),
+    doc = "Открытие мира `LDtk` из [`LdtkWorldPack`] без исходного проекта и внешних документов."
+)]
 
 mod bind;
 mod pack;
 
 pub use bind::{LdtkLevelLayers2d, LdtkLevelPoint2d, LoadedLdtkLevels2d};
+#[cfg(feature = "source-import")]
 pub use pack::cook_ldtk_world;
 
 use serde::{Deserialize, Serialize};
@@ -21,12 +26,13 @@ pub const WORLD_SCHEMA: u32 = 1;
 /// Предел всего пакета в байтах, включая индекс и раскладку.
 pub const MAX_WORLD_PACK_BYTES: usize = 32 * 1024 * 1024;
 /// Максимальное число уровней в одном мире.
-pub const MAX_WORLD_LEVELS: usize = crate::ldtk::WORLD_LEVELS;
+pub const MAX_WORLD_LEVELS: usize = crate::layout::WORLD_LEVELS;
 /// Максимальное число этажей в одной операции привязки.
 pub const MAX_LOADED_LEVELS: usize = 8;
 /// Суммарный предел ячеек визуальных слоёв в одной операции привязки.
 pub const MAX_LOADED_CELLS: usize = 4 * 1024 * 1024;
 
+#[cfg(feature = "source-import")]
 /// Предел исходного проекта и каждого отдельного документа уровня в байтах.
 pub const MAX_WORLD_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 /// Предел суммарной длины выбранных записей YMAP в байтах.
@@ -58,7 +64,7 @@ pub enum WorldError {
     Texture(String, &'static str),
     /// Ошибка привязки уровня.
     Bind(String, TiledBindError),
-    /// Уровень отвергнут набором TileLevels2d.
+    /// Уровень отвергнут набором `TileLevels2d`.
     Grid(String, TileLevelError2d),
     /// Маска не соответствует навигационной сетке.
     Navigation(TileNavError2d),
