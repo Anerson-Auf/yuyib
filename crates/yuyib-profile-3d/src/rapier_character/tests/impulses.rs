@@ -1,4 +1,5 @@
 use super::*;
+mod multiple;
 
 fn isolated() -> RapierDynamicsWorld3d {
     RapierDynamicsWorld3d::new(DynamicsWorldConfig3d {

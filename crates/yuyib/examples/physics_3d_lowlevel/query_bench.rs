@@ -272,6 +272,22 @@ fn impulses() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn contact_groups() -> Result<(), Box<dyn Error>> {
+    let mut times = [Duration::ZERO; 7];
+    let mut peak = 0;
+    for t in &mut times {
+        let (elapsed, casts) = super::mesh_controller::contact_sample(128)?;
+        *t = elapsed;
+        peak = peak.max(casts);
+    }
+    times.sort_unstable();
+    println!(
+        "contacts, 128 capsules x 4 sliding cubes, {:.3} ms/tick including world step, 512 transfers, max {peak} casts",
+        times[times.len() / 2].as_secs_f64() * 1000.
+    );
+    Ok(())
+}
+
 pub(super) fn run() -> Result<(), Box<dyn Error>> {
     let (mut scene, reference) = level()?;
     let rays = (0..4096)
@@ -349,5 +365,6 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     }
     turntable(0.)?;
     turntable(0.55)?;
-    impulses()
+    impulses()?;
+    contact_groups()
 }

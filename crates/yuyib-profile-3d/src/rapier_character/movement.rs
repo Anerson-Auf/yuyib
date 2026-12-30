@@ -11,7 +11,9 @@ use yuyib_physics::{
 const UP: Vec3 = Vec3::new(0., 1., 0.);
 
 mod impulses;
-pub use impulses::{RapierImpulseConfig3d, RapierImpulseStep3d};
+pub use impulses::{
+    RapierContactConfig3d, RapierContactStep3d, RapierImpulseConfig3d, RapierImpulseStep3d,
+};
 
 /// Результат одного успешного фиксированного тика.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,8 +69,8 @@ impl RapierCharacter3d {
         &mut self,
         input: CharacterInput3d,
         queries: &SceneQueries<'_>,
-        impulses: Option<RapierImpulseConfig3d>,
-    ) -> Result<RapierImpulseStep3d, Fault> {
+        impulses: Option<RapierContactConfig3d>,
+    ) -> Result<RapierContactStep3d, Fault> {
         let mut next = self.controller;
         let motor = next.config();
         let grounded = next.is_grounded();
@@ -95,7 +97,7 @@ impl RapierCharacter3d {
         let base = next.position() + carried;
         probe.check_start(base)?;
         let mut fault = None;
-        let mut exchange = None;
+        let mut exchanges = Vec::new();
         let step = next
             .step_with_collision_and_carry(input, carried, |wanted, _| {
                 probe
@@ -109,7 +111,7 @@ impl RapierCharacter3d {
                                 motor.fixed_delta_seconds,
                                 options,
                             )?;
-                            exchange = contact;
+                            exchanges = contact;
                             Ok(result)
                         } else {
                             Ok(resolved)
@@ -122,7 +124,7 @@ impl RapierCharacter3d {
             })
             .map_err(|error| fault.unwrap_or_else(|| error.into()))?;
 
-        if let Some(contact) = exchange {
+        if let Some(contact) = exchanges.last() {
             next.set_contact_velocity(contact.velocity_after)?;
         }
         let support = if let Some(body) = probe.report.support {
@@ -135,13 +137,13 @@ impl RapierCharacter3d {
         };
         self.controller = next;
         self.support = support;
-        Ok(RapierImpulseStep3d {
+        Ok(RapierContactStep3d {
             motion: RapierCharacterStep3d {
                 step,
                 carried,
                 ..probe.report
             },
-            exchange,
+            exchanges,
         })
     }
 }
@@ -252,6 +254,17 @@ impl Probe<'_, '_> {
         radius: f32,
         filter: Filter,
     ) -> Result<Option<Hit>, Fault> {
+        self.sweep_excluding(skip_support.as_slice(), at, delta, radius, filter)
+    }
+
+    fn sweep_excluding(
+        &mut self,
+        excluded: &[BodyId3d],
+        at: Vec3,
+        delta: Vec3,
+        radius: f32,
+        filter: Filter,
+    ) -> Result<Option<Hit>, Fault> {
         self.reserve_cast()?;
         let length = delta.length_squared().sqrt();
         if !length.is_finite() || (length == 0. && delta != Vec3::ZERO) {
@@ -266,7 +279,7 @@ impl Probe<'_, '_> {
         let ray = Ray3d::new(at + UP * h, direction).map_err(|_| Fault::InvalidMotion)?;
         let result = self
             .queries
-            .sweep_upright(ray, h, radius, length, filter, skip_support)?;
+            .sweep_upright_excluding(ray, h, radius, length, filter, excluded)?;
         Ok(self.record(result))
     }
 

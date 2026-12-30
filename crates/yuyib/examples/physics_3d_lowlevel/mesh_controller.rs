@@ -9,7 +9,9 @@ use yuyib::{
         Vec2,
         queries3d::{KinematicPose, Limits},
     },
-    profile_3d::{RapierCharacter3d, RapierCharacterConfig3d, RapierImpulseConfig3d},
+    profile_3d::{
+        RapierCharacter3d, RapierCharacterConfig3d, RapierContactConfig3d, RapierImpulseConfig3d,
+    },
 };
 
 type Check = Result<(), Box<dyn Error>>;
@@ -139,11 +141,79 @@ fn exchange() -> Check {
     Ok(())
 }
 
+// Четыре куба в каждой полосе скользят поперёк движения капсулы.
+pub(super) fn contact_sample(lanes: u16) -> Result<(std::time::Duration, u8), Box<dyn Error>> {
+    let mut scene = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d {
+        gravity: [0.; 3],
+        ..DynamicsWorldConfig3d::earth_60hz()
+    })?;
+    let floor = scene.insert_fixed_cuboid([0., -0.1, 0.], [8., 0.1, f32::from(lanes) + 2.])?;
+    let mut groups = Vec::new();
+    for i in 0..lanes {
+        let z = 2. * f32::from(i) + 1. - f32::from(lanes);
+        let actor = character(Vec3::new(0., 0.301, z), 2.15)?;
+        let mut cubes = Vec::new();
+        for y in [0.85, 1.9, 2.95, 4.] {
+            cubes.push(scene.insert_dynamic_cuboid([0.85, y, z], [0.5; 3])?);
+        }
+        groups.push((actor, cubes));
+    }
+    scene.step(None)?;
+    for (actor, cubes) in &mut groups {
+        assert_eq!(
+            actor.step(CharacterInput3d::idle(), &scene)?.support,
+            Some(floor)
+        );
+        for &id in cubes.iter() {
+            scene.set_linear_velocity(id, [0., 0., 2.])?;
+        }
+    }
+    let options = RapierContactConfig3d {
+        impulse: RapierImpulseConfig3d {
+            mass: 1.,
+            ..Default::default()
+        },
+        friction: 0.2,
+        max_contacts: 4,
+    };
+    let push = CharacterInput3d::new(Vec2::new(1., 0.), false)?;
+    let mut peak = 0;
+    let start = std::time::Instant::now();
+    for (actor, cubes) in &mut groups {
+        let report = actor.step_with_contacts(push, &mut scene, options)?;
+        peak = peak.max(report.motion.casts);
+        assert_eq!(report.motion.support, Some(floor));
+        assert_eq!(report.exchanges.len(), 4);
+        for (c, &id) in report.exchanges.iter().zip(cubes.iter()) {
+            assert_eq!(c.hit.body, id);
+            assert!((c.normal_impulse() - 1.2).abs() < 1e-4);
+            assert!((c.friction_impulse().z + 0.24).abs() < 1e-4);
+            let body = scene.dynamic_motion(id)?;
+            assert!((body.angular_velocity.y + 0.72).abs() < 1e-4);
+            assert!((body.linear_velocity.z - 1.76).abs() < 1e-4);
+        }
+        let v = actor.controller().velocity();
+        assert!((v.x - 1.2).abs() < 1e-4 && (v.z - 0.96).abs() < 1e-4);
+        if lanes == 1 {
+            println!(
+                "4 contacts, friction {}, impulse sum {:.3} N s, character ({:.3}, {:.3}) m/s in XZ",
+                options.friction,
+                report.total_impulse(),
+                v.x,
+                v.z
+            );
+        }
+    }
+    scene.step(None)?;
+    Ok((start.elapsed(), peak))
+}
+
 pub(super) fn demo() -> Check {
     passage()?;
     platform(0.)?;
     platform(std::f32::consts::FRAC_PI_2)?;
     exchange()?;
+    contact_sample(1)?;
     println!(
         "RapierCharacter3d OK, shared world, ball and capsule, slope, step, wall, moving and rotating lift"
     );
@@ -168,5 +238,11 @@ mod tests {
     #[test]
     fn cube_and_character_exchange_momentum() -> Check {
         exchange()
+    }
+
+    #[test]
+    fn four_sliding_boxes_transfer_friction_in_one_tick() -> Check {
+        contact_sample(1)?;
+        Ok(())
     }
 }

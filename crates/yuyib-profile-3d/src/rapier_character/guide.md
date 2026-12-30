@@ -136,7 +136,71 @@ assert!((actor.controller().velocity().x - 3.).abs() < 0.001);
 Задайте `restitution` от 0 до 1. Удар вне центра масс меняет вращение.
 Персонаж получает противоположный импульс. Пол может погасить движение вниз.
 На следующем тике ввод снова задаёт горизонтальную скорость, вертикальная
-скорость сохраняется с учётом тяжести. Обмен не добавляет трения.
+скорость сохраняется с учётом тяжести. У `step_with_impulses` трение отключено.
+
+## Несколько тел и трение
+
+Для нескольких тел за тик используйте `step_with_contacts`. Задайте
+`max_contacts` от 1 до 4 и конечный коэффициент трения `friction` от нуля.
+По умолчанию это 4 и 0,5. Настройки массы и восстановления остаются в
+`impulse`. Лимит `impulse.max_impulse` относится к сумме модулей всех
+переданных импульсов с учётом трения. Встречные удары расходуют его оба.
+
+```rust
+# #[cfg(feature = "rapier")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use yuyib_character_3d::{CharacterController3d, CharacterControllerConfig3d, CharacterInput3d};
+use yuyib_physics::{DynamicsBackend3d, DynamicsWorldConfig3d, RapierDynamicsWorld3d, Vec3};
+use yuyib_profile_3d::{RapierCharacter3d, RapierCharacterConfig3d, RapierContactConfig3d,
+    RapierImpulseConfig3d};
+
+let mut world = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d {
+    gravity: [0.; 3], ..DynamicsWorldConfig3d::earth_60hz()
+})?;
+world.insert_fixed_cuboid([0., -0.1, 0.], [8., 0.1, 2.])?;
+let right = world.insert_dynamic_cuboid([0.85, 0.801, 0.], [0.5; 3])?;
+let left = world.insert_dynamic_cuboid([-0.88, 0.801, 0.], [0.5; 3])?;
+let motor = CharacterController3d::new(CharacterControllerConfig3d {
+    radius: 0.3, ..Default::default()
+}, Vec3::new(0., 0.301, 0.))?;
+let mut actor = RapierCharacter3d::new(motor, RapierCharacterConfig3d {
+    half_height: 0.5, ..Default::default()
+})?;
+let idle = CharacterInput3d::idle();
+actor.step(idle, &world)?;
+world.set_linear_velocity(left, [6., 0., 0.])?;
+world.step(None)?;
+let report = actor.step_with_contacts(idle, &mut world, RapierContactConfig3d {
+    impulse: RapierImpulseConfig3d { mass: 1., max_impulse: 5., ..Default::default() },
+    max_contacts: 2, friction: 0.2,
+})?;
+assert_eq!(report.exchanges.len(), 2);
+assert_eq!(report.exchanges[0].hit.body, left);
+assert_eq!(report.exchanges[1].hit.body, right);
+assert!((report.total_impulse() - 4.5).abs() < 0.001);
+# Ok(())
+# }
+# #[cfg(not(feature = "rapier"))]
+# fn main() {}
+```
+
+Первый куб толкает капсулу со скоростью 3 м/с. Она успевает коснуться
+второго куба в том же тике. В конце скорости кубов равны 3 и 1,5 м/с,
+капсулы 1,5 м/с. Каждый объект участвует в обмене один раз за тик.
+Одновременные контакты решаются совместно, в отчёте они упорядочены
+по идентификатору тела. Последовательные идут по ходу движения.
+
+`normal_impulse()` даёт модуль нормального импульса, `friction_impulse()`
+возвращает вектор касательного импульса на тело. Его длина ограничена
+произведением `friction` и `normal_impulse()`. Пока хватает сцепления,
+касательная скорость в точке контакта выравнивается с учётом вращения.
+Без прижима трения нет. Это трение удара, оно не тормозит ходьбу по полу.
+
+Для собственного контроллера соберите разные тела через
+`SceneQueries::sweep_upright_excluding`, рассчитайте одновременные контакты
+через `contact_impulses` и один раз примените результат через
+`RapierDynamicsWorld3d::apply_contact_impulses` до изменения мира.
+После `step_with_contacts` повторять применение нельзя.
 
 Действуют те же маски и исключения. Проверяются пройденные отрезки, включая
 скольжение, и контакт в покое. Пробы подъёма и поиска пола не толкают тела.
@@ -166,11 +230,13 @@ assert!((actor.controller().velocity().x - 3.).abs() < 0.001);
 | `InitialPenetration` | Перенести персонажа в свободное место |
 | `CarryBlocked` | Проверить препятствие по пути опоры и выбрать безопасное положение |
 | `Impulse` | Проверить состояние тела и причину в `ImpulseError` |
-| `ImpulseLimit` | Сверить требуемый импульс с `max_impulse` до повтора |
+| `Impulse(UnresolvedContacts)` | Решение не сошлось за 64 прохода. Проверить соотношение масс и геометрию |
+| `ContactLimit` | Проверить тело `next`, маски и предел `max_contacts` |
+| `ImpulseLimit` | Сверить требуемую сумму с `max_impulse` до повтора |
 | `ReactionBlocked` | Освободить место для отдачи или разделить движение на меньшие шаги |
 
 При ошибке сохраняются поза, скорость и привязка персонажа, а также
-линейная и угловая скорости динамического тела. Уже сделанный
+линейные и угловые скорости всех динамических тел. Уже сделанный
 приложением шаг мира не откатывается. Повторять его вместе с вводом не нужно.
 
 ## Воспроизведение
@@ -183,5 +249,8 @@ assert!((actor.controller().velocity().x - 3.).abs() < 0.001);
 В строках `turntable` один оборот проходит за 60 тиков сначала без наклона,
 затем с переменным наклоном до 0,55 рад. Замеры включают шаг мира и сверку
 положения каждой капсулы относительно вращающейся опоры. Строка `impulses`
-охватывает 256 пар из капсулы и куба за 60 тиков. Вывод кадра не нужен.
+охватывает 256 пар из капсулы и куба за 60 тиков. Строка `contacts` даёт
+медиану семи отдельных тиков для 128 капсул и 512 скользящих кубов.
+Время включает один шаг мира и проверку импульсов, скоростей и вращения.
+Вывод кадра не нужен.
 Статус `CodeOnly`. Приложение владеет миром и политикой шага, привязки в редакторе нет.

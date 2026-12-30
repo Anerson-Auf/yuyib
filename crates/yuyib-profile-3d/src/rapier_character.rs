@@ -11,7 +11,10 @@ use yuyib_physics::queries3d::{Hit, ImpulseError, QueryError};
 #[cfg(feature = "rapier")]
 mod movement;
 #[cfg(feature = "rapier")]
-pub use movement::{RapierCharacterStep3d, RapierImpulseConfig3d, RapierImpulseStep3d};
+pub use movement::{
+    RapierCharacterStep3d, RapierContactConfig3d, RapierContactStep3d, RapierImpulseConfig3d,
+    RapierImpulseStep3d,
+};
 
 #[cfg(all(test, feature = "rapier"))]
 mod tests;
@@ -116,7 +119,15 @@ pub enum RapierCharacterError3d {
         /// Предел приложения.
         limit: f32,
     },
-    /// Реакция упирается в препятствие или требуется второй удар за тик.
+    /// Очередной контакт превышает предел числа динамических тел за тик.
+    #[cfg(feature = "rapier")]
+    ContactLimit {
+        /// Лимит приложения.
+        limit: usize,
+        /// Первое тело за пределом.
+        next: Hit,
+    },
+    /// Реакция упирается в препятствие или одна из опор не допускает смещения.
     #[cfg(feature = "rapier")]
     ReactionBlocked(Hit),
 }
@@ -144,6 +155,10 @@ impl fmt::Display for RapierCharacterError3d {
             #[cfg(feature = "rapier")]
             Self::ImpulseLimit { required, limit } => {
                 write!(f, "contact requires {required} N s, limit {limit} N s")
+            }
+            #[cfg(feature = "rapier")]
+            Self::ContactLimit { limit, next } => {
+                write!(f, "contact limit {limit} exceeded by {:?}", next.body)
             }
             #[cfg(feature = "rapier")]
             Self::ReactionBlocked(hit) => write!(f, "blocked contact response at {:?}", hit.body),

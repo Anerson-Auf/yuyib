@@ -2,7 +2,47 @@ use super::{
     Bodies, CharacterInput3d, Fault, Filter, Hit, InitialContact, Limits, Probe, RapierCharacter3d,
     RapierCharacterStep3d, RapierDynamicsWorld3d, Resolution, Vec3,
 };
-use yuyib_physics::queries3d::ContactImpulse;
+use yuyib_physics::queries3d::{ContactImpulse, MAX_CONTACT_BODIES};
+
+mod contacts;
+
+/// Параметры нескольких контактов за фиксированный тик.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RapierContactConfig3d {
+    /// Масса, восстановление, суммарный предел импульса и пределы запросов.
+    pub impulse: RapierImpulseConfig3d,
+    /// Неотрицательный коэффициент трения Кулона. Ноль отключает трение.
+    pub friction: f32,
+    /// Число различных тел от 1 до [`MAX_CONTACT_BODIES`].
+    pub max_contacts: usize,
+}
+
+impl Default for RapierContactConfig3d {
+    fn default() -> Self {
+        Self {
+            impulse: RapierImpulseConfig3d::default(),
+            friction: 0.5,
+            max_contacts: MAX_CONTACT_BODIES,
+        }
+    }
+}
+
+/// Один успешный тик с общей проверкой всех импульсов.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RapierContactStep3d {
+    /// Состояние движения и суммарные счётчики запросов.
+    pub motion: RapierCharacterStep3d,
+    /// Контакты по ходу движения, одновременные упорядочены по идентификатору.
+    pub exchanges: Vec<ContactImpulse>,
+}
+
+impl RapierContactStep3d {
+    /// Сумма длин переданных импульсов в Н с без взаимного вычитания.
+    #[must_use]
+    pub fn total_impulse(&self) -> f32 {
+        contacts::spent(&self.exchanges)
+    }
+}
 
 /// Явное включение обмена импульсами с одним динамическим телом за тик.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,18 +113,55 @@ impl RapierCharacter3d {
         world: &mut RapierDynamicsWorld3d,
         options: RapierImpulseConfig3d,
     ) -> Result<RapierImpulseStep3d, Fault> {
-        options.validate()?;
-        let mut next = self.clone();
-        let result = next.simulate(input, &world.queries(options.limits)?, Some(options))?;
-        if let Some(contact) = result.exchange {
-            world
-                .apply_impulse_at_point(
-                    contact.hit.body,
-                    contact.body_impulse,
-                    contact.hit.position,
-                )
-                .map_err(Fault::Impulse)?;
+        let result = self
+            .step_with_contacts(
+                input,
+                world,
+                RapierContactConfig3d {
+                    impulse: options,
+                    friction: 0.,
+                    max_contacts: 1,
+                },
+            )
+            .map_err(|error| match error {
+                Fault::ContactLimit { next, .. } => Fault::ReactionBlocked(next),
+                other => other,
+            })?;
+        Ok(RapierImpulseStep3d {
+            motion: result.motion,
+            exchange: result.exchanges.into_iter().next(),
+        })
+    }
+
+    /// Обрабатывает одновременные и последовательные контакты с трением.
+    /// Положение тел остаётся снимком одного шага мира.
+    ///
+    /// # Errors
+    ///
+    /// Неверные параметры, исчерпание бюджета, блокировка или ошибка расчёта
+    /// оставляют контроллер и скорости всех тел без изменений.
+    pub fn step_with_contacts(
+        &mut self,
+        input: CharacterInput3d,
+        world: &mut RapierDynamicsWorld3d,
+        options: RapierContactConfig3d,
+    ) -> Result<RapierContactStep3d, Fault> {
+        options.impulse.validate()?;
+        if !options.friction.is_finite() || options.friction < 0. {
+            return Err(Fault::InvalidConfig("friction"));
         }
+        if !(1..=MAX_CONTACT_BODIES).contains(&options.max_contacts) {
+            return Err(Fault::InvalidConfig("max_contacts"));
+        }
+        let mut next = self.clone();
+        let result = next.simulate(
+            input,
+            &world.queries(options.impulse.limits)?,
+            Some(options),
+        )?;
+        world
+            .apply_contact_impulses(&result.exchanges)
+            .map_err(Fault::Impulse)?;
         *self = next;
         Ok(result)
     }
@@ -118,8 +195,8 @@ impl Probe<'_, '_> {
         wanted: Vec3,
         resolved: Resolution,
         dt: f32,
-        options: RapierImpulseConfig3d,
-    ) -> Result<(Resolution, Option<ContactImpulse>), Fault> {
+        options: RapierContactConfig3d,
+    ) -> Result<(Resolution, Vec<ContactImpulse>), Fault> {
         self.waypoint(resolved.position)?;
         let path = self.path.take().ok_or(Fault::InvalidMotion)?;
         let dynamic = Filter {
@@ -141,115 +218,54 @@ impl Probe<'_, '_> {
             let direction = delta.normalized_or_zero();
             let speed = dot(desired, direction).max(0.);
             let velocity = direction * speed;
-            let mut skip = None;
-            while let Some(mut hit) =
-                self.sweep(skip, at, delta, self.radius + self.config.skin, dynamic)?
+            let mut skip = Vec::new();
+            while let Some(hit) =
+                self.sweep_excluding(&skip, at, delta, self.radius + self.config.skin, dynamic)?
             {
-                let separation = hit.penetration;
-                hit.penetration = (separation - self.config.skin).max(0.);
-                if hit.penetration > options.max_penetration {
-                    return Err(Fault::InitialPenetration(hit));
-                }
-                let contact = self
-                    .queries
-                    .contact_impulse(hit, velocity, options.mass, options.restitution)
-                    .map_err(Fault::Impulse)?;
-                let required = contact.body_impulse.length_squared().sqrt();
-                if required > options.max_impulse {
-                    return Err(Fault::ImpulseLimit {
-                        required,
-                        limit: options.max_impulse,
-                    });
-                }
-                if required == 0. && hit.penetration == 0. && dot(direction, hit.normal) >= 0. {
-                    if skip.is_some() {
-                        return Err(Fault::ReactionBlocked(hit));
+                // Проверяем скорость самой поверхности и при неподвижном персонаже.
+                if hit.penetration <= self.config.skin && dot(direction, hit.normal) >= 0. {
+                    let c = self
+                        .queries
+                        .contact_impulse(
+                            hit,
+                            velocity,
+                            options.impulse.mass,
+                            options.impulse.restitution,
+                        )
+                        .map_err(Fault::Impulse)?;
+                    if c.body_impulse == Vec3::ZERO {
+                        if skip.len() == MAX_CONTACT_BODIES {
+                            return Err(Fault::ContactLimit {
+                                limit: MAX_CONTACT_BODIES,
+                                next: hit,
+                            });
+                        }
+                        skip.push(hit.body);
+                        continue;
                     }
-                    skip = Some(hit.body);
-                    continue;
-                }
-                if speed == 0. && delta != Vec3::ZERO && required == 0. {
-                    return Err(Fault::ReactionBlocked(hit));
                 }
                 let start = at + direction * hit.distance;
                 if speed > 0. {
                     left = (left - hit.distance / speed).max(0.);
                 }
-                // Пока мир не сделал следующий шаг, движение внутрь тела запрещено.
-                let v = contact.velocity_after;
-                let free = v - hit.normal * dot(v, hit.normal).min(0.);
-                let offset = hit.normal * separation + free * left;
-                self.report.ceiling =
-                    (hit.normal.y < -0.001 && velocity.y > 0.).then_some(hit.body);
-                self.report.blocked = (hit.normal.y.abs() < self.min_up).then_some(hit.body);
-                let end = self.response(
-                    start,
-                    offset,
-                    hit,
-                    separation,
-                    resolved.grounded && v.y <= 0.,
-                    dynamic,
-                )?;
+                let motion = contacts::Travel {
+                    at: start,
+                    velocity,
+                    left,
+                    grounded: resolved.grounded,
+                };
+                let (end, exchanges) = self.contacts(hit, motion, options, dynamic)?;
+                if speed == 0. && delta != Vec3::ZERO && contacts::spent(&exchanges) == 0. {
+                    return Err(Fault::ReactionBlocked(hit));
+                }
                 self.report.climb = self.report.climb.min((end.position.y - base.y).max(0.));
-                return Ok((end, Some(contact)));
+                return Ok((end, exchanges));
             }
             if speed > 0. {
                 left = (left - delta.length_squared().sqrt() / speed).max(0.);
             }
             at = to;
         }
-        Ok((resolved, None))
-    }
-
-    fn response(
-        &mut self,
-        start: Vec3,
-        mut delta: Vec3,
-        hit: Hit,
-        separation: f32,
-        grounded: bool,
-        dynamic: Filter,
-    ) -> Result<Resolution, Fault> {
-        if let Some(block) = self.cast(start, delta)? {
-            if !grounded || block.normal.y < self.min_up || delta.y >= 0. {
-                return Err(Fault::ReactionBlocked(block));
-            }
-            // Опора гасит направленную в пол часть реакции. После проекции
-            // на пол сохраняем зазор до тела вдоль касательной к опоре.
-            let n = block.normal;
-            delta = delta - n * dot(delta, n).min(0.);
-            let needed = separation - dot(delta, hit.normal);
-            if needed > 0. {
-                let side = hit.normal - n * dot(hit.normal, n);
-                let width = side.length_squared();
-                if width <= f32::EPSILON
-                    || needed > (self.radius + delta.length_squared().sqrt()) * width.sqrt()
-                {
-                    return Err(Fault::ReactionBlocked(block));
-                }
-                delta = delta + side * (needed / width);
-            }
-            if let Some(other) = self.cast(start, delta)? {
-                return Err(Fault::ReactionBlocked(other));
-            }
-        }
-        let end = start + delta;
-        if !end.length_squared().is_finite() {
-            return Err(Fault::InvalidMotion);
-        }
-        if let Some(block) = self.sweep(Some(hit.body), start, delta, self.radius, dynamic)? {
-            return Err(Fault::ReactionBlocked(block));
-        }
-        if grounded {
-            let floor = self.land(end, 2. * self.config.skin, 1)?;
-            if floor.position != end
-                && let Some(other) =
-                    self.sweep(None, end, floor.position - end, self.radius, dynamic)?
-            {
-                return Err(Fault::ReactionBlocked(other));
-            }
-            return Ok(floor);
-        }
-        Ok(self.finish(end, None, 1))
+        Ok((resolved, Vec::new()))
     }
 }
