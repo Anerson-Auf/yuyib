@@ -4,7 +4,7 @@ mod inspector;
 use crate::{features::projects::Project, shared::ui::*};
 use eframe::egui::*;
 use mapkit::Result;
-use yuyib_ui::{Size, UiInputState};
+use yuyib_ui::{KeyboardInput, Size, UiInputState};
 use yuyib_ui_layout::{Anchor, Item, Kind, Layout as Document, NODE_LIMIT};
 
 const INK: [u8; 3] = [231, 236, 241];
@@ -315,7 +315,50 @@ impl Interface {
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> Result<()> {
+    // egui resolves Tab before layout and turns Enter into a click while
+    // constructing each button. Claim preview keys before drawing the header.
+    pub fn take_preview_keys(&self, ctx: &Context) -> Vec<KeyboardInput> {
+        let mut keys = Vec::new();
+        if self.preview.is_none() || ctx.text_edit_focused() {
+            return keys;
+        }
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    repeat,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let action = match key {
+                    Key::Tab if modifiers.shift_only() => KeyboardInput::ShiftTab,
+                    Key::Tab if !modifiers.any() => KeyboardInput::Tab,
+                    Key::Enter if !modifiers.any() => KeyboardInput::Enter,
+                    Key::Space if !modifiers.any() => KeyboardInput::Space,
+                    _ => return true,
+                };
+                if !repeat || *key == Key::Tab {
+                    keys.push(action);
+                }
+                false
+            });
+        });
+        if !keys.is_empty() {
+            ctx.memory_mut(|m| {
+                m.move_focus(FocusDirection::None);
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        keys
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, keys: &[KeyboardInput]) -> Result<()> {
         let ctx = ui.ctx().clone();
         let old = self.doc.value.clone();
         let narrow = ui.available_width() < 1150.;
@@ -391,7 +434,7 @@ impl Interface {
         CentralPanel::default()
             .frame(framed(CANVAS, 0, 0))
             .show(ui, |ui| {
-                result = self.canvas(ui);
+                result = self.canvas(ui, keys);
             });
         if let Err(e) = self.doc.value.validate() {
             self.doc.value = old;

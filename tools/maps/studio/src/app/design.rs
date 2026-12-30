@@ -483,6 +483,11 @@ impl Workbench {
         if !enabled {
             ui.disable();
         }
+        let preview_keys = if self.page == Page::Ui && ui.is_enabled() {
+            self.layout.take_preview_keys(&ctx)
+        } else {
+            Vec::new()
+        };
         Panel::top("design.files")
             .exact_size(57.)
             .resizable(false)
@@ -509,7 +514,7 @@ impl Workbench {
                 });
             });
         let result = match self.page {
-            Page::Ui => self.layout.show(ui),
+            Page::Ui => self.layout.show(ui, &preview_keys),
             Page::Motion => self.motion.show(ui),
         };
         if let Err(e) = result {

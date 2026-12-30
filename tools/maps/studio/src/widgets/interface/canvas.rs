@@ -1,7 +1,5 @@
 use super::*;
-use yuyib_ui::{
-    self as native, KeyboardInput, PointerInput, UiAction, UiLayout, UiResponse, UiTree,
-};
+use yuyib_ui::{self as native, PointerInput, UiAction, UiLayout, UiResponse, UiTree};
 use yuyib_ui_render::extract_draw_list_with_input;
 
 #[derive(Clone, Copy)]
@@ -65,19 +63,16 @@ impl Preview {
         tree: &UiTree,
         layout: &UiLayout,
         view: Transform,
+        keys: &[KeyboardInput],
     ) -> Result<()> {
         if !ui.is_enabled() {
             return Ok(());
         }
-        let (point, down, up, tab, enter, space, shift) = ui.input(|i| {
+        let (point, down, up) = ui.input(|i| {
             (
                 i.pointer.interact_pos(),
                 i.pointer.primary_pressed(),
                 i.pointer.primary_released(),
-                i.key_pressed(Key::Tab),
-                i.key_pressed(Key::Enter),
-                i.key_pressed(Key::Space),
-                i.modifiers.shift,
             )
         });
         let loc = point
@@ -94,26 +89,10 @@ impl Preview {
                 self.emit(response);
             }
         }
-        if !ui.ctx().text_edit_focused() {
-            for (active, key) in [
-                (
-                    tab,
-                    if shift {
-                        KeyboardInput::ShiftTab
-                    } else {
-                        KeyboardInput::Tab
-                    },
-                ),
-                (enter, KeyboardInput::Enter),
-                (space, KeyboardInput::Space),
-            ] {
-                if active {
-                    let response =
-                        native::handle_keyboard_input(tree, layout, &mut self.state, key)
-                            .map_err(|e| e.to_string())?;
-                    self.emit(response);
-                }
-            }
+        for &key in keys {
+            let response = native::handle_keyboard_input(tree, layout, &mut self.state, key)
+                .map_err(|e| e.to_string())?;
+            self.emit(response);
         }
         Ok(())
     }
@@ -238,7 +217,7 @@ impl Interface {
             self.drag = None;
         }
     }
-    pub(super) fn canvas(&mut self, ui: &mut Ui) -> Result<()> {
+    pub(super) fn canvas(&mut self, ui: &mut Ui, keys: &[KeyboardInput]) -> Result<()> {
         let (outer, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let size = Size::new(
             self.preview
@@ -287,7 +266,7 @@ impl Interface {
         let tree = doc.tree(size)?;
         let layout = native::layout(&tree, size).map_err(|e| e.to_string())?;
         if let Some(live) = &mut self.preview {
-            live.interact(ui, &tree, &layout, view)?;
+            live.interact(ui, &tree, &layout, view, keys)?;
             paint(ui, &live.doc, &tree, &layout, &live.state, view)?;
         } else {
             self.edit_pointer(ui, &resp, &layout, view);

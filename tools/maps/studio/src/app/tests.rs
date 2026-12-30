@@ -642,3 +642,25 @@ fn glb_export_uses_the_unsaved_stroke_and_preserves_undo() {
     h.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(h.studio.ed.map(), &original);
 }
+
+#[test]
+fn preview_keyboard_cannot_activate_a_file_or_navigation_button() {
+    let mut h = Harness::new();
+    h.key(Key::D, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.frame(vec![]);
+    let check = h.text_center("Проверить");
+    h.click(check);
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(
+        h.studio.designer.is_some(),
+        "Enter activated the Maps button"
+    );
+    assert!(h.text_center("grid   Выкл").is_finite());
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::Tab, Modifiers::SHIFT);
+    h.key(Key::Space, Modifiers::NONE);
+    assert!(h.text_center("grid   Вкл").is_finite());
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.text_center("Проверить").is_finite());
+}
