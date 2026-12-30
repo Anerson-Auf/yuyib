@@ -796,7 +796,7 @@ fn dominant_horizontal_plane_height(batches: &[Source1WaterBatch3d]) -> Option<f
     let mut planes = BTreeMap::<i64, HorizontalPlaneAccumulator>::new();
     for batch in batches {
         let positions = batch.primitive.positions();
-        for triangle in batch.primitive.indices().chunks_exact(3) {
+        for triangle in batch.primitive.indices().as_chunks::<3>().0 {
             let a = positions[triangle[0] as usize];
             let b = positions[triangle[1] as usize];
             let c = positions[triangle[2] as usize];
@@ -1148,9 +1148,7 @@ impl Source1WaterRenderer3d {
                     camera,
                     time_seconds,
                     DepthLoad::Load,
-                    scene_bind_group,
-                    true,
-                    reflection_captured,
+                    Some((scene_bind_group, reflection_captured)),
                 )
             })
             .map_err(Source1WaterCompositorError3d::FrameTarget)?
@@ -1309,15 +1307,7 @@ impl Source1WaterRenderer3d {
         time_seconds: f32,
         depth_load: DepthLoad,
     ) -> Result<Source1WaterDrawStats3d, Source1WaterRenderError3d> {
-        self.draw_internal(
-            frame,
-            camera,
-            time_seconds,
-            depth_load,
-            &self.fallback_scene_bind_group,
-            false,
-            false,
-        )
+        self.draw_internal(frame, camera, time_seconds, depth_load, None)
     }
 
     fn draw_internal(
@@ -1326,9 +1316,7 @@ impl Source1WaterRenderer3d {
         camera: Camera3d,
         time_seconds: f32,
         depth_load: DepthLoad,
-        scene_bind_group: &wgpu::BindGroup,
-        has_refraction: bool,
-        has_reflection: bool,
+        captured_scene: Option<(&wgpu::BindGroup, bool)>,
     ) -> Result<Source1WaterDrawStats3d, Source1WaterRenderError3d> {
         if !time_seconds.is_finite() {
             return Err(Source1WaterRenderError3d::NonFiniteTime);
@@ -1339,6 +1327,9 @@ impl Source1WaterRenderer3d {
         let view_projection = camera
             .view_projection(frame.draw_size())
             .map_err(Source1WaterRenderError3d::Camera)?;
+        let has_refraction = captured_scene.is_some();
+        let (scene_bind_group, has_reflection) =
+            captured_scene.unwrap_or((&self.fallback_scene_bind_group, false));
         let camera_uniform = WaterCameraUniform {
             view_projection,
             position_time: [

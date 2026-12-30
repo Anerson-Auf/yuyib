@@ -166,8 +166,8 @@ impl PreparedEquirectEnvironment3d {
             ));
         }
         let mut rgb = Vec::with_capacity(raw.len() / 4);
-        for chunk in raw.chunks_exact(4) {
-            rgb.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in raw.as_chunks::<4>().0 {
+            rgb.push(f32::from_le_bytes(chunk));
         }
         Self::from_linear_rgb_f32_with_budget(width, height, rgb, max_pixels)
     }

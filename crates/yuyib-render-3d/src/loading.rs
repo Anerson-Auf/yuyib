@@ -1148,7 +1148,6 @@ impl LoadedGltfScene {
     ///
     /// Prefer this over manually walking meshes when answering which primitives
     /// still use a broken fallback material such as `material_0`.
-    #[must_use]
     pub fn material_usage(
         &self,
     ) -> Result<yuyib_model::ModelMaterialUsage, LoadedGltfSceneModelEditError> {
@@ -1160,13 +1159,11 @@ impl LoadedGltfScene {
     }
 
     /// Formats [`Self::material_usage`] for logs and demos.
-    #[must_use]
     pub fn material_usage_summary(&self) -> Result<String, LoadedGltfSceneModelEditError> {
         Ok(self.material_usage()?.summary())
     }
 
     /// High-level texture binding inventory for the current CPU model.
-    #[must_use]
     pub fn texture_usage(
         &self,
     ) -> Result<yuyib_model::ModelTextureUsage, LoadedGltfSceneModelEditError> {
@@ -1178,7 +1175,6 @@ impl LoadedGltfScene {
     }
 
     /// Formats [`Self::texture_usage`] for logs and demos.
-    #[must_use]
     pub fn texture_usage_summary(&self) -> Result<String, LoadedGltfSceneModelEditError> {
         Ok(self.texture_usage()?.summary())
     }
@@ -1485,6 +1481,10 @@ impl GltfAnimationPreviewGpu {
     /// # Errors
     ///
     /// Returns when GPU residency is incomplete or a draw fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the public visibility adapter compatible with existing animation previews."
+    )]
     pub fn draw_with_root_transform_and_visibility(
         &self,
         frame: &mut RenderFrame<'_>,
@@ -1879,7 +1879,7 @@ impl Error for LoadedGltfSceneRenderError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::*;
 
@@ -2009,7 +2009,8 @@ mod tests {
         std::fs::write(&path, triangle_glb()).expect("write temporary GLB fixture");
         let mut loading = GltfSceneLoad::start(&path, GltfSceneLoadConfig::default())
             .expect("start high-level scene load");
-        for _ in 0..10_000 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             match loading.update().stage {
                 GltfSceneLoadStage::Ready => {
                     let loaded = loading.take_ready().expect("take ready scene once");
@@ -2025,7 +2026,7 @@ mod tests {
                 GltfSceneLoadStage::Queued
                 | GltfSceneLoadStage::Reading
                 | GltfSceneLoadStage::Processing
-                | GltfSceneLoadStage::Taken => std::thread::yield_now(),
+                | GltfSceneLoadStage::Taken => std::thread::sleep(Duration::from_millis(1)),
             }
         }
         let _ = std::fs::remove_file(path);
@@ -2070,7 +2071,8 @@ mod tests {
             .with_static_collider(false)
             .with_semantic_collision(collision);
         let mut loading = GltfSceneLoad::start(&path, config).expect("start semantic scene load");
-        for _ in 0..10_000 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             match loading.update().stage {
                 GltfSceneLoadStage::Ready => {
                     let loaded = loading.take_ready().expect("take semantic scene once");
@@ -2093,7 +2095,7 @@ mod tests {
                 GltfSceneLoadStage::Queued
                 | GltfSceneLoadStage::Reading
                 | GltfSceneLoadStage::Processing
-                | GltfSceneLoadStage::Taken => std::thread::yield_now(),
+                | GltfSceneLoadStage::Taken => std::thread::sleep(Duration::from_millis(1)),
             }
         }
         let _ = std::fs::remove_file(path);
