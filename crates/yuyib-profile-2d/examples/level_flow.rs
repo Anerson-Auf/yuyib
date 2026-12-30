@@ -34,6 +34,55 @@ fn network(grids: &[TileNavGrid2d]) -> Result<LevelNav2d<'_>> {
     Ok(nav)
 }
 
+fn update_routes(nav: &LevelNav2d<'_>, source: LevelCell2d<'_>) -> Result<()> {
+    let mut field = nav.flow_to(GOAL, BUDGET)?;
+    let original = field.path_from(source)?.ok_or("missing route")?;
+    let blocked = LevelCell2d::new("lower", [28, 32]);
+    let door = LevelCell2d::new("upper", [64, 95]);
+    let start = Instant::now();
+    let mut touched = 0;
+    for closed in [true, false].into_iter().cycle().take(1024) {
+        let changed = field.update_obstacles(&[(blocked, closed)], 32)?;
+        assert!(!changed.rebuilt);
+        touched += changed.touched;
+        black_box(field.next_cell(source)?);
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(
+        field.path_from(source)?.as_deref(),
+        Some(original.as_slice())
+    );
+    assert_eq!(field.obstacle_count(), 0);
+    assert!(matches!(
+        field.update_obstacles(&[(door, true)], 32),
+        Err(LevelNavError2d::SearchLimit)
+    ));
+    assert_eq!(
+        field.path_from(source)?.as_deref(),
+        Some(original.as_slice())
+    );
+    let start = Instant::now();
+    let shut = field.update_obstacles(&[(door, true)], BUDGET)?;
+    let close = start.elapsed();
+    let reachable = field.reachable_cells();
+    assert_eq!(reachable, 63 * 128);
+    assert_eq!(field.distance(source)?, None);
+    let start = Instant::now();
+    let opened = field.update_obstacles(&[(door, false)], BUDGET)?;
+    let reopen = start.elapsed();
+    assert_eq!(field.path_from(source)?, Some(original));
+    assert!(shut.rebuilt && opened.rebuilt);
+    assert_eq!(shut.distances_changed, opened.distances_changed);
+    println!(
+        "local_edits=1024 touched={touched} repair_us={} closed_reachable={reachable} changed={} close_us={} reopen_us={}",
+        elapsed.as_micros(),
+        shut.distances_changed,
+        close.as_micros(),
+        reopen.as_micros()
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let floors = [
         make_floor(32)?,
@@ -91,5 +140,5 @@ fn main() -> Result<()> {
         built.as_micros(),
         elapsed.as_micros()
     );
-    Ok(())
+    update_routes(&nav, LevelCell2d::new("lower", [0, 32]))
 }

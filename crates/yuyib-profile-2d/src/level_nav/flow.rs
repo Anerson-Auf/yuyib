@@ -1,15 +1,20 @@
 //! Reverse distances for many starting cells sharing one destination.
 
 use super::{LevelCell2d, LevelNav2d, LevelNavError2d, Node};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+#[path = "obstacles.rs"]
+mod obstacles;
+pub use obstacles::LevelFlowUpdate2d;
 
 #[cfg(test)]
 #[path = "flow_tests.rs"]
 mod tests;
 
 /// One reverse breadth-first search shared by agents on multiple floors.
-/// Borrows the portal network and its collision grids. Drop the field and
-/// rebuild after a change. No entities, world coordinates or textures are stored.
+/// The network and its grids stay borrowed. Use [`Self::update_obstacles`]
+/// for temporary doors or blockers specific to this field. Rebuild the network
+/// after editing the source grids or links.
 ///
 /// Use [`LevelNav2d::find_path`] for an isolated start and goal. This field
 /// is useful when many callers need the same destination, such as a level exit.
@@ -19,6 +24,8 @@ pub struct LevelFlow2d<'a> {
     goal: Node,
     costs: Costs,
     reachable: usize,
+    incoming: HashMap<Node, Vec<Node>>,
+    blocked: HashSet<Node>,
 }
 
 #[derive(Debug)]
@@ -75,6 +82,45 @@ impl Costs {
         }
     }
 
+    fn fill(
+        &mut self,
+        nav: &LevelNav2d<'_>,
+        goal: Node,
+        incoming: &HashMap<Node, Vec<Node>>,
+        budget: usize,
+    ) -> Result<usize, LevelNavError2d> {
+        if self.get(goal).is_some() {
+            return Ok(0);
+        }
+        self.set(goal, 0);
+        let mut reachable = 1;
+        let mut frontier = VecDeque::from([(goal, 0u32)]);
+        while let Some((at, cost)) = frontier.pop_front() {
+            let links = incoming.get(&at).into_iter().flatten().copied();
+            for before in LevelNav2d::adjacent(at).chain(links) {
+                if !nav.open(before) || self.get(before).is_some() {
+                    continue;
+                }
+                if reachable == budget {
+                    return Err(LevelNavError2d::SearchLimit);
+                }
+                self.set(before, cost + 1);
+                reachable += 1;
+                frontier.push_back((before, cost + 1));
+            }
+        }
+        Ok(reachable)
+    }
+
+    fn clear(&mut self, node: Node) {
+        match self {
+            Self::Dense(_) => self.set(node, u32::MAX),
+            Self::Sparse(costs) => {
+                costs.remove(&node);
+            }
+        }
+    }
+
     fn set(&mut self, node: Node, depth: u32) {
         match self {
             Self::Dense(floors) => {
@@ -94,7 +140,7 @@ impl LevelNav2d<'_> {
     /// Each grid step and each crossing costs one. A blocked goal produces an
     /// empty field. The budget counts distinct reachable cells, including the goal.
     /// At most `budget` distances are stored. Storage is dense when all registered
-    /// grids fit and sparse otherwise. The frontier and reverse links are temporary.
+    /// grids fit and sparse otherwise. The field retains reverse links for edits.
     ///
     /// # Errors
     /// Rejects invalid goals and budgets outside `1..=MAX_VISITS`. Returns
@@ -114,6 +160,8 @@ impl LevelNav2d<'_> {
                 goal,
                 costs: Costs::Sparse(HashMap::new()),
                 reachable: 0,
+                incoming: HashMap::new(),
+                blocked: HashSet::new(),
             });
         }
         let mut incoming = HashMap::<Node, Vec<Node>>::new();
@@ -123,28 +171,14 @@ impl LevelNav2d<'_> {
             }
         }
         let mut costs = Costs::new(self, budget);
-        costs.set(goal, 0);
-        let mut reachable = 1;
-        let mut frontier = VecDeque::from([(goal, 0u32)]);
-        while let Some((at, cost)) = frontier.pop_front() {
-            let links = incoming.get(&at).into_iter().flatten().copied();
-            for before in Self::adjacent(at).chain(links) {
-                if !self.open(before) || costs.get(before).is_some() {
-                    continue;
-                }
-                if reachable == budget {
-                    return Err(LevelNavError2d::SearchLimit);
-                }
-                costs.set(before, cost + 1);
-                reachable += 1;
-                frontier.push_back((before, cost + 1));
-            }
-        }
+        let reachable = costs.fill(self, goal, &incoming, budget)?;
         Ok(LevelFlow2d {
             nav: self,
             goal,
             costs,
             reachable,
+            incoming,
+            blocked: HashSet::new(),
         })
     }
 }

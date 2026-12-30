@@ -8,7 +8,7 @@ use std::{
 use yuyib_game_2d::TileNavGrid2d;
 
 mod flow;
-pub use flow::LevelFlow2d;
+pub use flow::{LevelFlow2d, LevelFlowUpdate2d};
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +48,12 @@ pub enum LevelNavError2d {
     LevelLimit,
     /// Too many directed links.
     PortalLimit,
+    /// One batch assigned the same cell more than once.
+    DuplicateChange,
+    /// An obstacle edit targeted a wall in the source grid.
+    StaticObstacle,
+    /// Too many temporary obstacles in a single field.
+    ObstacleLimit,
     /// The search budget is zero or above the hard limit.
     InvalidBudget,
     /// The search would visit another distinct cell beyond the budget.
@@ -65,6 +71,9 @@ impl fmt::Display for LevelNavError2d {
             Self::DuplicatePortal => "duplicate portal direction",
             Self::LevelLimit => "too many levels",
             Self::PortalLimit => "too many directed portals",
+            Self::DuplicateChange => "duplicate obstacle edit",
+            Self::StaticObstacle => "cannot edit a static wall",
+            Self::ObstacleLimit => "too many temporary obstacles",
             Self::InvalidBudget => "invalid level path budget",
             Self::SearchLimit => "level path cell budget exhausted",
         })
@@ -73,7 +82,7 @@ impl fmt::Display for LevelNavError2d {
 
 impl Error for LevelNavError2d {}
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Node {
     level: usize,
     cell: [u32; 2],
