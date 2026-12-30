@@ -6,6 +6,7 @@ use crate::{
 mod friction;
 mod impulses;
 mod mesh;
+mod motion;
 mod platforms;
 mod scene;
 

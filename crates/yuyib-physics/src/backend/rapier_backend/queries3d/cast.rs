@@ -11,6 +11,7 @@ use rapier3d::{
     prelude::{Pose, Vector},
 };
 
+pub(super) mod motion;
 mod triangle;
 
 impl SceneQueries<'_> {
@@ -172,13 +173,17 @@ impl SceneQueries<'_> {
             if !collider.is_enabled() || !pipe.filter.test(pipe.bodies, handle, collider) {
                 return Ok(());
             }
+            let parent = collider.parent().ok_or(QueryError::InvalidBounds)?;
             let target = Target {
                 pose: collider.position(),
-                body: body_id_from_handle(collider.parent().ok_or(QueryError::InvalidBounds)?),
+                body: body_id_from_handle(parent),
                 sensor: collider.is_sensor(),
                 triangle: None,
                 shape: collider.shape(),
             };
+            if !filter.bodies.allows_moving(target.body) && !pipe.bodies[parent].is_fixed() {
+                return Ok(());
+            }
             if excluded.contains(&target.body) {
                 return Ok(());
             }

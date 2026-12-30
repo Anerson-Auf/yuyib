@@ -20,6 +20,7 @@ use crate::Vec3;
 mod cast;
 mod impulse;
 mod platform;
+pub use cast::motion::{MotionFrame3d, MotionHit3d, MotionQuery3d, MotionSweep3d};
 pub use impulse::{ContactImpulse, DynamicMotion, ImpulseError, MAX_CONTACT_BODIES};
 pub use platform::{KinematicPointMotion, KinematicPose, KinematicPoseError, KinematicTransform};
 #[cfg(test)]
@@ -35,10 +36,20 @@ pub enum Bodies {
     Fixed,
     /// Уровень и движущиеся кинематические опоры.
     FixedAndKinematic,
+    /// Уровень и одна опора в её конечной позе.
+    FixedAndSupport(BodyId3d),
+    /// Уровень и динамические тела без кинематических платформ.
+    FixedAndDynamic,
     /// Только кинематические тела.
     Kinematic,
     /// Только динамические тела.
     Dynamic,
+}
+
+impl Bodies {
+    fn allows_moving(self, body: BodyId3d) -> bool {
+        !matches!(self, Self::FixedAndSupport(only) if only!=body)
+    }
 }
 
 /// Обработка контакта в начальной точке.
@@ -133,6 +144,8 @@ pub struct QueryResult {
 /// Отказ подготовки или запроса. Частичный результат никогда не выдаётся за ближайший.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryError {
+    /// Шаг мира или интервал внутри него выходит за допустимые границы.
+    InvalidTime,
     /// Отрицательная или нечисловая длина.
     InvalidDistance,
     /// Радиус должен быть положительным и конечным.
@@ -165,6 +178,7 @@ pub enum QueryError {
 impl fmt::Display for QueryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidTime => f.write_str("invalid physics time step or sweep interval"),
             Self::InvalidDistance => f.write_str("query distance must be finite and non-negative"),
             Self::InvalidRadius => f.write_str("query radius must be finite and positive"),
             Self::InvalidHalfHeight => {
@@ -302,6 +316,7 @@ impl SceneQueries<'_> {
             .and_then(|handle| pipe.bodies.get(handle))
             .ok_or(QueryError::UnknownBody(body))?;
         if !rigid.is_kinematic()
+            || !filter.bodies.allows_moving(body)
             || !rigid.colliders().iter().any(|&handle| {
                 let collider = &pipe.colliders[handle];
                 collider.is_enabled() && pipe.filter.test(pipe.bodies, handle, collider)
@@ -337,6 +352,11 @@ impl SceneQueries<'_> {
             Bodies::All => QueryFilter::default(),
             Bodies::Fixed => QueryFilter::only_fixed(),
             Bodies::FixedAndKinematic => QueryFilter::exclude_dynamic(),
+            Bodies::FixedAndSupport(id) => {
+                self.body_handle(id)?;
+                QueryFilter::default()
+            }
+            Bodies::FixedAndDynamic => QueryFilter::exclude_kinematic(),
             Bodies::Kinematic => QueryFilter::only_kinematic(),
             Bodies::Dynamic => QueryFilter::only_dynamic(),
         }
