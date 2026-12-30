@@ -10,7 +10,6 @@ use crate::{Camera3d, DepthLoad, MeshRenderError};
 
 use std::{error::Error, fmt, mem::size_of};
 
-use bytemuck::{Pod, Zeroable};
 use yuyib_render::{RenderFrame, Renderer, wgpu};
 
 const SKYBOX_WGSL: &str = r#"
@@ -327,17 +326,10 @@ impl GpuSkybox3d {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct SkyCameraUniform {
-    inv_view_proj: [f32; 16],
-}
-
 /// Fullscreen cubemap skybox drawer.
 pub struct SkyboxRenderer3d {
     pipeline: wgpu::RenderPipeline,
-    camera_buffer: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
+    cameras: crate::CameraUniformRing,
 }
 
 impl SkyboxRenderer3d {
@@ -373,20 +365,13 @@ impl SkyboxRenderer3d {
         depth_load: DepthLoad,
     ) -> Result<(), SkyboxRenderError> {
         let inv_view_proj = sky_inverse_view_projection(camera, frame.draw_size())?;
-        let uniform = SkyCameraUniform { inv_view_proj };
-        frame
-            .queue()
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
-        frame.with_surface_pass_with_depth(
-            wgpu::LoadOp::Load,
-            depth_load.operation(),
-            |pass| {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, Some(&self.camera_bind_group), &[]);
-                pass.set_bind_group(1, Some(skybox.bind_group()), &[]);
-                pass.draw(0..3, 0..1);
-            },
-        );
+        let camera_offset = self.cameras.write_for_frame(frame, inv_view_proj)?;
+        frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, self.cameras.bind_group(), &[camera_offset]);
+            pass.set_bind_group(1, Some(skybox.bind_group()), &[]);
+            pass.draw(0..3, 0..1);
+        });
         Ok(())
     }
 
@@ -399,19 +384,12 @@ impl SkyboxRenderer3d {
             label: Some("yuyib skybox WGSL"),
             source: wgpu::ShaderSource::Wgsl(SKYBOX_WGSL.into()),
         });
-        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yuyib skybox camera layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(size_of::<SkyCameraUniform>() as u64),
-                },
-                count: None,
-            }],
-        });
+        let camera_layout = crate::dynamic_uniform_layout(
+            device,
+            "yuyib skybox camera layout",
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            size_of::<[f32; 16]>() as u64,
+        );
         let sky_layout = GpuSkybox3d::bind_group_layout(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("yuyib skybox pipeline layout"),
@@ -452,25 +430,8 @@ impl SkyboxRenderer3d {
             multiview_mask: None,
             cache: None,
         });
-        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib skybox camera buffer"),
-            size: size_of::<SkyCameraUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib skybox camera bind group"),
-            layout: &camera_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
-        Self {
-            pipeline,
-            camera_buffer,
-            camera_bind_group,
-        }
+        let cameras = crate::CameraUniformRing::new(device, "yuyib skybox cameras", &camera_layout);
+        Self { pipeline, cameras }
     }
 }
 
@@ -738,4 +699,50 @@ mod tests {
         }
         sum / count.max(1) as f32
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn skybox_uses_the_camera_of_each_view_in_one_submission() {
+    use yuyib_render::{ClearColor, OffscreenRenderer, RenderViewport};
+
+    let faces = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+        [0, 255, 255, 255],
+        [255, 0, 255, 255],
+    ]
+    .map(|pixel| pixel.repeat(16));
+    let prepared = PreparedSkybox3d::from_rgba8(4, faces).unwrap();
+    let mut gpu = OffscreenRenderer::new(160, 80).unwrap();
+    let image = gpu
+        .render_and_capture_rgba8(ClearColor::linear(0.0, 0.0, 0.0, 1.0), |frame| {
+            let sky = GpuSkybox3d::upload_for_frame(frame, &prepared);
+            let renderer = SkyboxRenderer3d::new_for_frame(frame);
+            for (x, sign) in [(0, 1.0), (80, -1.0)] {
+                let camera = Camera3d::new(
+                    [0.0; 3],
+                    [sign, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    0.75,
+                    0.1,
+                    100.0,
+                );
+                frame
+                    .with_viewport(RenderViewport::new(x, 0, 80, 80).unwrap(), |view| {
+                        renderer.draw(view, camera, &sky, DepthLoad::Clear).unwrap();
+                    })
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    let pixel = |x: usize| {
+        let at = (160 * 40 + x) * 4;
+        &image.pixels()[at..at + 3]
+    };
+    assert_eq!(pixel(40), [255, 0, 0]);
+    assert_eq!(pixel(120), [0, 255, 0]);
 }
