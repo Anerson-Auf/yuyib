@@ -330,6 +330,7 @@ pub mod prelude {
         StandardMaterial3d, StandardRenderer3d, TexturedLitMaterial3d, TexturedLitMeshRenderer3d,
         TexturedMaterial3d, TexturedMeshRenderer3d, TexturedSkeletalSceneRenderer3d,
         TexturedSkinnedMaterial3d, TexturedSkinnedMeshRenderer3d, UnboundMaterialPolicy3d,
+        ViewportRay3d,
     };
     #[cfg(feature = "two-d")]
     pub use crate::render_texture::{

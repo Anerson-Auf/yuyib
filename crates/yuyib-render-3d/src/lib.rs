@@ -63,6 +63,7 @@ mod ggx_cook;
 mod ibl;
 mod loading;
 mod pbr;
+mod picking;
 mod scene;
 mod shadow;
 mod skybox;
@@ -90,6 +91,7 @@ pub use pbr::{
     PbrTexturePresence3d, TexturedPbrBatchDraw, TexturedPbrMeshRenderer3d,
     TexturedPbrMeshUploadError,
 };
+pub use picking::ViewportRay3d;
 pub use scene::{
     Game3dLighting, Game3dScene, Game3dSceneConfig, Game3dSceneConfigError, Game3dSceneError,
     Game3dSceneStats, Game3dShading, PbrBlendPolicy3d, PbrBlendPolicyError3d, PbrSceneRenderError,
