@@ -12,7 +12,7 @@ use yuyib_model::{
 };
 use yuyib_render::{CapturedFrameRgba8, ClearColor, OffscreenRenderer, RenderViewport};
 use yuyib_render_3d::{
-    DirectionalShadowPolicy, Game3dScene, Game3dSceneConfig, Game3dShading, SceneDrawStats,
+    DirectionalShadowPolicy, Game3dScene, Game3dSceneConfig, Game3dSceneStats, Game3dShading,
     SceneSnapshot3d,
 };
 
@@ -110,8 +110,8 @@ fn capture(
     scene: &mut Game3dScene,
     snapshots: &[SceneSnapshot3d],
     order: &[usize],
-) -> Result<(CapturedFrameRgba8, [SceneDrawStats; 2])> {
-    let mut stats = [SceneDrawStats::default(); 2];
+) -> Result<(CapturedFrameRgba8, [Game3dSceneStats; 2])> {
+    let mut stats = [Game3dSceneStats::default(); 2];
     let pixels =
         target.render_and_capture_rgba8(ClearColor::linear(0.0, 0.0, 0.0, 1.0), |frame| {
             for &i in order {
@@ -119,10 +119,7 @@ fn capture(
                     RenderViewport::new(if i == 0 { 0 } else { WIDTH }, 0, WIDTH, HEIGHT).unwrap();
                 stats[i] = frame
                     .with_viewport(view, |part| {
-                        scene
-                            .draw_snapshot(part, models, &snapshots[i])
-                            .unwrap()
-                            .draw
+                        scene.draw_snapshot(part, models, &snapshots[i]).unwrap()
                     })
                     .unwrap();
             }
@@ -164,17 +161,117 @@ fn compare(expected: &CapturedFrameRgba8, actual: &CapturedFrameRgba8, view: usi
 }
 
 fn main() -> Result<()> {
-    verify(std::env::args().any(|arg| arg == "--shadows"))
+    let mut shadows = false;
+    let mut bench = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--shadows" => shadows = true,
+            "--bench" => bench = true,
+            _ => return Err(format!("unknown argument {arg}").into()),
+        }
+    }
+    verify(shadows, bench)
 }
 
 #[test]
 #[ignore = "requires a Vulkan or DX12 adapter"]
 fn two_views_match_separate_submissions_with_and_without_shadows() {
-    verify(false).unwrap();
-    verify(true).unwrap();
+    verify(false, false).unwrap();
+    verify(true, false).unwrap();
 }
 
-fn verify(shadows: bool) -> Result<()> {
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn shadow_uses_geometric_winding_and_only_authored_base_alpha() -> Result<()> {
+    let mut target = OffscreenRenderer::new(240, 240)?;
+    let mut render = |alpha: u8,
+                      sign: f32,
+                      double_sided: bool,
+                      shadows: Option<DirectionalShadowPolicy>|
+     -> Result<_> {
+        let mut models = Assets::new();
+        let mut world = World::new();
+        let mut quad = plane(AlphaMode::Mask { cutoff: 0.5 })?;
+        let material = quad.materials()[0]
+            .clone()
+            .without_base_color_texture()
+            .with_double_sided(double_sided)
+            .with_normal_texture(NormalTextureBinding::new(
+                TextureBinding::new(ModelTextureIndex::new(1), 0),
+                0.0,
+            ));
+        quad.replace_material(MaterialIndex::new(0), material)?;
+        quad.replace_texture(
+            ModelTextureIndex::new(1),
+            ModelTexture::decoded_rgba8(1, 1, [128, 128, 255, alpha])?,
+        )?;
+        let quad = Model3d::new(models.insert(quad));
+        let mut wall = Model::cube(0.5)?;
+        wall.replace_material(
+            MaterialIndex::new(0),
+            Material::new().with_metallic_roughness(0.0, 1.0),
+        )?;
+        world.spawn((
+            Model3d::new(models.insert(wall)),
+            Transform3d::from_translation([0.0, 0.0, -0.1]).with_scale([3.5, 3.5, 0.2]),
+        ));
+        for x in [-0.6, 0.6] {
+            world.spawn((
+                quad,
+                Transform3d::from_translation([x, 0.45, 0.48]).with_scale([sign * 0.7, 0.6, 1.0]),
+            ));
+        }
+        let config = Game3dSceneConfig::new(3)?.with_shading(Game3dShading::Pbr);
+        let mut scene = Game3dScene::new(env!("CARGO_MANIFEST_DIR"), config)?;
+        if let Some(policy) = shadows {
+            scene.set_directional_shadow(policy);
+        }
+        let snapshot = scene.extract_snapshot(&mut world, &models, [240, 240])?;
+        Ok(target
+            .render_and_capture_rgba8(ClearColor::linear(0.0, 0.0, 0.0, 1.0), |frame| {
+                scene.draw_snapshot(frame, &models, &snapshot).unwrap();
+            })?
+            .into_pixels())
+    };
+    let far = DirectionalShadowPolicy::new(512, [3.0; 3], 0.0001, 0.0)?;
+    let reference = render(255, 1.0, true, Some(far))?;
+    let differences = |frame: &[u8]| {
+        reference
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(frame.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count()
+    };
+    assert!(differences(&render(255, 1.0, true, None)?) > 200);
+    let alpha = differences(&render(0, 1.0, true, Some(far))?);
+    let mirrored = differences(&render(255, -1.0, true, Some(far))?);
+    assert_eq!(
+        (alpha, mirrored),
+        (0, 0),
+        "normal-map alpha and negative scale"
+    );
+    assert_eq!(differences(&render(255, -1.0, false, Some(far))?), 0);
+
+    // Вложенные карты используют минимум видимости. Каждый каскад должен
+    // дать свой вклад в итоговый кадр даже при одинаковом центре.
+    let near = DirectionalShadowPolicy::new(512, [0.85, 0.85, 3.0], 0.0001, 0.0)?;
+    let detail = render(255, 1.0, true, Some(near))?;
+    let both = render(255, 1.0, true, Some(near.with_far_cascade([3.0; 3])?))?;
+    let mut near_pixels = 0;
+    let mut far_pixels = 0;
+    for ((a, b), c) in detail.iter().zip(&reference).zip(&both).step_by(4) {
+        assert_eq!(a.min(b), c);
+        near_pixels += usize::from(a < b);
+        far_pixels += usize::from(b < a);
+    }
+    assert!(near_pixels > 50 && far_pixels > 50);
+    println!("near={near_pixels} far={far_pixels} combined=57600");
+    Ok(())
+}
+
+fn verify(shadows: bool, bench: bool) -> Result<()> {
     let mut models = Assets::new();
     let mut world = geometry(&mut models)?;
     let config = Game3dSceneConfig::new(OBJECTS as usize)?.with_shading(Game3dShading::Pbr);
@@ -205,9 +302,14 @@ fn verify(shadows: bool) -> Result<()> {
     let (reverse, warm) = capture(&mut target, &models, &mut batched, &views, &[1, 0])?;
     for i in 0..2 {
         let (reference, baseline) = capture(&mut target, &models, &mut single, &views, &[i])?;
-        assert_eq!(baseline[i].draw_calls, OBJECTS);
-        assert_eq!(baseline[i].instanced_draw_calls, 0);
-        for stats in [cold[i], warm[i]] {
+        assert_eq!(baseline[i].draw.draw_calls, OBJECTS);
+        assert_eq!(baseline[i].draw.instanced_draw_calls, 0);
+        assert_eq!(
+            baseline[i].shadow.draw_calls,
+            if shadows { 2052 } else { 0 }
+        );
+        for view in [cold[i], warm[i]] {
+            let stats = view.draw;
             assert_eq!(stats.primitive_draws, OBJECTS);
             assert_eq!(stats.model_instances, OBJECTS);
             assert_eq!(stats.triangles, 513 * (12 + 2) + 4);
@@ -216,14 +318,29 @@ fn verify(shadows: bool) -> Result<()> {
             assert_eq!(stats.draw_calls, 7);
             assert_eq!(stats.instance_page_writes, 2);
             assert_eq!(stats.instance_fallback_draws, 0);
+            if shadows {
+                let depth = view.shadow;
+                assert_eq!(depth.primitive_draws, 2052);
+                assert_eq!(depth.triangles, 2 * 513 * (12 + 2));
+                assert_eq!(depth.render_passes, 6);
+                assert_eq!(depth.draw_calls, 10);
+                assert_eq!(depth.instanced_draw_calls, 8);
+                assert_eq!(depth.instanced_instances, 2050);
+                assert_eq!(depth.instance_page_writes, 3);
+                assert_eq!(depth.instance_fallback_draws, 0);
+            } else {
+                assert_eq!(view.shadow, Default::default());
+            }
         }
-        assert_eq!(warm[i].instance_buffer_allocations, 0);
-        assert_eq!(warm[i].cache_misses, 0);
+        assert_eq!(warm[i].draw.instance_buffer_allocations, 0);
+        assert_eq!(warm[i].shadow.instance_buffer_allocations, 0);
+        assert_eq!(warm[i].draw.cache_misses, 0);
         compare(&reference, &both_single, i);
         let coverage = compare(&reference, &forward, i);
         compare(&reference, &reverse, i);
         println!(
-            "view={i} reference={OBJECTS} coverage={coverage:?} {}",
+            "view={i} reference={OBJECTS}+{} coverage={coverage:?} {}",
+            baseline[i].shadow.draw_calls,
             cold[i].summary_line()
         );
     }
@@ -231,5 +348,30 @@ fn verify(shadows: bool) -> Result<()> {
         "shadows={shadows} both orders match {} RGBA8 pixels",
         2 * WIDTH * HEIGHT
     );
+    if bench {
+        let mut samples = [Vec::with_capacity(21), Vec::with_capacity(21)];
+        for i in 0..21 {
+            for mode in [i % 2, 1 - i % 2] {
+                let scene = if mode == 0 { &mut single } else { &mut batched };
+                let start = std::time::Instant::now();
+                let (pixels, stats) = capture(&mut target, &models, scene, &views, &[0, 1])?;
+                samples[mode].push(start.elapsed());
+                assert!(pixels.pixels() == forward.pixels());
+                assert!(
+                    stats
+                        .iter()
+                        .all(|view| view.draw.instance_buffer_allocations == 0
+                            && view.shadow.instance_buffer_allocations == 0)
+                );
+            }
+        }
+        for (mode, mut times) in ["single", "instanced"].into_iter().zip(samples) {
+            times.sort_unstable();
+            println!(
+                "{mode} capture+readback n=21 median={:?} p95={:?}",
+                times[10], times[19]
+            );
+        }
+    }
     Ok(())
 }

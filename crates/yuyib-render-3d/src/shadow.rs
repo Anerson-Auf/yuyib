@@ -20,23 +20,20 @@ use std::{error::Error, fmt, mem::size_of};
 use bytemuck::{Pod, Zeroable};
 use yuyib_render::{RenderFrame, Renderer, wgpu};
 
+mod instances;
+pub(crate) use instances::Caster;
+
 /// Maximum cascade layers stored in the shadow depth array.
 pub const DIRECTIONAL_SHADOW_MAX_CASCADES: u32 = 2;
 
-const SHADOW_CASTER_FACTOR_WGSL: &str = r#"
-struct ShadowDraw {
-    light_view_proj: mat4x4<f32>,
-    model: mat4x4<f32>,
-    base_color: vec4<f32>,
-    alpha_cutoff: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> draw: ShadowDraw;
+const SHADOW_CASTER_FACTOR_WGSL: &str = concat!(
+    include_str!("shadow/caster.wgsl"),
+    r#"
 struct VertexInput { @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, };
 struct VertexOutput { @builtin(position) clip_position: vec4<f32>, };
-@vertex
-fn vs_main(input: VertexInput) -> VertexOutput {
+fn transform_vertex(input: VertexInput, model: mat4x4<f32>) -> VertexOutput {
     var output: VertexOutput;
-    let world = draw.model * vec4<f32>(input.position, 1.0);
+    let world = model * vec4<f32>(input.position, 1.0);
     output.clip_position = draw.light_view_proj * world;
     return output;
 }
@@ -46,16 +43,12 @@ fn fs_main(_input: VertexOutput) {
         discard;
     }
 }
-"#;
+"#
+);
 
-const SHADOW_CASTER_TEXTURED_WGSL: &str = r#"
-struct ShadowDraw {
-    light_view_proj: mat4x4<f32>,
-    model: mat4x4<f32>,
-    base_color: vec4<f32>,
-    alpha_cutoff: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> draw: ShadowDraw;
+const SHADOW_CASTER_TEXTURED_WGSL: &str = concat!(
+    include_str!("shadow/caster.wgsl"),
+    r#"
 @group(1) @binding(0) var base_color_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_color_sampler: sampler;
 struct VertexInput {
@@ -71,23 +64,26 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) base_tex_coord: vec2<f32>,
 };
-@vertex
-fn vs_main(input: VertexInput) -> VertexOutput {
+fn transform_vertex(input: VertexInput, model: mat4x4<f32>) -> VertexOutput {
     var output: VertexOutput;
-    let world = draw.model * vec4<f32>(input.position, 1.0);
+    let world = model * vec4<f32>(input.position, 1.0);
     output.clip_position = draw.light_view_proj * world;
     output.base_tex_coord = input.base_tex_coord;
     return output;
 }
 @fragment
 fn fs_main(input: VertexOutput) {
-    let sampled = textureSample(base_color_texture, base_color_sampler, input.base_tex_coord);
-    let alpha = sampled.a * draw.base_color.a;
-    if (draw.alpha_cutoff.x >= 0.0 && alpha < draw.alpha_cutoff.x) {
+    if (draw.alpha_cutoff.x < 0.0) { return; }
+    var alpha = draw.base_color.a;
+    if (draw.alpha_cutoff.y > 0.0) {
+        alpha *= textureSample(base_color_texture, base_color_sampler, input.base_tex_coord).a;
+    }
+    if (alpha < draw.alpha_cutoff.x) {
         discard;
     }
 }
-"#;
+"#
+);
 
 /// Failure while validating a directional shadow configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -901,13 +897,12 @@ pub struct TexturedShadowCasterDraw<'a> {
     pub alpha_cutoff: f32,
 }
 
-const SHADOW_PAGE_SIZE: usize = 512;
-
 /// Depth-only caster drawer for factor and textured PBR geometry.
 pub struct DirectionalShadowCaster3d {
-    factor_pipeline: wgpu::RenderPipeline,
-    textured_pipeline: wgpu::RenderPipeline,
+    factor: instances::Pipelines,
+    textured: instances::Pipelines,
     uniforms: crate::draw_uniforms::DrawUniforms<ShadowCasterUniform>,
+    pages: std::cell::RefCell<crate::instancing::InstancePages<[f32; 16]>>,
 }
 
 impl DirectionalShadowCaster3d {
@@ -926,8 +921,7 @@ impl DirectionalShadowCaster3d {
 
     /// Clears every cascade and draws factor-only casters into each layer.
     ///
-    /// Each caster gets a distinct uniform per cascade. An empty list still
-    /// clears each depth target to the far plane.
+    /// An empty list still clears each depth target to the far plane.
     pub fn draw_casters(
         &self,
         frame: &mut RenderFrame<'_>,
@@ -949,7 +943,13 @@ impl DirectionalShadowCaster3d {
         casters: &[TexturedShadowCasterDraw<'_>],
         clear_first: bool,
     ) {
-        self.draw_cascades(frame, shadow, &[], casters, clear_first);
+        self.draw_cascades(
+            frame,
+            shadow,
+            casters.iter().copied().map(Caster::from),
+            clear_first,
+            true,
+        );
     }
 
     /// Clears each cascade once, then draws factor + textured casters.
@@ -960,185 +960,44 @@ impl DirectionalShadowCaster3d {
         factor: &[FactorShadowCasterDraw<'_>],
         textured: &[TexturedShadowCasterDraw<'_>],
     ) {
-        self.draw_cascades(frame, shadow, factor, textured, true);
+        self.draw_opaque_casters_with_stats(frame, shadow, factor, textured, true);
     }
 
-    fn draw_cascades(
+    /// Рисует все каскады с очисткой и возвращает счётчики проходов глубины.
+    /// При `instancing = false` каждый примитив имеет отдельную команду.
+    /// Запись матриц общая для каскадов, число команд учитывает каждый каскад.
+    pub fn draw_opaque_casters_with_stats(
         &self,
         frame: &mut RenderFrame<'_>,
         shadow: &GpuDirectionalShadow,
         factor: &[FactorShadowCasterDraw<'_>],
         textured: &[TexturedShadowCasterDraw<'_>],
-        clear_first: bool,
-    ) {
-        let capacity = factor
-            .len()
-            .saturating_add(textured.len())
-            .min(SHADOW_PAGE_SIZE);
-        let mut draws = Vec::with_capacity(capacity);
-        let mut data = Vec::with_capacity(capacity);
-        for cascade in 0..shadow.cascade_count() {
-            let depth_view = shadow.cascade_depth_view(cascade);
-            let light = shadow.light_view_proj_cascade(cascade);
-            if capacity == 0 && clear_first {
-                frame.with_depth_only_pass(depth_view, wgpu::LoadOp::Clear(1.0), |_| {});
-            }
-            let mut sources = factor
-                .iter()
-                .copied()
-                .map(CasterDraw::Factor)
-                .chain(textured.iter().copied().map(CasterDraw::Textured));
-            let mut clear = clear_first;
-            loop {
-                draws.clear();
-                draws.extend(sources.by_ref().take(SHADOW_PAGE_SIZE));
-                if draws.is_empty() {
-                    break;
-                }
-                data.clear();
-                data.extend(draws.iter().map(|draw| draw.uniform(light)));
-                let load = if clear {
-                    wgpu::LoadOp::Clear(1.0)
-                } else {
-                    wgpu::LoadOp::Load
-                };
-                self.uniforms.record_page(frame, &data, |frame, batch| {
-                    frame.with_depth_only_pass(depth_view, load, |pass| {
-                        for (i, draw) in draws.iter().enumerate() {
-                            let (group, offset) = batch.binding(i);
-                            let (vertex, indices, count) = match draw {
-                                CasterDraw::Factor(item) => {
-                                    pass.set_pipeline(&self.factor_pipeline);
-                                    let mesh = &item.mesh.0;
-                                    (&mesh.vertex_buffer, &mesh.index_buffer, mesh.index_count)
-                                }
-                                CasterDraw::Textured(item) => {
-                                    pass.set_pipeline(&self.textured_pipeline);
-                                    pass.set_bind_group(1, item.material.bind_group(), &[]);
-                                    (
-                                        &item.mesh.vertex_buffer,
-                                        &item.mesh.index_buffer,
-                                        item.mesh.index_count,
-                                    )
-                                }
-                            };
-                            pass.set_bind_group(0, group, &[offset]);
-                            pass.set_vertex_buffer(0, vertex.slice(..));
-                            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                            pass.draw_indexed(0..count, 0, 0..1);
-                        }
-                    });
-                });
-                clear = false;
-            }
-        }
+        instancing: bool,
+    ) -> crate::SceneDrawStats {
+        let casters = factor
+            .iter()
+            .copied()
+            .map(Caster::from)
+            .chain(textured.iter().copied().map(Caster::from));
+        self.draw_cascades(frame, shadow, casters, true, instancing)
     }
 
     fn create(device: &wgpu::Device, depth_format: wgpu::TextureFormat) -> Self {
-        let factor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib directional shadow caster factor WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADOW_CASTER_FACTOR_WGSL.into()),
-        });
-        let textured_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib directional shadow caster textured WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADOW_CASTER_TEXTURED_WGSL.into()),
-        });
         let draw_layout = crate::dynamic_uniform_layout(
             device,
             "yuyib shadow caster draw layout",
             wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
             size_of::<ShadowCasterUniform>() as u64,
         );
-        let material_layout = textured_pbr_material_layout(device);
-        let factor_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuyib shadow caster factor pipeline layout"),
-            bind_group_layouts: &[Some(&draw_layout)],
-            immediate_size: 0,
-        });
-        let textured_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("yuyib shadow caster textured pipeline layout"),
-                bind_group_layouts: &[Some(&draw_layout), Some(&material_layout)],
-                immediate_size: 0,
-            });
-        let depth_stencil = wgpu::DepthStencilState {
-            format: depth_format,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 1.5,
-                clamp: 0.0,
-            },
-        };
-        let make_pipeline =
-            |label, layout, shader, buffers| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(layout),
-                    vertex: wgpu::VertexState {
-                        module: shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &[Some(buffers)],
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: Some(wgpu::Face::Back),
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(depth_stencil.clone()),
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &[],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        let factor_pipeline = make_pipeline(
-            "yuyib shadow caster factor",
-            &factor_pipeline_layout,
-            &factor_shader,
-            LIT_VERTEX_LAYOUT,
-        );
-        let textured_pipeline = make_pipeline(
-            "yuyib shadow caster textured",
-            &textured_pipeline_layout,
-            &textured_shader,
-            TEXTURED_PBR_VERTEX_LAYOUT,
-        );
-        let uniforms =
-            crate::draw_uniforms::DrawUniforms::new(device, &draw_layout, SHADOW_PAGE_SIZE);
         Self {
-            factor_pipeline,
-            textured_pipeline,
-            uniforms,
-        }
-    }
-}
-
-enum CasterDraw<'a> {
-    Factor(FactorShadowCasterDraw<'a>),
-    Textured(TexturedShadowCasterDraw<'a>),
-}
-
-impl CasterDraw<'_> {
-    fn uniform(&self, light_view_proj: [f32; 16]) -> ShadowCasterUniform {
-        let (model, base_color, cutoff) = match self {
-            Self::Factor(item) => (item.model_matrix, item.base_color, item.alpha_cutoff),
-            Self::Textured(item) => (item.model_matrix, item.base_color, item.alpha_cutoff),
-        };
-        ShadowCasterUniform {
-            light_view_proj,
-            model,
-            base_color,
-            alpha_cutoff: [cutoff, 0.0, 0.0, 0.0],
+            factor: instances::Pipelines::new(device, depth_format, &draw_layout, false),
+            textured: instances::Pipelines::new(device, depth_format, &draw_layout, true),
+            uniforms: crate::draw_uniforms::DrawUniforms::new(
+                device,
+                &draw_layout,
+                crate::instancing::PAGE,
+            ),
+            pages: std::cell::RefCell::default(),
         }
     }
 }
@@ -1482,9 +1341,14 @@ fn both_casters_reach_both_shadow_cascades() {
         });
         // The last draw starts a second page. It must load the previous depth,
         // and must keep the original model and light matrix for each cascade.
-        let mut casters = vec![draws[0]; SHADOW_PAGE_SIZE];
+        let mut casters = vec![draws[0]; crate::instancing::PAGE];
         casters.push(draws[1]);
-        DirectionalShadowCaster3d::new_for_frame(frame).draw_casters(frame, &shadow, &casters);
+        let caster = DirectionalShadowCaster3d::new_for_frame(frame);
+        let stats = caster.draw_opaque_casters_with_stats(frame, &shadow, &casters, &[], true);
+        assert_eq!(stats.draw_calls, 4);
+        assert_eq!(stats.instanced_draw_calls, 2);
+        assert_eq!(stats.instance_page_writes, 1);
+        assert_eq!(stats.primitive_draws, 1026);
         saved = Some(shadow);
     });
     let shadow = saved.unwrap();

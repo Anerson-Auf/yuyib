@@ -649,6 +649,10 @@ pub struct GpuTexturedPbrMaterial {
 }
 
 impl GpuTexturedPbrMaterial {
+    pub(crate) const fn has_base_color(&self) -> bool {
+        self.texture_presence.bits() & 1 != 0
+    }
+
     /// Material bind group (base/normal/MR/emissive texture pairs).
     #[must_use]
     pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {

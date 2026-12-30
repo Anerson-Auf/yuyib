@@ -848,6 +848,7 @@ impl Game3dScene {
         }
         let scene_extracted = &snapshot.world;
         let overlay_extracted = &snapshot.overlays;
+        let mut shadow = SceneDrawStats::default();
         let draw = match snapshot.lighting {
             SnapshotLighting::Unlit => {
                 let renderer = self.unlit.get_or_insert_with(|| {
@@ -906,7 +907,7 @@ impl Game3dScene {
                     renderer.shadow_policy = Some(policy);
                     renderer.directional_shadow = None;
                 }
-                let mut draw = renderer.draw_for_frame(
+                let (mut draw, shadow_stats) = renderer.draw_for_frame(
                     frame,
                     camera,
                     lighting,
@@ -914,8 +915,9 @@ impl Game3dScene {
                     scene_extracted,
                     snapshot.casters.as_ref().map(|(_, geometry)| geometry),
                 )?;
+                shadow = shadow_stats;
                 if !overlay_extracted.is_empty() {
-                    let overlay = renderer.draw_for_frame(
+                    let (overlay, _) = renderer.draw_for_frame(
                         frame,
                         camera,
                         lighting,
@@ -954,6 +956,7 @@ impl Game3dScene {
             frustum: snapshot.frustum,
             mesh_frustum: snapshot.mesh_frustum,
             draw,
+            shadow,
         })
     }
 
@@ -1052,6 +1055,8 @@ pub struct Game3dSceneStats {
     pub mesh_frustum: MeshFrustumCullingStats3d,
     /// Lower-level GPU/cache counters.
     pub draw: SceneDrawStats,
+    /// Проходы глубины направленного света по всем каскадам. Считаются отдельно от цвета.
+    pub shadow: SceneDrawStats,
 }
 
 impl Game3dSceneStats {
@@ -1059,7 +1064,7 @@ impl Game3dSceneStats {
     #[must_use]
     pub fn summary_line(&self) -> String {
         format!(
-            "shading={:?} visible={}/{} culled={} lights={} {} mesh_visible={}",
+            "shading={:?} visible={}/{} culled={} lights={} {} mesh_visible={} shadow_draws={} shadow_passes={} shadow_instances={}",
             self.shading,
             self.frustum.visible_draws,
             self.frustum.input_draws,
@@ -1067,6 +1072,9 @@ impl Game3dSceneStats {
             self.directional_lights,
             self.draw.summary_line(),
             self.mesh_frustum.visible_meshes,
+            self.shadow.draw_calls,
+            self.shadow.render_passes,
+            self.shadow.instanced_instances,
         )
     }
 }
@@ -1606,7 +1614,7 @@ impl PbrSceneRenderer {
         models: &Assets<Model>,
         scene: &yuyib_game_3d::ExtractedModels,
         shadow_casters: Option<&yuyib_game_3d::ExtractedModels>,
-    ) -> Result<SceneDrawStats, PbrSceneRenderError> {
+    ) -> Result<(SceneDrawStats, SceneDrawStats), PbrSceneRenderError> {
         let mut stats = SceneDrawStats::default();
         self.ensure_models_uploaded(frame, models, scene, &mut stats)?;
         if let Some(casters) = shadow_casters {
@@ -1630,6 +1638,7 @@ impl PbrSceneRenderer {
         // pops when a caster leaves the view while its receivers stay visible.
         // GPU ortho still clips outside the shadow map; do not CPU-coverage-filter
         // by translation alone (that previously dropped large glTF meshes).
+        let mut shadow_stats = SceneDrawStats::default();
         if let Some(casters) = shadow_casters {
             let mut factor_casters = Vec::new();
             let mut textured_casters = Vec::new();
@@ -1643,7 +1652,7 @@ impl PbrSceneRenderer {
                 &mut transparent_ignored,
                 &mut caster_stats,
             )?;
-            self.prepare_directional_shadow(
+            shadow_stats = self.prepare_directional_shadow(
                 frame,
                 camera,
                 lighting,
@@ -1736,7 +1745,7 @@ impl PbrSceneRenderer {
                 u64::from(draw_stats.transient_uniform_buffer_allocations);
             stats.render_passes += 1;
         }
-        Ok(stats)
+        Ok((stats, shadow_stats))
     }
 
     fn ensure_models_uploaded(
@@ -1850,10 +1859,10 @@ impl PbrSceneRenderer {
         lighting: PbrLighting3d,
         factor_opaque: &[FactorPbrRequest],
         textured_opaque: &[TexturedPbrRequest],
-    ) -> Result<(), PbrSceneRenderError> {
+    ) -> Result<SceneDrawStats, PbrSceneRenderError> {
         let Some(policy) = self.shadow_policy else {
             self.directional_shadow = None;
-            return Ok(());
+            return Ok(SceneDrawStats::default());
         };
         let config = policy
             .config_for_camera(camera)
@@ -1874,41 +1883,44 @@ impl PbrSceneRenderer {
                 .map_err(PbrSceneRenderError::Shadow)?;
         }
         let Some(shadow) = self.directional_shadow.as_ref() else {
-            return Ok(());
+            return Ok(SceneDrawStats::default());
         };
 
-        // Draw every opaque submitted for shading. MASK cutoffs discard in the
-        // caster fragment stage. GPU ortho clips outside the map — avoid CPU
-        // coverage filters that drop large glTF meshes by translation alone.
-        let mut factor_casters = Vec::with_capacity(factor_opaque.len());
+        // Вне поля зрения остаются объекты, отбрасывающие тень в кадр.
+        let mut casters = Vec::with_capacity(factor_opaque.len() + textured_opaque.len());
         for request in factor_opaque {
-            let (mesh, material, _) = self.resolve_factor_draw(request)?;
-            factor_casters.push(crate::FactorShadowCasterDraw {
+            let (mesh, material, double_sided) = self.resolve_factor_draw(request)?;
+            let caster = crate::FactorShadowCasterDraw {
                 mesh,
                 model_matrix: request.model_matrix,
                 base_color: material.base_color(),
                 alpha_cutoff: material.alpha_mode().shader_cutoff(),
-            });
+            };
+            casters.push(
+                crate::shadow::Caster::from(caster).for_scene(request.render_order, double_sided),
+            );
         }
-
-        let mut textured_casters = Vec::with_capacity(textured_opaque.len());
         for request in textured_opaque {
             let draw = self.resolve_textured_draw(request)?;
-            textured_casters.push(crate::TexturedShadowCasterDraw {
+            let caster = crate::TexturedShadowCasterDraw {
                 mesh: draw.mesh,
                 material: draw.binding,
                 model_matrix: request.model_matrix,
                 base_color: draw.material.base_color(),
                 alpha_cutoff: draw.material.alpha_mode().shader_cutoff(),
-            });
+            };
+            casters.push(
+                crate::shadow::Caster::from(caster)
+                    .for_scene(request.render_order, draw.double_sided),
+            );
         }
-        self.shadow_caster.draw_opaque_casters(
+        Ok(self.shadow_caster.draw_cascades(
             frame,
             shadow,
-            &factor_casters,
-            &textured_casters,
-        );
-        Ok(())
+            casters.into_iter(),
+            true,
+            self.instancing,
+        ))
     }
 
     fn resolve_factor_draw(
