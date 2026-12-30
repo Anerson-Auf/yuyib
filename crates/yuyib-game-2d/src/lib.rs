@@ -11,6 +11,7 @@
 //! [`TileLevels2d::with_saves`] сохраняет отличия от исходных карт между запусками.
 //! Формат блока и бюджеты загрузки описаны в [`TileSaveLimits2d`].
 //! [`TileNavGrid2d`] учитывает правки этажей и временные препятствия при поиске пути.
+//! [`Game2dScene::render_lit`] освещает мир с тенями от стен активного этажа.
 //! С фичей `rapier2d` компонент `TileRapier2d` синхронизирует стены активного этажа
 //! с работающим миром. Пример `rapier_tiles_2d` проверяет движение и отмену правок.
 //! [`Game2dScene::bind_texture_array`] объединяет соседние тайлы и спрайты из разных
@@ -64,6 +65,7 @@ pub use batch::{
     SpriteBatch2d, SpriteBatch2dConfig, SpriteBatch2dConfigError, SpriteBatch2dError,
     SpriteBatch2dStats, SpriteInstance2d,
 };
+pub use cache::shadows::{TileShadowLimits2d, TileShadowStats2d};
 pub use cache::{
     TileCacheError2d, TileCacheLimits2d, TileCacheStats2d, TileQueryCache2d,
     extract_tile_collisions_in_2d,
@@ -81,8 +83,8 @@ pub use nav::{
 pub use rapier_tiles::{TileRapier2d, TileRapierError2d, TileRapierLimits2d, TileRapierSync2d};
 pub use scene::{
     DrawBudget2d, Game2dScene, Game2dSceneConfig, Game2dSceneConfigError, Game2dSceneError,
-    Game2dSceneStats, SceneSnapshot2d, TextureArrayBindError2d, TextureCacheConfig2d,
-    TextureQueueError2d,
+    Game2dSceneStats, LitSceneError2d, LitSceneSnapshot2d, LitSceneStats2d, SceneSnapshot2d,
+    TextureArrayBindError2d, TextureCacheConfig2d, TextureQueueError2d,
 };
 pub use vector::{
     Decal2d, ExtractedVectorShapes2d, Layer2d, Particle2d, ParticleEmitter2d, VectorShape2d,

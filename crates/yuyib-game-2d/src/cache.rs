@@ -9,6 +9,8 @@ use crate::{
 };
 
 mod collision;
+pub(crate) mod rectangles;
+pub(crate) mod shadows;
 pub use collision::extract_tile_collisions_in_2d;
 pub(super) use collision::{all_collisions, movement_candidates};
 
@@ -205,6 +207,8 @@ impl Versions {
 /// сам. Для нескольких правок подряд передавайте каждую в [`Self::apply_changes`].
 /// При пропуске правок или смене карты следующий запрос заново читает обе сетки.
 /// Индекс не хранит текстуры, спрайты или копию истории.
+/// Для [`crate::Game2dScene::render_lit`] он по запросу собирает стены из масок
+/// столкновений. Лимиты и порядок обновления описаны в [`crate::LitSceneSnapshot2d`].
 ///
 /// По умолчанию до 16 777 216 клеток и 65 536 блоков на карту, до 16 384
 /// блоков на запрос. Бюджеты вывода задаёт вызывающий код.
@@ -244,6 +248,7 @@ pub struct TileQueryCache2d {
     versions: Option<Versions>,
     columns: usize,
     chunks: Vec<Chunk>,
+    shadows: shadows::ShadowCache,
 }
 
 impl TileQueryCache2d {
@@ -317,6 +322,7 @@ impl TileQueryCache2d {
         }
         self.columns = columns;
         self.chunks = chunks;
+        self.shadows = shadows::ShadowCache::default();
         self.versions = Some(Versions {
             tiles: Arc::clone(&map.cell_version),
             solid: collision.map(|mask| Arc::clone(&mask.cell_version)),
@@ -351,6 +357,9 @@ impl TileQueryCache2d {
             let [x, y] = change.cell;
             let block = (y / SIDE) as usize * self.columns + (x / SIDE) as usize;
             self.chunks[block].set(change.cell, change.after.tile.is_some(), change.after.solid);
+            if change.before.solid != change.after.solid {
+                self.shadows.invalidate(block);
+            }
         }
         versions.tiles = Arc::clone(&changes.current);
         versions.solid = Some(Arc::clone(&changes.current));

@@ -16,6 +16,8 @@ use crate::{
     step_kinematic_sprite_controller_2d, step_tile_map_animations_2d,
 };
 
+mod tile_shadows;
+
 const FLOOR: TileStamp2d = TileStamp2d::filled(0, false);
 const WALL: TileStamp2d = TileStamp2d::filled(1, true);
 const HIDDEN: TileStamp2d = TileStamp2d {

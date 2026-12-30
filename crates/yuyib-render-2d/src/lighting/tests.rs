@@ -438,7 +438,7 @@ fn offscreen_high_mask_bits_and_limits_do_not_leak_between_calls() {
                 r.draw(frame, camera, identity).unwrap(),
                 LightingStats2d::default()
             );
-            assert!(r.buffers.is_empty());
+            assert!(r.passes.buffers.is_empty());
             let stats = r.draw(frame, camera, all).unwrap();
             assert_eq!(stats.visible_lights, 128);
             assert_eq!(stats.uploaded_bytes, 32 + 128 * 32 + 2 * 16);
@@ -540,4 +540,46 @@ fn offscreen_independent_devices_reject_foreign_lighting_before_uploads() {
         })
         .unwrap();
     expect_pixel(&capture, 2, 2, [128, 128, 128, 255]);
+}
+
+#[test]
+fn shadow_queries_use_the_same_absolute_clip_and_projection_as_the_pass() {
+    let camera = Camera2d::new([-20.0, -30.0], 2.0);
+    let viewport = RenderViewport::new(120, 60, 64, 64).unwrap();
+    // Левый верхний угол клипа точно совпадает с центром камеры.
+    let lights = [
+        PointLight2d::new([-25.0, -30.0], 5.0, [1.0; 3]),
+        PointLight2d::new([-20.0, -30.0], 8.0, [0.0; 3]),
+        PointLight2d::new([-25.0, -30.0], 20.0, [1.0; 3]),
+        PointLight2d::new([-19.0, -28.0], 8.0, [1.0; 3]),
+    ];
+    let walls = [ShadowRect2d::new([-19.0, -28.0], [1.0; 2])];
+    let mut input = Lighting2d::new([0.0; 3], &lights, &walls);
+    input.clip = Some(SpriteClipRect2d::new(152, 92, 16, 16));
+    let queries = input.shadow_queries(camera, viewport).unwrap();
+    let snapshot = input.prepare(camera, viewport).unwrap().unwrap();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(snapshot.stats().visible_lights, 1);
+    assert_eq!(snapshot.stats().shadow_pairs, 1);
+    let q = queries[0];
+    let (near, far) = q.bounds();
+    assert_eq!(near, [-25.0, -30.0]);
+    assert!((-12.0..-11.99).contains(&far[0]) && (-22.0..-21.99).contains(&far[1]));
+    assert!(q.intersects(ShadowRect2d::new([-24.0, -31.0], [1.0; 2])));
+    assert!(!q.intersects(ShadowRect2d::new([-25.0, -24.0], [1.0; 2])));
+    assert!(!q.intersects_bounds([f32::NAN; 2], [0.0; 2]));
+    assert!(!q.intersects_bounds([-15.0, -26.0], [-16.0, -24.0]));
+
+    input.budget.max_pixel_tests = 255;
+    assert!(matches!(
+        input.shadow_queries(camera, viewport),
+        Err(LightingError2d::BudgetExceeded {
+            resource: "pixel tests",
+            required: 256,
+            limit: 255
+        })
+    ));
+    input.clip = Some(SpriteClipRect2d::new(0, 0, 32, 32));
+    assert!(input.shadow_queries(camera, viewport).unwrap().is_empty());
+    assert!(input.prepare(camera, viewport).unwrap().is_none());
 }

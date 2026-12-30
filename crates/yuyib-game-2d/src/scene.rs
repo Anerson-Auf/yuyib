@@ -21,6 +21,9 @@ use crate::{
     extract_view_sprites, extract_view_tiles,
 };
 
+mod lighting;
+pub use lighting::{LitSceneError2d, LitSceneSnapshot2d, LitSceneStats2d};
+
 /// Bounded GPU residency and per-frame upload policy for a [`Game2dScene`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextureCacheConfig2d {
@@ -209,6 +212,8 @@ pub struct Game2dScene {
     config: Game2dSceneConfig,
     mask: ViewMask,
     renderer: Option<SpriteRenderer>,
+    light_renderer: Option<Box<yuyib_render_2d::LightRenderer2d>>,
+    shadow_limits: crate::TileShadowLimits2d,
     resident: HashMap<TextureHandle, GpuSpriteTexture>,
     array_aliases: HashMap<TextureHandle, TextureHandle>,
     pending: VecDeque<PendingTexture>,
@@ -252,6 +257,8 @@ impl Game2dScene {
             config,
             mask: ViewMask::ALL,
             renderer: None,
+            light_renderer: None,
+            shadow_limits: crate::TileShadowLimits2d::default(),
             resident: HashMap::new(),
             array_aliases: HashMap::new(),
             pending: VecDeque::new(),
@@ -482,6 +489,15 @@ impl Game2dScene {
         frame: &mut RenderFrame<'_>,
         snapshot: &SceneSnapshot2d,
     ) -> Result<Game2dSceneStats, Game2dSceneError> {
+        self.submit_snapshot(frame, snapshot, false)
+    }
+
+    fn submit_snapshot(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        snapshot: &SceneSnapshot2d,
+        require_complete: bool,
+    ) -> Result<Game2dSceneStats, Game2dSceneError> {
         if snapshot.size != frame.draw_size()
             || snapshot.sprites > self.config.draw_budget.sprites
             || snapshot.tiles > self.config.draw_budget.tiles
@@ -494,7 +510,13 @@ impl Game2dScene {
         let mut stats = self.upload_pending(frame)?;
         stats.visible_sprites = snapshot.sprites;
         stats.visible_tiles = snapshot.tiles;
-        self.draw_batches(frame, snapshot.camera, &snapshot.draws, &mut stats)?;
+        self.draw_batches(
+            frame,
+            snapshot.camera,
+            &snapshot.draws,
+            &mut stats,
+            require_complete,
+        )?;
         Ok(stats)
     }
 
@@ -550,6 +572,7 @@ impl Game2dScene {
         camera: Camera2d,
         draws: &[SpriteDraw],
         stats: &mut Game2dSceneStats,
+        require_complete: bool,
     ) -> Result<(), Game2dSceneError> {
         let mut jobs = Vec::new();
         let mut start = 0;
@@ -568,7 +591,10 @@ impl Game2dScene {
             start += batch.len();
             jobs.push((texture, batch));
         }
-        if jobs.is_empty() {
+        if jobs.is_empty()
+            || (require_complete
+                && (stats.missing_texture_draws > 0 || stats.budget_limited_draws > 0))
+        {
             return Ok(());
         }
         let renderer = self

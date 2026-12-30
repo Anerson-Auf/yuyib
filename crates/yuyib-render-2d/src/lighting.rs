@@ -7,6 +7,9 @@ use yuyib_render::{RenderFrame, RenderViewport, wgpu};
 
 use crate::{Camera2d, FrameDevice2d, SpriteClipRect2d, SpriteRenderError};
 
+mod query;
+pub use query::ShadowQuery2d;
+
 #[cfg(test)]
 mod tests;
 
@@ -123,6 +126,28 @@ impl<'a> Lighting2d<'a> {
         }
     }
 
+    /// Готовит независимый снимок на CPU для [`LightRenderer2d::draw_snapshot`].
+    /// Белый фон и пустой клип возвращают `None` без светового прохода.
+    ///
+    /// # Errors
+    /// Проверяет проекцию, входные данные и все бюджеты прохода до загрузки на GPU.
+    pub fn prepare(
+        self,
+        camera: Camera2d,
+        viewport: RenderViewport,
+    ) -> Result<Option<LightingSnapshot2d>, LightingError2d> {
+        let mut data = PreparedLights::new();
+        let Some((clip, stats)) = data.prepare(camera, viewport, self)? else {
+            return Ok(None);
+        };
+        Ok(Some(LightingSnapshot2d {
+            viewport,
+            clip,
+            stats,
+            data: Box::new(data),
+        }))
+    }
+
     fn validate(&self) -> Result<(), LightingError2d> {
         let limits = LightingBudget2d::MAX;
         check(
@@ -186,7 +211,7 @@ pub enum LightingError2d {
     InvalidLight(usize),
     /// The rectangle is empty, inverted or has non-finite bounds.
     InvalidOccluder(usize),
-    /// The renderer belongs to a different device or target format.
+    /// The device, target format or snapshot viewport does not match.
     IncompatibleFrame,
     /// A per-call or per-frame work limit would be exceeded.
     BudgetExceeded {
@@ -207,7 +232,7 @@ impl fmt::Display for LightingError2d {
             Self::InvalidLight(i) => write!(f, "invalid 2D point light at index {i}"),
             Self::InvalidOccluder(i) => write!(f, "invalid 2D shadow rectangle at index {i}"),
             Self::IncompatibleFrame => {
-                f.write_str("incompatible 2D lighting device or colour target")
+                f.write_str("incompatible 2D lighting device, colour target or viewport")
             }
             Self::BudgetExceeded {
                 resource,
@@ -254,6 +279,22 @@ struct Scene {
     lights: [GpuLight; MAX_LIGHTS],
 }
 
+/// Снимок для фиксированной области цели. Не хранит ссылок на мир, свет или устройство.
+pub struct LightingSnapshot2d {
+    viewport: RenderViewport,
+    clip: RenderViewport,
+    stats: LightingStats2d,
+    data: Box<PreparedLights>,
+}
+
+impl LightingSnapshot2d {
+    /// Число источников, пар и тестов. До отрисовки число вызовов и байтов равно нулю.
+    #[must_use]
+    pub const fn stats(&self) -> LightingStats2d {
+        self.stats
+    }
+}
+
 struct PreparedLights {
     scene: Scene,
     cells: Vec<[u32; 4]>,
@@ -269,84 +310,50 @@ impl PreparedLights {
         }
     }
 
-    // The mask and pair counts have hard limits. Projected f32 values are
-    // checked below, and the identity and zero colour fast paths must be exact.
-    #[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
+    // The mask and pair counts have hard limits.
+    #[allow(clippy::cast_possible_truncation)]
     fn prepare(
         &mut self,
         camera: Camera2d,
         viewport: RenderViewport,
         input: Lighting2d<'_>,
     ) -> Result<Option<(RenderViewport, LightingStats2d)>, LightingError2d> {
-        camera
-            .projection([viewport.width(), viewport.height()])
-            .map_err(LightingError2d::Camera)?;
-        input.validate()?;
-        let clip = match input.clip {
-            Some(rect) => match rect.intersect(viewport) {
-                Some(clip) => clip,
-                None => return Ok(None),
-            },
-            None => viewport,
-        };
-        if input.ambient == [1.0; 3] {
+        let Some(view) = query::Projection::new(camera, viewport, input)? else {
             return Ok(None);
-        }
-        let columns = clip.width().div_ceil(CELL);
-        let rows = clip.height().div_ceil(CELL);
-        let cells = u64::from(columns) * u64::from(rows);
-        check("screen cells", cells, MAX_CELLS)?;
+        };
+        let clip = view.clip;
+        let columns = view.columns;
         let mut stats = LightingStats2d {
-            pixel_tests: u64::from(clip.width()) * u64::from(clip.height()),
+            pixel_tests: view.pixels,
             ..Default::default()
         };
-        let work_limit = input
-            .budget
-            .max_pixel_tests
-            .min(LightingBudget2d::MAX.max_pixel_tests);
         let pair_limit = input
             .budget
             .max_shadow_pairs
             .min(LightingBudget2d::MAX.max_shadow_pairs);
-        check("pixel tests", stats.pixel_tests, work_limit)?;
         self.cells.clear();
         self.walls.clear();
         self.scene.ambient[..3].copy_from_slice(&input.ambient);
         self.scene.origin = [clip.x(), clip.y()];
         self.scene.columns = columns;
 
-        // Keep the shader's coordinate system fixed as the scissor moves.
-        // Only the cell grid uses coordinates relative to the clip.
-        let offset = [
-            f64::from(viewport.x()) + f64::from(viewport.width()) * 0.5,
-            f64::from(viewport.y()) + f64::from(viewport.height()) * 0.5,
-        ];
-        let zoom = f64::from(camera.pixels_per_unit);
-        for (index, light) in input.lights.iter().enumerate() {
-            let center = std::array::from_fn(|axis| {
-                let delta = f64::from(light.position[axis]) - f64::from(camera.position[axis]);
-                (delta * zoom + offset[axis]) as f32
-            });
-            let radius = light.radius * camera.pixels_per_unit;
-            if !radius.is_normal() || !center.into_iter().all(f32::is_finite) {
-                return Err(LightingError2d::InvalidLight(index));
-            }
-            let Some([x0, y0, x1, y1]) = covered_cells(center, radius, clip) else {
+        for (index, &light) in input.lights.iter().enumerate() {
+            let Some(projected) = view.project(index, light, input.occluders)? else {
                 continue;
             };
-            if light.color == [0.0; 3]
-                || input
-                    .occluders
-                    .iter()
-                    .any(|wall| wall.contains(light.position))
-            {
-                continue;
-            }
+            let query = projected.query(light, clip);
+            let query::Projected {
+                center,
+                radius,
+                cells: [x0, y0, x1, y1],
+            } = projected;
 
             let first = self.walls.len() as u32;
             for wall in input.occluders {
-                // An offscreen wall can stand between an offscreen light and a visible receiver.
-                if let Some(bounds) = wall.relative_bounds(*light) {
+                // Общий список может содержать стену, нужную только другой лампе.
+                if let Some(bounds) = light.relative_bounds(wall.origin, wall.far())
+                    && query.intersects_projected(bounds)
+                {
                     check(
                         "shadow pairs",
                         self.walls.len() as u64 + 1,
@@ -358,7 +365,7 @@ impl PreparedLights {
             let end = self.walls.len() as u32;
             let pixels = u64::from((x1 - x0) * (y1 - y0)) * u64::from(CELL * CELL);
             stats.pixel_tests += pixels * u64::from(1 + end - first);
-            check("pixel tests", stats.pixel_tests, work_limit)?;
+            check("pixel tests", stats.pixel_tests, view.work_limit)?;
 
             let slot = stats.visible_lights as usize;
             self.scene.lights[slot] = GpuLight {
@@ -369,7 +376,7 @@ impl PreparedLights {
                 radius,
             };
             if slot == 0 {
-                self.cells.resize(cells as usize, [0; 4]);
+                self.cells.resize(view.cells, [0; 4]);
             }
             for y in y0..y1 {
                 for x in x0..x1 {
@@ -405,19 +412,25 @@ fn covered_cells(center: [f32; 2], radius: f32, clip: RenderViewport) -> Option<
 }
 
 impl ShadowRect2d {
+    fn far(self) -> [f32; 2] {
+        std::array::from_fn(|i| self.origin[i] + self.size[i])
+    }
+
     fn contains(self, point: [f32; 2]) -> bool {
         (0..2).all(|axis| {
             (self.origin[axis]..=self.origin[axis] + self.size[axis]).contains(&point[axis])
         })
     }
+}
 
+impl PointLight2d {
     #[allow(clippy::cast_possible_truncation)] // Only normalized bounds in [-1, 1] enter the GPU buffer.
-    fn relative_bounds(self, light: PointLight2d) -> Option<[f32; 4]> {
+    fn relative_bounds(self, min: [f32; 2], max: [f32; 2]) -> Option<[f32; 4]> {
         // Light-local coordinates keep the segment test well conditioned far from the origin.
         let axis = |i: usize| {
-            let near = f64::from(self.origin[i]) - f64::from(light.position[i]);
-            let far = f64::from(self.origin[i] + self.size[i]) - f64::from(light.position[i]);
-            let r = f64::from(light.radius);
+            let near = f64::from(min[i]) - f64::from(self.position[i]);
+            let far = f64::from(max[i]) - f64::from(self.position[i]);
+            let r = f64::from(self.radius);
             [(near / r).max(-1.0), (far / r).min(1.0)]
         };
         let [left, right] = axis(0);
@@ -525,9 +538,13 @@ impl Buffers {
 pub struct LightRenderer2d {
     owner: FrameDevice2d,
     format: wgpu::TextureFormat,
+    data: PreparedLights,
+    passes: Passes,
+}
+
+struct Passes {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    data: PreparedLights,
     buffers: Vec<Buffers>,
     serial: Option<u64>,
     next: usize,
@@ -581,12 +598,14 @@ impl LightRenderer2d {
         Self {
             owner: FrameDevice2d::new(frame),
             format,
-            pipeline,
-            layout,
             data: PreparedLights::new(),
-            buffers: Vec::new(),
-            serial: None,
-            next: 0,
+            passes: Passes {
+                pipeline,
+                layout,
+                buffers: Vec::new(),
+                serial: None,
+                next: 0,
+            },
         }
     }
 
@@ -610,16 +629,68 @@ impl LightRenderer2d {
         if !self.owner.accepts(frame) || frame.surface_format() != self.format {
             return Err(LightingError2d::IncompatibleFrame);
         }
-        let Some((clip, mut stats)) = self.data.prepare(camera, frame.viewport(), lighting)? else {
+        let Some((clip, stats)) = self.data.prepare(camera, frame.viewport(), lighting)? else {
             return Ok(LightingStats2d::default());
         };
+        self.passes.check_slot(frame)?;
+        Ok(self.passes.record(frame, clip, stats, &self.data))
+    }
+
+    /// Проверяет возможность отрисовки перед записью спрайтов в тот же кадр.
+    ///
+    /// # Errors
+    /// Отклоняет другое устройство, формат, смещение или размер вида и 17-й проход.
+    pub fn check_snapshot(
+        &self,
+        frame: &RenderFrame<'_>,
+        snapshot: &LightingSnapshot2d,
+    ) -> Result<(), LightingError2d> {
+        if !self.owner.accepts(frame)
+            || frame.surface_format() != self.format
+            || snapshot.viewport != frame.viewport()
+        {
+            return Err(LightingError2d::IncompatibleFrame);
+        }
+        self.passes.check_slot(frame)
+    }
+
+    /// Освещает уже нарисованный мир по подготовленному снимку.
+    ///
+    /// # Errors
+    /// Возвращает ошибку [`Self::check_snapshot`] до записи команд.
+    pub fn draw_snapshot(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        snapshot: &LightingSnapshot2d,
+    ) -> Result<LightingStats2d, LightingError2d> {
+        self.check_snapshot(frame, snapshot)?;
+        Ok(self
+            .passes
+            .record(frame, snapshot.clip, snapshot.stats, &snapshot.data))
+    }
+}
+
+impl Passes {
+    fn check_slot(&self, frame: &RenderFrame<'_>) -> Result<(), LightingError2d> {
+        if self.serial == Some(frame.frame_serial()) {
+            check("passes per frame", self.next as u64 + 1, MAX_PASSES as u64)?;
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        clip: RenderViewport,
+        mut stats: LightingStats2d,
+        data: &PreparedLights,
+    ) -> LightingStats2d {
         if self.serial != Some(frame.frame_serial()) {
             self.serial = Some(frame.frame_serial());
             self.next = 0;
         }
-        check("passes per frame", self.next as u64 + 1, MAX_PASSES as u64)?;
-        let cells = size_of_val(self.data.cells.as_slice()) as u64;
-        let walls = size_of_val(self.data.walls.as_slice()) as u64;
+        let cells = size_of_val(data.cells.as_slice()) as u64;
+        let walls = size_of_val(data.walls.as_slice()) as u64;
         if self.next == self.buffers.len() {
             self.buffers
                 .push(Buffers::new(frame.device(), &self.layout, cells, walls));
@@ -634,7 +705,7 @@ impl LightRenderer2d {
             );
         }
         self.next += 1;
-        stats.uploaded_bytes = buffers.upload(frame.queue(), &self.data, stats.visible_lights);
+        stats.uploaded_bytes = buffers.upload(frame.queue(), data, stats.visible_lights);
         frame.with_surface_pass(wgpu::LoadOp::Load, |pass| {
             pass.set_scissor_rect(clip.x(), clip.y(), clip.width(), clip.height());
             pass.set_pipeline(&self.pipeline);
@@ -642,6 +713,6 @@ impl LightRenderer2d {
             pass.draw(0..3, 0..1);
         });
         stats.draw_calls = 1;
-        Ok(stats)
+        stats
     }
 }
