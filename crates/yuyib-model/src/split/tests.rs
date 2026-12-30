@@ -430,6 +430,131 @@ fn model_preserves_mesh_slots_and_moves_unchanged_streams_without_cloning() {
 }
 
 #[test]
+fn restores_exact_layout_across_meshes_even_under_looser_limits() {
+    let mut model = multi();
+    let mut sparse = quad();
+    sparse.positions.resize(25, [7.; 3]);
+    model.meshes[1].primitives.push(sparse);
+    let limits = MeshSplitLimits {
+        max_vertices_per_part: 4,
+        ..MeshSplitLimits::default()
+    };
+    let report = model.split_static_primitives(limits).unwrap();
+    assert!(report.removed_vertices >= 21);
+    assert!(report.duplicate_vertices > 0);
+    assert_eq!(report.sources().len(), 7);
+    assert_eq!(
+        report.sources()[6],
+        MeshSplitSource {
+            vertices: 25,
+            retained: 4,
+            parts: 1
+        }
+    );
+    let restored =
+        MeshSplitReport::from_cooked_layout(&model, report.sources(), MeshSplitLimits::default())
+            .unwrap();
+    assert_eq!(restored, report);
+    assert!(restored.parts_for(MeshPrimitiveRef::new(1, 2))[0].remapped);
+    let before = model.clone();
+    for tighter in [
+        MeshSplitLimits {
+            max_parts: report.parts().len() - 1,
+            ..limits
+        },
+        MeshSplitLimits {
+            max_parts_per_primitive: 1,
+            ..limits
+        },
+        MeshSplitLimits {
+            max_indices: report.indices - 1,
+            ..limits
+        },
+        MeshSplitLimits {
+            max_source_vertices: report.source_vertices - 1,
+            ..limits
+        },
+        MeshSplitLimits {
+            max_output_vertices: report.output_vertices - 1,
+            ..limits
+        },
+        MeshSplitLimits {
+            max_output_bytes: report.output_bytes - 1,
+            ..limits
+        },
+        MeshSplitLimits {
+            max_duplicate_vertices: report.duplicate_vertices - 1,
+            ..limits
+        },
+        MeshSplitLimits {
+            max_vertices_per_part: 3,
+            ..limits
+        },
+        MeshSplitLimits {
+            max_bytes_per_part: 100,
+            ..limits
+        },
+        MeshSplitLimits {
+            max_indices_per_part: 3,
+            ..limits
+        },
+    ] {
+        assert!(
+            matches!(
+                MeshSplitReport::from_cooked_layout(&model, report.sources(), tighter),
+                Err(MeshSplitError::LimitExceeded { .. })
+            ),
+            "{tighter:?}"
+        );
+    }
+    assert_eq!(before, model);
+}
+
+#[test]
+fn refuses_missing_extra_cross_mesh_or_damaged_parts() {
+    let mut model = multi();
+    let limits = MeshSplitLimits {
+        max_indices_per_part: 3,
+        ..MeshSplitLimits::default()
+    };
+    let report = model.split_static_primitives(limits).unwrap();
+    let sources = report.sources();
+    let invalid = |model: &Model, layout: &[MeshSplitSource]| {
+        assert!(matches!(
+            MeshSplitReport::from_cooked_layout(model, layout, limits),
+            Err(MeshSplitError::InvalidLayout { .. })
+        ));
+    };
+    invalid(&model, &sources[1..]);
+    invalid(&model, &sources[..5]);
+    let mut extra = sources.to_vec();
+    extra.push(sources[0]);
+    invalid(&model, &extra);
+    for parts in [0, 5] {
+        let mut bad = sources.to_vec();
+        bad[3].parts = parts;
+        invalid(&model, &bad);
+    }
+    let mut bad = sources.to_vec();
+    bad[1].retained = 2;
+    invalid(&model, &bad);
+    let mut bad = model.clone();
+    bad.meshes[0].primitives[2].material = Some(MaterialIndex::new(0));
+    invalid(&bad, sources);
+    let mut bad = model.clone();
+    bad.meshes[0].primitives[2].indices.swap(0, 1);
+    invalid(&bad, sources);
+    let mut bad = model.clone();
+    bad.meshes[0].primitives[2].normals = Some(vec![[0.; 3]; 3]);
+    invalid(&bad, sources);
+    model.meshes[1].primitives[0].positions[2][1] = f32::NAN;
+    assert!(matches!(
+        MeshSplitReport::from_cooked_layout(&model, sources, limits),
+        Err(MeshSplitError::NonFinite { .. })
+    ));
+}
+
+#[test]
 fn failure_in_last_mesh_keeps_every_input_buffer() {
     let mut model = multi();
     let before = model.clone();

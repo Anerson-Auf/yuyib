@@ -72,10 +72,22 @@ pub struct MeshSplitPart {
     pub remapped: bool,
 }
 
+/// Данные исходного примитива, которые нельзя вывести из готовых частей.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MeshSplitSource {
+    /// Все исходные вершины, включая неиспользуемые.
+    pub vertices: usize,
+    /// Сколько разных исходных вершин осталось во всех частях вместе.
+    pub retained: usize,
+    /// Число последовательных частей внутри одного меша.
+    pub parts: usize,
+}
+
 /// Сводка по всей модели либо по одному примитиву.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MeshSplitReport {
     parts: Vec<MeshSplitPart>,
+    sources: Vec<MeshSplitSource>,
     /// Исходное число примитивов.
     pub source_primitives: usize,
     /// Исходное число вершин.
@@ -95,6 +107,12 @@ pub struct MeshSplitReport {
 }
 
 impl MeshSplitReport {
+    /// По записи на исходный примитив в порядке обхода мешей.
+    #[must_use]
+    pub fn sources(&self) -> &[MeshSplitSource] {
+        &self.sources
+    }
+
     /// Все части в порядке обхода выходной модели.
     #[must_use]
     pub fn parts(&self) -> &[MeshSplitPart] {
@@ -130,6 +148,11 @@ pub enum MeshSplitError {
     InvalidModel(ModelValidationError),
     /// В указанном меше нет примитивов.
     EmptyMesh(usize),
+    /// Карта исходных примитивов не соответствует готовой геометрии.
+    InvalidLayout {
+        /// Номер записи в плоском списке исходных примитивов.
+        source_index: usize,
+    },
     /// Неверные индексы или длины потоков.
     InvalidPrimitive {
         /// Адрес до разбиения.
@@ -179,6 +202,9 @@ impl fmt::Display for MeshSplitError {
         match self {
             Self::InvalidModel(error) => error.fmt(f),
             Self::EmptyMesh(mesh) => write!(f, "empty mesh {mesh}"),
+            Self::InvalidLayout { source_index } => {
+                write!(f, "invalid split layout at source {source_index}")
+            }
             Self::InvalidPrimitive { primitive, error } => write!(f, "{primitive:?} {error}"),
             Self::NonFinite {
                 primitive,

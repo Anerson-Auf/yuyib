@@ -23,7 +23,7 @@ pub use material_policy::{
     MaterialFactorPatch, MeshPrimitiveRef, ModelMaterialPolicy, ModelMaterialPolicyError,
     ModelMaterialPolicyReport, ModelMaterialUsage, ModelMaterialUsageEntry,
 };
-pub use split::{MeshSplitError, MeshSplitLimits, MeshSplitPart, MeshSplitReport};
+pub use split::{MeshSplitError, MeshSplitLimits, MeshSplitPart, MeshSplitReport, MeshSplitSource};
 pub use texture_usage::{MissingUvBinding, ModelTextureUsage, ModelTextureUsageEntry};
 
 use std::{error::Error, fmt, sync::Arc};

@@ -1,4 +1,8 @@
-use super::{MeshSplitError, MeshSplitLimits, MeshSplitPart, MeshSplitReport, reserved};
+mod layout;
+
+use super::{
+    MeshSplitError, MeshSplitLimits, MeshSplitPart, MeshSplitReport, MeshSplitSource, reserved,
+};
 use crate::{AttributeKind, MeshPrimitive, MeshPrimitiveRef, Model, Vec2, Vec3, Vec4};
 
 pub(super) fn model(
@@ -88,9 +92,32 @@ impl Plan {
         primitive: &MeshPrimitive,
         mesh_start: usize,
     ) -> Result<(), MeshSplitError> {
-        let limits = self.limits;
         let vertices = primitive.positions.len();
         let indices = primitive.indices.len();
+        self.add_source(source, vertices, indices)?;
+        let start = self.report.parts.len();
+        let removed = self.report.removed_vertices;
+        self.prepare(source, primitive, mesh_start)?;
+        self.keep_layout(MeshSplitSource {
+            vertices,
+            retained: vertices - (self.report.removed_vertices - removed),
+            parts: self.report.parts.len() - start,
+        })
+    }
+
+    fn keep_layout(&mut self, layout: MeshSplitSource) -> Result<(), MeshSplitError> {
+        self.report.sources.try_reserve(1)?;
+        self.report.sources.push(layout);
+        Ok(())
+    }
+
+    fn add_source(
+        &mut self,
+        source: MeshPrimitiveRef,
+        vertices: usize,
+        indices: usize,
+    ) -> Result<(), MeshSplitError> {
+        let limits = self.limits;
         let report = &mut self.report;
         report.source_primitives = sum(report.source_primitives, 1)?;
         report.source_vertices = sum(report.source_vertices, vertices)?;
@@ -102,8 +129,17 @@ impl Plan {
             limits.max_source_vertices,
         )?;
         check(source, "max_indices", report.indices, limits.max_indices)?;
-        self.check_part(source, 1)?;
+        self.check_part(source, 1)
+    }
 
+    fn prepare(
+        &mut self,
+        source: MeshPrimitiveRef,
+        primitive: &MeshPrimitive,
+        mesh_start: usize,
+    ) -> Result<(), MeshSplitError> {
+        let vertices = primitive.positions.len();
+        let indices = primitive.indices.len();
         // Serde может создать примитив в обход проверок конструктора.
         primitive
             .validate()
@@ -115,7 +151,7 @@ impl Plan {
         let bytes = stream_bytes(vertices, stride, indices)?;
         self.report.source_bytes = sum(self.report.source_bytes, bytes)?;
         let output = MeshPrimitiveRef::new(source.mesh, self.report.parts.len() - mesh_start);
-        if limits.fits(vertices, indices, bytes) {
+        if self.limits.fits(vertices, indices, bytes) {
             return self.record(
                 MeshSplitPart {
                     source,
