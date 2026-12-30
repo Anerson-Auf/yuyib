@@ -12,6 +12,7 @@
 mod camera_director;
 mod camera_follow;
 mod location_stack;
+mod map_camera;
 mod playable_loop;
 #[cfg(feature = "character-2d")]
 mod platformer_playable;
@@ -24,6 +25,7 @@ pub use location_stack::{
     LocationFrame2d, LocationPortal2d, LocationPortalAction2d, LocationStack2d,
     LocationStackError2d,
 };
+pub use map_camera::MapCamera2d;
 pub use playable_loop::{PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d};
 #[cfg(feature = "character-2d")]
 pub use platformer_playable::{

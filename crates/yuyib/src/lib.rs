@@ -164,7 +164,7 @@ pub mod prelude {
     pub use crate::profile_2d::{
         CameraCut2d, CameraDirector2d, CameraFollow2d, CameraFollowRuntime2d, CameraShake2d,
         Game2dProfile, Game2dProfileError, LocationFrame2d, LocationPortal2d,
-        LocationPortalAction2d, LocationStack2d, LocationStackError2d, PlayableLoop2d,
+        LocationPortalAction2d, LocationStack2d, LocationStackError2d, MapCamera2d, PlayableLoop2d,
         PlayableLoopDesc2d, PlayableLoopError2d, WorldBounds2d, WorldBoundsError2d,
     };
     #[cfg(all(feature = "two-d", feature = "character-2d"))]
