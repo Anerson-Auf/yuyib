@@ -39,6 +39,8 @@ pub(super) fn header<'a>(
     let mut input = Reader {
         bytes,
         budget: Budget::default(),
+        used: 0,
+        max_bytes: usize::MAX,
     };
     if input.take(4)? != MAGIC {
         return Err(Invalid("magic"));
@@ -109,6 +111,27 @@ pub(super) struct Tilesets<'a> {
     input: Reader<'a>,
 }
 
+impl Tilesets<'_> {
+    pub(super) fn charge_per_set<T>(&mut self) -> Result<()> {
+        self.input.charge::<T>(self.sets.len())
+    }
+}
+
+impl Reader<'_> {
+    pub(super) fn limit_allocations(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
+    // Streaming counts the actual element types before reserving their backing
+    // arrays. The encoded width alone underestimates sparse cells and objects.
+    fn charge<T>(&mut self, count: usize) -> Result<()> {
+        self.used = self
+            .used
+            .saturating_add(count.saturating_mul(size_of::<T>()));
+        limit("decoded level bytes", self.used, self.max_bytes)
+    }
+}
+
 pub(super) fn tilesets(mut input: Reader<'_>) -> Result<Tilesets<'_>> {
     let mut base = 0u32;
     let sets = read_tilesets(&mut input, |uri, size, tile, words| {
@@ -166,12 +189,20 @@ fn read_tilesets<T>(
         let region_size = TextureSize::new(w, h).map_err(|_| Invalid("atlas region size"))?;
         let count = r.count()?;
         r.budget.regions(count)?;
+        r.charge::<PixelPoint>(count)?;
         let words = r.take(count * 8)?.as_chunks::<4>().0;
         make(image_uri, image_pixel_size, region_size, words)
     })
 }
 
 pub(super) fn finish(meta: &MapHeader, table: Tilesets<'_>) -> Result<ImportedTiledMap> {
+    finish_measured(meta, table).map(|(map, _)| map)
+}
+
+pub(super) fn finish_measured(
+    meta: &MapHeader,
+    table: Tilesets<'_>,
+) -> Result<(ImportedTiledMap, usize)> {
     let MapHeader {
         tile_origin,
         grid,
@@ -189,6 +220,7 @@ pub(super) fn finish(meta: &MapHeader, table: Tilesets<'_>) -> Result<ImportedTi
     if !area.is_multiple_of(8) && mask[area / 8] >> (area % 8) != 0 {
         return Err(Invalid("collision mask padding"));
     }
+    input.charge::<bool>(area)?;
     let solid = (0..area)
         .map(|i| mask[i / 8] & (1 << (i % 8)) != 0)
         .collect();
@@ -221,12 +253,14 @@ pub(super) fn finish(meta: &MapHeader, table: Tilesets<'_>) -> Result<ImportedTi
         tile_animations,
     };
     validate::map(&map)?;
-    Ok(map)
+    Ok((map, input.used))
 }
 
 pub(super) struct Reader<'a> {
     bytes: &'a [u8],
     budget: Budget,
+    used: usize,
+    max_bytes: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -273,6 +307,7 @@ impl<'a> Reader<'a> {
 
     fn text(&mut self, len: usize) -> Result<String> {
         self.budget.string(len)?;
+        self.charge::<u8>(len)?;
         std::str::from_utf8(self.take(len)?)
             .map(str::to_owned)
             .map_err(|_| Invalid("string is not UTF-8"))
@@ -288,6 +323,7 @@ impl<'a> Reader<'a> {
         if count > self.bytes.len() / min_bytes {
             return Err(Truncated);
         }
+        self.charge::<T>(count)?;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push(read(self)?);
@@ -300,6 +336,8 @@ impl<'a> Reader<'a> {
         let offset_px = self.point()?;
         let parallax = self.point()?;
         let data = self.take(area * width)?;
+        self.charge::<Option<u32>>(area)?;
+        self.charge::<TileFlip2d>(area)?;
         let mut cells = Vec::with_capacity(area);
         let mut flips = Vec::with_capacity(area);
         let mut push = |code: u32| {

@@ -4,7 +4,7 @@ mod atlases;
 #[cfg(feature = "source-import")]
 mod build;
 pub mod edits;
-mod embedded;
+pub(super) mod embedded;
 mod index;
 mod page;
 pub mod stream;

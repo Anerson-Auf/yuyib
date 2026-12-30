@@ -87,6 +87,12 @@ impl CheckedImages<'_> {
 }
 
 impl Layout {
+    // The seekable world reader needs the same stable slots before it has
+    // the image payloads. Each hash has already passed the pixel budget.
+    pub(in crate::cook) fn into_image_order(self) -> impl Iterator<Item = (String, String)> {
+        self.images.into_iter().map(|image| (image.uri, image.hash))
+    }
+
     pub(in crate::cook::chunks) fn new(
         map: &ImportedTiledMap,
         scene: &CookManifest,

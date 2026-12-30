@@ -124,15 +124,40 @@ pub(super) fn records<const N: usize>(
     bytes: &[u8],
     index_limit: usize,
 ) -> super::Result<Vec<Record<'_>>> {
-    const HEADER_BYTES: usize = 12;
-    use MapCookError::{Invalid, Truncated};
-    let (header, body) = bytes.split_first_chunk::<HEADER_BYTES>().ok_or(Truncated)?;
+    let (header, body) = bytes
+        .split_first_chunk::<12>()
+        .ok_or(MapCookError::Truncated)?;
+    let len = index_length(header, index_limit)?;
+    let (metadata, payload) = body.split_at_checked(len).ok_or(MapCookError::Truncated)?;
+    let mut remaining = payload;
+    Ok(spans::<N>(metadata, payload.len())?
+        .into_iter()
+        .map(|(span, manifest)| {
+            let (data, rest) = remaining.split_at(span.len);
+            remaining = rest;
+            Record {
+                manifest,
+                hash: span.hash,
+                data,
+            }
+        })
+        .collect())
+}
+
+pub(super) fn index_length(header: &[u8; 12], index_limit: usize) -> super::Result<usize> {
     if &header[..4] != YPACK_MAGIC || header[4..8] != YPACK_FORMAT_VERSION.to_le_bytes() {
-        return Err(Invalid("incompatible ypack header"));
+        return Err(MapCookError::Invalid("incompatible ypack header"));
     }
     let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
     limit("pack index bytes", len, index_limit)?;
-    let (metadata, payload) = body.split_at_checked(len).ok_or(Truncated)?;
+    Ok(len)
+}
+
+pub(super) fn spans<const N: usize>(
+    metadata: &[u8],
+    payload_len: usize,
+) -> super::Result<Vec<(Span, CookManifest)>> {
+    use MapCookError::{Invalid, Truncated};
     let Object(index): Object<Index<N>> = serde_json::from_slice(metadata)
         .map_err(|e| MapCookError::Pack(YPackError::Format(e.to_string())))?;
     if index.format != YPACK_FORMAT_ID || index.format_version != YPACK_FORMAT_VERSION {
@@ -143,22 +168,18 @@ pub(super) fn records<const N: usize>(
         spans.push(entry.parts().map_err(Invalid)?);
     }
     spans.sort_unstable_by_key(|(span, _)| span.offset);
-    let mut result = Vec::with_capacity(spans.len());
-    let mut remaining = payload;
-    for (span, manifest) in spans {
-        if span.offset != (payload.len() - remaining.len()) as u64 || span.len == 0 {
+    let mut end = 0usize;
+    for (span, _) in &spans {
+        if span.offset != end as u64 || span.len == 0 {
             return Err(Invalid("invalid atlas pack range"));
         }
-        let (data, rest) = remaining.split_at_checked(span.len).ok_or(Truncated)?;
-        remaining = rest;
-        result.push(Record {
-            manifest,
-            hash: span.hash,
-            data,
-        });
+        if span.len > payload_len - end {
+            return Err(Truncated);
+        }
+        end += span.len;
     }
-    if !remaining.is_empty() {
+    if end != payload_len {
         return Err(Invalid("trailing atlas pack bytes"));
     }
-    Ok(result)
+    Ok(spans)
 }

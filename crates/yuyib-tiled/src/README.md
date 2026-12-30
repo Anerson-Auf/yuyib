@@ -45,6 +45,7 @@ cargo run --locked -p yuyib-tiled --no-default-features --example load_maps -- t
 ```sh
 cargo run --locked -p yuyib-tiled --example ldtk_atlases -- build target/ldtk-atlases
 cargo run --locked -p yuyib-tiled --no-default-features --example ldtk_atlases -- load target/ldtk-atlases
+cargo run --locked -p yuyib-tiled --no-default-features --example stream_ldtk -- target/ldtk-atlases/atlas-floors.ypack
 ```
 
 Для конечной карты с несколькими тайлсетами укажите `--atlases` перед
@@ -102,6 +103,9 @@ cargo run --locked -p yuyib-tiled --no-default-features --example stream_chunks 
   этажи по `iid`. Текстуры для привязки этажей предоставляет хост.
 - [`cook::world::LdtkAtlasWorldPack`] читает мир с PNG. При переходах
   один дескриптор обслуживает все ссылки на одинаковое изображение.
+- [`cook::world::stream`] читает из того же файла только выбранные этажи и
+  недостающие PNG. Первый `iid` задаёт активный этаж, остальные загружаются
+  заранее. Пустой запрос освобождает весь набор и общий кэш.
 
 Пример чтения файла с атласом из уже ограниченного буфера.
 

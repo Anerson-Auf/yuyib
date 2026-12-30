@@ -1,3 +1,4 @@
+use super::super::stream;
 use super::*;
 use std::time::Instant;
 use yuyib_tiled::cook::world::{MAX_WORLD_ATLAS_ENTRIES, MAX_WORLD_LEVELS};
@@ -75,6 +76,7 @@ fn maximum_external_levels_and_atlases_fit_in_the_standard_index() {
         .unwrap();
     loaded.activate_at_px("floor-63", [1., 1.]).unwrap();
     assert_eq!(loaded.levels.active().unwrap().id, "floor-63");
+    stream::verify_lru(bytes);
 }
 
 #[test]
@@ -102,6 +104,7 @@ fn image_uri_limit_applies_to_the_whole_world_even_for_identical_files() {
             .len(),
         1
     );
+    stream::verify_aliases(exact);
     let mut extra = layer(65, 1);
     extra["__identifier"] = json!("Overlay");
     doc["levels"][63]["layerInstances"]
@@ -140,7 +143,7 @@ fn two_and_sixty_four_floors_keep_only_one_selected_grid_and_two_images() {
         let start = Instant::now();
         let pack = LdtkAtlasWorldPack::open(&bytes).unwrap();
         let open = start.elapsed();
-        drop(bytes);
+        stream::measure_residency(bytes, count);
         let (textures, handles) = textures(&pack);
         let png: usize = pack
             .atlases

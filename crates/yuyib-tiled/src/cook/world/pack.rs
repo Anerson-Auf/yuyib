@@ -162,7 +162,7 @@ impl Directory {
         }
     }
 
-    fn read(key: &CookKey, bytes: &[u8]) -> Result<Self> {
+    pub(super) fn read(key: &CookKey, bytes: &[u8]) -> Result<Self> {
         if key.schema_version != WORLD_SCHEMA
             || key.importer_id != layout::NAME
             || key.importer_version != layout::VERSION
@@ -184,6 +184,56 @@ impl Directory {
         }
         Ok(directory)
     }
+
+    pub(super) fn record_origins(
+        &self,
+        world: &CookManifest,
+        count: usize,
+    ) -> Result<Vec<[i32; 2]>> {
+        let origins = self.origins()?;
+        if count != origins.len()
+            || world.dependencies.len() != count
+            || world.dependency_fingerprints.len() != count
+        {
+            return Err(WorldError::Invalid("world and map counts differ"));
+        }
+        Ok(origins)
+    }
+
+    pub(super) fn level_stamp(
+        &self,
+        index: usize,
+        world: &CookManifest,
+        map: &CookManifest,
+        hash: &str,
+    ) -> Result<String> {
+        let level = &self.layout.levels[index];
+        let failure = |e| WorldError::Level(level.iid.clone(), e);
+        if map.key != self.level_key(&world.key, level)
+            || world.dependency_fingerprints[index] != hash
+        {
+            return Err(failure(MapCookError::Invalid(
+                "level key or fingerprint does not match iid",
+            )));
+        }
+        manifest::manifest_hash(map).map_err(failure)
+    }
+}
+
+pub(super) fn level_cells(
+    level: &LdtkLevelPlacement2d,
+    header: &decode::MapHeader,
+) -> Result<usize> {
+    let failure = |error| WorldError::Level(level.iid.clone(), error);
+    if header.tile_origin != [0, 0] {
+        return Err(failure(MapCookError::Invalid(
+            "LDtk map cannot have a tile window origin",
+        )));
+    }
+    check_grid(level, header.grid, header.tile_pixel_size)?;
+    let cells = header.area * header.visuals;
+    limit("level visual cells", cells, WORLD_LEVEL_CELLS).map_err(failure)?;
+    Ok(cells)
 }
 
 impl LdtkWorldPack {
@@ -253,39 +303,23 @@ impl<B: AsRef<[u8]> + Into<Vec<u8>>> CheckedWorld<B> {
         }
         let (manifest, bytes) = world.ok_or(WorldError::Invalid("missing world directory"))?;
         let directory = Directory::read(&manifest.key, bytes.as_ref())?;
-        let origins = directory.origins()?;
-        if maps.len() != origins.len()
-            || manifest.dependencies.len() != origins.len()
-            || manifest.dependency_fingerprints.len() != origins.len()
-        {
-            return Err(WorldError::Invalid("world and map counts differ"));
-        }
+        let origins = directory.record_origins(&manifest, maps.len())?;
 
         let mut records = Vec::with_capacity(maps.len());
         for (i, (level, origin_px)) in directory.layout.levels.iter().zip(origins).enumerate() {
             let failure = |error| WorldError::Level(level.iid.clone(), error);
-            let expected = directory.level_key(&manifest.key, level);
             let path = &manifest.dependencies[i];
             let (level_manifest, bytes) = maps
                 .remove(path)
                 .ok_or_else(|| failure(MapCookError::Invalid("missing level entry")))?;
-            if level_manifest.key != expected
-                || manifest.dependency_fingerprints[i] != content_hash_blake3(bytes.as_ref())
-            {
-                return Err(failure(MapCookError::Invalid(
-                    "level key or fingerprint does not match iid",
-                )));
-            }
-            let hash = manifest::manifest_hash(&level_manifest).map_err(failure)?;
+            let hash = directory.level_stamp(
+                i,
+                &manifest,
+                &level_manifest,
+                &content_hash_blake3(bytes.as_ref()),
+            )?;
             let (header, input) = decode::header(bytes.as_ref(), Some(&hash)).map_err(failure)?;
-            if header.tile_origin != [0, 0] {
-                return Err(failure(MapCookError::Invalid(
-                    "LDtk map cannot have a tile window origin",
-                )));
-            }
-            check_grid(level, header.grid, header.tile_pixel_size)?;
-            let cells = header.area * header.visuals;
-            limit("level visual cells", cells, WORLD_LEVEL_CELLS).map_err(failure)?;
+            let cells = level_cells(level, &header)?;
             if let Some(links) = links.as_deref_mut() {
                 let images =
                     decode::level_images(input, header.tile_pixel_size).map_err(failure)?;

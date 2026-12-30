@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use yuyib_assets::content_hash_blake3;
 use yuyib_tiled::cook::world::{MAX_WORLD_ATLAS_ENTRIES, MAX_WORLD_PACK_BYTES};
 
-fn edited_index(change: impl FnOnce(&mut Value)) -> Vec<u8> {
+pub(super) fn edited_index(change: impl FnOnce(&mut Value)) -> Vec<u8> {
     let end = 12 + u32::from_le_bytes(PACK[8..12].try_into().unwrap()) as usize;
     let mut index: Value = serde_json::from_slice(&PACK[12..end]).unwrap();
     change(&mut index);
@@ -23,7 +23,7 @@ fn altered(change: impl FnOnce(&mut Vec<YPackEntry>)) -> Vec<u8> {
 
 // Keep the directory fingerprint, YMAP checksum and YPack index consistent
 // so failures exercise links and selected maps beyond the outer checksums.
-fn altered_upper(change: impl FnOnce(&mut [u8])) -> Vec<u8> {
+pub(super) fn altered_upper(change: impl FnOnce(&mut [u8])) -> Vec<u8> {
     altered(|e| {
         let bytes = &mut e[1].artifact.bytes;
         let start = 12 + content_hash_blake3(&[]).len();

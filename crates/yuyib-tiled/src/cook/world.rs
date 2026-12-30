@@ -8,6 +8,7 @@
 mod atlases;
 mod bind;
 mod pack;
+pub mod stream;
 
 #[cfg(feature = "source-import")]
 pub use atlases::cook_ldtk_world_with_atlases;

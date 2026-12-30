@@ -5,6 +5,7 @@ mod demo;
 mod malformed;
 #[cfg(feature = "source-import")]
 mod source;
+mod stream;
 
 use demo::{LOWER, UPPER};
 use yuyib_2d::{Texture, TextureHandle, TextureSize};

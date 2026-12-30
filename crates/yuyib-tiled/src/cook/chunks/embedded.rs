@@ -105,11 +105,11 @@ pub(super) fn check_reference(
 
 // Opening already verified the full artifact against both the pack and YMAP.
 // Pixel decoding and decoder-specific limits remain the responsibility of the host.
-pub(super) fn check_png(size: [u32; 2], png: &[u8]) -> Result<()> {
+pub(in crate::cook) fn check_png(size: [u32; 2], png: &[u8]) -> Result<()> {
     inspect_png(size, png, |_, _| Ok(()))
 }
 
-pub(super) fn check_header(size: [u32; 2], png: &[u8]) -> Result<()> {
+pub(in crate::cook) fn check_header(size: [u32; 2], png: &[u8]) -> Result<()> {
     atlas::check_png_header(size, png)?;
     if size.iter().any(|&v| v == 0 || v > i32::MAX as u32) {
         return Err(Invalid("PNG dimensions out of range"));

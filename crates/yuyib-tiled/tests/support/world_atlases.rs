@@ -10,7 +10,7 @@ pub const UPPER: &str = "00000000-0000-4000-8000-000000000002";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn frame(loaded: &LoadedLdtkLevels2d) -> Result<ExtractedTiles2d> {
+pub fn frame(loaded: &LoadedLdtkLevels2d) -> Result<ExtractedTiles2d> {
     #[expect(
         clippy::default_trait_access,
         reason = "the ECS world is inferred from extract_tiles_2d without a direct ECS dependency"

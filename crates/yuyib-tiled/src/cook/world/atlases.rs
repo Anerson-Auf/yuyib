@@ -209,7 +209,7 @@ impl Links {
         Ok(())
     }
 
-    fn layout(self, max_pixels: usize) -> Result<Layout> {
+    pub(super) fn layout(self, max_pixels: usize) -> Result<Layout> {
         Ok(Layout::from_world(self.images, max_pixels).map_err(atlas_error)?)
     }
 

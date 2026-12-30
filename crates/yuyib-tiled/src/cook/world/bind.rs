@@ -43,6 +43,64 @@ pub struct LoadedLdtkLevels2d {
 }
 
 impl LoadedLdtkLevels2d {
+    pub(super) fn empty(visual_cells: usize) -> Self {
+        Self {
+            levels: TileLevels2d::default(),
+            layers: BTreeMap::new(),
+            visual_cells,
+        }
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        level: &crate::LdtkLevelPlacement2d,
+        origin_px: [i32; 2],
+        map: ImportedTiledMap,
+        bindings: &[(&str, TextureHandle)],
+        units_per_pixel: [f32; 2],
+    ) -> Result<()> {
+        let iid = level.iid.as_str();
+        let base = map
+            .visual_layers()
+            .iter()
+            .position(|v| v.offset_px() == [0.; 2])
+            .ok_or_else(|| {
+                WorldError::Level(
+                    iid.to_owned(),
+                    MapCookError::Invalid("no layer aligned to collision grid"),
+                )
+            })?;
+        let tile_px = map.tile_pixel_size()[0];
+        let tile_size = units_per_pixel.map(|scale| tile_px as f32 * scale);
+        let positions = layer_positions(&map, origin_px, units_per_pixel, tile_size)
+            .map_err(|error| WorldError::Grid(iid.to_owned(), error))?;
+        let mut bound = map
+            .bind_textures_with_world_tile_size(bindings, tile_size)
+            .map_err(|e| WorldError::Bind(iid.to_owned(), e))?;
+        for (visual, position) in bound.tile_maps.iter_mut().zip(positions) {
+            visual.position = position;
+        }
+        self.levels
+            .insert(TileLevel2d {
+                id: iid.to_owned(),
+                name: level.identifier.clone(),
+                map: bound.tile_maps.remove(base),
+                collision: bound.collision,
+            })
+            .map_err(|e| WorldError::Grid(iid.to_owned(), e))?;
+        self.layers.insert(
+            iid.to_owned(),
+            LdtkLevelLayers2d {
+                tile_px,
+                tile_size,
+                names: bound.visual_layers,
+                additional: bound.tile_maps,
+                objects: bound.object_layers,
+            },
+        );
+        Ok(())
+    }
+
     /// Слои по постоянному ID уровня.
     #[must_use]
     pub fn layers(&self, iid: &str) -> Option<&LdtkLevelLayers2d> {
@@ -73,6 +131,26 @@ impl LoadedLdtkLevels2d {
     /// # Errors
     /// Для неизвестного этажа и недопустимой точки прежний выбор сохраняется.
     pub fn activate_at_px(&mut self, iid: &str, local_px: [f32; 2]) -> Result<[f32; 2]> {
+        let local = self.local_units(iid, local_px)?;
+        self.levels
+            .activate_at(iid, local)
+            .map_err(|e| WorldError::Grid(iid.to_owned(), e))
+    }
+
+    /// Восстанавливает мировую точку без смены активного этажа. Подходит
+    /// для сохранённых координат после повторной загрузки в потоке.
+    ///
+    /// # Errors
+    /// Неизвестный этаж или точка вне его границ.
+    pub fn world_at_px(&self, iid: &str, local_px: [f32; 2]) -> Result<[f32; 2]> {
+        let local = self.local_units(iid, local_px)?;
+        self.levels
+            .get(iid)
+            .and_then(|level| level.local_to_world(local))
+            .ok_or_else(|| WorldError::Grid(iid.to_owned(), TileLevelError2d::OutOfBounds))
+    }
+
+    fn local_units(&self, iid: &str, local_px: [f32; 2]) -> Result<[f32; 2]> {
         check_name(iid)?;
         let layers = self
             .layers(iid)
@@ -90,11 +168,8 @@ impl LoadedLdtkLevels2d {
             }
             cell[axis] = at as u32;
         }
-        let local = scale_point(local_px, cell, [layers.tile_px as f32; 2], layers.tile_size)
-            .ok_or_else(outside)?;
-        self.levels
-            .activate_at(iid, local)
-            .map_err(|e| WorldError::Grid(iid.to_owned(), e))
+        scale_point(local_px, cell, [layers.tile_px as f32; 2], layers.tile_size)
+            .ok_or_else(outside)
     }
 
     /// Создаёт сетку по текущей маске столкновений, включая правки после загрузки.
@@ -128,6 +203,23 @@ fn scale_point(point: [f32; 2], cell: [u32; 2], from: [f32; 2], to: [f32; 2]) ->
     Some(result)
 }
 
+pub(super) fn binding_items(map: &ImportedTiledMap) -> usize {
+    let frames = map
+        .tile_animations()
+        .iter()
+        .map(|a| a.frames.len() + 1)
+        .sum::<usize>();
+    (map.region_count() + frames) * map.visual_layers().len()
+}
+
+pub(super) fn check_binding_items(items: usize) -> Result<()> {
+    Ok(limit(
+        "loaded regions, animations and frames",
+        items,
+        1_048_576,
+    )?)
+}
+
 impl LdtkWorldPack {
     /// Привязывает выбранные этажи в порядке запроса. Масштаб задаётся в единицах
     /// мира на пиксель. Вызывающий код получает весь набор после последней проверки.
@@ -155,74 +247,22 @@ impl LdtkWorldPack {
             }
         }
 
-        let mut levels = TileLevels2d::default();
-        let mut layers = BTreeMap::new();
+        let mut loaded = LoadedLdtkLevels2d::empty(cells);
         let mut bind_items = 0;
         for index in selected {
-            let level = &self.layout().levels[index];
-            let iid = level.iid.as_str();
             let map = self.decode(index)?;
-            let frames = map
-                .tile_animations()
-                .iter()
-                .map(|a| a.frames.len() + 1)
-                .sum::<usize>();
-            bind_items += (map.region_count() + frames) * map.visual_layers().len();
-            limit(
-                "loaded regions, animations and frames",
-                bind_items,
-                1_048_576,
-            )?;
-            let base = map
-                .visual_layers()
-                .iter()
-                .position(|v| v.offset_px() == [0.; 2])
-                .ok_or_else(|| {
-                    WorldError::Level(
-                        iid.to_owned(),
-                        MapCookError::Invalid("no layer aligned to collision grid"),
-                    )
-                })?;
+            bind_items += binding_items(&map);
+            check_binding_items(bind_items)?;
             let bindings = texture_bindings(&map, textures, &by_uri)?;
-            let tile_px = map.tile_pixel_size()[0];
-            let tile_size = units_per_pixel.map(|scale| tile_px as f32 * scale);
-            let positions = layer_positions(
-                &map,
+            loaded.insert(
+                &self.layout().levels[index],
                 self.records[index].origin_px,
+                map,
+                &bindings,
                 units_per_pixel,
-                tile_size,
-            )
-            .map_err(|error| WorldError::Grid(iid.to_owned(), error))?;
-            let mut bound = map
-                .bind_textures_with_world_tile_size(&bindings, tile_size)
-                .map_err(|e| WorldError::Bind(iid.to_owned(), e))?;
-            for (visual, position) in bound.tile_maps.iter_mut().zip(positions) {
-                visual.position = position;
-            }
-            levels
-                .insert(TileLevel2d {
-                    id: iid.to_owned(),
-                    name: level.identifier.clone(),
-                    map: bound.tile_maps.remove(base),
-                    collision: bound.collision,
-                })
-                .map_err(|e| WorldError::Grid(iid.to_owned(), e))?;
-            layers.insert(
-                iid.to_owned(),
-                LdtkLevelLayers2d {
-                    tile_px,
-                    tile_size,
-                    names: bound.visual_layers,
-                    additional: bound.tile_maps,
-                    objects: bound.object_layers,
-                },
-            );
+            )?;
         }
-        Ok(LoadedLdtkLevels2d {
-            levels,
-            layers,
-            visual_cells: cells,
-        })
+        Ok(loaded)
     }
 
     fn selection(&self, iids: &[&str]) -> Result<(Vec<usize>, usize)> {
