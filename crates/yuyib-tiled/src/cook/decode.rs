@@ -148,6 +148,11 @@ pub(super) fn tilesets(mut input: Reader<'_>) -> Result<Tilesets<'_>> {
     })
 }
 
+pub(super) fn level_region_count(mut input: Reader<'_>) -> Result<usize> {
+    let counts = read_tilesets(&mut input, |_, _, _, words| Ok(words.len() / 2))?;
+    Ok(counts.into_iter().sum())
+}
+
 // Inspect even unselected floors without materializing any region or cell arrays.
 pub(super) fn level_images(
     mut input: Reader<'_>,

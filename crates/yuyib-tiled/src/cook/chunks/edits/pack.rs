@@ -22,7 +22,7 @@ pub const EDIT_SCHEMA: u32 = 1;
 pub const MAX_EDIT_INDEX_BYTES: usize = 2048;
 
 const ID: &str = "yuyib.tiled.chunk_edits";
-const RECORD: usize = 16;
+pub(in crate::cook) const RECORD: usize = 16;
 // The documented row and scratch budgets also cover the in-memory representation.
 const _: () = assert!(size_of::<Row>() == RECORD);
 
@@ -65,16 +65,20 @@ impl ChunkEdits {
     pub fn entry(&self) -> YPackEntry {
         let mut bytes = Vec::with_capacity(HASH_LEN + self.len() * RECORD);
         bytes.extend(self.map_id().as_bytes());
+        self.append_rows(&mut bytes);
+        let manifest = manifest(content_hash_blake3(&bytes), self.map_id());
+        YPackEntry {
+            relative_path: manifest.key.relative_path(),
+            artifact: CookedArtifact { manifest, bytes },
+        }
+    }
+
+    pub(in crate::cook) fn append_rows(&self, bytes: &mut Vec<u8>) {
         for row in &self.rows {
             bytes.extend(row.key.x.to_le_bytes());
             bytes.extend(row.key.y.to_le_bytes());
             bytes.extend(row.key.layer.to_le_bytes());
             bytes.extend(row.code.to_le_bytes());
-        }
-        let manifest = manifest(content_hash_blake3(&bytes), self.map_id());
-        YPackEntry {
-            relative_path: manifest.key.relative_path(),
-            artifact: CookedArtifact { manifest, bytes },
         }
     }
 
@@ -185,6 +189,14 @@ impl ChunkEdits {
         if directory != self.map_id().as_bytes() {
             return Err(ChunkEditError::WrongMap);
         }
+        self.restore_rows(records)
+    }
+
+    pub(in crate::cook) fn restore_rows(&mut self, records: &[u8]) -> Result<()> {
+        if !records.len().is_multiple_of(RECORD) {
+            return Err(Invalid("incomplete edit record"));
+        }
+        check_limit("edits", records.len() / RECORD, self.limits.max_edits)?;
         let mut rows = Vec::with_capacity(records.len() / RECORD);
         let mut previous = None;
         for data in records.as_chunks::<RECORD>().0 {
@@ -223,12 +235,11 @@ impl Source {
                 return Err(Invalid("flip on erased tile"));
             }
         }
+        let x = i32::from_le_bytes(x);
+        let y = i32::from_le_bytes(y);
+        self.check_cell(x, y)?;
         Ok(Row {
-            key: Key {
-                x: i32::from_le_bytes(x),
-                y: i32::from_le_bytes(y),
-                layer,
-            },
+            key: Key { x, y, layer },
             code,
         })
     }

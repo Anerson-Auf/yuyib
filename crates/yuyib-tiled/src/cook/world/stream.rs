@@ -1,22 +1,25 @@
 #![doc = include_str!("stream/README.md")]
 mod catalog;
+mod edits;
 mod error;
 mod floor;
 mod worker;
 
 pub use catalog::{LdtkAtlasInfo, LdtkWorldReader};
+pub use edits::{LdtkWorldEdits, LevelEdit, WorldEditError, WorldEditLimits};
 pub use error::WorldStreamError;
 pub use yuyib_assets::AssetLoadSubmitError;
 
 use std::{
     io::{Read, Seek},
-    sync::{Arc, Mutex, mpsc::TryRecvError},
+    sync::{Arc, Mutex, Weak, mpsc::TryRecvError},
 };
 
 use super::{
     LoadedLdtkLevels2d, MAX_LOADED_LEVELS, MAX_LOADED_MAP_BYTES, WorldError, check_name, limit,
 };
 use crate::LdtkWorld2d;
+use crate::cook::chunks::edits::ChunkEdits;
 use catalog::Catalog;
 use worker::{Flight, Worker};
 use yuyib_2d::{Texture, TextureHandle};
@@ -107,9 +110,21 @@ pub struct ResidentAtlas {
 
 struct Floor {
     index: usize,
+    revision: Option<Weak<ChunkEdits>>,
     loaded: LoadedLdtkLevels2d,
     binding_items: usize,
     bytes: usize,
+}
+
+impl Floor {
+    fn matches(&self, index: usize, edits: Option<&Arc<ChunkEdits>>) -> bool {
+        self.index == index
+            && match (&self.revision, edits) {
+                (None, None) => true,
+                (Some(revision), Some(rows)) => revision.as_ptr() == Arc::as_ptr(rows),
+                _ => false,
+            }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -122,17 +137,27 @@ struct Snapshot {
 struct Selection {
     ticket: WorldRequest,
     levels: Vec<usize>,
+    edits: Vec<Option<Arc<ChunkEdits>>>,
     slots: Vec<usize>,
     partial: Snapshot,
 }
 
 impl Selection {
+    fn same_edits(&self, edits: &[Option<Arc<ChunkEdits>>]) -> bool {
+        self.edits.iter().zip(edits).all(|(a, b)| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        })
+    }
+
     fn complete(&self, snapshot: &Snapshot) -> bool {
-        snapshot
-            .floors
-            .iter()
-            .map(|floor| floor.index)
-            .eq(self.levels.iter().copied())
+        snapshot.floors.len() == self.levels.len()
+            && snapshot
+                .floors
+                .iter()
+                .enumerate()
+                .all(|(i, floor)| floor.matches(self.levels[i], self.edits[i].as_ref()))
             && snapshot
                 .images
                 .iter()
@@ -183,7 +208,7 @@ impl<R: Read + Seek + Send + 'static> LdtkWorldReader<R> {
             self.catalog.images[slot].check_handle(textures, handle)?;
         }
         limits.max_bytes = limits.max_bytes.min(MAX_STREAM_BYTES);
-        let catalog = Arc::new(self.catalog);
+        let catalog = self.catalog;
         let stats = WorldStreamStats {
             opening_bytes: catalog.opening_bytes,
             ..Default::default()
@@ -231,6 +256,10 @@ impl<R: Read + Seek + Send + 'static> LdtkWorldStream<R> {
     /// # Errors
     /// Ошибка выбора или превышение известного заранее бюджета сохраняет предыдущий запрос.
     pub fn request(&mut self, iids: &[&str]) -> Result<WorldRequest> {
+        self.select(iids, None)
+    }
+
+    fn select(&mut self, iids: &[&str], changes: Option<&LdtkWorldEdits>) -> Result<WorldRequest> {
         if self.worker.is_none() {
             return Err(WorldStreamError::Closed);
         }
@@ -262,8 +291,13 @@ impl<R: Read + Seek + Send + 'static> LdtkWorldStream<R> {
             .map(|&i| self.catalog.images[i].bytes())
             .sum::<usize>();
         limit("world stream bytes", bytes, self.max_bytes)?;
+        let edits: Vec<_> = levels
+            .iter()
+            .map(|&index| changes.and_then(|set| set.floors[index].clone()))
+            .collect();
         if let Some(pending) = &self.pending
             && pending.levels == levels
+            && pending.same_edits(&edits)
         {
             return Ok(pending.ticket);
         }
@@ -276,6 +310,7 @@ impl<R: Read + Seek + Send + 'static> LdtkWorldStream<R> {
         self.pending = Some(Selection {
             ticket,
             levels,
+            edits,
             slots,
             partial: Snapshot::default(),
         });
@@ -329,12 +364,9 @@ impl<R: Read + Seek + Send + 'static> LdtkWorldStream<R> {
                         for image in &snapshot.images {
                             self.catalog.images[image.slot].check_handle(textures, image.handle)?;
                         }
-                        self.reclaim = self
-                            .front
-                            .floors
-                            .iter()
-                            .any(|floor| !request.levels.contains(&floor.index))
-                            || request.levels.is_empty();
+                        self.reclaim = self.front.floors.iter().any(|floor| {
+                            !snapshot.floors.iter().any(|new| Arc::ptr_eq(new, floor))
+                        }) || request.levels.is_empty();
                         self.front = snapshot;
                         return Ok(Some(request.ticket));
                     }

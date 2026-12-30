@@ -148,6 +148,23 @@ fn visible_rows(rows: &[Row], region: TiledRegion) -> impl Iterator<Item = &[Row
     })
 }
 
+impl ChunkEdits {
+    pub(in crate::cook) fn overlay_level(&self, map: &mut ImportedTiledMap) -> bool {
+        let source = &self.target.0;
+        if source.grid != Some(map.grid)
+            || map.tile_origin != [0; 2]
+            || source.layers != map.visual_layers.len()
+            || source.regions != map.region_count()
+        {
+            return false;
+        }
+        for &row in &self.rows {
+            replace(map, row);
+        }
+        true
+    }
+}
+
 fn replace(map: &mut ImportedTiledMap, mut row: Row) -> Row {
     let x = row.key.x.abs_diff(map.tile_origin[0]) as usize;
     let y = row.key.y.abs_diff(map.tile_origin[1]) as usize;

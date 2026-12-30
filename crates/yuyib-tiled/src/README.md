@@ -48,6 +48,17 @@ cargo run --locked -p yuyib-tiled --no-default-features --example ldtk_atlases -
 cargo run --locked -p yuyib-tiled --no-default-features --example stream_ldtk -- target/ldtk-atlases/atlas-floors.ypack
 ```
 
+Пример `ldtk_edits` открывает проход на нижнем этаже, меняет плитки,
+выгружает оба этажа и сохраняет четыре правки в отдельном файле.
+Для `save` выберите новое имя. После `load` маршрут снова занимает
+4 клетки, после сброса правок 8. Оба запуска используют только готовые
+пакеты. Правила применения и бюджеты описаны в [`cook::world::stream`].
+
+```sh
+cargo run --locked -p yuyib-tiled --no-default-features --example ldtk_edits -- save target/ldtk-atlases/atlas-floors.ypack target/ldtk-atlases/changes.ypack
+cargo run --locked -p yuyib-tiled --no-default-features --example ldtk_edits -- load target/ldtk-atlases/atlas-floors.ypack target/ldtk-atlases/changes.ypack
+```
+
 Для конечной карты с несколькими тайлсетами укажите `--atlases` перед
 каталогом в обоих примерах. Получится автономный `finite.ypack` с двумя PNG.
 Команды и порядок привязки приведены в [`cook::atlas`].

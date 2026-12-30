@@ -112,18 +112,19 @@ impl<R: Read + Seek + Send + 'static> Worker<R> {
         self.collect(&request.slots, false);
         let mut partial = request.partial;
         let mut read = false;
-        for &index in &request.levels[partial.floors.len()..] {
+        for (i, &index) in request.levels.iter().enumerate().skip(partial.floors.len()) {
+            let edits = request.edits[i].as_ref();
             if stopped() {
                 return Ok(partial);
             }
-            if let Some(floor) = self.floors.iter().find(|f| f.index == index) {
+            if let Some(floor) = self.floors.iter().find(|f| f.matches(index, edits)) {
                 self.stats.level_hits = self.stats.level_hits.saturating_add(1);
                 partial.floors.push(Arc::clone(floor));
             } else {
                 if read {
                     return Ok(partial);
                 }
-                let floor = self.load_floor(index, &request.levels, &request.slots)?;
+                let floor = self.load_floor(i, &request.levels, &request.edits, &request.slots)?;
                 partial.floors.push(floor);
                 read = true;
             }
@@ -232,10 +233,12 @@ impl<R: Read + Seek + Send + 'static> Worker<R> {
 
     fn load_floor(
         &mut self,
-        index: usize,
+        position: usize,
         selected: &[usize],
+        edits: &[Option<Arc<super::ChunkEdits>>],
         protected: &[usize],
     ) -> Result<Arc<Floor>> {
+        let index = selected[position];
         self.reserve(self.catalog.levels[index].span.len, protected)?;
         let bytes = read_record(&mut self.reader, &self.catalog.levels[index].span, || {
             WorldError::Level(
@@ -245,10 +248,12 @@ impl<R: Read + Seek + Send + 'static> Worker<R> {
         })?;
         self.stats.read_bytes = self.stats.read_bytes.saturating_add(bytes.len() as u64);
         self.stats.level_reads = self.stats.level_reads.saturating_add(1);
-        let prior = self
-            .floors
-            .iter()
-            .filter(|floor| selected.contains(&floor.index));
+        let prior = self.floors.iter().filter(|floor| {
+            selected
+                .iter()
+                .zip(edits)
+                .any(|(&i, rows)| floor.matches(i, rows.as_ref()))
+        });
         let selected_cells = prior.clone().map(|floor| floor.loaded.visual_cells()).sum();
         let selected_items = prior.map(|floor| floor.binding_items).sum();
         let decode = |worker: &Self| {
@@ -259,7 +264,7 @@ impl<R: Read + Seek + Send + 'static> Worker<R> {
                 selected_cells,
                 selected_items,
             }
-            .load(index, &bytes, worker.available())
+            .load(index, &bytes, worker.available(), edits[position].as_ref())
         };
         let floor = match decode(self) {
             // Sparse YMAP does not carry the expanded byte count. Retry at

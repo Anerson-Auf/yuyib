@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use yuyib_2d::{TextureHandle, TextureRegion};
 use yuyib_game_2d::{TileAnimFrame2d, TileFlip2d, TileMap2d, TileRegionAnimation2d};
 
 use super::{
     super::{MAX_LOADED_CELLS, Result, bind, pack::level_cells},
-    Catalog, Floor, LoadedLdtkLevels2d, WorldError, limit,
+    Catalog, ChunkEdits, Floor, LoadedLdtkLevels2d, WorldError, limit,
 };
 use crate::{ImportedTiledMap, ImportedTiledTileset2d, cook::decode};
 
@@ -16,7 +17,13 @@ pub(super) struct Binding<'a> {
 }
 
 impl Binding<'_> {
-    pub fn load(&self, index: usize, bytes: &[u8], available: usize) -> Result<Floor> {
+    pub fn load(
+        &self,
+        index: usize,
+        bytes: &[u8],
+        available: usize,
+        edits: Option<&Arc<ChunkEdits>>,
+    ) -> Result<Floor> {
         let level = &self.catalog.directory.layout.levels[index];
         let record = &self.catalog.levels[index];
         let failure = |e| WorldError::Level(level.iid.clone(), e);
@@ -36,7 +43,14 @@ impl Binding<'_> {
             .charge_per_set::<(&str, TextureHandle)>()
             .map_err(failure)?;
         let bindings = self.textures(index, &table.sets, header.tile_pixel_size)?;
-        let (map, decoded) = decode::finish_measured(&header, table).map_err(failure)?;
+        let (mut map, decoded) = decode::finish_measured(&header, table).map_err(failure)?;
+        if let Some(rows) = edits
+            && !rows.overlay_level(&mut map)
+        {
+            return Err(failure(crate::cook::MapCookError::Invalid(
+                "LDtk edit grid mismatch",
+            )));
+        }
         let binding_items = bind::binding_items(&map);
         bind::check_binding_items(self.selected_items + binding_items)?;
         let charge = bytes.len()
@@ -51,6 +65,7 @@ impl Binding<'_> {
         loaded.activate_at_px(&level.iid, [0.; 2])?;
         Ok(Floor {
             index,
+            revision: edits.map(Arc::downgrade),
             loaded,
             binding_items,
             bytes: charge,

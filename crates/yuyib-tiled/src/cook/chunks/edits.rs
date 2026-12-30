@@ -5,6 +5,7 @@ mod pack;
 mod view;
 
 pub use error::ChunkEditError;
+pub(in crate::cook) use pack::RECORD;
 pub use pack::{EDIT_SCHEMA, MAX_EDIT_INDEX_BYTES};
 pub use view::EditableWindow;
 
@@ -34,6 +35,13 @@ impl Default for ChunkEditLimits {
             max_edits: MAX_EDITS,
             max_batch: MAX_EDIT_BATCH,
         }
+    }
+}
+
+impl ChunkEditLimits {
+    pub(in crate::cook) fn validate(self) -> Result<()> {
+        check_limit("edits", self.max_edits, MAX_EDITS)?;
+        check_limit("batch", self.max_batch, MAX_EDIT_BATCH)
     }
 }
 
@@ -85,6 +93,7 @@ struct Source {
     directory: String,
     layers: usize,
     regions: usize,
+    grid: Option<[u32; 2]>,
 }
 
 // An open reader owns a unique generation, shared only with its stream and
@@ -98,12 +107,12 @@ impl Target {
             directory,
             layers: map.visual_layers.len(),
             regions: map.region_count(),
+            grid: None,
         }))
     }
 
     fn edits(&self, limits: ChunkEditLimits) -> Result<ChunkEdits> {
-        check_limit("edits", limits.max_edits, MAX_EDITS)?;
-        check_limit("batch", limits.max_batch, MAX_EDIT_BATCH)?;
+        limits.validate()?;
         Ok(ChunkEdits {
             target: self.clone(),
             limits,
@@ -177,13 +186,22 @@ impl Key {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Row {
     key: Key,
     code: u32,
 }
 
 impl Source {
+    fn check_cell(&self, x: i32, y: i32) -> Result<()> {
+        if let Some([w, h]) = self.grid
+            && (x.cast_unsigned() >= w || y.cast_unsigned() >= h)
+        {
+            return Err(ChunkEditError::Invalid("cell outside LDtk level grid"));
+        }
+        Ok(())
+    }
+
     fn check_layer(&self, layer: u32) -> Result<()> {
         if layer as usize >= self.layers {
             return Err(ChunkEditError::Layer {
@@ -229,6 +247,7 @@ impl Source {
             Solid { cell, solid } => (cell, SOLID, u32::from(solid)),
             ResetSolid { cell } => (cell, SOLID, RESET),
         };
+        self.check_cell(x, y)?;
         Ok(Row {
             key: Key { y, x, layer },
             code,
@@ -246,6 +265,27 @@ pub struct ChunkEdits {
 }
 
 impl ChunkEdits {
+    // LDtk uses local coordinates with the same commands and persisted rows.
+    // The world owns the identity, file envelope and global quota.
+    pub(in crate::cook) fn level(
+        grid: [u32; 2],
+        layers: usize,
+        regions: usize,
+        limits: ChunkEditLimits,
+    ) -> Result<Self> {
+        Target(Arc::new(Source {
+            directory: String::new(),
+            layers,
+            regions,
+            grid: Some(grid),
+        }))
+        .edits(limits)
+    }
+
+    pub(in crate::cook) fn same_rows(&self, other: &Self) -> bool {
+        self.rows == other.rows
+    }
+
     /// Отпечаток проверенного каталога `YDIR`. Для аутентификации нужна отдельная проверка.
     #[must_use]
     pub fn map_id(&self) -> &str {
@@ -285,6 +325,25 @@ impl ChunkEdits {
         if let &[command] = commands {
             return self.change_one(source.command(command)?);
         }
+        self.rows = self.merged(commands, self.limits.max_edits)?;
+        Ok(())
+    }
+
+    pub(in crate::cook) fn edited_level(
+        &self,
+        commands: &[ChunkEdit],
+        remaining: usize,
+    ) -> Result<Self> {
+        check_limit("batch", commands.len(), self.limits.max_batch)?;
+        Ok(Self {
+            target: self.target.clone(),
+            limits: self.limits,
+            rows: self.merged(commands, remaining)?,
+        })
+    }
+
+    fn merged(&self, commands: &[ChunkEdit], remaining: usize) -> Result<Vec<Row>> {
+        let source = &self.target.0;
         let mut batch = Vec::with_capacity(commands.len());
         for &command in commands {
             batch.push(source.command(command)?);
@@ -304,7 +363,7 @@ impl ChunkEdits {
                 _ => {}
             }
         }
-        check_limit("edits", count, self.limits.max_edits)?;
+        check_limit("edits", count, remaining)?;
         // Merge only after validation. A reset can make room for a paint
         // later or earlier in the same batch, even at the hard limit.
         let mut next = Vec::with_capacity(count);
@@ -322,8 +381,7 @@ impl ChunkEdits {
         }
         next.extend_from_slice(old);
         debug_assert_eq!(next.len(), count);
-        self.rows = next;
-        Ok(())
+        Ok(next)
     }
 
     fn change_one(&mut self, row: Row) -> Result<()> {

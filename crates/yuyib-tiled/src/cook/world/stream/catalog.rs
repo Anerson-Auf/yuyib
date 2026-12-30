@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     io::{Read, Seek, SeekFrom},
+    sync::Arc,
 };
 
 use yuyib_assets::{CookManifest, content_hash_blake3};
@@ -52,6 +53,7 @@ pub(super) struct Level {
 }
 
 pub(super) struct Catalog {
+    pub world_id: String,
     pub directory: Directory,
     pub levels: Vec<Level>,
     pub images: Vec<LdtkAtlasInfo>,
@@ -61,7 +63,7 @@ pub(super) struct Catalog {
 /// Открытый неизменяемый файл мира. Содержимое этажей ещё не прочитано.
 pub struct LdtkWorldReader<R> {
     pub(super) reader: R,
-    pub(super) catalog: Catalog,
+    pub(super) catalog: Arc<Catalog>,
 }
 
 impl<R: Read + Seek> LdtkWorldReader<R> {
@@ -98,7 +100,10 @@ impl<R: Read + Seek> LdtkWorldReader<R> {
             entries.add(span, manifest)?;
         }
         let catalog = entries.resolve(&mut reader, limits, start)?;
-        Ok(Self { reader, catalog })
+        Ok(Self {
+            reader,
+            catalog: Arc::new(catalog),
+        })
     }
 
     /// Раскладка в порядке проекта с постоянными ID.
@@ -247,7 +252,14 @@ impl Entries {
             })
             .collect();
         let opening_bytes = start + world.len + 33 * images.len();
+        // Fixed-width hashes in layout order. Each checked YMAP includes
+        // its manifest stamp with the PNG dependency fingerprints.
+        let mut identity = world.hash.into_bytes();
+        for hash in &manifest.dependency_fingerprints {
+            identity.extend_from_slice(hash.as_bytes());
+        }
         Ok(Catalog {
+            world_id: content_hash_blake3(&identity),
             directory,
             levels,
             images,

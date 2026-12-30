@@ -1,4 +1,5 @@
 //! Single-step driver for deterministic checks. The pool tests use a real worker.
+mod edits;
 mod faults;
 mod pool;
 
