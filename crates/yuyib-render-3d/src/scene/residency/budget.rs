@@ -88,7 +88,7 @@ impl Game3dScene {
         &mut self,
         frame: &RenderFrame<'_>,
         models: &Assets<Model>,
-        plan: Plan,
+        plan: &Plan,
         budget: SnapshotUploadBudget3d,
     ) -> Result<SnapshotUploadReport3d, Game3dSceneError> {
         let mut report = SnapshotUploadReport3d {

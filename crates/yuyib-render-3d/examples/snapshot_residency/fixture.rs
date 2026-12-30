@@ -1,3 +1,4 @@
+use yuyib_assets::Assets;
 use yuyib_ecs::{ViewMask, prelude::World};
 use yuyib_game_3d::{Model3d, RenderFlags3d, Transform3d};
 use yuyib_model::{
@@ -5,10 +6,11 @@ use yuyib_model::{
 };
 use yuyib_model_assets::ModelTextureLoader;
 use yuyib_render_3d::{
-    DirectionalShadowPolicy, Game3dLighting, Game3dSceneConfig, LambertLighting3d,
+    DirectionalShadowPolicy, Game3dLighting, Game3dScene, Game3dSceneConfig, Game3dShading,
+    LambertLighting3d, SceneSnapshot3d,
 };
 
-use super::*;
+use super::{Model, ModelHandle, Result};
 
 pub const WIDTHS: [u32; 2] = [224, 192];
 pub const HEIGHT: u32 = 160;

@@ -1,8 +1,15 @@
+use std::time::Instant;
+
+use yuyib_assets::Assets;
 use yuyib_ecs::{ViewMask, prelude::World};
 use yuyib_game_3d::{Model3d, Transform3d};
-use yuyib_render_3d::Game3dSceneConfig;
+use yuyib_model::Model;
+use yuyib_render::OffscreenRenderer;
+use yuyib_render_3d::{
+    Game3dScene, Game3dSceneConfig, Game3dShading, ModelUploadBudget3d, SnapshotUploadBudget3d,
+};
 
-use super::*;
+use super::{HEIGHT, Result, WIDTHS, capture, step};
 
 const TOTAL: usize = 4096;
 const VISIBLE: usize = 256;
@@ -34,7 +41,7 @@ pub fn measure(target: &mut OffscreenRenderer, route: Game3dShading) -> Result<(
         let x = (f32::from(i % 64) - 31.5) * 0.045;
         let y = (f32::from(i / 64) - 31.5) * 0.045;
         world.spawn((
-            Model3d::new(handles[id]).with_render_order(id as i32),
+            Model3d::new(handles[id]).with_render_order(i32::try_from(id)?),
             Transform3d::from_translation([x, y, 0.0]),
             ViewMask::from_bits(3),
         ));

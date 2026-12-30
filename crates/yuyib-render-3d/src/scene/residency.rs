@@ -267,7 +267,7 @@ impl Game3dScene {
                 frame.device().limits().max_buffer_size,
             )?;
         }
-        self.publish_plan(frame, models, plan, budget)
+        self.publish_plan(frame, models, &plan, budget)
     }
 
     /// Разрешает автоматическую загрузку при отрисовке со следующего кадра.
@@ -358,7 +358,9 @@ impl Game3dScene {
     fn check_shading(&self) -> Result<(), Game3dSceneError> {
         match self.shading() {
             Game3dShading::Lambert | Game3dShading::Pbr => Ok(()),
-            shading => Err(Game3dSceneError::PreparedShadingUnsupported { shading }),
+            shading @ Game3dShading::Unlit => {
+                Err(Game3dSceneError::PreparedShadingUnsupported { shading })
+            }
         }
     }
 }

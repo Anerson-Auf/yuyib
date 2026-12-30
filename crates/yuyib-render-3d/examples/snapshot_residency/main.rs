@@ -120,7 +120,7 @@ fn prepare(
             frame,
             models,
             sample.warm,
-            Default::default(),
+            ModelUploadBudget3d::default(),
         )?)
     })?;
     assert!(ready.ready);
