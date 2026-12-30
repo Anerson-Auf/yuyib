@@ -8,7 +8,7 @@ struct Sample {
     lift: [f32; 3],
 }
 
-fn replay(hz: u32) -> Result<Vec<Sample>, Box<dyn Error>> {
+fn replay(hz: u32, rotating: bool) -> Result<Vec<Sample>, Box<dyn Error>> {
     let mut scene = world();
     let lift = scene.insert_kinematic_position_cuboid([0., -0.1, 0.], [15., 0.1, 5.])?;
     let mut walker = actor(Vec3::new(0., 0.301, 0.), 0.5);
@@ -24,7 +24,17 @@ fn replay(hz: u32) -> Result<Vec<Sample>, Box<dyn Error>> {
         for _ in 0..steps {
             let tick = samples.len();
             let t = tick as f32 / 60.;
-            scene.set_next_kinematic_translation(lift, [t, t * 0.5 - 0.1, 0.])?;
+            if rotating {
+                scene.set_next_kinematic_pose(
+                    lift,
+                    yuyib_physics::queries3d::KinematicPose {
+                        translation: Vec3::new(t, t * 0.5 - 0.1, 0.),
+                        yaw_radians: t * 0.35,
+                    },
+                )?;
+            } else {
+                scene.set_next_kinematic_translation(lift, [t, t * 0.5 - 0.1, 0.])?;
+            }
             scene.step(Some(clock.fixed_dt()))?;
             let input = CharacterInput3d::new(Vec2::new(0.5, 0.), tick == 30)?;
             let step = walker.step(input, &scene)?;
@@ -63,11 +73,13 @@ fn replay(hz: u32) -> Result<Vec<Sample>, Box<dyn Error>> {
 
 #[test]
 fn presentation_cadence_preserves_every_tick() -> Check {
-    let reference = replay(60)?;
-    for hz in [30, 90, 120, 144, 240] {
-        let replayed = replay(hz)?;
-        for (tick, (left, right)) in reference.iter().zip(replayed.iter()).enumerate() {
-            assert_eq!(left, right, "{hz} Hz, tick {tick}");
+    for rotating in [false, true] {
+        let reference = replay(60, rotating)?;
+        for hz in [30, 90, 120, 144, 240] {
+            let replayed = replay(hz, rotating)?;
+            for (tick, (left, right)) in reference.iter().zip(replayed.iter()).enumerate() {
+                assert_eq!(left, right, "{hz} Hz, tick {tick}");
+            }
         }
     }
     Ok(())

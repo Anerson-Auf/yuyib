@@ -84,19 +84,17 @@ impl RapierCharacter3d {
         let mut fault = None;
         let step = next
             .step_with_collision_and_carry(input, carried, |wanted, _| {
-                probe
-                    .resolve(base, wanted - base, grounded)
-                    .map_err(|error| {
-                        fault = Some(error);
-                        CharacterCollisionError3d::custom("Rapier character movement failed")
-                    })
+                probe.resolve(base, wanted, grounded).map_err(|error| {
+                    fault = Some(error);
+                    CharacterCollisionError3d::custom("Rapier character movement failed")
+                })
             })
             .map_err(|error| fault.unwrap_or_else(|| error.into()))?;
 
         let support = if let Some(body) = probe.report.support {
             Some(Support {
                 body,
-                translation: queries.kinematic_translation(body, probe.filter)?,
+                pose: queries.kinematic_pose(body, probe.filter)?,
             })
         } else {
             None
@@ -124,21 +122,63 @@ impl Probe<'_, '_> {
     fn carry(&mut self, at: Vec3, support: Option<Support>) -> Result<Vec3, Fault> {
         let Some(Support {
             body,
-            translation: Some(before),
+            pose: Some(before),
         }) = support
         else {
             return Ok(Vec3::ZERO);
         };
-        let Some(now) = self.queries.kinematic_translation(body, self.filter)? else {
+        let Some(now) = self.queries.kinematic_pose(body, self.filter)? else {
             return Ok(Vec3::ZERO);
         };
-        let delta = now - before;
-        if delta != Vec3::ZERO
-            && let Some(hit) = self.sweep(Some(body), at, delta, self.radius, self.filter)?
-        {
-            return Err(Fault::CarryBlocked(hit));
+        let travel = now.translation - before.translation;
+        let offset = at - before.translation;
+        let angle = (now.yaw_radians - before.yaw_radians) % std::f32::consts::TAU;
+        let yaw = if angle.abs() > std::f32::consts::PI {
+            angle - angle.signum() * std::f32::consts::TAU
+        } else {
+            angle
+        };
+        if yaw == 0. || (offset.x == 0. && offset.z == 0.) {
+            if travel != Vec3::ZERO
+                && let Some(hit) = self.sweep(Some(body), at, travel, self.radius, self.filter)?
+            {
+                return Err(Fault::CarryBlocked(hit));
+            }
+            return Ok(travel);
         }
-        Ok(delta)
+        // Ошибка линейной интерполяции не больше max |p''| / (8 n²).
+        // Центр движется равномерно, вторая производная возникает только от дуги.
+        let error = offset.x.hypot(offset.z) * yaw * yaw * 0.125;
+        if !error.is_finite() {
+            return Err(Fault::InvalidMotion);
+        }
+        let tolerance = (self.radius * 0.05).min(0.01);
+        let parts = (1..=self.config.max_casts)
+            .find(|&n| error <= tolerance * f32::from(n).powi(2))
+            .ok_or(Fault::CastLimit(self.config.max_casts))?;
+        let radius = self.radius + error / f32::from(parts).powi(2);
+        let filter = Filter {
+            initial: InitialContact::Report,
+            ..self.filter
+        };
+        let mut carried = Vec3::ZERO;
+        for i in 1..=parts {
+            let t = f32::from(i) / f32::from(parts);
+            let (s, c) = (yaw * t).sin_cos();
+            let next = travel * t
+                + Vec3::new(
+                    (c - 1.) * offset.x + s * offset.z,
+                    0.,
+                    (c - 1.) * offset.z - s * offset.x,
+                );
+            if let Some(hit) =
+                self.sweep(Some(body), at + carried, next - carried, radius, filter)?
+            {
+                return Err(Fault::CarryBlocked(hit));
+            }
+            carried = next;
+        }
+        Ok(carried)
     }
 
     fn check_start(&mut self, at: Vec3) -> Result<(), Fault> {
@@ -227,7 +267,8 @@ impl Probe<'_, '_> {
         }
     }
 
-    fn resolve(&mut self, at: Vec3, delta: Vec3, grounded: bool) -> Result<Resolution, Fault> {
+    fn resolve(&mut self, at: Vec3, wanted: Vec3, grounded: bool) -> Result<Resolution, Fault> {
+        let delta = wanted - at;
         if !delta.length_squared().is_finite() {
             return Err(Fault::InvalidMotion);
         }
@@ -238,10 +279,14 @@ impl Probe<'_, '_> {
         // по XZ и Y могли бы пропустить тонкое препятствие посередине прыжка.
         let mut position = at;
         let mut remaining = delta;
+        let mut target_y = wanted.y;
         let mut contacts = 0;
         for _ in 0..3 {
             let Some(hit) = self.cast(position, remaining)? else {
                 position = position + remaining;
+                // После скольжения вдоль стены округление двух отрезков
+                // не должно выглядеть для мотора как коррекция высоты.
+                position.y = target_y;
                 break;
             };
             let travel = self.stop_before(remaining, hit);
@@ -262,6 +307,7 @@ impl Probe<'_, '_> {
             if hit.normal.y < -0.001 && remaining.y > 0. {
                 self.report.ceiling = Some(hit.body);
                 remaining.y = 0.;
+                target_y = position.y;
             } else {
                 self.report.blocked = Some(hit.body);
                 remaining = along_wall(remaining, hit.normal);
@@ -274,7 +320,11 @@ impl Probe<'_, '_> {
                         // При малом пороге уклона почти горизонтальная грань
                         // тоже бывает непроходимой. Боковой снос ограничен
                         // оставшейся длиной падения за этот тик.
-                        remaining.y *= (width2.sqrt() / hit.normal.y).min(1.);
+                        let scale = width2.sqrt() / hit.normal.y;
+                        if scale < 1. {
+                            remaining.y *= scale;
+                            target_y = position.y + remaining.y;
+                        }
                         remaining = remaining - side * (remaining.y * hit.normal.y / width2);
                     }
                 }

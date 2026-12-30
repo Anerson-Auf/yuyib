@@ -18,6 +18,8 @@ use super::{
 use crate::Vec3;
 
 mod cast;
+mod platform;
+pub use platform::{KinematicPose, KinematicPoseError};
 #[cfg(test)]
 mod tests;
 
@@ -252,6 +254,23 @@ impl SceneQueries<'_> {
         body: BodyId3d,
         filter: Filter,
     ) -> Result<Option<Vec3>, QueryError> {
+        Ok(self
+            .kinematic_pose(body, filter)?
+            .map(|pose| pose.translation))
+    }
+
+    /// Текущие центр и поворот вокруг Y для кинематической опоры.
+    /// Отложенная цель видна только после шага мира. Исключённые фильтром
+    /// и некинематические тела возвращают `None`.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`QueryError::UnknownBody`] для отсутствующего тела или исключения.
+    pub fn kinematic_pose(
+        &self,
+        body: BodyId3d,
+        filter: Filter,
+    ) -> Result<Option<KinematicPose>, QueryError> {
         let pipe = self.pipeline(filter)?;
         let rigid = handle_from_body_id(body)
             .and_then(|handle| pipe.bodies.get(handle))
@@ -265,7 +284,11 @@ impl SceneQueries<'_> {
             return Ok(None);
         }
         let t = rigid.translation();
-        Ok(Some(Vec3::new(t.x, t.y, t.z)))
+        let r = rigid.rotation();
+        Ok(Some(KinematicPose {
+            translation: Vec3::new(t.x, t.y, t.z),
+            yaw_radians: 2. * r.y.atan2(r.w),
+        }))
     }
 
     /// Истинно, когда пакет использует готовое дерево последнего шага Rapier.

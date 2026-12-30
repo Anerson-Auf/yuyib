@@ -142,7 +142,11 @@ fn wall_preserves_tangential_motion_and_a_drop_loses_support() -> Check {
         );
     }
     for _ in 0..24 {
+        let before = *walker.controller();
         walker.step(diagonal, &scene)?;
+        if !before.is_grounded() {
+            assert!(walker.controller().velocity().y < before.velocity().y);
+        }
     }
     assert_eq!(walker.support(), None);
     assert!(walker.controller().position().y < -0.5);

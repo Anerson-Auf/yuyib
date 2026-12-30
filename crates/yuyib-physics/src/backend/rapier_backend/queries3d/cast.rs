@@ -392,6 +392,14 @@ impl Path<'_> {
                 penetration: (-contact.dist).max(0.0),
             }));
         }
+        if self.ray.dir.x == 0.
+            && self.ray.dir.z == 0.
+            && target.pose.rotation.x == 0.
+            && target.pose.rotation.z == 0.
+            && let Some(block) = target.shape.as_cuboid()
+        {
+            return self.vertical_block(target.pose, block, shape);
+        }
         let options = ShapeCastOptions::with_max_time_of_impact(self.distance);
         let Some(hit) = query::cast_shapes(
             target.pose,
@@ -420,6 +428,50 @@ impl Path<'_> {
             penetration: 0.0,
         }))
     }
+
+    // У почти касающихся форм общий поиск иногда пропускает плоскую
+    // грань повёрнутого блока. При вертикальном ходе расстояние до его
+    // проекции в XZ постоянно, в том числе у рёбер и углов.
+    fn vertical_block(
+        &self,
+        pose: &Pose,
+        block: &Cuboid,
+        shape: &dyn Shape,
+    ) -> Result<Option<Contact>, QueryError> {
+        let (height, radius) = if let Some(ball) = shape.as_ball() {
+            (0., ball.radius)
+        } else if let Some(capsule) = shape.as_capsule() {
+            (capsule.segment.b.y.abs(), capsule.radius)
+        } else {
+            return Err(QueryError::UnsupportedShape);
+        };
+        let half = block.half_extents;
+        let local = pose.inverse_transform_point(self.ray.origin);
+        let nearest = local.clamp(-half, half);
+        let side = Vector::new(local.x - nearest.x, 0., local.z - nearest.z);
+        let rise2 = radius * radius - side.length_squared();
+        if rise2 < 0. {
+            return Ok(None);
+        }
+        let rise = rise2.sqrt();
+        let sign = -self.ray.dir.y.signum();
+        let face = pose.translation.y + sign * half.y;
+        let gap = sign * (self.ray.origin.y - face) - height - rise;
+        if gap < 0. {
+            return Ok(None);
+        }
+        let horizontal = pose.rotation * side;
+        Ok(Some(Contact {
+            distance: gap / self.ray.dir.y.abs(),
+            position: Vector::new(
+                self.ray.origin.x - horizontal.x,
+                face,
+                self.ray.origin.z - horizontal.z,
+            ),
+            normal: (horizontal + Vector::Y * (sign * rise)) / radius,
+            penetration: 0.,
+        }))
+    }
 }
 
 fn initial_contact(
@@ -429,7 +481,8 @@ fn initial_contact(
 ) -> Result<Option<query::Contact>, QueryError> {
     if let Some(block) = target.shape.as_cuboid()
         && let Some(capsule) = moving.as_capsule()
-        && (target.pose.rotation * Vector::Y).abs() == Vector::Y
+        && ((target.pose.rotation.x == 0. && target.pose.rotation.z == 0.)
+            || (target.pose.rotation * Vector::Y).abs() == Vector::Y)
     {
         // Перенос оси вертикальной капсулы в размеры блока сводит задачу
         // к проекции центра шара без дрожания нормали при касании опоры.

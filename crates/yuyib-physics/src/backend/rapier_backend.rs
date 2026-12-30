@@ -188,7 +188,8 @@ impl RapierDynamicsWorld3d {
 
     /// Inserts a position-based kinematic sphere (character proxies, moving sensors).
     ///
-    /// Drive it with [`Self::set_next_kinematic_translation`] before each step.
+    /// Drive it with [`Self::set_next_kinematic_translation`] or
+    /// [`Self::set_next_kinematic_pose`] before each step.
     ///
     /// # Errors
     ///
@@ -230,7 +231,8 @@ impl RapierDynamicsWorld3d {
 
     /// Inserts a position-based kinematic cuboid for scripted pose updates.
     ///
-    /// Drive it with [`Self::set_next_kinematic_translation`] before each step.
+    /// Drive it with [`Self::set_next_kinematic_translation`] or
+    /// [`Self::set_next_kinematic_pose`] before each step.
     ///
     /// # Errors
     ///
@@ -295,7 +297,7 @@ impl RapierDynamicsWorld3d {
     }
 
     /// Немедленно переносит тело и его коллайдеры. Сохраняет скорость и
-    /// заменяет отложенную цель кинематического тела текущей позицией.
+    /// текущий поворот, сбрасывает отложенные позицию и поворот платформы.
     ///
     /// # Errors
     ///
@@ -315,7 +317,9 @@ impl RapierDynamicsWorld3d {
             .bodies
             .get_mut(handle)
             .ok_or(DynamicsBackendError3d::UnknownBody(body))?;
-        rigid.set_translation(position, true);
+        // Телепортация отменяет и ещё не применённый поворот платформы.
+        let current = *rigid.rotation();
+        rigid.set_position(rapier3d::prelude::Pose::from_parts(position, current), true);
         // Только это тело. Серия телепортаций не должна повторно обходить
         // все перемещения, накопленные с предыдущего шага.
         for &id in rigid.colliders() {

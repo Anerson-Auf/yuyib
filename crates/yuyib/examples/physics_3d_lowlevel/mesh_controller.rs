@@ -5,7 +5,10 @@ use super::{
     DynamicsWorldConfig3d, Error, RapierDynamicsWorld3d, Vec3,
 };
 use yuyib::{
-    physics::{Vec2, queries3d::Limits},
+    physics::{
+        Vec2,
+        queries3d::{KinematicPose, Limits},
+    },
     profile_3d::{RapierCharacter3d, RapierCharacterConfig3d},
 };
 
@@ -76,27 +79,35 @@ fn passage() -> Check {
     Ok(())
 }
 
-fn platform() -> Check {
+fn platform(turn: f32) -> Check {
     let mut scene = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d::earth_60hz())?;
     let lift = scene.insert_kinematic_position_cuboid([0., -0.1, 0.], [1., 0.1, 1.])?;
-    let mut actor = character(Vec3::new(0., 0.301, 0.), 0.5)?;
-    for tick in 0..=60 {
-        let t = tick as f32 / 60.;
-        scene.set_next_kinematic_translation(lift, [t, t - 0.1, 0.])?;
+    let mut actor = character(Vec3::new(0.75, 0.301, 0.), 0.5)?;
+    for tick in 0_u16..=60 {
+        let t = f32::from(tick) / 60.;
+        let yaw = turn * t;
+        scene.set_next_kinematic_pose(
+            lift,
+            KinematicPose {
+                translation: Vec3::new(t, t - 0.1, 0.),
+                yaw_radians: yaw,
+            },
+        )?;
         scene.step(None)?;
         let frame = actor.step(CharacterInput3d::idle(), &scene)?;
         assert_eq!(frame.support, Some(lift));
+        let expected = Vec3::new(t + 0.75 * yaw.cos(), t + 0.301, -0.75 * yaw.sin());
+        assert!((actor.controller().position() - expected).length_squared() < 1e-6);
     }
-    let p = actor.controller().position();
-    assert!((p.x - 1.).abs() < 0.002 && (p.y - 1.3).abs() < 0.002);
     Ok(())
 }
 
 pub(super) fn demo() -> Check {
     passage()?;
-    platform()?;
+    platform(0.)?;
+    platform(std::f32::consts::FRAC_PI_2)?;
     println!(
-        "RapierCharacter3d OK, shared world, ball and capsule, slope, step, wall, moving lift"
+        "RapierCharacter3d OK, shared world, ball and capsule, slope, step, wall, moving and rotating lift"
     );
     Ok(())
 }
@@ -110,6 +121,10 @@ mod tests {
     }
     #[test]
     fn platform_motion_comes_from_the_world() -> Check {
-        platform()
+        platform(0.)
+    }
+    #[test]
+    fn lift_turns_while_rising() -> Check {
+        platform(std::f32::consts::FRAC_PI_2)
     }
 }

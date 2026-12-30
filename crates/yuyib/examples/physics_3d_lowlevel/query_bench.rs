@@ -9,7 +9,7 @@ use yuyib::{
     character_3d::CharacterInput3d,
     physics::{
         Vec2,
-        queries3d::{Filter, Limits, QueryResult, SceneQueries},
+        queries3d::{Filter, KinematicPose, Limits, QueryResult, SceneQueries},
     },
 };
 
@@ -115,6 +115,58 @@ fn characters(q: &SceneQueries<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn turntable() -> Result<(), Box<dyn Error>> {
+    let mut scene = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d::earth_60hz())?;
+    let deck = scene.insert_kinematic_position_cuboid([0., -0.1, 0.], [8., 0.1, 8.])?;
+    let mut riders = Vec::new();
+    let idle = CharacterInput3d::idle();
+    let q = scene.queries(Limits::default())?;
+    for i in 0_u16..256 {
+        let at = Vec3::new(f32::from(i % 16) - 7.5, 0.301, f32::from(i / 16) - 7.5);
+        let mut actor = super::mesh_controller::character(at, 0.5)?;
+        assert_eq!(actor.step_with_queries(idle, &q)?.support, Some(deck));
+        riders.push((actor, at));
+    }
+    let mut max_error = 0.0_f32;
+    let mut max_casts = 0;
+    let mut batch = riders.clone();
+    let ns = median(|| {
+        batch.clone_from(&riders);
+        for tick in 1_u16..=60 {
+            let yaw = std::f32::consts::TAU * f32::from(tick % 60) / 60.;
+            scene
+                .set_next_kinematic_pose(
+                    deck,
+                    KinematicPose {
+                        translation: Vec3::new(0., -0.1, 0.),
+                        yaw_radians: yaw,
+                    },
+                )
+                .unwrap();
+            scene.step(None).unwrap();
+            let q = scene.queries(Limits::default()).unwrap();
+            let (s, c) = yaw.sin_cos();
+            for (rider, at) in &mut batch {
+                let frame = rider.step_with_queries(idle, &q).unwrap();
+                assert_eq!(frame.support, Some(deck));
+                max_casts = max_casts.max(frame.casts);
+                let expected = Vec3::new(c * at.x + s * at.z, at.y, c * at.z - s * at.x);
+                max_error = max_error.max(
+                    (rider.controller().position() - expected)
+                        .length_squared()
+                        .sqrt(),
+                );
+            }
+        }
+    });
+    assert!(max_error < 0.0001, "{max_error}");
+    println!(
+        "turntable, 256 capsules x 60 ticks, {:.3} ms/tick including world step, max {max_casts} casts, position error {max_error:.8} m",
+        ns / 60_000_000.
+    );
+    Ok(())
+}
+
 pub(super) fn run() -> Result<(), Box<dyn Error>> {
     let (mut scene, reference) = level()?;
     let rays = (0..4096)
@@ -190,5 +242,5 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             characters(&q)?;
         }
     }
-    Ok(())
+    turntable()
 }

@@ -34,8 +34,39 @@ assert_eq!(capsule.position, Vec3::ZERO);
 вставки или `set_translation` пакет строит временное дерево границ коллайдеров.
 После `step` он заимствует дерево симуляции. Меш и дерево его треугольников
 используются напрямую в обоих случаях. Запрос не меняет время и события.
-`set_next_kinematic_translation` задаёт цель следующего шага. Телепортация
-через `set_translation` видна сразу и сбрасывает отложенную цель.
+`set_next_kinematic_translation` меняет только следующую позицию.
+`set_next_kinematic_pose` одновременно задаёт позицию и абсолютный поворот
+вокруг Y. Положительный угол ведёт +X к -Z. Телепортация через
+`set_translation` видна сразу, сохраняет текущий угол и сбрасывает обе цели.
+
+## Поворот платформы
+
+```rust
+use yuyib_physics::{
+    DynamicsBackend3d, DynamicsWorldConfig3d, RapierDynamicsWorld3d, Vec3,
+    queries3d::{Filter, KinematicPose, Limits},
+};
+
+let mut world = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d::earth_60hz())?;
+let deck = world.insert_kinematic_position_cuboid([0.; 3], [3., 0.1, 1.])?;
+let pose = KinematicPose {
+    translation: Vec3::new(1., 0.5, 0.),
+    yaw_radians: std::f32::consts::FRAC_PI_2,
+};
+world.set_next_kinematic_pose(deck, pose)?;
+world.step(None)?;
+let q = world.queries(Limits::default())?;
+let actual = q.kinematic_pose(deck, Filter::default())?.unwrap();
+assert_eq!(actual.translation, pose.translation);
+assert!((actual.yaw_radians - pose.yaw_radians).abs() < 1e-5);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Для цели нужен кинематический объект с управлением позицией.
+`KinematicPoseError` различает неверные числа, устаревший идентификатор
+и неподходящий тип тела. Предыдущая цель при ошибке сохраняется.
+Чтение через `kinematic_pose` учитывает тот же фильтр, что и
+`kinematic_translation`. Угол описывает ориентацию без счётчика оборотов.
 
 ## Как читать контакт
 
