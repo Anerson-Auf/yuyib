@@ -44,7 +44,10 @@ pub use backend::{
 pub use backend::RapierDynamicsWorld3d;
 
 #[cfg(feature = "rapier2d")]
-pub use backend::{RapierDynamicsWorld2d, RapierFixedChunks2d, RapierFixedError2d};
+pub use backend::{
+    CastShape2d, RapierDynamicsWorld2d, RapierFixedChunks2d, RapierFixedError2d, ShapeCastError2d,
+    ShapeCastHit2d, ShapeCastOptions2d, ShapeCastResult2d,
+};
 
 use std::fmt;
 

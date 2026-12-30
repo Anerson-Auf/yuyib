@@ -1,5 +1,5 @@
 use rapier2d::parry::query::RayCast;
-use rapier2d::prelude::{QueryFilter, QueryFilterFlags, Ray, Vector};
+use rapier2d::prelude::{QueryFilter, QueryFilterFlags, QueryPipeline, Ray, Vector};
 
 use crate::{Ray2d, Vec2};
 
@@ -10,6 +10,37 @@ use super::{
 };
 
 impl RapierDynamicsWorld2d {
+    pub(super) fn filtered_queries(
+        &self,
+        groups: CollisionGroups2d,
+        ignored: Option<BodyId2d>,
+        include_sensors: bool,
+    ) -> Result<QueryPipeline<'_>, DynamicsBackendError2d> {
+        let exclude_rigid_body = ignored
+            .map(|id| {
+                handle_from_body_id(id)
+                    .filter(|&handle| self.bodies.contains(handle))
+                    .ok_or(DynamicsBackendError2d::UnknownBody(id))
+            })
+            .transpose()?;
+        let filter = QueryFilter {
+            groups: Some(to_interaction_groups(groups)),
+            exclude_rigid_body,
+            flags: if include_sensors {
+                QueryFilterFlags::empty()
+            } else {
+                QueryFilterFlags::EXCLUDE_SENSORS
+            },
+            ..QueryFilter::default()
+        };
+        Ok(self.broad_phase.as_query_pipeline(
+            self.narrow_phase.query_dispatcher(),
+            &self.bodies,
+            &self.colliders,
+            filter,
+        ))
+    }
+
     /// Ближайшее пересечение с реальной формой Rapier. Возвращает тело, расстояние
     /// в единицах мира и внешнюю нормаль. Точку даёт [`Ray2d::point_at`].
     /// Для старта внутри расстояние равно нулю, нормаль направлена против луча.
@@ -39,29 +70,7 @@ impl RapierDynamicsWorld2d {
         let end = ray.point_at(max_distance);
         geometry_point([end.x, end.y])?;
         let ray = Ray::new(origin, Vector::new(ray.direction().x, ray.direction().y));
-        let exclude_rigid_body = ignored
-            .map(|id| {
-                handle_from_body_id(id)
-                    .filter(|&handle| self.bodies.contains(handle))
-                    .ok_or(DynamicsBackendError2d::UnknownBody(id))
-            })
-            .transpose()?;
-        let filter = QueryFilter {
-            groups: Some(to_interaction_groups(groups)),
-            exclude_rigid_body,
-            flags: if include_sensors {
-                QueryFilterFlags::empty()
-            } else {
-                QueryFilterFlags::EXCLUDE_SENSORS
-            },
-            ..QueryFilter::default()
-        };
-        let queries = self.broad_phase.as_query_pipeline(
-            self.narrow_phase.query_dispatcher(),
-            &self.bodies,
-            &self.colliders,
-            filter,
-        );
+        let queries = self.filtered_queries(groups, ignored, include_sensors)?;
         // intersect_ray отдаёт только попадания. Лимит должен учитывать и промахи
         // внутри AABB, поэтому обходим те же листья до точной проверки формы.
         let candidates = queries
@@ -76,7 +85,7 @@ impl RapierDynamicsWorld2d {
                     limit: max_candidates,
                 });
             }
-            if !filter.test(&self.bodies, handle, collider) {
+            if !queries.filter.test(&self.bodies, handle, collider) {
                 continue;
             }
             let Some(parent) = collider.parent() else {

@@ -186,18 +186,19 @@ impl RapierFixedChunks2d {
             return Err(RapierFixedError2d::StepRequired);
         }
 
-        // Зарезервировать место до удаления. Сначала снять весь старый набор,
-        // чтобы при переносе между чанками Rapier повторно использовал слоты.
+        // Rapier повторно выдаёт слоты в обратном порядке. Снимаем чанки
+        // с конца, чтобы при возврате на этаж листья BVH оставались рядом
+        // со старой позицией до следующего шага и пересчёта границ дерева.
         if reset_size.is_some() {
             self.slots
                 .try_reserve_exact(size.saturating_sub(self.slots.len()))
                 .map_err(|_| RapierFixedError2d::Allocation)?;
-            for (handle, _) in self.slots.drain(..).flatten() {
+            for (handle, _) in self.slots.drain(..).rev().flatten() {
                 remove_body(world, handle);
             }
             self.slots.resize(size, None);
         } else {
-            for (index, _) in updates {
+            for (index, _) in updates.iter().rev() {
                 if let Some((handle, _)) = self.slots[*index].take() {
                     remove_body(world, handle);
                 }

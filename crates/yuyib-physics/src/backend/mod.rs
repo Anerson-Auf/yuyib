@@ -672,7 +672,10 @@ pub use rapier_backend::RapierDynamicsWorld3d;
 mod rapier2d_backend;
 
 #[cfg(feature = "rapier2d")]
-pub use rapier2d_backend::{RapierDynamicsWorld2d, RapierFixedChunks2d, RapierFixedError2d};
+pub use rapier2d_backend::{
+    CastShape2d, RapierDynamicsWorld2d, RapierFixedChunks2d, RapierFixedError2d, ShapeCastError2d,
+    ShapeCastHit2d, ShapeCastOptions2d, ShapeCastResult2d,
+};
 
 #[cfg(test)]
 mod tests {

@@ -9,8 +9,14 @@ mod fixed_chunks_tests;
 #[cfg(test)]
 mod query_tests;
 mod raycast;
+mod shape_cast;
+#[cfg(test)]
+mod shape_cast_tests;
 
 pub use fixed_chunks::{RapierFixedChunks2d, RapierFixedError2d};
+pub use shape_cast::{
+    CastShape2d, ShapeCastError2d, ShapeCastHit2d, ShapeCastOptions2d, ShapeCastResult2d,
+};
 
 use std::collections::HashSet;
 
