@@ -636,6 +636,28 @@ fn minimized_map_close_restores_dirty_work_and_allows_clean_exit() {
 }
 
 #[test]
+fn keyboard_export_announces_each_file_format_in_focus_order() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.key(Key::E, Modifiers::COMMAND);
+    for extension in ["PNG", "JSON", "GLB", "YPACK", "ZIP"] {
+        h.key(Key::Tab, Modifiers::NONE);
+        let frame = h.frame(vec![]);
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let name = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == tree.focus)
+            .and_then(|(_, node)| node.label())
+            .expect("focus must identify an export button");
+        assert!(
+            name.starts_with(extension),
+            "expected {extension}, got {name}"
+        );
+    }
+}
+
+#[test]
 fn export_panel_shows_all_formats_on_the_smallest_window() {
     let mut h = Harness::new();
     h.size = vec2(1000., 650.);

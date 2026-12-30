@@ -81,7 +81,7 @@ impl Studio {
                         p.text(r.left_center()+vec2(15.,0.),Align2::LEFT_CENTER,name,mono(17.),GOLD);
                         p.text(r.left_center()+vec2(79.,0.),Align2::LEFT_CENTER,detail,body(14.),TEXT);
                         glyph(p,r.right_center()-vec2(20.,0.),Icon::Export,MUTED);
-                        describe(ui,&rsp,detail,None);
+                        describe(ui,&rsp,&format!("{name}, {detail}"),None);
                         if rsp.clicked(){export=Some(kind);done=true}
                         rsp.on_hover_cursor(CursorIcon::PointingHand);
                     }
