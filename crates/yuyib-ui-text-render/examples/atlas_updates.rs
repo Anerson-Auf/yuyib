@@ -83,8 +83,12 @@ impl Target {
     }
 
     fn capture(&self, atlas: &GpuGlyphAtlas, list: &TextDrawList) -> Result<Vec<u8>> {
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let view = self.surface.create_view(&Default::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let view = self
+            .surface
+            .create_view(&wgpu::TextureViewDescriptor::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
