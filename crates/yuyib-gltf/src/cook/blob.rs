@@ -49,6 +49,15 @@ fn source_index(index: usize) -> Result<[u8; 4], CookError> {
 }
 
 pub(super) fn encode(asset: &ImportedAsset) -> Result<Vec<u8>, CookError> {
+    encode_prefixed(asset, 0, usize::MAX)
+}
+
+// Сборщик готовых частей заполняет начало того же буфера без второй копии сцены.
+pub(super) fn encode_prefixed(
+    asset: &ImportedAsset,
+    prefix: usize,
+    maximum: usize,
+) -> Result<Vec<u8>, CookError> {
     let count = asset.report.skipped_primitive_count();
     if count > MAX_SKIPPED {
         return Err(CookError::Encode(LIMIT_ERROR.into()));
@@ -61,11 +70,18 @@ pub(super) fn encode(asset: &ImportedAsset) -> Result<Vec<u8>, CookError> {
     let size = usize::try_from(payload_len)
         .ok()
         .and_then(|len| len.checked_add(HEADER_BYTES + count * ENTRY_BYTES))
+        .and_then(|len| len.checked_add(prefix))
         .ok_or_else(|| CookError::Encode("glTF cook size overflow".into()))?;
+    if size > maximum {
+        return Err(CookError::Encode(format!(
+            "cooked scene requires {size} bytes, limit {maximum}"
+        )));
+    }
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(size)
         .map_err(|error| CookError::Encode(error.to_string()))?;
+    bytes.resize(prefix, 0);
     bytes.extend(GLTF_IMPORTED_COOK_SCHEMA.to_le_bytes());
     bytes.extend(source_index(count)?);
     bytes.extend(payload_len.to_le_bytes());

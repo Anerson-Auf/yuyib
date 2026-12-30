@@ -23,10 +23,10 @@ mod mixer;
 mod split;
 
 pub use cook::{
-    GLTF_IMPORTED_COOK_SCHEMA, GLTF_IMPORTED_COOKER_ID, cook_key_for_gltf_source,
-    decode_imported_asset, dependency_fingerprints_match, encode_imported_asset,
-    fingerprint_gltf_dependencies, gltf_imported_cooker_identity, import_options_fingerprint,
-    import_scene_bytes_cached, import_scene_bytes_cached_at,
+    GLTF_IMPORTED_COOK_SCHEMA, GLTF_IMPORTED_COOKER_ID, StaticSceneCookConfig,
+    cook_key_for_gltf_source, decode_imported_asset, dependency_fingerprints_match,
+    encode_imported_asset, fingerprint_gltf_dependencies, gltf_imported_cooker_identity,
+    import_options_fingerprint, import_scene_bytes_cached, import_scene_bytes_cached_at,
 };
 pub use mixer::{
     AnimationCrossFadeChange, AnimationCrossFadeDuration, AnimationCrossFadeDurationError,
@@ -2145,65 +2145,50 @@ fn convert_local_transform(
     node: usize,
     transform: &gltf::scene::Transform,
 ) -> Result<LocalTransform, ImportError> {
-    match *transform {
+    let local = match *transform {
         gltf::scene::Transform::Decomposed {
+            translation,
+            rotation,
+            scale,
+        } => LocalTransform::Trs {
+            translation,
+            rotation,
+            scale,
+        },
+        gltf::scene::Transform::Matrix { matrix } => LocalTransform::Matrix {
+            column_major: std::array::from_fn(|i| matrix[i / 4][i % 4]),
+        },
+    };
+    validate_local_transform(node, local)?;
+    Ok(local)
+}
+
+fn validate_local_transform(node: usize, local: LocalTransform) -> Result<(), ImportError> {
+    let invalid = |issue| ImportError::InvalidNodeTransform { node, issue };
+    match local {
+        LocalTransform::Trs {
             translation,
             rotation,
             scale,
         } => {
             if !all_finite(&translation) || !all_finite(&rotation) || !all_finite(&scale) {
-                return Err(ImportError::InvalidNodeTransform {
-                    node,
-                    issue: NodeTransformIssue::NonFinite,
-                });
+                return Err(invalid(NodeTransformIssue::NonFinite));
             }
             let length_squared = rotation.iter().map(|value| value * value).sum::<f32>();
             if !length_squared.is_finite() || (length_squared - 1.0).abs() > 1.0e-3 {
-                return Err(ImportError::InvalidNodeTransform {
-                    node,
-                    issue: NodeTransformIssue::NonUnitQuaternion,
-                });
+                return Err(invalid(NodeTransformIssue::NonUnitQuaternion));
             }
-            Ok(LocalTransform::Trs {
-                translation,
-                rotation,
-                scale,
-            })
         }
-        gltf::scene::Transform::Matrix { matrix } => {
-            let column_major = [
-                matrix[0][0],
-                matrix[0][1],
-                matrix[0][2],
-                matrix[0][3],
-                matrix[1][0],
-                matrix[1][1],
-                matrix[1][2],
-                matrix[1][3],
-                matrix[2][0],
-                matrix[2][1],
-                matrix[2][2],
-                matrix[2][3],
-                matrix[3][0],
-                matrix[3][1],
-                matrix[3][2],
-                matrix[3][3],
-            ];
+        LocalTransform::Matrix { column_major } => {
             if !all_finite(&column_major) {
-                return Err(ImportError::InvalidNodeTransform {
-                    node,
-                    issue: NodeTransformIssue::NonFinite,
-                });
+                return Err(invalid(NodeTransformIssue::NonFinite));
             }
             if !is_affine_matrix(column_major) {
-                return Err(ImportError::InvalidNodeTransform {
-                    node,
-                    issue: NodeTransformIssue::NonAffineMatrix,
-                });
+                return Err(invalid(NodeTransformIssue::NonAffineMatrix));
             }
-            Ok(LocalTransform::Matrix { column_major })
         }
     }
+    Ok(())
 }
 
 fn is_affine_matrix(matrix: [f32; 16]) -> bool {
@@ -3756,7 +3741,7 @@ mod tests {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3F, 0, 0, 0, 0,
     ];
 
-    fn valid_triangle_glb() -> Vec<u8> {
+    pub(super) fn valid_triangle_glb() -> Vec<u8> {
         let mut binary = Vec::new();
         binary.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         binary.extend([0_u8; 2]);
@@ -4099,7 +4084,7 @@ mod tests {
         binary
     }
 
-    fn embedded_image_fixture_glb(specular_glossiness: bool) -> Vec<u8> {
+    pub(super) fn embedded_image_fixture_glb(specular_glossiness: bool) -> Vec<u8> {
         let (extensions, material) = if specular_glossiness {
             (
                 r#","extensionsUsed":["KHR_materials_pbrSpecularGlossiness"],"extensionsRequired":["KHR_materials_pbrSpecularGlossiness"]"#,
@@ -4228,7 +4213,7 @@ mod tests {
         );
     }
 
-    fn scene_fixture_json(matrix_transform: bool, directional_light: bool) -> String {
+    pub(super) fn scene_fixture_json(matrix_transform: bool, directional_light: bool) -> String {
         let mut binary = Vec::new();
         binary.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         binary.extend([0_u8; 2]);

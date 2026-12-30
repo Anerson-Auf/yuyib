@@ -64,6 +64,13 @@ impl ImportedAsset {
         &mut self,
         limits: MeshSplitLimits,
     ) -> Result<MeshSplitReport, StaticMeshSplitError> {
+        self.validate_static_primitives()?;
+        self.model
+            .split_static_primitives(limits)
+            .map_err(StaticMeshSplitError::Geometry)
+    }
+
+    pub(crate) fn validate_static_primitives(&self) -> Result<(), StaticMeshSplitError> {
         if !self.report.is_complete() {
             return Err(StaticMeshSplitError::IncompleteImport {
                 skipped: self.report.skipped_primitive_count(),
@@ -97,8 +104,6 @@ impl ImportedAsset {
                 });
             }
         }
-        self.model
-            .split_static_primitives(limits)
-            .map_err(StaticMeshSplitError::Geometry)
+        Ok(())
     }
 }

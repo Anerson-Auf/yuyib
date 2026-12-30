@@ -1,6 +1,9 @@
 //! Versioned bincode cook-cache support for imported glTF assets.
 
 mod blob;
+mod static_scene;
+
+pub use static_scene::StaticSceneCookConfig;
 
 use std::{error::Error, path::Path};
 
