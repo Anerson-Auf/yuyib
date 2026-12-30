@@ -1,6 +1,6 @@
 //! One TMX source for the native tile renderer and a volumetric blockout.
 
-use super::Result;
+use super::{Result, route::Query};
 use std::{
     fs::{self, File},
     io::Read,
@@ -84,7 +84,7 @@ fn atlas_name(name: &str) -> Result<&str> {
 }
 
 impl Map {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path, route: Option<Query>) -> Result<Self> {
         let limits = TiledImportLimits {
             max_width: 256,
             max_height: 256,
@@ -114,7 +114,7 @@ impl Map {
         }
         let mut scene = Game2dScene::new(Game2dSceneConfig {
             texture_cache: TextureCacheConfig2d::new(2, MAX_RGBA + 4, MAX_RGBA + 4)?,
-            draw_budget: DrawBudget2d::new(MAX_MARKERS * 2, 256 * 256 * 8, 4096)?,
+            draw_budget: DrawBudget2d::new(MAX_MODELS, 256 * 256 * 8, 4096)?,
             ..Default::default()
         });
         scene.set_view_mask(ViewMask::from_bits(ViewMask::BASE.bits() | MARKERS.bits()));
@@ -123,7 +123,14 @@ impl Map {
         scene.queue_texture(texture, image)?;
         let mut world = World::new();
         let mut models = Assets::<Model>::new();
-        blockout(&map, &mut world, &mut models, &mut textures, &mut scene)?;
+        blockout(
+            &map,
+            route,
+            &mut world,
+            &mut models,
+            &mut textures,
+            &mut scene,
+        )?;
         let (tiles, _, _) = map
             .bind_texture_with_world_tile_size(texture, [1.0; 2])?
             .into_parts();
@@ -186,6 +193,7 @@ fn block(world: &mut World, model: ModelHandle, center: [f32; 3], size: [f32; 3]
 
 fn blockout(
     map: &ImportedTiledMap,
+    query: Option<Query>,
     world: &mut World,
     models: &mut Assets<Model>,
     textures: &mut Assets<Texture>,
@@ -206,6 +214,10 @@ fn blockout(
             *wall |= tile.is_some();
         }
     }
+    let route = match query {
+        Some(query) => query.plan(map, &solid, MAX_MODELS)?,
+        None => Vec::new(),
+    };
     let rectangles = walls(solid, width as usize);
     let [tw, th] = map.tile_pixel_size().map(|n| n as f32);
     let mut markers = Vec::new();
@@ -223,7 +235,8 @@ fn blockout(
         }
     }
     if markers.len() > MAX_MARKERS
-        || (width + depth) as usize + 2 * rectangles.len() + 3 * markers.len() > MAX_MODELS
+        || (width + depth) as usize + 2 * rectangles.len() + 3 * markers.len() + route.len()
+            > MAX_MODELS
     {
         return Err("the map exceeds the 3D preview budget".into());
     }
@@ -261,6 +274,22 @@ fn blockout(
     let handle = textures.insert(white.texture().clone());
     let region = TextureRegion::new(handle, size, PixelPoint::default(), size)?;
     scene.queue_texture(handle, white)?;
+    if !route.is_empty() {
+        let trail = material(models, [0.015, 0.99, 0.39])?;
+        for strip in route {
+            let [x, z] = strip.center;
+            let [w, d] = strip.size;
+            block(world, trail, [x, 0.035, z], [w, 0.04, d]);
+            world.spawn((
+                Sprite2d::new(region)
+                    .with_position(strip.center)
+                    .with_size(strip.size)
+                    .with_layer(90)
+                    .with_tint([0.015, 0.99, 0.39, 1.0]),
+                MARKERS,
+            ));
+        }
+    }
     for [x, z] in markers {
         block(world, base, [x, 0.10, z], [0.74, 0.2, 0.74]);
         block(world, beacon, [x, 0.71, z], [0.52, 1.02, 0.52]);

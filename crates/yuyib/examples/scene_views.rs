@@ -4,6 +4,8 @@
 
 #[path = "scene_views/map.rs"]
 mod map;
+#[path = "scene_views/route.rs"]
+mod route;
 #[cfg(test)]
 #[path = "scene_views/tests.rs"]
 mod tests;
@@ -31,7 +33,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const WIDTH: u32 = 1360;
 const HEIGHT: u32 = 820;
 const CLEAR: ClearColor = ClearColor::linear(0.009, 0.016, 0.027, 1.0);
-const HELP: &str = "scene_views [map.tmx] [--mode split|2d|3d] [--headless] [--output new.png]
+const HELP: &str =
+    "scene_views [map.tmx] [--mode split|2d|3d] [--route x,y x,y] [--headless] [--output new.png]
 Tab cycles views, Left/Right orbit, Up/Down zoom, click the plan to focus, Home resets, Esc exits.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -318,10 +321,13 @@ fn main() -> Result<()> {
     let mut output = None;
     let mut headless = false;
     let mut mode = Mode::Split;
+    let mut route = None;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
             return Ok(());
+        } else if arg == "--route" && route.is_none() {
+            route = Some(route::Query::parse(&mut args)?);
         } else if arg == "--mode" {
             mode = match args.next().as_deref().and_then(|v| v.to_str()) {
                 Some("split") => Mode::Split,
@@ -351,7 +357,7 @@ fn main() -> Result<()> {
         Some(path) => path,
         None => sample()?,
     };
-    let mut preview = Preview::new(map::Map::load(&path)?, mode)?;
+    let mut preview = Preview::new(map::Map::load(&path, route)?, mode)?;
     if !headless {
         return preview.run();
     }

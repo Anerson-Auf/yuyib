@@ -1,6 +1,7 @@
 use super::Studio;
+use crate::features::edits::{Editor, RoutePreview, Tool};
 use eframe::egui::Context;
-use mapkit::{Document, Map, Result};
+use mapkit::{Document, Map, Result, RouteStatus};
 use std::{
     env, fs,
     io::Read,
@@ -44,7 +45,7 @@ impl Snapshot {
         Ok(Self(dir))
     }
 
-    fn command(&self, exe: &Path) -> Result<Command> {
+    fn command(&self, exe: &Path, editor: &Editor) -> Result<Command> {
         let log =
             fs::File::create_new(self.0.path().join("preview.log")).map_err(|e| e.to_string())?;
         let mut command = Command::new(exe);
@@ -54,6 +55,15 @@ impl Snapshot {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log);
+        if editor.tool == Tool::Route
+            && let RoutePreview::Complete(route) = &editor.route
+            && route.status == RouteStatus::Found
+        {
+            command.arg("--route");
+            for cell in [route.start, route.goal] {
+                command.arg(format!("{},{}", cell.x, cell.y));
+            }
+        }
         #[cfg(test)]
         command.arg("--output").arg(self.0.path().join("split.png"));
         #[cfg(windows)]
@@ -88,12 +98,12 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    fn start(map: &Map) -> Result<Self> {
+    fn start(editor: &Editor) -> Result<Self> {
         // Never look for programs in the map directory or on PATH.
         let exe = viewer(&env::current_exe().map_err(|e| e.to_string())?)?;
-        let snapshot = Snapshot::new(map)?;
+        let snapshot = Snapshot::new(editor.map())?;
         let child = snapshot
-            .command(&exe)?
+            .command(&exe, editor)?
             .spawn()
             .map_err(|e| format!("Не удалось открыть просмотр. {e}"))?;
         Ok(Self { child, snapshot })
@@ -122,7 +132,7 @@ impl Studio {
         if !self.valid() {
             return;
         }
-        match Preview::start(self.ed.map()) {
+        match Preview::start(&self.ed) {
             Ok(view) => {
                 self.preview = Some(view);
                 self.notify(
@@ -156,6 +166,31 @@ mod tests {
     use super::*;
     use eframe::egui::*;
     use mapkit::{Cell, Layer};
+
+    #[test]
+    fn only_a_complete_visible_route_adds_coordinates_to_f5() {
+        let mut editor = Editor::new(Document::new(Map::demo()));
+        let args = |ed: &Editor| {
+            let snapshot = Snapshot::new(ed.map()).unwrap();
+            let cmd = snapshot.command(&env::current_exe().unwrap(), ed).unwrap();
+            cmd.get_args()
+                .skip(1)
+                .take_while(|s| *s != "--output")
+                .map(|s| s.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(args(&editor).is_empty());
+        editor.set_tool(Tool::Route);
+        editor.begin(Cell::new(3, 14), false).unwrap();
+        assert!(args(&editor).is_empty());
+        editor.begin(Cell::new(0, 0), false).unwrap();
+        assert!(args(&editor).is_empty());
+        editor.begin(Cell::new(22, 14), false).unwrap();
+        assert_eq!(args(&editor), ["--route", "3,14", "22,14"]);
+        editor.set_tool(Tool::Brush);
+        assert!(args(&editor).is_empty());
+        assert!(!editor.doc.changed());
+    }
 
     #[test]
     fn unsaved_snapshot_survives_independent_edits_and_cleans_up() {
@@ -204,6 +239,9 @@ mod tests {
         let cell = Cell::new(1, 1);
         let full = studio.ed.doc.map.tile(Layer::Walls, cell).unwrap() != 0;
         assert!(studio.ed.doc.map.paint(Layer::Walls, cell, !full));
+        studio.ed.set_tool(Tool::Route);
+        studio.ed.begin(Cell::new(3, 14), false).unwrap();
+        studio.ed.begin(Cell::new(22, 14), false).unwrap();
         let input = |repeat| RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360., 864.))),
             events: vec![Event::Key {
@@ -242,6 +280,15 @@ mod tests {
         let png = fs::read(dir.join("split.png")).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert!(png.len() > 10_000);
+        let frame = yuyib_image::decode_bytes(&png, yuyib_image::DecodePolicy::default()).unwrap();
+        let mut ink = [0; 2];
+        let width = frame.texture().size().width() as usize;
+        for (index, pixel) in frame.pixels().as_chunks::<4>().0.iter().enumerate() {
+            if pixel[0] < 90 && pixel[1] > 165 && pixel[2] < pixel[1] {
+                ink[usize::from(index % width >= width * 63 / 100)] += 1;
+            }
+        }
+        assert!(ink[0] > 100 && ink[1] > 100, "Route pixels {ink:?}");
         if let Some(folder) = env::var_os("YUYIB_FRAME_DIR") {
             mapkit::write_new(&PathBuf::from(folder).join("f5-scene.png"), &png).unwrap();
         }

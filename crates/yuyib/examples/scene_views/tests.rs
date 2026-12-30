@@ -1,7 +1,63 @@
 use super::*;
 
 fn fixture() -> Result<map::Map> {
-    map::Map::load(std::path::Path::new("../../tools/maps/examples/survey.tmx"))
+    map::Map::load(
+        std::path::Path::new("../../tools/maps/examples/survey.tmx"),
+        None,
+    )
+}
+
+fn routed(start: [u32; 2], goal: [u32; 2]) -> Result<map::Map> {
+    map::Map::load(
+        std::path::Path::new("../../tools/maps/examples/survey.tmx"),
+        Some(route::Query { start, goal }),
+    )
+}
+
+#[test]
+fn endpoints_must_be_on_the_map_and_off_walls() -> Result<()> {
+    let start = [3, 14];
+    routed(start, start)?;
+    routed(start, [22, 14])?;
+    for cell in [[0, 0], [3, 17], [26, 1], [0, u32::MAX]] {
+        assert!(routed(start, cell).is_err());
+        assert!(routed(cell, start).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn route_reaches_both_cameras_and_survives_view_changes() -> Result<()> {
+    let mut gpu = OffscreenRenderer::new(WIDTH, HEIGHT)?;
+    let mut clean = Preview::new(fixture()?, Mode::Split)?;
+    let mut measured = Preview::new(routed([3, 14], [22, 14])?, Mode::Split)?;
+    let parent = RenderViewport::new(0, 0, WIDTH, HEIGHT)?;
+    let edge = measured.controls.plan.viewport(parent).unwrap().x() as usize;
+    for mode in [Mode::Split, Mode::Volume, Mode::Plan, Mode::Split] {
+        clean.controls.show(mode);
+        measured.controls.show(mode);
+        let before = clean.capture(&mut gpu)?;
+        let after = measured.capture(&mut gpu)?;
+        let mut ink = [0; 2];
+        for (index, (a, b)) in before
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if a != b && b[1] > 100 && b[0] < 32 && b[2] < b[1] {
+                ink[usize::from(index % WIDTH as usize >= edge)] += 1;
+            }
+        }
+        eprintln!("Route pixels by split column {ink:?}");
+        assert!(ink.iter().sum::<usize>() > 250);
+        if mode == Mode::Split {
+            assert!(ink[0] > 100 && ink[1] > 100);
+        }
+    }
+    Ok(())
 }
 
 #[test]
