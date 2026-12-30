@@ -37,8 +37,9 @@ pub use offscreen::{
 };
 pub use post_process::{
     BLOOM_LEVELS, BloomConfig, BloomError, BloomThresholdMode, ColorGradeConfig, ColorPostProcess,
-    ColorPostProcessError, FxaaConfig, FxaaQuality, HDR_SCENE_FORMAT, MAX_BLOOM_METER_SAMPLES,
-    MAX_BLOOM_VIEWS, MAX_EXPOSURE_EV, MIN_EXPOSURE_EV, ToneMapping,
+    ColorPostProcessError, FxaaConfig, FxaaError, FxaaQuality, HDR_SCENE_FORMAT,
+    MAX_BLOOM_METER_SAMPLES, MAX_BLOOM_VIEWS, MAX_EXPOSURE_EV, MAX_FXAA_VIEWS, MIN_EXPOSURE_EV,
+    ToneMapping,
 };
 pub use readback::{
     TEXTURE_READBACK_BYTES_PER_ROW_ALIGNMENT, TextureReadbackError, TextureReadbackFormat,

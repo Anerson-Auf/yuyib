@@ -324,8 +324,8 @@ gpu.set_color_post_process(Some(hdr.without_bloom()));
 соприкасаться. Пересечение даёт `OverlappingViews`, пятая область даёт
 `TooManyViews` при `MAX_BLOOM_VIEWS = 4`. Выключенный эффект и отдельная
 цель `with_render_target` дают `Disabled`. Ошибки сохраняют предыдущие
-регистрации. FXAA остаётся общим для всего кадра. Для строгой изоляции
-границ оставьте FXAA выключенным.
+регистрации. Если включён FXAA, ограничьте его отдельно через
+`add_fxaa_view()`, чтобы он не смешивал цвета соседних камер.
 
 На область приходятся четыре текстуры по 8 байт на тексель. Размер каждой
 оси на уровне `i` равен `max(1, size >> i)`, где `i` от 1 до 4. Для
@@ -352,3 +352,107 @@ cargo test --locked --release -p yuyib-render -j 1 --example hdr_bloom -- --incl
 Захват и сравнение пикселей выполняются вне серии. Без аппаратных меток
 пример выводит причину. Результат относится к тестовым прямоугольникам.
 Статус API `CodeOnly`, настройка в редакторе `Unavailable`.
+
+## FXAA для отдельной камеры
+
+Если рядом с 3D-камерой находится пиксельная 2D-карта, включите FXAA
+и зарегистрируйте только 3D-вид. Делайте это в каждом кадре. По умолчанию
+FXAA выключен. При включённом FXAA без регистраций фильтруется весь кадр.
+
+```rust,no_run
+use std::error::Error;
+use yuyib_render::{
+    ClearColor, ColorPostProcess, FxaaConfig, OffscreenRenderer,
+    RenderFrame, RenderGraph, RenderViewport,
+};
+
+fn draw_views(
+    frame: &mut RenderFrame<'_>,
+    scene: &mut RenderGraph,
+    sprites: &mut RenderGraph,
+) -> Result<(), Box<dyn Error>> {
+    let [width, height] = frame.draw_size();
+    let split = width / 2;
+    let left = RenderViewport::new(0, 0, split, height)?;
+    let right = RenderViewport::new(split, 0, width - split, height)?;
+    frame.with_viewport(left, |view| -> Result<(), Box<dyn Error>> {
+        view.add_fxaa_view()?;
+        scene.execute(view)?;
+        Ok(())
+    })??;
+    frame.with_viewport(right, |view| sprites.execute(view))??;
+    Ok(())
+}
+
+# fn main() -> Result<(), Box<dyn Error>> {
+# let mut scene = RenderGraph::new();
+# let mut sprites = RenderGraph::new();
+let mut gpu = OffscreenRenderer::new(1001, 641)?;
+let hdr = ColorPostProcess::filmic().with_alpha_preservation(true);
+gpu.set_color_post_process(Some(hdr.with_fxaa(FxaaConfig::street_city())));
+let mut result = Ok(());
+gpu.render_frame(ClearColor::default(), |frame| {
+    result = draw_views(frame, &mut scene, &mut sprites);
+});
+result?;
+# Ok(())
+# }
+```
+
+`view.add_fxaa_view()?` берёт текущую область рисования. Если прямоугольник
+уже известен, вызовите `frame.add_fxaa_region(left)?` в основном кадре
+вместо регистрации внутри камеры. Координаты задаются в физических пикселях
+от начала поверхности. Для регистрации не нужна отдельная цель глубины.
+
+Первая успешная регистрация ограничивает FXAA указанными областями до конца
+кадра. Качество `Low`, `Medium` или `High` общее. Фильтр читает результат
+тонального отображения, коррекции цвета и LUT. На границах он ограничивает
+как диагональные выборки, так и все четыре текселя каждой интерполяции.
+Вне областей пиксели совпадают с кадром без FXAA при тех же настройках HDR.
+Альфа сохраняется везде при `with_alpha_preservation(true)`.
+
+Области bloom и FXAA независимы. Если используется bloom, зарегистрируйте
+`view.add_bloom_view()?` в той же камере, чтобы свечение не попадало на
+спрайты до сглаживания. Переключение FXAA не отключает тональное отображение
+и цветокоррекцию 2D. Для прямого вывода без постобработки используйте
+`set_color_post_process(None)`.
+
+### Границы и стоимость FXAA
+
+- `FxaaError::Disabled` возвращается для цели без FXAA, включая отдельную
+  цель `with_render_target`. Для продолжения без фильтра выберите
+  `without_fxaa()` до записи кадра.
+- `InvalidViewport` сохраняет причину `OutsideSurface` или `OutsideParent`,
+  если прямоугольник выходит за поверхность или текущий вид.
+- `OverlappingViews` означает пересечение хотя бы на один пиксель.
+  Касание границ разрешено. Пятая область превышает лимит
+  `MAX_FXAA_VIEWS = 4` и даёт `TooManyViews`. Ошибки сохраняют уже принятые
+  области. Без успешных регистраций включённый FXAA остаётся полноэкранным.
+- Один проход на весь кадр и одна промежуточная текстура формата цели
+  независимо от числа областей. Для RGBA8 и BGRA8 в 1920 × 1080 текстура
+  занимает 8 294 400 байт без выравнивания драйвера. Буфер параметров
+  занимает 80 байт. За кадр записываются 16 байт заголовка и по 16 байт
+  на область. Отдельных текстур FXAA для камер нет.
+
+### Проверка FXAA на Windows
+
+```sh
+cargo run --locked --release -p yuyib-render -j 1 --example fxaa_views -- --dx12
+cargo run --locked --release -p yuyib-render -j 1 --example fxaa_views -- --vulkan
+cargo test --locked --release -p yuyib-render -j 1 --lib --example fxaa_views -- --include-ignored --test-threads=2
+```
+
+[Пример](examples/fxaa_views.rs) рисует пересекающиеся яркие полосы
+с проверкой глубины и шахматные спрайты с прозрачной линией. При 1920 × 1080
+и 1001 × 641 он сравнивает камеру с отдельным кадром, меняет соседний цвет
+и скрывает геометрию. Промежуточные оттенки должны появиться на диагоналях.
+У 2D-вида и альфы допустимая разница с кадром без FXAA равна нулю.
+Для отдельной камеры с тем же ограничением требуется побайтовое совпадение.
+При сравнении с прежней аппаратной интерполяцией допускается одна ступень
+RGBA8 на округление.
+
+Для каждого режима в 1080p пример выводит p50, p95 и p99 по 120 кадрам
+после 24 кадров прогрева. CPU и аппаратные метки GPU измеряются отдельно.
+Время включает всю сцену и постобработку. Захват и сравнение выполняются
+вне замера. Статус API `CodeOnly`. В редакторе `Unavailable`, поскольку
+прямоугольники задаются при записи кадра и не сохраняются в сцене.

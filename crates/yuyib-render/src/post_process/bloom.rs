@@ -126,20 +126,11 @@ impl RenderFrame<'_> {
 }
 
 fn register(views: &mut Vec<RenderViewport>, viewport: RenderViewport) -> Result<(), BloomError> {
-    if views.iter().any(|&v| intersection(v, viewport).is_some()) {
-        return Err(BloomError::OverlappingViews);
-    }
-    if views.len() >= MAX_BLOOM_VIEWS {
-        return Err(BloomError::TooManyViews);
-    }
-    views.push(viewport);
-    Ok(())
-}
-
-pub(super) fn intersection(a: RenderViewport, b: RenderViewport) -> Option<RenderViewport> {
-    let x = a.x().max(b.x());
-    let y = a.y().max(b.y());
-    let right = (a.x() + a.width()).min(b.x() + b.width());
-    let bottom = (a.y() + a.height()).min(b.y() + b.height());
-    RenderViewport::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y)).ok()
+    super::state::register_view(
+        views,
+        viewport,
+        MAX_BLOOM_VIEWS,
+        BloomError::OverlappingViews,
+        BloomError::TooManyViews,
+    )
 }

@@ -7,12 +7,14 @@
 //! scene renderers do not need a second draw API.
 
 mod bloom;
+mod fxaa;
 mod state;
 
 use std::{error::Error, fmt, sync::OnceLock};
 
 pub use bloom::{BloomError, BloomThresholdMode, MAX_BLOOM_METER_SAMPLES, MAX_BLOOM_VIEWS};
 use bloom::{BloomInputs, BloomResources};
+pub use fxaa::{FxaaError, MAX_FXAA_VIEWS};
 pub(crate) use state::{FrameEffects, PostProcessState};
 
 use crate::{GpuColorLut, RenderViewport};
@@ -120,23 +122,24 @@ impl BloomConfig {
 
 /// Fast approximate anti-aliasing applied after tone mapping (LDR).
 ///
-/// FXAA needs no motion vectors or history. Prefer this as the playable AA
-/// until a temporal path (TAA) exists. Runs only on the HDR presentation path.
+/// FXAA needs no motion vectors or history. Runs only on the HDR presentation
+/// path. Register [`crate::RenderFrame::add_fxaa_region`] to filter selected
+/// rectangles independently instead of the entire frame.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FxaaConfig {
     quality: FxaaQuality,
 }
 
-/// Search / edge quality for [`FxaaConfig`].
+/// Local contrast thresholds and subpixel blending for [`FxaaConfig`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum FxaaQuality {
-    /// Fewer edge walks; cheapest.
+    /// Higher thresholds skip more low-contrast edges.
     Low,
     /// Balanced default for playable views.
     #[default]
     Medium,
-    /// Extra edge search steps; slightly softer neon silhouettes.
+    /// Lower thresholds and stronger blending on subtle edges.
     High,
 }
 
@@ -335,7 +338,8 @@ impl ColorPostProcess {
         self
     }
 
-    /// Enables FXAA after tone mapping / grading.
+    /// Enables FXAA after tone mapping and grading. To restrict filtering to
+    /// selected cameras, register [`crate::RenderFrame::add_fxaa_view`] each frame.
     #[must_use]
     pub const fn with_fxaa(mut self, fxaa: FxaaConfig) -> Self {
         self.fxaa = Some(fxaa);
@@ -557,7 +561,12 @@ impl PostProcessResources {
         &self.hdr_view
     }
 
-    fn write_parameters(&self, queue: &wgpu::Queue, config: ColorPostProcess) -> [u8; 64] {
+    fn write_parameters(
+        &self,
+        queue: &wgpu::Queue,
+        config: ColorPostProcess,
+        fxaa_views: &[RenderViewport],
+    ) -> [u8; 64] {
         let grade = config.color_grade().unwrap_or(ColorGradeConfig {
             contrast: 1.0,
             saturation: 1.0,
@@ -584,11 +593,12 @@ impl PostProcessResources {
                 FxaaQuality::Medium => 1_u32,
                 FxaaQuality::High => 2_u32,
             };
-            let mut fxaa_bytes = [0_u8; 16];
+            let mut fxaa_bytes = [0_u8; fxaa::PARAM_BYTES];
             fxaa_bytes[0..4].copy_from_slice(&(1.0 / self.width as f32).to_ne_bytes());
             fxaa_bytes[4..8].copy_from_slice(&(1.0 / self.height as f32).to_ne_bytes());
             fxaa_bytes[8..12].copy_from_slice(&quality.to_ne_bytes());
-            queue.write_buffer(&fxaa.parameters, 0, &fxaa_bytes);
+            let active = fxaa::pack_views(&mut fxaa_bytes, fxaa_views);
+            queue.write_buffer(&fxaa.parameters, 0, active);
         }
         bytes
     }
@@ -630,7 +640,7 @@ impl PostProcessResources {
     ) {
         self.draw_resolve(pass, device, group, area, effects.lut.as_ref());
         for view in &effects.lut_views {
-            if let Some(overlap) = bloom::intersection(area, view.viewport) {
+            if let Some(overlap) = state::intersection(area, view.viewport) {
                 self.draw_resolve(pass, device, group, overlap, view.lut.as_ref());
             }
         }
@@ -645,7 +655,7 @@ impl PostProcessResources {
         config: ColorPostProcess,
         effects: &FrameEffects,
     ) {
-        let parameters = self.write_parameters(queue, config);
+        let parameters = self.write_parameters(queue, config, &effects.fxaa_views);
         let full = RenderViewport::full([self.width, self.height]);
         let areas = if effects.bloom_views.is_empty() {
             std::slice::from_ref(&full)
@@ -774,7 +784,7 @@ fn create_fxaa_resources(
     let tone_mapped_view = tone_mapped.create_view(&TextureViewDescriptor::default());
     let parameters = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("yuyib FXAA parameters"),
-        size: 16,
+        size: fxaa::PARAM_BYTES as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -809,7 +819,7 @@ fn create_fxaa_resources(
     });
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("yuyib FXAA WGSL"),
-        source: wgpu::ShaderSource::Wgsl(FXAA_SHADER.into()),
+        source: wgpu::ShaderSource::Wgsl(include_str!("post_process/fxaa.wgsl").into()),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("yuyib FXAA pipeline layout"),
@@ -860,7 +870,7 @@ fn fxaa_bind_group_layout(device: &Device) -> BindGroupLayout {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(16),
+                    min_binding_size: wgpu::BufferSize::new(fxaa::PARAM_BYTES as u64),
                 },
                 count: None,
             },
@@ -1070,105 +1080,6 @@ fn lut_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // The closed unit cube spans the centres of the first and last texels.
     let uvw = (clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * (size - 1.0) + 0.5) / size;
     return vec4<f32>(textureSampleLevel(colour_lut, lut_sampler, uvw, 0.0).rgb, c.a);
-}
-";
-
-const FXAA_SHADER: &str = r"
-struct FxaaParams {
-    inv_resolution: vec2<f32>,
-    quality: u32,
-    _pad0: u32,
-};
-
-@group(0) @binding(0) var<uniform> params: FxaaParams;
-@group(0) @binding(1) var source_tex: texture_2d<f32>;
-@group(0) @binding(2) var source_sampler: sampler;
-
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vertex_main(@builtin(vertex_index) index: u32) -> VertexOutput {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    var output: VertexOutput;
-    let pos = positions[index];
-    output.position = vec4<f32>(pos, 0.0, 1.0);
-    output.uv = pos * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    return output;
-}
-
-fn luma(rgb: vec3<f32>) -> f32 {
-    return dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
-}
-
-fn sample_rgb(uv: vec2<f32>) -> vec3<f32> {
-    return textureSampleLevel(source_tex, source_sampler, uv, 0.0).rgb;
-}
-
-@fragment
-fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let texel = params.inv_resolution;
-    let center = textureSampleLevel(source_tex, source_sampler, input.uv, 0.0);
-    let rgb_m = center.rgb;
-    let luma_m = luma(rgb_m);
-    let luma_nw = luma(sample_rgb(input.uv + vec2<f32>(-texel.x, -texel.y)));
-    let luma_ne = luma(sample_rgb(input.uv + vec2<f32>( texel.x, -texel.y)));
-    let luma_sw = luma(sample_rgb(input.uv + vec2<f32>(-texel.x,  texel.y)));
-    let luma_se = luma(sample_rgb(input.uv + vec2<f32>( texel.x,  texel.y)));
-
-    let luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
-    let luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
-    let luma_range = luma_max - luma_min;
-
-    var edge_threshold = 0.166;
-    var edge_threshold_min = 0.0833;
-    var subpix_trim = 0.25;
-    if (params.quality == 0u) {
-        edge_threshold = 0.333;
-        edge_threshold_min = 0.125;
-        subpix_trim = 0.5;
-    } else if (params.quality == 2u) {
-        edge_threshold = 0.125;
-        edge_threshold_min = 0.0625;
-        subpix_trim = 0.125;
-    }
-
-    if (luma_range < max(edge_threshold_min, luma_max * edge_threshold)) {
-        return vec4<f32>(rgb_m, center.a);
-    }
-
-    let luma_l = (luma_nw + luma_ne + luma_sw + luma_se) * 0.25;
-    let range_l = abs(luma_l - luma_m);
-    let blend_l = max(0.0, (range_l / luma_range) - subpix_trim) * (1.0 / (1.0 - subpix_trim));
-    let blend = min(1.0, blend_l * blend_l);
-
-    let dir_x = -((luma_nw + luma_ne) - (luma_sw + luma_se));
-    let dir_y =  ((luma_nw + luma_sw) - (luma_ne + luma_se));
-    let dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * 0.03125, 0.0078125);
-    let rcp_dir_min = 1.0 / (min(abs(dir_x), abs(dir_y)) + dir_reduce);
-    var dir = clamp(vec2<f32>(dir_x, dir_y) * rcp_dir_min, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
-
-    let rgb_a = 0.5 * (
-        sample_rgb(input.uv + dir * (1.0 / 3.0 - 0.5)) +
-        sample_rgb(input.uv + dir * (2.0 / 3.0 - 0.5))
-    );
-    let rgb_b = rgb_a * 0.5 + 0.25 * (
-        sample_rgb(input.uv + dir * -0.5) +
-        sample_rgb(input.uv + dir * 0.5)
-    );
-    let luma_b = luma(rgb_b);
-    var rgb_out = rgb_b;
-    if (luma_b < luma_min || luma_b > luma_max) {
-        rgb_out = rgb_a;
-    }
-    rgb_out = mix(rgb_m, rgb_out, blend);
-    return vec4<f32>(rgb_out, center.a);
 }
 ";
 

@@ -17,13 +17,41 @@ pub(crate) struct FrameEffects {
     pub(crate) lut_views: Vec<ViewLut>,
     pub(super) bloom_enabled: bool,
     pub(super) bloom_views: Vec<RenderViewport>,
+    pub(super) fxaa_enabled: bool,
+    pub(super) fxaa_views: Vec<RenderViewport>,
 }
 
 impl FrameEffects {
     fn clear_views(&mut self) {
         self.bloom_views.clear();
+        self.fxaa_views.clear();
         self.lut_views.clear();
     }
+}
+
+pub(super) fn register_view<E>(
+    views: &mut Vec<RenderViewport>,
+    viewport: RenderViewport,
+    limit: usize,
+    overlap: E,
+    overflow: E,
+) -> Result<(), E> {
+    if views.iter().any(|&v| intersection(v, viewport).is_some()) {
+        return Err(overlap);
+    }
+    if views.len() >= limit {
+        return Err(overflow);
+    }
+    views.push(viewport);
+    Ok(())
+}
+
+pub(super) fn intersection(a: RenderViewport, b: RenderViewport) -> Option<RenderViewport> {
+    let x = a.x().max(b.x());
+    let y = a.y().max(b.y());
+    let right = (a.x() + a.width()).min(b.x() + b.width());
+    let bottom = (a.y() + a.height()).min(b.y() + b.height());
+    RenderViewport::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y)).ok()
 }
 
 impl PostProcessState {
@@ -90,6 +118,7 @@ impl PostProcessState {
             PostProcessResources::new(device, width, height, format, bloom, fxaa)
         });
         self.effects.bloom_enabled = bloom.is_some();
+        self.effects.fxaa_enabled = fxaa.is_some();
         (resources.hdr_view(), Some(&mut self.effects))
     }
 

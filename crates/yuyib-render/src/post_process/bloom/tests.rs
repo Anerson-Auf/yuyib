@@ -1,4 +1,5 @@
 use super::*;
+use crate::post_process::state::intersection;
 
 #[test]
 fn fixed_and_adaptive_preserve_the_selected_threshold() {
