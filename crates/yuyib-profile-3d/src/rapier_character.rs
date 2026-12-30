@@ -12,8 +12,8 @@ use yuyib_physics::queries3d::{Hit, ImpulseError, QueryError};
 mod movement;
 #[cfg(feature = "rapier")]
 pub use movement::{
-    RapierCharacterStep3d, RapierContactConfig3d, RapierContactStep3d, RapierContinuousStep3d,
-    RapierImpulseConfig3d, RapierImpulseStep3d,
+    RapierCcdTick3d, RapierCharacterStep3d, RapierContactConfig3d, RapierContactStep3d,
+    RapierContinuousStep3d, RapierImpulseConfig3d, RapierImpulseStep3d,
 };
 
 #[cfg(all(test, feature = "rapier"))]

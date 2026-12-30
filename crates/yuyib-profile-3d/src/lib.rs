@@ -32,12 +32,12 @@ pub use playable_load::{Game3dPlayableLoad, Game3dPlayableLoadError, Game3dPlaya
 pub use playable_loop::{
     PlayableDrawStatus, PlayableLoop3d, PlayableLoopDesc3d, PlayableLoopError3d,
 };
-pub use rapier_character::{RapierCharacter3d, RapierCharacterConfig3d, RapierCharacterError3d};
 #[cfg(feature = "rapier")]
 pub use rapier_character::{
-    RapierCharacterStep3d, RapierContactConfig3d, RapierContactStep3d, RapierContinuousStep3d,
-    RapierImpulseConfig3d, RapierImpulseStep3d,
+    RapierCcdTick3d, RapierCharacterStep3d, RapierContactConfig3d, RapierContactStep3d,
+    RapierContinuousStep3d, RapierImpulseConfig3d, RapierImpulseStep3d,
 };
+pub use rapier_character::{RapierCharacter3d, RapierCharacterConfig3d, RapierCharacterError3d};
 
 use std::{
     error::Error,

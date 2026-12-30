@@ -15,10 +15,12 @@ const UP: Vec3 = Vec3::new(0., 1., 0.);
 
 mod continuous;
 mod impulses;
+mod tick;
 pub use continuous::RapierContinuousStep3d;
 pub use impulses::{
     RapierContactConfig3d, RapierContactStep3d, RapierImpulseConfig3d, RapierImpulseStep3d,
 };
+pub use tick::RapierCcdTick3d;
 
 /// Результат одного успешного фиксированного тика.
 #[derive(Clone, Debug, Default, PartialEq)]

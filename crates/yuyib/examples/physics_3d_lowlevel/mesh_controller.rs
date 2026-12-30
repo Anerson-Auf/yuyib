@@ -283,7 +283,60 @@ pub(super) fn ccd_sample(lanes: u16) -> Result<(std::time::Duration, u8), Box<dy
     Ok((start.elapsed(), peak))
 }
 
+fn repeated_contacts() -> Check {
+    use yuyib::physics::queries3d::{KinematicLeg3d, KinematicTrack3d, MotionTick3d};
+    let mut scene = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d {
+        gravity: [0., -5000., 0.],
+        ..DynamicsWorldConfig3d::earth_60hz()
+    })?;
+    let ball = scene.insert_dynamic_sphere([0., 1.822, 0.], 0.2)?;
+    scene.set_linear_velocity(ball, [0., -6., 0.])?;
+    let deck = scene.insert_kinematic_position_cuboid([10., -0.1, 0.], [2., 0.1, 2.])?;
+    let legs = [KinematicLeg3d {
+        translation: Vec3::new(10., -0.1, 0.),
+        turn: Vec3::new(0., std::f32::consts::TAU, 0.),
+    }];
+    let tracks = [KinematicTrack3d {
+        body: deck,
+        legs: &legs,
+    }];
+    let tick = MotionTick3d {
+        substeps: 32,
+        tracks: &tracks,
+        ..Default::default()
+    };
+    let idle = CharacterInput3d::idle();
+    let mut actors = [
+        character(Vec3::new(0., 0.301, 0.), 0.5)?,
+        character(Vec3::new(11., 0.301, 0.), 0.5)?,
+    ];
+    actors[1].step(idle, &scene)?;
+    let mut options = RapierContactConfig3d::default();
+    options.impulse.restitution = 1.;
+    let start = std::time::Instant::now();
+    let reports =
+        RapierCharacter3d::step_ccd_batch(&mut actors, &[idle; 2], &mut scene, tick, options)?;
+    let times = reports[0]
+        .impacts()
+        .filter(|h| h.hit.body == ball)
+        .map(|h| h.fraction)
+        .collect::<Vec<_>>();
+    assert!(times.len() >= 2 && times.windows(2).all(|p| p[0] < p[1]));
+    let quarter = reports[1].steps()[..8]
+        .iter()
+        .fold(Vec3::ZERO, |p, s| p + s.result.motion.carried);
+    assert!((quarter - Vec3::new(-1., 0., -1.)).length_squared() < 1e-7);
+    assert!((actors[1].controller().position().x - 11.).abs() < 0.0001);
+    println!(
+        "CCD tick 32 substeps, repeated hits {times:?}, impulse {:.4} N s, turn 360 deg, {:?}",
+        reports[0].total_impulse(),
+        start.elapsed()
+    );
+    Ok(())
+}
+
 pub(super) fn demo() -> Check {
+    repeated_contacts()?;
     passage()?;
     platform(0.)?;
     platform(std::f32::consts::FRAC_PI_2)?;
@@ -300,6 +353,10 @@ pub(super) fn demo() -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_turn_and_rebound_share_one_tick() -> Check {
+        repeated_contacts()
+    }
     #[test]
     fn dynamic_support_carries_the_capsule() -> Check {
         dynamic_platform()

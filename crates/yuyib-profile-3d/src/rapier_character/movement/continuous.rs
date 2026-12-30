@@ -116,7 +116,11 @@ impl Probe<'_, '_> {
             start: path.start,
             end: path.end,
         };
-        let res = frame.sweep_upright(sweep, self.moving_filter(), skip, options.impulse.limits)?;
+        let mut filter = self.moving_filter();
+        if frame.substep() > 0 && excluded.is_empty() && path.end > path.start {
+            filter.initial = InitialContact::IgnoreSeparating;
+        }
+        let res = frame.sweep_upright(sweep, filter, skip, options.impulse.limits)?;
         self.record(QueryResult {
             hit: None,
             stats: res.stats,

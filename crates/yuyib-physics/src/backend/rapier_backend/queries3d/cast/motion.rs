@@ -66,6 +66,7 @@ pub struct MotionFrame3d<'a> {
     moving: Vec<Moving>,
     bvh: Bvh,
     dt: f32,
+    pub(in super::super) substep: u8,
     limits: Limits,
 }
 
@@ -150,6 +151,7 @@ impl RapierDynamicsWorld3d {
             moving,
             bvh,
             dt,
+            substep: 0,
             limits,
         })
     }
@@ -173,6 +175,12 @@ impl MotionFrame3d<'_> {
     #[must_use]
     pub fn seconds(&self) -> f32 {
         self.dt
+    }
+
+    /// Номер шага с нуля внутри общего тика.
+    #[must_use]
+    pub fn substep(&self) -> u8 {
+        self.substep
     }
 
     /// Число подвижных коллайдеров в дереве движения.

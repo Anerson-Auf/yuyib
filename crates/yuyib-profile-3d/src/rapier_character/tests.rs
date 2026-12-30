@@ -4,6 +4,7 @@ mod fixed_tick;
 mod impulses;
 mod limits;
 mod surfaces;
+mod tick;
 mod tilt;
 mod turntable;
 use yuyib_character_3d::{

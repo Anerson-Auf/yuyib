@@ -20,9 +20,11 @@ use crate::Vec3;
 mod cast;
 mod impulse;
 mod platform;
+mod tick;
 pub use cast::motion::{MotionFrame3d, MotionHit3d, MotionQuery3d, MotionSweep3d};
 pub use impulse::{ContactImpulse, DynamicMotion, ImpulseError, MAX_CONTACT_BODIES};
 pub use platform::{KinematicPointMotion, KinematicPose, KinematicPoseError, KinematicTransform};
+pub use tick::{KinematicLeg3d, KinematicTrack3d, MotionTick3d};
 #[cfg(test)]
 mod tests;
 
@@ -146,6 +148,12 @@ pub struct QueryResult {
 pub enum QueryError {
     /// Шаг мира или интервал внутри него выходит за допустимые границы.
     InvalidTime,
+    /// Недопустимое число внутренних шагов или путей.
+    InvalidSubsteps,
+    /// Повтор тела, неверный тип или некорректные цели.
+    InvalidTrack(BodyId3d),
+    /// За один внутренний шаг тело поворачивается больше чем на 90 градусов.
+    TurnLimit(BodyId3d),
     /// Отрицательная или нечисловая длина.
     InvalidDistance,
     /// Радиус должен быть положительным и конечным.
@@ -179,6 +187,14 @@ impl fmt::Display for QueryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidTime => f.write_str("invalid physics time step or sweep interval"),
+            Self::InvalidSubsteps => {
+                f.write_str("expected 1..=64 substeps and at most one track per collider")
+            }
+            Self::InvalidTrack(body) => write!(f, "invalid kinematic track for {body:?}"),
+            Self::TurnLimit(body) => write!(
+                f,
+                "rotation exceeds a quarter turn per substep for {body:?}"
+            ),
             Self::InvalidDistance => f.write_str("query distance must be finite and non-negative"),
             Self::InvalidRadius => f.write_str("query radius must be finite and positive"),
             Self::InvalidHalfHeight => {
