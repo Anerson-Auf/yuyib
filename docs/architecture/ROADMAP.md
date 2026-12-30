@@ -29,11 +29,11 @@
 | Windows application | partial | multi-window, device-loss recovery, production diagnostics |
 | Game/ECS lifecycle | `PlayableLoop2d`, `ViewLayers<World>`, выборочные снимки уровней [2D](https://github.com/Anerson-Auf/yuyib/pull/16) и объектов [3D](https://github.com/Anerson-Auf/yuyib/pull/19) | Сохранение всего сеанса с состоянием симуляции |
 | Tasks/assets/importers | [Пакеты карт и атласов](https://github.com/Anerson-Auf/yuyib/pull/15), [загрузка моделей по камерам и зонам](https://github.com/Anerson-Auf/yuyib/pull/19) | Горячая перезагрузка в редакторе и поставка всех форматов без исходных импортёров |
-| 2D | Редактирование уровней, свет и тени, потоковая загрузка Tiled, восстановление правок и пересчёт маршрутов при закрытии прохода | Проверка времени кадра на целевых картах с массовыми правками |
-| 3D/glTF/animation | Загрузка статической геометрии по частям, отчёт импорта из кэша, тени от текущей позы | Совместимость материалов и редактирование анимации |
+| 2D | Редактирование уровней, свет и тени, потоковая загрузка Tiled и LDtk, повторное использование индексов этажей и пересчёт маршрутов | Проверка времени кадра на целевых картах с массовыми правками |
+| 3D/glTF/animation | Загрузка готовых частей статической сцены без GLB, отчёт импорта из кэша, тени от текущей позы | Совместимость материалов и редактирование анимации |
 | 3D rendering | [Сравнение с эталоном и метки времени GPU](https://github.com/Anerson-Auf/yuyib/pull/18), [инстансинг и два каскада](https://github.com/Anerson-Auf/yuyib/pull/19) | Исходная уличная сцена, бюджет 1080p, TAA и GTAO |
 | Shader API | not as planned | high-level effects/material templates |
-| Physics | [Кэш тайлов и запросы фигур 2D](https://github.com/Anerson-Auf/yuyib/pull/16), [контроллер Rapier 3D](https://github.com/Anerson-Auf/yuyib/pull/19) | Настройка физики в редакторе и вращение опор |
+| Physics | [Кэш тайлов и запросы фигур 2D](https://github.com/Anerson-Auf/yuyib/pull/16), [перенос персонажа вращающейся опорой в Rapier 3D](https://github.com/Anerson-Auf/yuyib/pull/19) | Настройка физики в редакторе и обмен импульсами с динамическими телами |
 | Navigation | [Общая цель для нескольких этажей](../site/src/guides/levels-2d.md#один-выход-для-многих-объектов), [проверка зазора для круга](https://github.com/Anerson-Auf/yuyib/pull/16) | Навигация по произвольным поверхностям |
 | Gameplay | Интерактивные объекты, задания, [ветвление из JSON](../site/src/guides/dialogue-assets.md) | Сохранение активного сеанса, проверка действий на сервере |
 | Native UI | Компоненты, [виртуализация по ключу](https://github.com/Anerson-Auf/yuyib/pull/18), [текст, UI Automation и буфер обмена](https://github.com/Anerson-Auf/yuyib/pull/17) | Полный проход с диктором и системной IME |
@@ -276,9 +276,13 @@ Evidence:
   сверяет путь через два перехода с результатом `mapcheck`.
 - В [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19) примеры
   `cook_report write` и `cook_report read` восстанавливают отчёт импорта
-  в другом процессе. `split_static` и `streamed_split` делят геометрию
-  при загрузке через `with_static_mesh_split`. В кэше хранится исходная
-  модель. Запись разделённых частей при сборке ресурсов остаётся открытой.
+  в другом процессе. При загрузке GLB через `with_static_mesh_split`
+  разбиение выполняется и при попадании в кэш. Чтобы выполнить его заранее,
+  запустите пример `streamed_split` из `yuyib-profile-3d` с аргументами
+  `--write scenes`. В новой папке появятся два файла Y3SP. Перенесите их
+  в пустую папку `staged` и запустите тот же пример с `--read staged`.
+  Для Lambert и PBR он проверит шесть частей, границы сцены и 512 пар
+  лучевых запросов. Запуск без аргументов сравнивает кадры с исходным GLB.
 - В том же PR `snapshot_residency --pressure` распределяет
   загрузку между двумя камерами при трёх местах в кэше и одном примитиве
   за кадр. За 32 перехода выполнены 24 отмены и 8 выгрузок. Для каждого режима
@@ -331,14 +335,27 @@ Rapier KCC — separate from top-down `KinematicSpriteController2d`).
 прямо, большой обходит стену. Проверка радиуса оперирует клетками сетки,
 для сопоставления с физическим кругом нужны квадратные клетки.
 
+Для повторных переходов между этажами задайте размер кэша в чанках через
+`TileQueryCache2d::retaining`. Обновите индекс методом `sync_active`, затем
+вызовите `TileRapier2d::sync_indexed`. Если сетки совпадают и оба индекса
+доступны, Rapier заменит только чанки с изменившейся маской. Устаревший
+индекс и превышение лимита изменений оставляют прежние стены на месте.
+Проверка из корня проекта
+
+```sh
+cargo test -p yuyib-game-2d --features rapier2d --lib rapier_tiles
+```
+
 В [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19) включите `rapier`
 в `yuyib-profile-3d` для управления через `RapierCharacter3d`. Контроллер
 выполняет запросы к активному миру в `FixedUpdate`. Проверены уклоны,
-ступени, потолок и перенос при поступательном движении платформы.
-При отказе запроса позиция и опора сохраняются.
+ступени, потолок и перенос при одновременном смещении и вращении платформы
+вокруг Y. За один тик поворачивайте опору меньше чем на пол-оборота.
+Наклон опоры не поддерживается. При блокировке дуги или исчерпании
+лимита запросов позиция и опора сохраняются.
 Пример `physics_3d_lowlevel --query-bench` измеряет перемещение капсул.
 На рёбрах и ступенях траектории контроллеров могут различаться.
-Остаются вращение опоры и обмен импульсами с динамическими телами.
+Остаётся реализовать обмен импульсами с динамическими телами.
 
 Definition of Done: static/kinematic/dynamic bodies, box/sphere/capsule/convex,
 triggers/contacts, filters, CCD, joints, moving platforms и slope-aware character
@@ -502,6 +519,15 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
    `atlas-floors.ypack` и открывает его во втором процессе без исходных
    файлов с `--no-default-features`. У `LdtkAtlasWorldPack` пределы
    составляют 64 карты, 64 уникальных PNG и 32 МиБ на пакет.
+   Пример `stream_ldtk` читает этажи в фоне. Переход на заранее загруженный
+   этаж не читает файл повторно. После выгрузки последнего этажа счётчик
+   занятых байтов возвращается к нулю. Из корня проекта выполните
+
+   ```sh
+   cargo run -p yuyib-tiled --example ldtk_atlases -- build
+   cargo run -p yuyib-tiled --no-default-features --example stream_ldtk
+   ```
+
 2. Source 1 VMF material/UV/entity completion;
 3. BSP/VPK/lightmaps/displacements/props;
 4. TrenchBroom MAP;
