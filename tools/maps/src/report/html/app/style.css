@@ -1,0 +1,88 @@
+* { box-sizing: border-box }
+:root { color-scheme: light; font: 15px/1.4 "Segoe UI", system-ui, sans-serif; color: #202a35; background: #f5f6f7; --muted: #566575; --line: #d7dfe5; --accent: #934e09 }
+body,h1,h2,figure { margin: 0 }
+header,.brand,.trail,.line,.tools,.files,.file,.filters,.switch,.legend,.legend span { display: flex; align-items: center }
+header { background: #1b222c; color: #fff; padding: 0 max(4%, calc((100% - 1460px)/2)); min-height: 62px; gap: 24px }
+.brand { gap: 12px; font-size: 19px; font-weight: 700; white-space: nowrap }
+.trail { color: #c4ced7; width: 100%; justify-content: space-between; font-weight: 500; border-left: 1px solid #485260; padding-left: 20px }
+.trail span:last-child { color: #ffc356; font: 14px Consolas, monospace }
+main { width: min(92%,1460px); margin: clamp(18px,3.8vh,44px) auto 48px }
+h1 { font-size: clamp(27px,2.4vw,36px); letter-spacing: -.025em; font-weight: 650; line-height: 1.18 }
+.files { margin: 13px 0 25px; flex-wrap: wrap; gap: 7px 16px; color: var(--muted) }
+.file { min-width: 0; gap: 8px }
+.file span { overflow-wrap: anywhere; font: 14px Consolas, monospace; color: #293747 }
+.file b { font-size: 14px; font-weight: 500 }
+.arrow { font-size: 21px }
+.workspace { display: grid; grid-template-columns: minmax(325px,.94fr) minmax(480px,1.34fr); gap: clamp(24px,3.2vw,56px); align-items: start }
+aside,section { min-width: 0 }
+.line { justify-content: space-between; gap: 8px; min-height: 38px; margin-bottom: 12px }
+h2 { font-size: 19px; letter-spacing: -.015em; font-weight: 650 }
+.line output,#pixelCount { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 14px }
+button,select,input { font: inherit; color: inherit; border: 1px solid #bcc8d2; background: white; border-radius: 6px; min-height: 36px; padding: 5px 12px }
+button,select { cursor: pointer }
+button { font-weight: 550; font-size: 14px }
+button:hover,select:hover { background: #edf2f6 }
+button[aria-pressed=true] { border-color: #293441; background: #293441; color: white }
+button:focus-visible,select:focus-visible,input:focus-visible,#viewport:focus-visible { outline: 3px solid #1476b3; outline-offset: 2px; position: relative; z-index: 1 }
+.switch button { border-radius: 0; min-height: 32px; padding: 4px 11px }
+.switch button+button { margin-left: -1px }
+.switch button:first-child { border-radius: 5px 0 0 5px }
+.switch button:last-child { border-radius: 0 5px 5px 0 }
+#plan { width: 100%; height: clamp(220px,33vh,410px); display: block; background: #131921; border-radius: 7px; cursor: crosshair }
+.legend { flex-wrap: wrap; gap: 6px 16px; margin: 10px 0 22px; color: var(--muted); font-size: 13px }
+.legend span { gap: 6px }
+.legend span::before { content: ""; height: 10px; width: 10px; background: var(--swatch); border: 1px solid #0002 }
+.add { --swatch: #50c8a7; --ink: #00684f }
+.del { --swatch: #ff887b; --ink: #a73228 }
+.edit { --swatch: #ffc453; --ink: #8b4906 }
+.atlas { border-top: 1px solid var(--line); padding-top: 12px }
+.atlas .line { flex-wrap: wrap; margin-bottom: 10px }
+.samples { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px }
+figcaption { font-size: 13px; color: var(--muted); margin-bottom: 6px }
+figure canvas { display: block; width: 100%; image-rendering: pixelated; background: repeating-conic-gradient(#e0e5e9 0 25%,#fdfefe 0 50%) 0 0/14px 14px; border: 1px solid #c8d0d6; border-radius: 4px }
+figure div { margin-top: 5px; font: 13px Consolas, monospace; overflow-wrap: anywhere }
+#pixelHint { color: var(--muted); font: 13px "Segoe UI",sans-serif }
+.filters { border-bottom: 1px solid var(--line); gap: 16px; flex-wrap: wrap }
+.filters button { border: 0; border-radius: 0; background: transparent; padding: 6px 2px 10px; color: var(--muted); font-weight: 550 }
+.filters button[aria-pressed=true] { color: #182332; box-shadow: inset 0 -3px #d6841c }
+.filters button:hover { color: #111 }
+.tools { margin: 15px 0; gap: 10px }
+.tools input { flex: 1; min-width: 60px }
+.tools select { font-size: 14px }
+.grid { display: grid; grid-template-columns: 1.04fr 1.05fr 1fr 1fr; gap: 10px; align-items: center; padding-inline: 14px }
+.grid span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; unicode-bidi: plaintext }
+.head { font-size: 13px; color: var(--muted); padding-block: 0 7px; border-bottom: 1px solid #c1cbd4; font-weight: 550 }
+#viewport { overflow: auto; overflow-anchor: none; position: relative; height: clamp(160px,35vh,475px); background: white; border-bottom: 1px solid #bfcbd4 }
+#space { position: relative }
+.row { position: absolute; width: 100%; border-bottom: 1px solid #e8ebee; cursor: pointer; font-size: 14px }
+.row span:first-child { color: var(--ink); font-weight: 600 }
+.row:hover { background: #f1f5f8 }
+.row[aria-selected=true] { box-shadow: inset 3px 0 #d6841c; background: #fff4dc }
+#empty { padding: 30px 12px; color: var(--muted); text-align: center; background: white }
+#detail { margin-top: 14px; overflow-wrap: anywhere; max-height: 220px; overflow: auto; scrollbar-gutter: stable }
+#detail h3 { font-size: 15px; margin: 0 0 9px }
+#detail p { display: grid; grid-template-columns: 64px minmax(0,1fr); gap: 10px; margin: 6px 0; white-space: pre-wrap; font: 14px/1.5 Consolas, monospace }
+#detail b { font: 500 14px "Segoe UI",sans-serif; color: var(--muted) }
+#detail span { unicode-bidi: plaintext }
+@media (max-width: 945px) {
+  .workspace { grid-template-columns: minmax(0,1fr); gap: 32px }
+  aside { display: grid; grid-template-columns: 1.15fr 1fr; gap: 20px }
+  .atlas { border: 0; padding: 0 }
+  .samples { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .legend { margin-bottom: 0 }
+  #plan { height: 235px }
+}
+@media (max-width: 710px) {
+  aside { display: block }
+  .samples { grid-template-columns: repeat(3,minmax(0,1fr)) }
+  .legend { margin-bottom: 15px }
+  .trail { padding-left: 10px; font-size: 13px }
+  .trail span:last-child { display: none }
+  header,.filters { gap: 10px }
+  .filters button { font-size: 13px }
+  .grid { padding-inline: 6px; gap: 5px; font-size: 13px }
+  .tools input,.tools select { padding: 5px; font-size: 13px }
+  #viewport { height: 280px }
+  .files { display: grid; gap: 8px }
+  .arrow { display: none }
+}

@@ -4,7 +4,8 @@
 //! application-provided font bytes or one explicit font-file path. It does not
 //! scan system font directories, retain global font state, rasterize glyphs, or
 //! depend on a window/GPU backend. Layout outputs positioned glyph IDs and
-//! metrics for a later atlas renderer.
+//! metrics for a later atlas renderer. [`ShapedText::layout_at`] maps between
+//! UTF-8 cluster boundaries and logical pixels without shaping a second time.
 
 #![forbid(unsafe_code)]
 
@@ -19,9 +20,12 @@ use std::{
 };
 
 use cosmic_text::{
-    Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Wrap,
+    Align, Attrs, Buffer, Family, FontSystem, LineEnding, LineIter, Metrics, Shaping, Wrap,
     fontdb::{Database, ID},
 };
+
+mod interaction;
+pub use interaction::{SelectionRect, TextAffinity, TextCaret, TextHit, TextLayout};
 
 /// Explicit source for one application-controlled font file or byte payload.
 ///
@@ -264,6 +268,7 @@ pub struct PositionedLine {
 pub struct ShapedText {
     metrics: TextMetrics,
     lines: Vec<PositionedLine>,
+    line_maps: Vec<interaction::LineMap>,
 }
 
 impl ShapedText {
@@ -381,6 +386,7 @@ impl TextEngine {
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let mut lines = Vec::new();
+        let mut line_maps = Vec::new();
         let mut glyph_count = 0_usize;
         let mut max_width = 0.0_f32;
         let mut height = 0.0_f32;
@@ -426,6 +432,7 @@ impl TextEngine {
             }
             max_width = max_width.max(run.line_w);
             height = height.max(run.line_top + run.line_height);
+            line_maps.push(interaction::LineMap::new(&run, source_offset, options));
             lines.push(PositionedLine {
                 source_line: run.line_i,
                 rtl: run.rtl,
@@ -446,6 +453,7 @@ impl TextEngine {
                 line_height: options.line_height,
             },
             lines,
+            line_maps,
         })
     }
 }
@@ -585,9 +593,9 @@ impl Error for TextError {
 
 fn source_line_offsets(text: &str) -> Vec<usize> {
     let mut offsets = vec![0];
-    for (index, byte) in text.bytes().enumerate() {
-        if byte == b'\n' {
-            offsets.push(index.saturating_add(1));
+    for (range, ending) in LineIter::new(text) {
+        if ending != LineEnding::None {
+            offsets.push(range.end + ending.as_str().len());
         }
     }
     offsets
@@ -651,5 +659,6 @@ mod tests {
     #[test]
     fn source_line_offsets_preserve_utf8_byte_boundaries() {
         assert_eq!(source_line_offsets("a\nёж\n"), vec![0, 2, 7]);
+        assert_eq!(source_line_offsets("ё\r\nж\rA\n\r"), vec![0, 4, 7, 10]);
     }
 }
