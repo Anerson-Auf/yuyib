@@ -3,6 +3,7 @@ use crate::{
     DynamicsBackend3d, DynamicsBackendError3d, DynamicsWorldConfig3d, Ray3d, TriangleMesh3d,
 };
 
+mod impulses;
 mod mesh;
 mod platforms;
 mod scene;

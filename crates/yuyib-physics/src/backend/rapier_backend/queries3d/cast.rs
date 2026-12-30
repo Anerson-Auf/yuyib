@@ -195,11 +195,11 @@ fn validate_radius(radius: f32) -> Result<(), QueryError> {
     }
 }
 
-fn vector(v: Vec3) -> Vector {
+pub(super) fn vector(v: Vec3) -> Vector {
     Vector::new(v.x, v.y, v.z)
 }
 
-fn vec3(v: Vector) -> Vec3 {
+pub(super) fn vec3(v: Vector) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
 
@@ -383,9 +383,8 @@ impl Path<'_> {
         shape: &dyn Shape,
         inside: bool,
     ) -> Result<Option<Contact>, QueryError> {
-        if (target.pose.rotation.x != 0. || target.pose.rotation.z != 0.)
-            && let Some(block) = target.shape.as_cuboid()
-            && let Some(contact) = self.tilted_face(target.pose, block, shape)
+        if let Some(block) = target.shape.as_cuboid()
+            && let Some(contact) = self.block_face(target.pose, block, shape)
         {
             return Ok(Some(contact));
         }
@@ -438,7 +437,7 @@ impl Path<'_> {
     // На наклонной плоской грани ошибка общего поиска сравнима с зазором
     // опоры. Проверяем время входа в плоскость по ближайшему концу оси
     // капсулы. За границей грани остаётся обычный запрос к рёбрам и углам.
-    fn tilted_face(&self, pose: &Pose, block: &Cuboid, shape: &dyn Shape) -> Option<Contact> {
+    fn block_face(&self, pose: &Pose, block: &Cuboid, shape: &dyn Shape) -> Option<Contact> {
         let (height, radius) = upright_dimensions(shape)?;
         let local = self.ray.inverse_transform_by(pose);
         let up = pose.rotation.inverse() * Vector::Y;
@@ -458,7 +457,12 @@ impl Path<'_> {
             }
             let mut normal = Vector::ZERO;
             normal[i] = sign;
-            let mut point = local.point_at(distance) - up * (height * (sign * up[i]).signum());
+            // Если ось капсулы параллельна грани, выбираем середину вместо
+            // произвольного конца. Это исключает ложный момент при ударе.
+            let mut point = local.point_at(distance);
+            if up[i] != 0. {
+                point -= up * (height * (sign * up[i]).signum());
+            }
             point[i] = sign * half[i];
             if point.abs().cmple(half).all() {
                 return Some(Contact {

@@ -18,7 +18,9 @@ use super::{
 use crate::Vec3;
 
 mod cast;
+mod impulse;
 mod platform;
+pub use impulse::{ContactImpulse, DynamicMotion, ImpulseError};
 pub use platform::{KinematicPointMotion, KinematicPose, KinematicPoseError, KinematicTransform};
 #[cfg(test)]
 mod tests;

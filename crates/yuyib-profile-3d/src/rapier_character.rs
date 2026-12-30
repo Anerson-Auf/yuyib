@@ -7,11 +7,11 @@ use yuyib_character_3d::{CharacterController3d, CharacterControllerError3d};
 use yuyib_physics::{BodyId3d, CollisionGroups3d, Vec3};
 
 #[cfg(feature = "rapier")]
-use yuyib_physics::queries3d::{Hit, QueryError};
+use yuyib_physics::queries3d::{Hit, ImpulseError, QueryError};
 #[cfg(feature = "rapier")]
 mod movement;
 #[cfg(feature = "rapier")]
-pub use movement::RapierCharacterStep3d;
+pub use movement::{RapierCharacterStep3d, RapierImpulseConfig3d, RapierImpulseStep3d};
 
 #[cfg(all(test, feature = "rapier"))]
 mod tests;
@@ -105,6 +105,20 @@ pub enum RapierCharacterError3d {
     /// Перенос опорой перекрывает другое тело.
     #[cfg(feature = "rapier")]
     CarryBlocked(Hit),
+    /// Ошибка расчёта или применения импульса в Rapier.
+    #[cfg(feature = "rapier")]
+    Impulse(ImpulseError),
+    /// Необходимый импульс превышает допустимую величину в Н с.
+    #[cfg(feature = "rapier")]
+    ImpulseLimit {
+        /// Требуемая величина.
+        required: f32,
+        /// Предел приложения.
+        limit: f32,
+    },
+    /// Реакция упирается в препятствие или требуется второй удар за тик.
+    #[cfg(feature = "rapier")]
+    ReactionBlocked(Hit),
 }
 
 impl fmt::Display for RapierCharacterError3d {
@@ -125,6 +139,14 @@ impl fmt::Display for RapierCharacterError3d {
             ),
             #[cfg(feature = "rapier")]
             Self::CarryBlocked(hit) => write!(f, "blocked platform carry at {:?}", hit.body),
+            #[cfg(feature = "rapier")]
+            Self::Impulse(e) => e.fmt(f),
+            #[cfg(feature = "rapier")]
+            Self::ImpulseLimit { required, limit } => {
+                write!(f, "contact requires {required} N s, limit {limit} N s")
+            }
+            #[cfg(feature = "rapier")]
+            Self::ReactionBlocked(hit) => write!(f, "blocked contact response at {:?}", hit.body),
         }
     }
 }
@@ -135,6 +157,8 @@ impl Error for RapierCharacterError3d {
             Self::Controller(e) => Some(e.as_ref()),
             #[cfg(feature = "rapier")]
             Self::Query(e) => Some(e),
+            #[cfg(feature = "rapier")]
+            Self::Impulse(e) => Some(e),
             _ => None,
         }
     }

@@ -9,7 +9,7 @@ use yuyib::{
         Vec2,
         queries3d::{KinematicPose, Limits},
     },
-    profile_3d::{RapierCharacter3d, RapierCharacterConfig3d},
+    profile_3d::{RapierCharacter3d, RapierCharacterConfig3d, RapierImpulseConfig3d},
 };
 
 type Check = Result<(), Box<dyn Error>>;
@@ -102,10 +102,48 @@ fn platform(turn: f32) -> Check {
     Ok(())
 }
 
+fn exchange() -> Check {
+    let mut scene = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d {
+        gravity: [0.; 3],
+        ..DynamicsWorldConfig3d::earth_60hz()
+    })?;
+    let floor = scene.insert_fixed_cuboid([0., -0.1, 0.], [8., 0.1, 8.])?;
+    let prop = scene.insert_dynamic_cuboid([0.85, 0.801, 0.], [0.5; 3])?;
+    let mut actor = character(Vec3::new(0., 0.301, 0.), 0.5)?;
+    let options = RapierImpulseConfig3d {
+        mass: 1.,
+        ..Default::default()
+    };
+    let idle = CharacterInput3d::idle();
+    scene.step(None)?;
+    assert_eq!(actor.step(idle, &scene)?.support, Some(floor));
+    let push = CharacterInput3d::new(Vec2::new(1., 0.), false)?;
+    let first = actor.step_with_impulses(push, &mut scene, options)?;
+    let contact = first.exchange.ok_or("expected a direct hit")?;
+    assert_eq!(contact.hit.body, prop);
+    let v = scene.dynamic_motion(prop)?.linear_velocity.x;
+    assert!((v - 3.).abs() < 1e-4 && (contact.velocity_after.x - v).abs() < 1e-4);
+    scene.step(None)?;
+    assert!((scene.translation(prop).unwrap()[0] - 0.9).abs() < 1e-4);
+    scene.set_linear_velocity(prop, [-6., 0., 0.])?;
+    scene.step(None)?;
+    let back = actor.step_with_impulses(idle, &mut scene, options)?;
+    let hit = back.exchange.ok_or("expected the returning cube")?;
+    let after = scene.dynamic_motion(prop)?.linear_velocity.x;
+    assert!((after + 3.).abs() < 1e-4 && (actor.controller().velocity().x - after).abs() < 1e-4);
+    assert_eq!(actor.support(), Some(floor));
+    println!(
+        "impulses on cube {:+.3} and {:+.3} N s, character after return {after:.3} m/s",
+        contact.body_impulse.x, hit.body_impulse.x
+    );
+    Ok(())
+}
+
 pub(super) fn demo() -> Check {
     passage()?;
     platform(0.)?;
     platform(std::f32::consts::FRAC_PI_2)?;
+    exchange()?;
     println!(
         "RapierCharacter3d OK, shared world, ball and capsule, slope, step, wall, moving and rotating lift"
     );
@@ -126,5 +164,9 @@ mod tests {
     #[test]
     fn lift_turns_while_rising() -> Check {
         platform(std::f32::consts::FRAC_PI_2)
+    }
+    #[test]
+    fn cube_and_character_exchange_momentum() -> Check {
+        exchange()
     }
 }

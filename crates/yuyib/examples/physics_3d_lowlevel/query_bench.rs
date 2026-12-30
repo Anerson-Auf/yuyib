@@ -4,13 +4,17 @@ use super::{
     DynamicsBackend3d, DynamicsWorldConfig3d, Error, RapierDynamicsWorld3d, Ray3d, TriangleMesh3d,
     Vec3,
 };
-use std::{hint::black_box, time::Instant};
+use std::{
+    hint::black_box,
+    time::{Duration, Instant},
+};
 use yuyib::{
     character_3d::CharacterInput3d,
     physics::{
         Vec2,
         queries3d::{Filter, KinematicPose, KinematicTransform, Limits, QueryResult, SceneQueries},
     },
+    profile_3d::RapierImpulseConfig3d,
 };
 
 const SIDE: u32 = 128;
@@ -188,6 +192,86 @@ fn turntable(tilt: f32) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn impulse_sample() -> Result<(Duration, usize, u8), Box<dyn Error>> {
+    let mut world = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d {
+        gravity: [0.; 3],
+        ..DynamicsWorldConfig3d::earth_60hz()
+    })?;
+    let floor = world.insert_fixed_cuboid([0., -0.1, 0.], [8., 0.1, 260.])?;
+    let input = CharacterInput3d::new(Vec2::new(1., 0.), false)?;
+    let mut pairs = Vec::new();
+    let options = RapierImpulseConfig3d {
+        mass: 1.,
+        ..Default::default()
+    };
+    for i in 0_u16..256 {
+        let z = 2. * f32::from(i) - 255.;
+        let pos = [0.85, 0.801, z];
+        let cube = world.insert_dynamic_cuboid(pos, [0.5; 3])?;
+        let actor = super::mesh_controller::character(Vec3::new(0., 0.301, z), 0.5)?;
+        pairs.push((actor, cube));
+    }
+    world.step(None)?;
+    let queries = world.queries(Limits::default())?;
+    for (actor, _) in &mut pairs {
+        assert_eq!(
+            actor
+                .step_with_queries(CharacterInput3d::idle(), &queries)?
+                .support,
+            Some(floor)
+        );
+    }
+    let mut peak = 0;
+    let mut transfers = 0;
+    let start = Instant::now();
+    for tick in 0..60 {
+        world.step(None)?;
+        for (actor, cube) in &mut pairs {
+            let result = actor.step_with_impulses(input, &mut world, options)?;
+            assert_eq!(result.motion.support, Some(floor));
+            peak = peak.max(result.motion.casts);
+            if let Some(exchange) = result.exchange {
+                assert_eq!(exchange.hit.body, *cube);
+                transfers += usize::from(exchange.body_impulse.x > 0.);
+            }
+            if tick == 0 {
+                assert!((world.dynamic_motion(*cube)?.linear_velocity.x - 3.).abs() < 1e-4);
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+    for (actor, cube) in &pairs {
+        assert!(actor.controller().position().x > 5.7);
+        assert!(world.translation(*cube).unwrap()[0] > 6.5);
+        let motion = world.dynamic_motion(*cube)?;
+        assert!(
+            motion.angular_velocity.length_squared() < 1e-6,
+            "{motion:?}"
+        );
+    }
+    Ok((elapsed, transfers, peak))
+}
+
+fn impulses() -> Result<(), Box<dyn Error>> {
+    let mut times = [Duration::ZERO; 7];
+    let mut previous = None;
+    for elapsed in &mut times {
+        let (duration, transfers, peak) = impulse_sample()?;
+        *elapsed = duration;
+        if let Some(expected) = previous {
+            assert_eq!(expected, (transfers, peak));
+        }
+        previous = Some((transfers, peak));
+    }
+    times.sort_unstable();
+    let (transfers, peak) = previous.unwrap();
+    println!(
+        "impulses, 256 capsule-cube pairs x 60 ticks, {:.3} ms/tick including world step, {transfers} transfers, max {peak} casts",
+        times[times.len() / 2].as_secs_f64() * 1000. / 60.
+    );
+    Ok(())
+}
+
 pub(super) fn run() -> Result<(), Box<dyn Error>> {
     let (mut scene, reference) = level()?;
     let rays = (0..4096)
@@ -264,5 +348,6 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     turntable(0.)?;
-    turntable(0.55)
+    turntable(0.55)?;
+    impulses()
 }

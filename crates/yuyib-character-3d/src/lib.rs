@@ -1245,6 +1245,30 @@ impl CharacterController3d {
         self.grounded
     }
 
+    /// Commits the velocity computed by a custom contact resolver for this tick.
+    /// Upward motion detaches the character. The next fixed tick takes horizontal
+    /// speed from input again and integrates the vertical component as usual.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CharacterControllerError3d::InvalidSimulation`] without changing
+    /// the controller if the speed cannot be represented.
+    pub fn set_contact_velocity(
+        &mut self,
+        mut velocity: Vec3,
+    ) -> Result<(), CharacterControllerError3d> {
+        if !velocity.length_squared().is_finite() {
+            return Err(CharacterControllerError3d::InvalidSimulation);
+        }
+        if velocity.y > 0. {
+            self.grounded = false;
+        } else if self.grounded {
+            velocity.y = 0.;
+        }
+        self.velocity = velocity;
+        Ok(())
+    }
+
     /// Teleports the controller and clears velocity/contact state.
     ///
     /// For a map-aware spawn, prefer [`Self::place_on_triangle_mesh`].
@@ -2132,6 +2156,32 @@ mod tests {
         assert!(controller.position().y <= 0.7506);
         assert_eq!(controller.velocity().y, 0.0);
         assert!(!controller.is_grounded());
+    }
+
+    #[test]
+    fn contact_velocity_respects_ground_and_rejects_overflow() {
+        let mut controller =
+            CharacterController3d::new(CharacterControllerConfig3d::default(), Vec3::ZERO).unwrap();
+        controller.grounded = true;
+        controller
+            .set_contact_velocity(Vec3::new(1., -2., 0.))
+            .unwrap();
+        assert!(controller.is_grounded());
+        assert_eq!(controller.velocity(), Vec3::new(1., 0., 0.));
+        let before = controller;
+        for bad in [f32::INFINITY, f32::NAN, f32::MAX] {
+            assert!(
+                controller
+                    .set_contact_velocity(Vec3::new(0., bad, 0.))
+                    .is_err()
+            );
+            assert_eq!(controller, before);
+        }
+        controller
+            .set_contact_velocity(Vec3::new(0., 2., 0.))
+            .unwrap();
+        assert!(!controller.is_grounded());
+        assert_eq!(controller.velocity().y, 2.);
     }
 
     #[test]

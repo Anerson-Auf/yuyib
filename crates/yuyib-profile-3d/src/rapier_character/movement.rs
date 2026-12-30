@@ -10,6 +10,9 @@ use yuyib_physics::{
 
 const UP: Vec3 = Vec3::new(0., 1., 0.);
 
+mod impulses;
+pub use impulses::{RapierImpulseConfig3d, RapierImpulseStep3d};
+
 /// Результат одного успешного фиксированного тика.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RapierCharacterStep3d {
@@ -57,6 +60,15 @@ impl RapierCharacter3d {
         input: CharacterInput3d,
         queries: &SceneQueries<'_>,
     ) -> Result<RapierCharacterStep3d, Fault> {
+        Ok(self.simulate(input, queries, None)?.motion)
+    }
+
+    fn simulate(
+        &mut self,
+        input: CharacterInput3d,
+        queries: &SceneQueries<'_>,
+        impulses: Option<RapierImpulseConfig3d>,
+    ) -> Result<RapierImpulseStep3d, Fault> {
         let mut next = self.controller;
         let motor = next.config();
         let grounded = next.is_grounded();
@@ -77,20 +89,42 @@ impl RapierCharacter3d {
             radius: motor.radius,
             min_up: motor.max_walkable_slope_radians.cos().max(f32::EPSILON),
             report: RapierCharacterStep3d::default(),
+            path: impulses.map(|_| impulses::Path::default()),
         };
         let carried = probe.carry(next.position(), self.support)?;
         let base = next.position() + carried;
         probe.check_start(base)?;
         let mut fault = None;
+        let mut exchange = None;
         let step = next
             .step_with_collision_and_carry(input, carried, |wanted, _| {
-                probe.resolve(base, wanted, grounded).map_err(|error| {
-                    fault = Some(error);
-                    CharacterCollisionError3d::custom("Rapier character movement failed")
-                })
+                probe
+                    .resolve(base, wanted, grounded)
+                    .and_then(|resolved| {
+                        if let Some(options) = impulses {
+                            let (result, contact) = probe.react(
+                                base,
+                                wanted,
+                                resolved,
+                                motor.fixed_delta_seconds,
+                                options,
+                            )?;
+                            exchange = contact;
+                            Ok(result)
+                        } else {
+                            Ok(resolved)
+                        }
+                    })
+                    .map_err(|error| {
+                        fault = Some(error);
+                        CharacterCollisionError3d::custom("Rapier character movement failed")
+                    })
             })
             .map_err(|error| fault.unwrap_or_else(|| error.into()))?;
 
+        if let Some(contact) = exchange {
+            next.set_contact_velocity(contact.velocity_after)?;
+        }
         let support = if let Some(body) = probe.report.support {
             Some(Support {
                 body,
@@ -101,10 +135,13 @@ impl RapierCharacter3d {
         };
         self.controller = next;
         self.support = support;
-        Ok(RapierCharacterStep3d {
-            step,
-            carried,
-            ..probe.report
+        Ok(RapierImpulseStep3d {
+            motion: RapierCharacterStep3d {
+                step,
+                carried,
+                ..probe.report
+            },
+            exchange,
         })
     }
 }
@@ -116,6 +153,7 @@ struct Probe<'a, 'world> {
     radius: f32,
     min_up: f32,
     report: RapierCharacterStep3d,
+    path: Option<impulses::Path>,
 }
 
 impl Probe<'_, '_> {
@@ -136,10 +174,14 @@ impl Probe<'_, '_> {
             .point_motion(now, at)
             .map_err(|_| Fault::InvalidMotion)?;
         let error = motion.chord_error_bound();
+        let mut filter = self.filter;
+        if self.path.is_some() {
+            filter.bodies = Bodies::All;
+        }
         if error == 0. {
             let travel = motion.displacement_at(1.);
             if travel != Vec3::ZERO
-                && let Some(hit) = self.sweep(Some(body), at, travel, self.radius, self.filter)?
+                && let Some(hit) = self.sweep(Some(body), at, travel, self.radius, filter)?
             {
                 return Err(Fault::CarryBlocked(hit));
             }
@@ -153,10 +195,7 @@ impl Probe<'_, '_> {
             .find(|&n| error <= tolerance * f32::from(n).powi(2))
             .ok_or(Fault::CastLimit(self.config.max_casts))?;
         let radius = self.radius + error / f32::from(parts).powi(2);
-        let filter = Filter {
-            initial: InitialContact::Report,
-            ..self.filter
-        };
+        filter.initial = InitialContact::Report;
         let mut carried = Vec3::ZERO;
         for i in 1..=parts {
             let t = f32::from(i) / f32::from(parts);
@@ -281,6 +320,7 @@ impl Probe<'_, '_> {
             };
             let travel = self.stop_before(remaining, hit);
             position = position + travel;
+            self.waypoint(position)?;
             remaining = remaining - travel;
             contacts += 1;
             if hit.normal.y >= self.min_up && remaining.y <= 0. {
@@ -334,6 +374,7 @@ impl Probe<'_, '_> {
             }
             let travel = self.stop_before(across, hit);
             at = at + travel;
+            self.waypoint(at)?;
             self.report.blocked = Some(hit.body);
             contacts += 1;
             let slide = along_wall(across - travel, hit.normal);
@@ -347,6 +388,7 @@ impl Probe<'_, '_> {
         } else {
             at = at + across;
         }
+        self.waypoint(at)?;
         self.land(
             at,
             self.config.snap_distance.max(self.config.skin * 2.),
@@ -394,6 +436,18 @@ impl Probe<'_, '_> {
             let path = across + UP * (rise - step).max(0.);
             if self.cast(at + UP * step, path)?.is_some() {
                 return Ok(None);
+            }
+        }
+        if self.path.is_some() {
+            // Высота пробы может быть больше самой ступени. Если проход
+            // свободен уже на высоте подъёма, верхняя часть пробы фиктивна.
+            let mut height = step.min(lift);
+            if height > rise && self.cast(at + UP * rise, across)?.is_none() {
+                height = rise;
+            }
+            self.waypoint(at + UP * height)?;
+            if height > rise {
+                self.waypoint(at + UP * height + across)?;
             }
         }
         self.report.climb = rise;
