@@ -20,7 +20,7 @@ use crate::Vec3;
 mod cast;
 mod impulse;
 mod platform;
-pub use impulse::{ContactImpulse, DynamicMotion, ImpulseError};
+pub use impulse::{ContactImpulse, DynamicMotion, ImpulseError, MAX_CONTACT_BODIES};
 pub use platform::{KinematicPointMotion, KinematicPose, KinematicPoseError, KinematicTransform};
 #[cfg(test)]
 mod tests;
@@ -154,6 +154,8 @@ pub enum QueryError {
     NodeLimit(usize),
     /// Исчерпан лимит точных проверок.
     TestLimit(usize),
+    /// Исключаемых тел больше, чем допускает один пакет контактов.
+    ExclusionLimit(usize),
     /// Для пары форм нет алгоритма узкой фазы.
     UnsupportedShape,
     /// Узкая фаза не смогла вернуть конечную геометрию контакта.
@@ -177,6 +179,7 @@ impl fmt::Display for QueryError {
             }
             Self::NodeLimit(limit) => write!(f, "query exceeded {limit} BVH nodes"),
             Self::TestLimit(limit) => write!(f, "query exceeded {limit} narrow-phase tests"),
+            Self::ExclusionLimit(limit) => write!(f, "query excludes more than {limit} bodies"),
             Self::UnsupportedShape => f.write_str("unsupported shape pair"),
             Self::InvalidContact => f.write_str("invalid contact geometry"),
         }

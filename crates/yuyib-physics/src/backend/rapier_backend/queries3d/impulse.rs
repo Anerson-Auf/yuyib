@@ -3,6 +3,11 @@ use super::{BodyId3d, Hit, RapierDynamicsWorld3d, SceneQueries, Vec3, handle_fro
 use rapier3d::prelude::{RigidBody, RigidBodyHandle};
 use std::fmt;
 
+mod batch;
+
+/// Предел различных динамических тел в одной операции.
+pub const MAX_CONTACT_BODIES: usize = 4;
+
 /// Мгновенное состояние динамического тела в мировых осях.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DynamicMotion {
@@ -14,7 +19,7 @@ pub struct DynamicMotion {
     pub angular_velocity: Vec3,
 }
 
-/// Нормальный импульс для одного контакта без трения.
+/// Полный импульс одного контакта, включая касательную составляющую.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContactImpulse {
     /// Точка на поверхности динамического тела и нормаль от него.
@@ -25,6 +30,20 @@ pub struct ContactImpulse {
     pub velocity_before: Vec3,
     /// Скорость персонажа после удара, до коррекции другими препятствиями.
     pub velocity_after: Vec3,
+}
+
+impl ContactImpulse {
+    /// Модуль нормальной составляющей в Н с.
+    #[must_use]
+    pub fn normal_impulse(self) -> f32 {
+        (-vector(self.body_impulse).dot(vector(self.hit.normal))).max(0.)
+    }
+
+    /// Касательная составляющая импульса на тело в мировых осях.
+    #[must_use]
+    pub fn friction_impulse(self) -> Vec3 {
+        self.body_impulse + self.hit.normal * self.normal_impulse()
+    }
 }
 
 /// Причина отказа до изменения скоростей в мире.
@@ -38,6 +57,14 @@ pub enum ImpulseError {
     InvalidMass,
     /// Коэффициент восстановления вне интервала от нуля до единицы.
     InvalidRestitution,
+    /// Коэффициент трения отрицателен или не является конечным числом.
+    InvalidFriction,
+    /// Превышен предел числа контактов.
+    ContactLimit,
+    /// Тело указано повторно в одной операции.
+    DuplicateBody(BodyId3d),
+    /// За отведённое число итераций скорости не стабилизировались.
+    UnresolvedContacts,
     /// Датчик, неверная нормаль или нечисловая точка.
     InvalidContact,
     /// Скорость, импульс или результат не представимы.
@@ -51,6 +78,10 @@ impl fmt::Display for ImpulseError {
             Self::NotDynamic(id) => write!(f, "body {id:?} is not dynamic"),
             Self::InvalidMass => f.write_str("impulse requires positive finite masses"),
             Self::InvalidRestitution => f.write_str("restitution must be in [0, 1]"),
+            Self::InvalidFriction => f.write_str("friction must be finite and non-negative"),
+            Self::ContactLimit => write!(f, "at most {MAX_CONTACT_BODIES} contact bodies"),
+            Self::DuplicateBody(id) => write!(f, "repeated contact body {id:?}"),
+            Self::UnresolvedContacts => f.write_str("contact impulses did not converge"),
             Self::InvalidContact => f.write_str("expected a solid contact with a unit normal"),
             Self::InvalidMotion => f.write_str("impulse or velocity cannot be represented"),
         }
@@ -104,6 +135,19 @@ impl RapierDynamicsWorld3d {
         impulse: Vec3,
         point: Vec3,
     ) -> Result<(), ImpulseError> {
+        let handle = self.validate_impulse(body, impulse, point)?;
+        if impulse != Vec3::ZERO {
+            self.bodies[handle].apply_impulse_at_point(vector(impulse), vector(point), true);
+        }
+        Ok(())
+    }
+
+    fn validate_impulse(
+        &self,
+        body: BodyId3d,
+        impulse: Vec3,
+        point: Vec3,
+    ) -> Result<RigidBodyHandle, ImpulseError> {
         let (handle, rigid) = self.dynamic_body(body)?;
         if !point.length_squared().is_finite() {
             return Err(ImpulseError::InvalidContact);
@@ -120,10 +164,7 @@ impl RapierDynamicsWorld3d {
         {
             return Err(ImpulseError::InvalidMotion);
         }
-        if impulse != rapier3d::prelude::Vector::ZERO {
-            self.bodies[handle].apply_impulse_at_point(impulse, point, true);
-        }
-        Ok(())
+        Ok(handle)
     }
 }
 

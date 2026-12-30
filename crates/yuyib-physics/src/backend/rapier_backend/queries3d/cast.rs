@@ -26,7 +26,7 @@ impl SceneQueries<'_> {
         max_distance: f32,
         filter: Filter,
     ) -> Result<QueryResult, QueryError> {
-        self.cast(ray, max_distance, filter, None, None)
+        self.cast(ray, max_distance, filter, None, &[])
     }
 
     /// Перемещает шар вдоль луча. Начало луча задаёт центр шара.
@@ -81,11 +81,39 @@ impl SceneQueries<'_> {
         filter: Filter,
         skip_support: Option<BodyId3d>,
     ) -> Result<QueryResult, QueryError> {
+        self.sweep_upright_excluding(
+            ray,
+            half_height,
+            radius,
+            max_distance,
+            filter,
+            skip_support.as_slice(),
+        )
+    }
+
+    /// Ищет следующее тело на пути, сохраняя маски и собственное исключение фильтра.
+    ///
+    /// # Errors
+    ///
+    /// Кроме ошибок [`Self::sweep_upright`] отклоняет списки длиннее
+    /// [`super::MAX_CONTACT_BODIES`] и устаревшие идентификаторы.
+    pub fn sweep_upright_excluding(
+        &self,
+        ray: Ray3d,
+        half_height: f32,
+        radius: f32,
+        max_distance: f32,
+        filter: Filter,
+        excluded: &[BodyId3d],
+    ) -> Result<QueryResult, QueryError> {
         validate_radius(radius)?;
         if !half_height.is_finite() || half_height < 0.0 {
             return Err(QueryError::InvalidHalfHeight);
         }
-        if let Some(id) = skip_support {
+        if excluded.len() > super::MAX_CONTACT_BODIES {
+            return Err(QueryError::ExclusionLimit(super::MAX_CONTACT_BODIES));
+        }
+        for &id in excluded {
             self.body_handle(id)?;
         }
         if half_height == 0.0 {
@@ -94,7 +122,7 @@ impl SceneQueries<'_> {
                 max_distance,
                 filter,
                 Some(&Ball::new(radius)),
-                skip_support,
+                excluded,
             );
         }
         self.cast(
@@ -102,7 +130,7 @@ impl SceneQueries<'_> {
             max_distance,
             filter,
             Some(&Capsule::new_y(half_height, radius)),
-            skip_support,
+            excluded,
         )
     }
 
@@ -112,7 +140,7 @@ impl SceneQueries<'_> {
         distance: f32,
         filter: Filter,
         moving: Option<&dyn Shape>,
-        skip_support: Option<BodyId3d>,
+        excluded: &[BodyId3d],
     ) -> Result<QueryResult, QueryError> {
         if !distance.is_finite() || distance < 0.0 {
             return Err(QueryError::InvalidDistance);
@@ -151,7 +179,7 @@ impl SceneQueries<'_> {
                 triangle: None,
                 shape: collider.shape(),
             };
-            if skip_support == Some(target.body) {
+            if excluded.contains(&target.body) {
                 return Ok(());
             }
             work.result.stats.colliders += 1;
@@ -301,6 +329,12 @@ struct Contact {
     penetration: f32,
 }
 
+enum BlockCast {
+    Face(Contact),
+    Separated,
+    General,
+}
+
 impl Path<'_> {
     fn intersect(&self, target: Target<'_>, inside: bool) -> Result<Option<Hit>, QueryError> {
         let contact = match (self.moving, target.shape.as_triangle()) {
@@ -383,10 +417,12 @@ impl Path<'_> {
         shape: &dyn Shape,
         inside: bool,
     ) -> Result<Option<Contact>, QueryError> {
-        if let Some(block) = target.shape.as_cuboid()
-            && let Some(contact) = self.block_face(target.pose, block, shape)
-        {
-            return Ok(Some(contact));
+        if let Some(block) = target.shape.as_cuboid() {
+            match self.block_face(target.pose, block, shape) {
+                BlockCast::Face(contact) => return Ok(Some(contact)),
+                BlockCast::Separated => return Ok(None),
+                BlockCast::General => {}
+            }
         }
         let start = Pose::from_translation(self.ray.origin);
         if inside && let Some(contact) = initial_contact(target, &start, shape)? {
@@ -396,6 +432,11 @@ impl Path<'_> {
                 normal: contact.normal1,
                 penetration: (-contact.dist).max(0.0),
             }));
+        }
+        if let Some(ball) = target.shape.as_ball()
+            && let Some(capsule) = shape.as_capsule()
+        {
+            return Ok(self.capsule_against_ball(target.pose.translation, ball.radius, capsule));
         }
         if self.ray.dir.x == 0.
             && self.ray.dir.z == 0.
@@ -434,14 +475,69 @@ impl Path<'_> {
         }))
     }
 
+    // У бокового удара по шару даже малая ошибка высоты точки приложения
+    // создаёт ложное вращение. Сводим задачу к лучу и расширенной капсуле.
+    fn capsule_against_ball(
+        &self,
+        center: Vector,
+        ball_radius: f32,
+        capsule: &Capsule,
+    ) -> Option<Contact> {
+        let half = capsule.segment.b.y.abs();
+        let expanded = Ball::new(ball_radius + capsule.radius);
+        let origin = self.ray.origin - center;
+        let dir = self.ray.dir;
+        let mut nearest = f32::INFINITY;
+        for end in [-half, half] {
+            let ray = Ray::new(origin - Vector::Y * end, dir);
+            if let Some(t) = expanded.cast_local_ray(&ray, self.distance, true) {
+                nearest = nearest.min(t);
+            }
+        }
+        let horizontal = Vector::new(dir.x, 0., dir.z);
+        if let Some(direction) = horizontal.try_normalize() {
+            let ray = Ray::new(Vector::new(origin.x, 0., origin.z), direction);
+            let speed = horizontal.length();
+            if let Some(distance) = expanded.cast_local_ray(&ray, self.distance * speed, true) {
+                let t = distance / speed;
+                if (origin.y + t * dir.y).abs() <= half {
+                    nearest = nearest.min(t);
+                }
+            }
+        }
+        if !nearest.is_finite() {
+            return None;
+        }
+        let mut offset = origin + dir * nearest;
+        offset.y -= offset.y.clamp(-half, half);
+        let normal = offset.try_normalize()?;
+        Some(Contact {
+            distance: nearest,
+            position: center + normal * ball_radius,
+            normal,
+            penetration: 0.,
+        })
+    }
+
     // На наклонной плоской грани ошибка общего поиска сравнима с зазором
     // опоры. Проверяем время входа в плоскость по ближайшему концу оси
     // капсулы. За границей грани остаётся обычный запрос к рёбрам и углам.
-    fn block_face(&self, pose: &Pose, block: &Cuboid, shape: &dyn Shape) -> Option<Contact> {
-        let (height, radius) = upright_dimensions(shape)?;
+    fn block_face(&self, pose: &Pose, block: &Cuboid, shape: &dyn Shape) -> BlockCast {
+        let Some((height, radius)) = upright_dimensions(shape) else {
+            return BlockCast::General;
+        };
         let local = self.ray.inverse_transform_by(pose);
         let up = pose.rotation.inverse() * Vector::Y;
         let half = block.half_extents;
+        // При скольжении с малым зазором общий поиск может принять пол
+        // за ступень. Разделяющая ось с неубывающим зазором исключает удар.
+        let extent = half + up.abs() * height + Vector::splat(radius);
+        if (0..3).any(|i| {
+            local.origin[i].abs() > extent[i] * (1. + 4. * f32::EPSILON)
+                && local.dir[i] * local.origin[i] >= 0.
+        }) {
+            return BlockCast::Separated;
+        }
         for i in 0..3 {
             if local.dir[i] == 0. {
                 continue;
@@ -462,10 +558,15 @@ impl Path<'_> {
             let mut point = local.point_at(distance);
             if up[i] != 0. {
                 point -= up * (height * (sign * up[i]).signum());
+            } else if up.abs() == Vector::Y {
+                let Some(y) = side_midpoint(point.y, height, half.y) else {
+                    continue;
+                };
+                point.y = y;
             }
             point[i] = sign * half[i];
             if point.abs().cmple(half).all() {
-                return Some(Contact {
+                return BlockCast::Face(Contact {
                     distance,
                     position: pose.transform_point(point),
                     normal: pose.rotation * normal,
@@ -473,7 +574,7 @@ impl Path<'_> {
                 });
             }
         }
-        None
+        BlockCast::General
     }
 
     // У почти касающихся форм общий поиск иногда пропускает плоскую
@@ -523,6 +624,14 @@ fn upright_dimensions(shape: &dyn Shape) -> Option<(f32, f32)> {
     Some((capsule.segment.b.y.abs(), capsule.radius))
 }
 
+// На вертикальной грани опорой может быть весь отрезок пересечения.
+// У начального касания и входа в грань должно совпадать плечо импульса.
+fn side_midpoint(center: f32, height: f32, half: f32) -> Option<f32> {
+    let low = (center - height).max(-half);
+    let high = (center + height).min(half);
+    (low <= high).then_some(low * 0.5 + high * 0.5)
+}
+
 fn initial_contact(
     target: Target<'_>,
     start: &Pose,
@@ -541,7 +650,12 @@ fn initial_contact(
         let mut contact = query::contact(target.pose, &expanded, start, &ball, 0.0)
             .map_err(|_| QueryError::UnsupportedShape)?;
         if let Some(c) = &mut contact {
-            let local = target.pose.inverse_transform_point(c.point1);
+            let mut local = target.pose.inverse_transform_point(c.point1);
+            if c.normal1.y == 0.
+                && let Some(y) = side_midpoint(local.y, capsule.segment.b.y.abs(), half.y)
+            {
+                local.y = y;
+            }
             c.point1 = target.pose.transform_point(local.clamp(-half, half));
         }
         return Ok(contact);
