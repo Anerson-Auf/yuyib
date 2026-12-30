@@ -1,6 +1,8 @@
 mod geometry;
 mod golden;
 mod measure;
+#[cfg(test)]
+mod resize;
 mod scenes;
 mod visual;
 
@@ -53,12 +55,15 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
                 opts.output = Some(path.into());
             }
             Some("--require-timestamps") if !opts.require_timestamps => {
-                opts.require_timestamps = true
+                opts.require_timestamps = true;
             }
             _ => {
-                return Err(
-                    format!("Недопустимый или повторный аргумент {arg:?}. Формат {USAGE}").into(),
-                );
+                let value = arg.to_string_lossy();
+                return Err(format!(
+                    "Недопустимый или повторный аргумент \"{}\". Формат {USAGE}",
+                    value.escape_debug()
+                )
+                .into());
             }
         }
     }
@@ -75,26 +80,26 @@ fn save(output: Option<&Path>, shot: Shot, frame: &CapturedFrameRgba8) -> Result
 }
 
 pub(super) fn run() -> Result<()> {
-    execute(options(std::env::args_os().skip(1))?)
+    execute(&options(std::env::args_os().skip(1))?)
 }
 
-fn execute(opts: Options) -> Result<()> {
-    let mut gpu = tokio::runtime::Builder::new_current_thread()
+fn renderer(backend: OffscreenBackend) -> Result<OffscreenRenderer> {
+    let gpu = tokio::runtime::Builder::new_current_thread()
         .build()?
         .block_on(OffscreenRenderer::new_async_with_backend(
             FULL[0],
             FULL[1],
             GpuTimingMode::Frame,
-            opts.backend,
+            backend,
         ))?;
     let adapter = gpu.with_raw_gpu(|device, _| device.adapter_info());
     if !matches!(
-        (opts.backend, adapter.backend),
+        (backend, adapter.backend),
         (OffscreenBackend::Automatic, Backend::Vulkan | Backend::Dx12)
             | (OffscreenBackend::Vulkan, Backend::Vulkan)
             | (OffscreenBackend::Dx12, Backend::Dx12)
     ) {
-        return Err(format!("Запрошен {:?}, выбран {:?}", opts.backend, adapter.backend).into());
+        return Err(format!("Запрошен {backend:?}, выбран {:?}", adapter.backend).into());
     }
     println!(
         "{}  {:?}  {:?}  {} × {}",
@@ -106,6 +111,11 @@ fn execute(opts: Options) -> Result<()> {
         adapter.driver_info,
         gpu.gpu_timing_stats().status
     );
+    Ok(gpu)
+}
+
+fn execute(opts: &Options) -> Result<()> {
+    let mut gpu = renderer(opts.backend)?;
     let mut recorder =
         measure::Recorder::new(gpu.gpu_timing_stats().status, opts.require_timestamps)?;
     if let Some(dir) = &opts.output {
@@ -181,7 +191,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan adapter with frame timestamps"]
     fn vulkan_reference() -> Result<()> {
-        execute(Options {
+        execute(&Options {
             backend: OffscreenBackend::Vulkan,
             output: None,
             require_timestamps: true,
@@ -192,7 +202,7 @@ mod tests {
     #[test]
     #[ignore = "requires a DirectX 12 adapter with frame timestamps"]
     fn dx12_reference() -> Result<()> {
-        execute(Options {
+        execute(&Options {
             backend: OffscreenBackend::Dx12,
             output: None,
             require_timestamps: true,

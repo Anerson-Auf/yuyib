@@ -147,9 +147,12 @@ fn finish([r, g, b]: V3, metallic: f32, roughness: f32) -> Material {
 
 fn environment(sample: impl Fn(f32, f32) -> V3) -> Result<PreparedSpecularIbl3d> {
     let mut rgb = Vec::with_capacity(128 * 64 * 3);
-    for y in 0..64 {
-        for x in 0..128 {
-            rgb.extend(sample((x as f32 + 0.5) / 128.0, (y as f32 + 0.5) / 64.0));
+    for y in 0..64_u16 {
+        for x in 0..128_u16 {
+            rgb.extend(sample(
+                (f32::from(x) + 0.5) / 128.0,
+                (f32::from(y) + 0.5) / 64.0,
+            ));
         }
     }
     let probe = PreparedEquirectEnvironment3d::from_linear_rgb_f32(128, 64, rgb)?;
@@ -186,12 +189,12 @@ fn courtyard(shadows: bool) -> Result<Scene> {
         scene.place(clay, [x, 1.98, -4.1], [0.52, 1.64, 0.45]);
     }
     scene.place(stone, [3.15, 1.15, -3.78], [2.8, 0.12, 0.3]);
-    for i in -3..=1 {
-        scene.place(stone, [-3.1, 1.65, i as f32 * 1.4], [0.48, 3.3, 0.48]);
+    for i in (-3_i16..=1).map(f32::from) {
+        scene.place(stone, [-3.1, 1.65, i * 1.4], [0.48, 3.3, 0.48]);
     }
     scene.place(stone, [-3.1, 3.47, -1.4], [0.68, 0.34, 6.45]);
-    for i in -6..=2 {
-        scene.place(clay, [-3.1, 3.79, i as f32 * 0.7], [3.3, 0.3, 0.24]);
+    for i in (-6_i16..=2).map(f32::from) {
+        scene.place(clay, [-3.1, 3.79, i * 0.7], [3.3, 0.3, 0.24]);
     }
     scene.place(stone, [0.25, 0.12, 0.0], [3.1, 0.24, 1.64]);
     scene.place(slate, [0.25, 0.34, 0.0], [2.5, 0.2, 1.1]);
@@ -251,8 +254,8 @@ fn gallery(reflections: bool) -> Result<Scene> {
     let lamp = scene.model(MeshPrimitive::cube(0.5)?, cove, None)?;
     scene.place(lamp, [0.0, 3.66, -1.80], [8.95, 0.055, 0.12]);
     scene.place(dark, [0.0, 3.82, -1.75], [8.98, 0.26, 0.35]);
-    for i in -8..=8 {
-        scene.place(oak, [i as f32 * 0.48, 2.0, -2.0], [0.11, 4.0, 0.25]);
+    for i in (-8_i16..=8).map(f32::from) {
+        scene.place(oak, [i * 0.48, 2.0, -2.0], [0.11, 4.0, 0.25]);
     }
     scene.place(dark, [0.0, 0.21, 0.0], [5.3, 0.42, 1.52]);
     scene.place(dais, [0.0, 0.52, 0.0], [5.5, 0.2, 1.68]);
@@ -300,9 +303,9 @@ fn lightbox(shot: Shot) -> Result<Scene> {
     scene.upright(tube, [0.0, 1.7, -0.3]);
     let strip = scene.model(MeshPrimitive::cube(0.5)?, lit([0.71, 0.86, 0.86]), None)?;
     for sign in [-1.0, 1.0] {
-        for i in 0..4 {
-            let x = sign * (1.6 + i as f32 * 0.32);
-            scene.place(strip, [x, 1.7, -0.38], [0.12, 2.28 - 0.32 * i as f32, 0.12]);
+        for i in (0_i16..4).map(f32::from) {
+            let x = sign * (1.6 + i * 0.32);
+            scene.place(strip, [x, 1.7, -0.38], [0.12, 2.28 - 0.32 * i, 0.12]);
         }
     }
     let edge = 0.38;

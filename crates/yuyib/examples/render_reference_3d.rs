@@ -1,4 +1,4 @@
-//! Offscreen PBR regression and hardware frame timings. See render_reference_3d/README.md.
+//! Offscreen PBR regression and hardware frame timings. See `render_reference_3d/README.md`.
 
 #[cfg(feature = "three-d")]
 #[path = "render_reference_3d/mod.rs"]

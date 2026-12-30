@@ -36,10 +36,23 @@ cargo +1.101.0 run --release --locked -p yuyib --no-default-features --features 
 ## Автоматические проверки
 
 ```powershell
+cargo +1.101.0 clippy --release --locked -p yuyib --no-default-features --features profile-3d -j 1 --example render_reference_3d --no-deps -- -D warnings
 cargo +1.101.0 test --release --locked -p yuyib --no-default-features --features profile-3d -j 1 --example render_reference_3d -- --test-threads=2
 cargo +1.101.0 test --release --locked -p yuyib --no-default-features --features profile-3d -j 1 --example render_reference_3d -- --ignored --test-threads=1 --nocapture
 ```
 
-Вторая команда запускает аппаратные тесты последовательно. Для одного бэкенда добавьте фильтр `dx12_reference` или `vulkan_reference` после `--`.
+Последняя команда запускает аппаратные тесты последовательно. Для одного бэкенда добавьте фильтр `dx12_` или `vulkan_` после `--`. Тесты `dx12_reference` и `vulkan_reference` требуют аппаратных меток времени.
+
+## Повторное изменение размера
+
+```powershell
+cargo +1.101.0 test --release --locked -p yuyib --no-default-features --features profile-3d -j 1 --example render_reference_3d -- reference::resize:: --ignored --test-threads=1 --nocapture
+```
+
+[Тесты ресурсов](resize.rs) 12 раз меняют размер галереи с 1920 × 1080 до 960 × 540, затем до 1001 × 641 и обратно. После каждого кадра `Device::generate_allocator_report` должен показать по одному выделению для цвета, глубины, текстуры SSAO и её параметров. После возврата проверяются точное совпадение RGBA8 и отсутствие роста числа живых выделений относительно первого кадра. Для их суммарного размера оставлен запас 64 КиБ на выравнивание. Это допуск данного теста.
+
+После удаления сцены оба ресурса SSAO должны исчезнуть. Контрольная копия `TextureView` удерживает старую глубину ещё на одно изменение размера. В отчёте должны быть две текстуры глубины, после удаления копии одна. После удаления рендерера ожидается ноль выделений по всем четырём меткам.
+
+Тест оставляет устройство живым для последнего замера. В отчёте могут остаться его служебные выделения и резерв аллокатора. Если бэкенд не предоставляет отчёт или нужные метки, тест завершается с ошибкой. Проверка охватывает ресурсы, видимые аллокатору wgpu.
 
 Покрытие `CodeOnly`. В редакторе `Unavailable`, поскольку это самостоятельная проверка рендерера. Формат цели `Rgba8Unorm`. Оконная презентация, HDR, bloom и согласованный бюджет 1080p остаются отдельными проверками.

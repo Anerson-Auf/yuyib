@@ -250,7 +250,7 @@ fn percentiles(data: &mut [Duration]) -> Option<(f64, f64)> {
     data.sort_unstable();
     let ms = |i: usize| data[i].as_secs_f64() * 1000.0;
     Some((
-        (ms((n - 1) / 2) + ms(n / 2)) * 0.5,
+        f64::midpoint(ms((n - 1) / 2), ms(n / 2)),
         ms((n * 95).div_ceil(100) - 1),
     ))
 }

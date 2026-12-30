@@ -6,22 +6,32 @@ use super::Result;
 
 const SIDES: usize = 96;
 
+fn circle<const N: usize>() -> Result<[[f32; 2]; N]> {
+    let count = u16::try_from(N)?;
+    let mut samples = [[0.0; 2]; N];
+    for (sample, step) in samples.iter_mut().zip(0..count) {
+        let (sin, cos) = (TAU * f32::from(step) / f32::from(count)).sin_cos();
+        *sample = [cos, sin];
+    }
+    Ok(samples)
+}
+
 // Revolve a closed, counterclockwise (radius, height) section around Y.
 // Wrap both seams by index so the normals are continuous at the join.
 fn turned(profile: &[[f32; 2]]) -> Result<MeshPrimitive> {
-    let n = profile.len();
-    let mut positions = Vec::with_capacity(n * SIDES);
-    let mut normals = Vec::with_capacity(n * SIDES);
-    let mut indices = Vec::with_capacity(n * SIDES * 6);
+    let directions = circle::<SIDES>()?;
+    let rows = profile.len();
+    let mut positions = Vec::with_capacity(rows * SIDES);
+    let mut normals = Vec::with_capacity(rows * SIDES);
+    let mut indices = Vec::with_capacity(rows * SIDES * 6);
     for (row, &[radius, height]) in profile.iter().enumerate() {
-        let next = (row + 1) % n;
-        let [r0, h0] = profile[(row + n - 1) % n];
+        let next = (row + 1) % rows;
+        let [r0, h0] = profile[(row + rows - 1) % rows];
         let [r1, h1] = profile[next];
         let length = (h1 - h0).hypot(r1 - r0);
         let radial = (h1 - h0) / length;
         let vertical = (r0 - r1) / length;
-        for side in 0..SIDES {
-            let (sin, cos) = (TAU * side as f32 / SIDES as f32).sin_cos();
+        for (side, &[cos, sin]) in directions.iter().enumerate() {
             positions.push([radius * cos, height, radius * sin]);
             normals.push([radial * cos, vertical, radial * sin]);
             let adjacent = (side + 1) % SIDES;
@@ -36,10 +46,7 @@ fn turned(profile: &[[f32; 2]]) -> Result<MeshPrimitive> {
 }
 
 pub(super) fn ring(radius: f32, tube: f32) -> Result<MeshPrimitive> {
-    let section: [_; 32] = std::array::from_fn(|i| {
-        let (sin, cos) = (TAU * i as f32 / 32.0).sin_cos();
-        [radius + tube * cos, tube * sin]
-    });
+    let section = circle::<32>()?.map(|[cos, sin]| [radius + tube * cos, tube * sin]);
     turned(&section)
 }
 
@@ -98,18 +105,20 @@ mod tests {
             for [x, y, z] in normals {
                 assert!((x * x + y * y + z * z - 1.0).abs() < 1e-5);
             }
-            let (triangles, remainder) = mesh.indices().as_chunks::<3>();
-            assert!(remainder.is_empty());
+            let (triangles, []) = mesh.indices().as_chunks::<3>() else {
+                panic!("incomplete triangle in procedural mesh");
+            };
             for triangle in triangles {
-                let [a, b, c] = triangle.map(|index| index as usize);
-                let edge = |i: usize| std::array::from_fn(|j| positions[i][j] - positions[a][j]);
-                let [u, v, w] = edge(b);
-                let [p, q, r] = edge(c);
-                let [x, y, z] = normals[a];
-                assert!(
-                    (v * r - w * q) * x + (w * p - u * r) * y + (u * q - v * p) * z > 0.0,
-                    "{triangle:?}"
-                );
+                let [first, second, third] = triangle.map(|index| index as usize);
+                let edge = |to: usize| {
+                    std::array::from_fn(|axis| positions[to][axis] - positions[first][axis])
+                };
+                let [ux, uy, uz] = edge(second);
+                let [vx, vy, vz] = edge(third);
+                let [nx, ny, nz] = normals[first];
+                let facing =
+                    (uy * vz - uz * vy) * nx + (uz * vx - ux * vz) * ny + (ux * vy - uy * vx) * nz;
+                assert!(facing > 0.0, "{triangle:?}");
             }
         }
         Ok(())
