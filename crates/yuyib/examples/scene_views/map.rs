@@ -1,6 +1,6 @@
 //! One map for the native tile renderer and a volumetric blockout.
 
-use super::{Result, pack, route::Query};
+use super::{Result, floor, pack, route::Query};
 use std::{
     fs::{self, File},
     io::Read,
@@ -185,8 +185,8 @@ impl Map {
     }
 }
 
-/// Partition solid cells into disjoint rectangles so a long wall costs one box.
-pub(super) fn walls(mut cells: Vec<bool>, width: usize) -> Vec<[usize; 4]> {
+/// Partition occupied cells into disjoint rectangles for walls and floor slabs.
+pub(super) fn rectangles(mut cells: Vec<bool>, width: usize) -> Vec<[usize; 4]> {
     let mut rectangles = Vec::new();
     for start in 0..cells.len() {
         if !cells[start] {
@@ -238,7 +238,7 @@ fn blockout(
     textures: &mut Assets<Texture>,
     scene: &mut Game2dScene,
 ) -> Result<TextureRegion> {
-    let [width, depth] = map.grid();
+    let [width, _] = map.grid();
     let [w, d] = map.grid().map(|n| n as f32);
     let mut solid = map.solid().to_vec();
     for layer in map
@@ -253,11 +253,12 @@ fn blockout(
             *wall |= tile.is_some();
         }
     }
+    let coverage = floor::coverage(map, query.is_some())?;
     let route = match query {
-        Some(query) => query.plan(map, &solid, MAX_MODELS)?,
+        Some(query) => query.plan(map.grid(), &solid, coverage.as_deref(), MAX_MODELS)?,
         None => Vec::new(),
     };
-    let rectangles = walls(solid, width as usize);
+    let walls = rectangles(solid, width as usize);
     let [tw, th] = map.tile_pixel_size().map(|n| n as f32);
     let mut markers = Vec::new();
     for layer in map.object_layers().iter().filter(|l| l.visible()) {
@@ -273,31 +274,21 @@ fn blockout(
             }
         }
     }
-    if markers.len() > MAX_MARKERS
-        || (width + depth) as usize + 2 * rectangles.len() + 3 * markers.len() + route.len()
-            > MAX_MODELS
-    {
+    let used = 2 * walls.len() + 3 * markers.len() + route.len();
+    if markers.len() > MAX_MARKERS || used > MAX_MODELS {
         return Err("the map exceeds the 3D preview budget".into());
     }
+    let parts = floor::geometry(map.grid(), coverage, MAX_MODELS - used)?;
     let base = material(models, [0.055, 0.105, 0.15])?;
     let floor = material(models, [0.135, 0.25, 0.295])?;
     let body = material(models, [0.42, 0.58, 0.60])?;
     let cap = material(models, [0.85, 0.93, 0.91])?;
     let beacon = material(models, [1.0, 0.42, 0.045])?;
-    block(
-        world,
-        base,
-        [w / 2.0, -0.37, d / 2.0],
-        [w + 0.26, 0.5, d + 0.26],
-    );
-    block(world, floor, [w / 2.0, -0.06, d / 2.0], [w, 0.12, d]);
-    for x in 1..width {
-        block(world, base, [x as f32, 0.002, d / 2.0], [0.027, 0.004, d]);
+    for part in parts {
+        let model = if part.surface { floor } else { base };
+        block(world, model, part.center, part.size);
     }
-    for z in 1..depth {
-        block(world, base, [w / 2.0, 0.003, z as f32], [w, 0.004, 0.027]);
-    }
-    for rect in rectangles {
+    for rect in walls {
         let [x, z, sx, sz] = rect.map(|n| n as f32);
         let (x, z) = (x + sx / 2.0, z + sz / 2.0);
         block(world, body, [x, 0.64, z], [sx, 1.28, sz]);

@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "scene_views/floor.rs"]
+mod floor;
 #[path = "scene_views/map.rs"]
 mod map;
 #[path = "scene_views/navigation.rs"]

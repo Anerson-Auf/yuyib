@@ -1,10 +1,7 @@
 //! Draw the same four-connected path in both cameras. Coordinates are tile indices.
 use super::Result;
 use std::ffi::OsString;
-use yuyib::{
-    game_2d::{TileCollision2d, TileNavGrid2d},
-    tiled::ImportedTiledMap,
-};
+use yuyib::game_2d::{TileCollision2d, TileNavGrid2d};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Query {
@@ -32,25 +29,21 @@ impl Query {
         })
     }
 
-    pub fn plan(self, map: &ImportedTiledMap, walls: &[bool], budget: usize) -> Result<Vec<Strip>> {
+    pub fn plan(
+        self,
+        grid: [u32; 2],
+        walls: &[bool],
+        floor: Option<&[bool]>,
+        budget: usize,
+    ) -> Result<Vec<Strip>> {
         let mut solid = walls.to_vec();
-        let mut floors = map
-            .visual_layers()
-            .iter()
-            .filter(|l| l.name().eq_ignore_ascii_case("floor"));
-        if let Some(floor) = floors.next() {
-            if floors.next().is_some()
-                || floor.offset_px() != [0.0; 2]
-                || floor.parallax() != [1.0; 2]
-            {
-                return Err("route needs a single grid-aligned floor layer".into());
-            }
-            for (blocked, tile) in solid.iter_mut().zip(floor.cells()) {
-                *blocked |= tile.is_none();
+        if let Some(floor) = floor {
+            for (blocked, occupied) in solid.iter_mut().zip(floor) {
+                *blocked |= !occupied;
             }
         }
-        let collision = TileCollision2d::new(map.grid(), solid)?;
-        let nav = TileNavGrid2d::from_collision(map.grid(), &collision)?;
+        let collision = TileCollision2d::new(grid, solid)?;
+        let nav = TileNavGrid2d::from_collision(grid, &collision)?;
         let path = nav
             .find_path(self.start, self.goal)
             .ok_or("route blocked or outside map")?;
@@ -139,7 +132,8 @@ mod tests {
             let map = TiledMapImporter::default()
                 .import_map(ImportSource::new("probe.tmx", xml.as_bytes()))?
                 .asset;
-            query.plan(&map, map.solid(), 3)
+            let floor = super::super::floor::coverage(&map, true)?;
+            query.plan(map.grid(), map.solid(), floor.as_deref(), 3)
         };
         assert_eq!(plan("floor", "", "1")?.len(), 3);
         assert_eq!(plan("decoration", "", "0")?.len(), 3);

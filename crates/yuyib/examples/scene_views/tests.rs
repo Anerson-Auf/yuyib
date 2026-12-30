@@ -353,6 +353,95 @@ fn project(c: &Controls, parent: RenderViewport, point: [f32; 3]) -> Result<[f64
         .ok_or_else(|| "point outside volume".into())
 }
 
+fn separated_floor(name: &str, empty: bool, path: Option<route::Query>) -> Result<map::Map> {
+    use yuyib::{assets::ImportSource, tiled::TiledMapImporter};
+
+    let tiles = (0..63)
+        .map(|i| {
+            if empty || (3..6).contains(&(i % 9)) {
+                "0"
+            } else {
+                "1"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let tmx = format!(
+        r#"<map orientation="orthogonal" width="9" height="7" tilewidth="32" tileheight="32">
+          <tileset firstgid="1" name="tiles" tilewidth="32" tileheight="32" tilecount="2" columns="2">
+          <image source="tiles.png" width="64" height="32"/></tileset>
+          <layer name="{name}" width="9" height="7"><data encoding="csv">{tiles}</data></layer>
+        </map>"#
+    );
+    let imported = TiledMapImporter::new(map::limits())?
+        .import_map(ImportSource::new("gap.tmx", tmx.as_bytes()))?
+        .asset;
+    let png = include_bytes!("../../../../tools/maps/examples/post07.png");
+    map::Map::from_parts(imported, png, path)
+}
+
+#[test]
+fn missing_floor_excludes_the_same_cells_from_picking_and_navigation() -> Result<()> {
+    let path = route::Query {
+        start: [1, 3],
+        goal: [7, 3],
+    };
+    assert!(separated_floor("fLoOr", false, Some(path)).is_err());
+    let parent = RenderViewport::new(0, 0, 1001, 641)?;
+    let mut c = Preview::new(separated_floor("floor", false, None)?, Mode::Split)?.controls;
+    for point in [[4.5, 0.0, 3.5], [4.0, 0.0, 3.0]] {
+        let gap = project(&c, parent, point)?;
+        assert!(
+            c.pick_volume(parent, gap).is_none(),
+            "floating geometry at {point:?}"
+        );
+        assert_eq!(c.selected.get(), None);
+    }
+    for x in [1, 7] {
+        let solid = project(&c, parent, [x as f32 + 0.5, 0.0, 3.5])?;
+        assert!(c.pick_volume(parent, solid).is_some());
+        assert_eq!(c.selected.get(), Some([x, 3]));
+    }
+    let mut regular =
+        Preview::new(separated_floor("decor", false, Some(path))?, Mode::Split)?.controls;
+    let center = project(&regular, parent, [4.5, 0.0, 2.5])?;
+    assert!(regular.pick_volume(parent, center).is_some());
+    assert_eq!(regular.selected.get(), Some([4, 2]));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn missing_floor_has_no_slab_or_grid_in_either_view() -> Result<()> {
+    let (w, h) = (1001, 641);
+    let mut gpu = OffscreenRenderer::new(w, h)?;
+    let parent = RenderViewport::new(0, 0, w, h)?;
+    let mut scene = Preview::new(separated_floor("floor", false, None)?, Mode::Split)?;
+    let frame = scene.capture(&mut gpu)?;
+    let bg = &frame[..4];
+    let sample = |[x, y]: [f64; 2]| {
+        let index = 4 * (y as usize * w as usize + x as usize);
+        &frame[index..index + 4]
+    };
+    let plan = scene.controls.plan.viewport(parent).unwrap();
+    let center = [plan.x() as f64 + plan.width() as f64 * 0.5, h as f64 * 0.5];
+    assert_eq!(sample(center), bg);
+    for p in [[4.5, 0.0, 3.5], [4.0, 0.0, 3.0]] {
+        assert_eq!(
+            sample(project(&scene.controls, parent, p)?),
+            bg,
+            "gap at {p:?}"
+        );
+    }
+    for x in [1.5, 7.5] {
+        assert_ne!(sample(project(&scene.controls, parent, [x, 0.0, 3.5])?), bg);
+    }
+    let mut blank = Preview::new(separated_floor("floor", true, None)?, Mode::Split)?;
+    let pixels = blank.capture(&mut gpu)?;
+    assert!(pixels.chunks_exact(4).all(|p| p == bg));
+    Ok(())
+}
+
 #[test]
 fn picking_rendered_geometry_opens_the_corresponding_plan_cell() -> Result<()> {
     let parent = RenderViewport::new(73, 49, 1267, 753)?;
@@ -466,7 +555,7 @@ fn rectangle_partition_preserves_every_solid_cell_once() {
     for bits in 0..4096 {
         let input: Vec<bool> = (0..12).map(|i| (bits >> i) & 1 == 1).collect();
         let mut output = [false; 12];
-        for [x, z, w, h] in map::walls(input.clone(), 4) {
+        for [x, z, w, h] in map::rectangles(input.clone(), 4) {
             assert!(x + w <= 4 && z + h <= 3 && w > 0 && h > 0);
             for row in z..z + h {
                 for col in x..x + w {
