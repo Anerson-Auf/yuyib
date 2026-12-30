@@ -7,6 +7,7 @@ use yuyib_ui_text::accessibility::{
 use yuyib_ui_text::{FontSource, TextAffinity, TextEditLimits, TextLimits};
 
 mod atlas;
+mod clipboard;
 mod routing;
 
 pub(super) fn action(action: Action, value: Option<&str>) -> ActionRequest {

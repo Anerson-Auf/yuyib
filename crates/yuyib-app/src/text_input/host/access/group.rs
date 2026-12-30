@@ -195,6 +195,7 @@ impl NativeTextGroup {
         }
         input.window_focused = self.window_focused;
         input.modifiers = self.modifiers;
+        input.keys.reset();
         input.pointer = None;
         input.dragging = false;
         input.ime_enabled = false;
@@ -208,7 +209,6 @@ impl NativeTextGroup {
             field: Field {
                 input,
                 failure: None,
-                keys: Default::default(),
             },
             snapshot: None,
         };
@@ -311,7 +311,7 @@ impl NativeTextGroup {
     fn invalidate_window(&mut self) {
         for entry in &mut self.entries {
             entry.snapshot = None;
-            entry.field.keys.reset();
+            entry.field.input.keys.reset();
         }
     }
 
@@ -320,7 +320,6 @@ impl NativeTextGroup {
         let field = &mut entry.field;
         self.reset_ime |= std::mem::take(&mut field.input.ime_requested);
         field.input.set_focused(false);
-        field.keys.reset();
         entry.snapshot = None;
     }
 

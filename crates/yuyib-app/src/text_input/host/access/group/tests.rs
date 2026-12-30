@@ -100,6 +100,118 @@ fn event(group: &mut NativeTextGroup, event: WindowEvent) -> Replies {
 }
 
 #[test]
+fn clipboard_requires_window_focus_and_follows_only_the_active_visible_field() {
+    use yuyib_ui_text::clipboard::{MemoryClipboard, TextClipboard};
+    let clipboard = Arc::new(MemoryClipboard::new(64));
+    clipboard.write("initial").unwrap();
+    let mut group = NativeTextGroup::new();
+    for (id, value) in [("title", "Слой"), ("target", "")] {
+        let mut input = field(value);
+        input.set_clipboard(Some(clipboard.clone()));
+        group.insert(id, id, input).unwrap();
+    }
+    group.focus("title").unwrap();
+    group.clip = Some(CLIENT);
+    assert!(key(&mut group, KeyCode::Paste, None, false).is_empty());
+    assert_eq!(group.get("title").unwrap().editor().text(), "Слой");
+    event(&mut group, WindowEvent::Focused(true));
+    event(
+        &mut group,
+        WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into()),
+    );
+    key(&mut group, KeyCode::KeyA, None, false);
+    let selected = view(&mut group, "title");
+    assert!(matches!(
+        key(&mut group, KeyCode::Insert, None, false)[..],
+        [(_, TextInputResponse::Copied)]
+    ));
+    assert!(Arc::ptr_eq(&selected, &view(&mut group, "title")));
+    assert_eq!(clipboard.read(64).unwrap(), "Слой".as_bytes());
+    clipboard.write("\0").unwrap();
+    assert!(matches!(
+        key(&mut group, KeyCode::KeyV, None, false)[..],
+        [(
+            _,
+            TextInputResponse::Rejected(TextEditError::ControlCharacter)
+        )]
+    ));
+    assert!(Arc::ptr_eq(&selected, &view(&mut group, "title")));
+    key(&mut group, KeyCode::KeyC, None, false);
+    event(
+        &mut group,
+        WindowEvent::ModifiersChanged(ModifiersState::empty().into()),
+    );
+    key(&mut group, KeyCode::Tab, None, false);
+    assert_eq!(group.focused(), Some("target"));
+    event(
+        &mut group,
+        WindowEvent::ModifiersChanged(ModifiersState::SHIFT.into()),
+    );
+    assert!(key(&mut group, KeyCode::Insert, None, true).is_empty());
+    key(&mut group, KeyCode::Insert, None, false);
+    assert_eq!(group.get("target").unwrap().editor().text(), "Слой");
+    group.set_state("target", TextFieldState::Hidden).unwrap();
+    clipboard.write("other").unwrap();
+    assert_eq!(group.focused(), None);
+    assert!(group.focus("target").is_err());
+    group.focus("title").unwrap();
+    key(&mut group, KeyCode::Insert, None, false);
+    assert_eq!(group.get("target").unwrap().editor().text(), "Слой");
+    assert_eq!(group.get("title").unwrap().editor().text(), "other");
+}
+
+#[test]
+fn clipboard_never_publishes_a_cut_rejected_by_the_accessible_grapheme_limit() {
+    use yuyib_ui_text::clipboard::{MemoryClipboard, TextClipboard};
+    // Both sides fit separately, but deleting LF would create a 257-byte grapheme.
+    let text = format!("a{}\n{}", "\u{301}".repeat(100), "\u{301}".repeat(28));
+    let clipboard = Arc::new(MemoryClipboard::new(64));
+    clipboard.write("unchanged").unwrap();
+    let mut input = field(&text);
+    input.set_clipboard(Some(clipboard.clone()));
+    let mut group = NativeTextGroup::new();
+    group.insert("title", "Title", input).unwrap();
+    group.focus("title").unwrap();
+    group.clip = Some(CLIENT);
+    event(&mut group, WindowEvent::Focused(true));
+    let initial = view(&mut group, "title");
+    let select = initial.select_utf16(102, 101, TextAffinity::After).unwrap();
+    send(&mut group, &initial, &select).unwrap();
+    let selected = view(&mut group, "title");
+    let key = KeyStroke {
+        key: KeyCode::Cut.into(),
+        state: ElementState::Pressed,
+        text: None,
+        repeat: false,
+        synthetic: false,
+    };
+    let mut replies = Replies::new();
+    assert_eq!(
+        group.key(key, &mut replies),
+        Err(AccessError::GraphemeTooLong)
+    );
+    assert!(replies.is_empty());
+    assert_eq!(clipboard.read(64).unwrap(), b"unchanged");
+    assert!(Arc::ptr_eq(&selected, &view(&mut group, "title")));
+    let editor = group.get("title").unwrap().editor();
+    assert_eq!(editor.text(), text);
+    assert_eq!(editor.selection().range(), 201..202);
+    assert!(!editor.clone().undo());
+    assert!(
+        group
+            .key(
+                KeyStroke {
+                    key: KeyCode::Copy.into(),
+                    ..key
+                },
+                &mut replies
+            )
+            .unwrap()
+    );
+    assert_eq!(clipboard.read(64).unwrap(), b"\n");
+}
+
+#[test]
 fn endpoints_are_local_and_only_explicit_focus_switches_the_owner() {
     let mut group = group();
     let first = view(&mut group, "name");

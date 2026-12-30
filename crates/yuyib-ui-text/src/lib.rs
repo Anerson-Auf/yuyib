@@ -7,6 +7,7 @@
 //! metrics for a later atlas renderer. [`ShapedText::layout_at`] maps between
 //! UTF-8 cluster boundaries and logical pixels without shaping a second time.
 //! [`TextEditor`] adds bounded Unicode editing and an independent IME preview.
+//! [`clipboard`] defines opt-in plain-text transfers without a system clipboard.
 //! [`accessibility`] exposes measured text to assistive technology. Only its
 //! optional `windows-accessibility` bridge needs a host window.
 
@@ -27,6 +28,7 @@ use cosmic_text::{
     Wrap, fontdb::ID,
 };
 
+pub mod clipboard;
 mod editor;
 mod fonts;
 mod interaction;

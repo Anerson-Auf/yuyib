@@ -14,6 +14,8 @@ use yuyib_ui::{
 
 const MENU: WidgetId = WidgetId::new(1);
 
+mod clipboard;
+
 #[derive(Clone, Default, PartialEq)]
 struct Document {
     saves: usize,
@@ -471,7 +473,6 @@ fn composition_cannot_survive_window_blur_or_revive_a_repeat_after_profile_swap(
 
 #[test]
 fn standalone_host_consumes_ignored_shortcuts_and_filters_repeated_submission() {
-    use super::host::field_key;
     use KeyCode::*;
     let Host {
         mut field,
@@ -479,45 +480,38 @@ fn standalone_host_consumes_ignored_shortcuts_and_filters_repeated_submission() 
         ..
     } = Host::new();
     let mut states = Default::default();
-    let mut repeat = Default::default();
     modifiers(&mut field, ModifiersState::CONTROL);
     let key = stroke(KeyS, Some("ы"));
     assert!(matches!(
-        field_key(&mut field, &mut repeat, key),
+        field.route_stroke(key),
         (TextInputResponse::Ignored, true)
     ));
     modifiers(&mut field, ModifiersState::empty());
     let enter = stroke(Enter, Some("\r"));
     assert!(matches!(
-        field_key(&mut field, &mut repeat, enter),
+        field.route_stroke(enter),
         (TextInputResponse::Submitted, true)
     ));
     assert!(
-        field_key(
-            &mut field,
-            &mut repeat,
-            KeyStroke {
+        field
+            .route_stroke(KeyStroke {
                 repeat: true,
                 ..enter
-            }
-        )
-        .1
+            })
+            .1
     );
     assert!(
-        !field_key(
-            &mut field,
-            &mut repeat,
-            KeyStroke {
+        !field
+            .route_stroke(KeyStroke {
                 state: ElementState::Released,
                 ..key
-            }
-        )
-        .1
+            })
+            .1
     );
-    assert!(!field_key(&mut field, &mut repeat, key).1);
+    assert!(!field.route_stroke(key).1);
     input.handle_key_code(KeyS, ElementState::Pressed);
     assert!(input.emit_frame(&mut states, 1)[0].value.is_active());
-    assert!(field_key(&mut field, &mut repeat, stroke(Tab, None)).1);
+    assert!(field.route_stroke(stroke(Tab, None)).1);
     assert!(field.editor().is_focused());
     input.release_keyboard();
     assert!(!input.emit_frame(&mut states, 2)[0].value.is_active());

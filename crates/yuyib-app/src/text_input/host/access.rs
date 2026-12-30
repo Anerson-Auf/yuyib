@@ -20,8 +20,8 @@ use super::{
     TextSurface,
 };
 use crate::{
-    ApplicationError, ApplicationUi, ApplicationUiError, NativeUiTextError, UiAccessError,
-    WindowsTextAccess, WindowsTextError,
+    ApplicationError, ApplicationUi, ApplicationUiError, UiAccessError, WindowsTextAccess,
+    WindowsTextError,
 };
 
 mod controls;
@@ -183,19 +183,12 @@ impl Field {
         if !may_edit || self.input.editor().limits().max_bytes <= usize::from(u8::MAX) {
             return Ok(route(self));
         }
-        // A combining mark can push an existing cluster over the UIA limit.
-        // Check the resulting value, including any preedit, before notifying the host.
-        let previous = self.input.editor().clone();
-        let scroll = self.input.scroll;
+        // Deleting a separator can join two clusters. Check the staged value
+        // before any clipboard write, even if the operation shortens the text.
+        self.input.access_check = Some(Ok(()));
         let response = route(self);
-        if self.input.editor().display_text() != previous.display_text()
-            && let Err(error) = self.input.editor().check_accessible_graphemes()
-        {
-            if let TextInputResponse::LayoutRejected(reason) = self.input.commit(previous) {
-                self.failure = Some(NativeUiTextError::Shape(reason));
-            }
-            self.input.scroll = scroll;
-            return Err(error);
+        if let Some(check) = self.input.access_check.take() {
+            check?;
         }
         Ok(response)
     }
@@ -237,17 +230,13 @@ pub(super) struct Request<'a> {
 
 impl Request<'_> {
     pub(super) fn apply(&self, field: &mut Field) -> Result<TextInputResponse, AccessError> {
-        let response = action(
+        action(
             &mut field.input,
             self.snapshot,
             self.request,
             self.hidden,
             self.has_focus,
-        )?;
-        if matches!(response, TextInputResponse::Blurred) {
-            field.keys.reset();
-        }
-        Ok(response)
+        )
     }
 }
 

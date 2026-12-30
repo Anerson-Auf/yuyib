@@ -13,7 +13,6 @@ use yuyib_ui_text::{
 
 use super::super::Request;
 use super::{NativeTextGroup, Replies, TextInputResponse};
-use crate::text_input::host::field_key;
 
 impl NativeTextGroup {
     fn record(&mut self, i: usize, response: TextInputResponse, replies: &mut Replies) {
@@ -29,7 +28,11 @@ impl NativeTextGroup {
             self.leave(i);
         }
         let entry = &mut self.entries[i];
-        entry.snapshot = None;
+        // Leaving already invalidates the snapshot. Copies and rejected
+        // transfers keep queued actions valid for the unchanged selection.
+        if matches!(response, TextInputResponse::Updated) {
+            entry.snapshot = None;
+        }
         replies.push((entry.instance, response));
     }
 
@@ -86,7 +89,7 @@ impl NativeTextGroup {
         let (response, consumed) = self.entries[i]
             .field
             .checked_edit(key.state.is_pressed(), |field| {
-                field_key(&mut field.input, &mut field.keys, key)
+                field.input.route_stroke(key)
             })?;
         self.record(i, response, replies);
         Ok(consumed)
@@ -113,7 +116,6 @@ impl NativeTextGroup {
                 self.window_focused = *focused;
                 for entry in &mut self.entries {
                     entry.field.input.handle_window_event(event);
-                    entry.field.keys.reset();
                 }
                 return Ok(false);
             }

@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use yuyib_input::{KeyStroke, KeyboardTextInput, TextKeyFilter};
+use yuyib_input::{KeyStroke, KeyboardTextInput};
 use yuyib_platform::winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
@@ -108,7 +108,6 @@ impl Application {
         let field = Rc::new(RefCell::new(Field {
             input,
             failure: None,
-            keys: TextKeyFilter::default(),
         }));
         let paint = Rc::clone(&field);
         self.run_text(
@@ -170,7 +169,6 @@ impl Application {
 struct Field {
     input: NativeTextInput,
     failure: Option<NativeUiTextError>,
-    keys: TextKeyFilter,
 }
 
 impl KeyboardTextInput for NativeTextInput {
@@ -185,7 +183,7 @@ impl KeyboardTextInput for NativeTextInput {
     }
 
     fn text_key(&mut self, key: KeyStroke<'_>) -> TextInputResponse {
-        self.handle_key(key.key, key.state, key.text)
+        self.handle_filtered_stroke(key)
     }
 
     fn text_window_event(&mut self, event: &WindowEvent) -> TextInputResponse {
@@ -193,34 +191,32 @@ impl KeyboardTextInput for NativeTextInput {
     }
 }
 
-// The standalone host also accepts Tab to enter its one field. Releases
-// must reach a key pressed in the application before the field took focus.
-pub(super) fn field_key(
-    field: &mut NativeTextInput,
-    keys: &mut TextKeyFilter,
-    key: KeyStroke<'_>,
-) -> (TextInputResponse, bool) {
-    use TextInputResponse::Ignored;
-    if !field.window_focused {
-        return (Ignored, true);
+impl NativeTextInput {
+    // Both direct Winit events and standalone hosts use the same filter.
+    // Releases must still reach a key pressed before the field took focus.
+    pub(super) fn route_stroke(&mut self, key: KeyStroke<'_>) -> (TextInputResponse, bool) {
+        use TextInputResponse::Ignored;
+        if !self.window_focused {
+            return (Ignored, true);
+        }
+        let owned = self.has_text_focus();
+        let mut keys = std::mem::take(&mut self.keys);
+        let response = keys.route(key, self.modifiers, self);
+        self.keys = keys;
+        let Some(response) = response else {
+            return (Ignored, key.state.is_pressed());
+        };
+        let consumed = owned || !matches!(response, Ignored);
+        (response, consumed)
     }
-    let owned = field.has_text_focus();
-    let Some(response) = keys.route(key, field.modifiers, field) else {
-        return (Ignored, key.state.is_pressed());
-    };
-    let consumed = owned || !matches!(response, Ignored);
-    (response, consumed)
 }
 
 impl Field {
     fn route(&mut self, event: &WindowEvent) -> (TextInputResponse, bool) {
         if let Some(key) = KeyStroke::from_window_event(event) {
-            return field_key(&mut self.input, &mut self.keys, key);
+            return self.input.route_stroke(key);
         }
         let response = self.input.handle_window_event(event);
-        if !self.input.has_text_focus() || matches!(event, WindowEvent::Ime(_)) {
-            self.keys.reset();
-        }
         let consumed = match event {
             WindowEvent::Ime(_) => true,
             WindowEvent::MouseInput { .. } => !matches!(
@@ -270,7 +266,6 @@ trait TextSurface {
     fn sync_ime(&mut self, window: &Window, clip: Rect);
     fn take_failure(&mut self) -> Option<NativeUiTextError>;
 
-    #[cfg(all(windows, feature = "windows-accessibility"))]
     fn resume(&mut self, focused: bool);
     #[cfg(all(windows, feature = "windows-accessibility"))]
     fn snapshot(
@@ -333,9 +328,10 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextSurface 
         self.field.borrow_mut().failure.take()
     }
 
-    #[cfg(all(windows, feature = "windows-accessibility"))]
     fn resume(&mut self, focused: bool) {
-        self.field.borrow_mut().input.window_focused = focused;
+        let mut field = self.field.borrow_mut();
+        field.input.keys.reset();
+        field.input.window_focused = focused;
     }
 
     #[cfg(all(windows, feature = "windows-accessibility"))]
@@ -361,7 +357,6 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextSurface 
     fn blur_for_control(&mut self) {
         if self.field.borrow().input.has_text_focus() {
             let mut field = self.field.borrow_mut();
-            field.keys.reset();
             let response = field.input.set_focused(false);
             drop(field);
             self.respond(response);
@@ -438,6 +433,7 @@ impl<S: TextSurface> ApplicationHandler for TextHost<S> {
         }
         self.app.resumed(events);
         if let Some(window) = &self.app.window {
+            self.surface.resume(window.raw().has_focus());
             self.resize(window.physical_size(), window.raw().scale_factor());
             self.sync_field(events);
         }

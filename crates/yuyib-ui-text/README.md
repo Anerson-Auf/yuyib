@@ -61,6 +61,80 @@ fn text_config(primary: &Path, fallback: &Path) -> Result<NativeUiTextConfig, Te
 В [примере растеризации](../yuyib-ui-text-render/README.md#два-шрифта-в-одном-атласе)
 показаны повторное использование атласа и проверка пикселей на GPU.
 
+## Обмен текстом между полями
+
+При включённой опции `ui-text` у `yuyib-app` приложение само подключает
+`TextClipboard`. Два поля могут разделять один `MemoryClipboard`. Он хранит
+только последнее значение в памяти процесса. Системный буфер Windows не
+открывается. Вызов `set_clipboard(None)` отключает адаптер у одного поля.
+
+```rust
+use std::sync::Arc;
+use yuyib_app::{NativeTextInput, TextInputResponse};
+use yuyib_ui_text::clipboard::{ClipboardAction, MemoryClipboard};
+
+fn connect(source: &mut NativeTextInput, target: &mut NativeTextInput) {
+    let clipboard = Arc::new(MemoryClipboard::new(16 * 1024));
+    source.set_clipboard(Some(clipboard.clone()));
+    target.set_clipboard(Some(clipboard));
+    target.set_clipboard_export_allowed(false);
+}
+
+fn paste_from_menu(active: &mut NativeTextInput) -> TextInputResponse {
+    active.clipboard_action(ClipboardAction::Paste)
+}
+```
+
+Действие принимает поле в фокусе активного окна. Команду меню можно вызвать
+через `clipboard_action`, если меню сохранило фокус поля. Во время композиции
+IME, при попытке скопировать или вырезать пустое выделение и при вставке
+пустой строки поле возвращает `Ignored`. Клавиши определяются по физической
+позиции.
+
+| Действие | Сочетания и отдельные клавиши |
+| --- | --- |
+| Копировать | Ctrl+C, Ctrl+Insert, `Copy` |
+| Вырезать | Ctrl+X, Shift+Delete, `Cut` |
+| Вставить простой текст | Ctrl+V, Ctrl+Shift+V, Shift+Insert, `Paste` |
+
+В `Application::run_with_text_input` события передаёт само приложение.
+Собственный хост отправляет каждое событие один раз через `handle_window_event`
+или `WinitProfileAdapter::route_shortcut_event`. Во втором случае после смены
+фокуса вне маршрутизации вызовите `sync_keyboard_focus`. Синтетические
+нажатия и повторы не выполняют перенос. Для `handle_key` хост сам отбирает
+первое нажатие. AltGr остаётся доступным для ввода. Win+V не вызывает адаптер.
+
+- Успех копирования даёт `Copied`. Вырезание и вставка дают `Updated`.
+  Выделение передаётся в логическом порядке UTF-8 с LF. Вырезание сначала
+  проверяет будущую раскладку, затем записывает выделение и только после
+  успешной записи меняет поле. При включённой истории одно изменение занимает
+  один шаг. В полном `match` по `TextInputResponse` добавьте ветви `Copied` и
+  `ClipboardRejected`.
+- `ClipboardRejected` сообщает `Unavailable`, `ExportDisabled`, `ReadFailed`,
+  `WriteFailed`, `TooManyBytes` или `InvalidUtf8`. Собственный адаптер должен
+  проверить лимит до выделения памяти, вернуть весь текст без усечения и
+  подтвердить запись целиком. Вызовы синхронные. Занятый `MemoryClipboard`
+  сразу возвращает `Unavailable`. Запрет экспорта блокирует запись через
+  адаптер, поле остаётся доступным приложению и средствам доступности.
+- Поле повторно проверяет размер и UTF-8. Лимит `TextEditLimits::max_bytes`
+  действует отдельно на вход до преобразования CRLF в LF и на результат
+  замены. По умолчанию это 16 КиБ, 256 логических строк и 64 состояния
+  истории. Лимит `MemoryClipboard::new` задаётся отдельно. Нарушение
+  ограничений редактора даёт `Rejected`, ошибка измерения даёт
+  `LayoutRejected`. Хост с UI Automation проверяет предел в 255 байт на
+  графему до записи в буфер, в том числе при удалении разделителя. При
+  отказе сохраняются текст, выделение, каретка и история.
+
+[Пример с двумя полями](../yuyib/examples/native_text_input_clipboard.rs)
+работает без окна. Опция `--gpu` сверяет отдельные части кадров до правок,
+после отмены и повтора. Опция `--bench` измеряет вырезание, вставку и
+повторное выделение без отрисовки.
+
+```powershell
+$font = Join-Path $env:WINDIR 'Fonts/segoeui.ttf'
+cargo +1.101.0 run --release --locked -j 1 -p yuyib --no-default-features --features ui --example native_text_input_clipboard -- $font --gpu --bench
+```
+
 ## Одно поле в Windows
 
 У `yuyib-app` включите `windows-accessibility`. Эта опция включает `ui-text`

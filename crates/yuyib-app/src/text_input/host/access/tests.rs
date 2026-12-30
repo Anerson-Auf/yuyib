@@ -22,6 +22,47 @@ use crate::{
 };
 
 #[test]
+fn initial_editor_focus_cannot_transfer_before_the_window_has_focus() {
+    use yuyib_ui_text::clipboard::{ClipboardAction, MemoryClipboard, TextClipboard};
+    use yuyib_ui_text::{TextEditLimits, TextLimits};
+
+    let mut input = input("имя", TextEditLimits::default(), TextLimits::default());
+    let clipboard = Arc::new(MemoryClipboard::new(16));
+    clipboard.write("initial").unwrap();
+    input.set_clipboard(Some(clipboard.clone()));
+    input.apply(TextEditor::select_all);
+    let mut single = Single {
+        field: Rc::new(RefCell::new(Field {
+            input,
+            failure: None,
+        })),
+        bounds: |_: Size| bounds(),
+        on_response: |_: &TextEditor, _: TextInputResponse| {},
+    };
+    single.resume(false);
+    let mut field = single.field.borrow_mut();
+    assert!(field.input.editor().is_focused());
+    for action in [
+        ClipboardAction::Copy,
+        ClipboardAction::Cut,
+        ClipboardAction::Paste,
+    ] {
+        assert!(matches!(
+            field.input.clipboard_action(action),
+            TextInputResponse::Ignored
+        ));
+    }
+    assert_eq!(clipboard.read(16).unwrap(), b"initial");
+    assert_eq!(field.input.editor().text(), "имя");
+    field.route(&WindowEvent::Focused(true));
+    assert!(matches!(
+        field.input.clipboard_action(ClipboardAction::Copy),
+        TextInputResponse::Copied
+    ));
+    assert_eq!(clipboard.read(16).unwrap(), "имя".as_bytes());
+}
+
+#[test]
 fn invalid_access_options_fail_before_creating_an_event_loop() {
     for (name, value, reason) in [
         (" ", String::new(), AccessError::InvalidLabel),
@@ -154,7 +195,6 @@ fn rejected_ime_extension_preserves_the_value_selection_and_undo_history() {
     let mut field = Field {
         input: input("a", Default::default(), Default::default()),
         failure: None,
-        keys: Default::default(),
     };
     field.input.replace_selection("e");
     field
@@ -231,7 +271,6 @@ fn one_provider_survives_repeated_resume_minimize_and_suspend() {
                     field: Rc::new(RefCell::new(Field {
                         input: field,
                         failure: None,
-                        keys: Default::default(),
                     })),
                     bounds: |_: Size| bounds(),
                     on_response: |_: &TextEditor, _: TextInputResponse| {},

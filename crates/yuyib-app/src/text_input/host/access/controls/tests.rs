@@ -475,7 +475,6 @@ fn only_a_valid_focus_request_can_end_a_single_editing_session() {
     let field = Rc::new(RefCell::new(Field {
         input: input("Слой", Default::default(), Default::default()),
         failure: None,
-        keys: Default::default(),
     }));
     let blurs = Cell::new(0);
     let mut surface = Single {
