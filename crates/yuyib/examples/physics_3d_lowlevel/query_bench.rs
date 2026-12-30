@@ -9,7 +9,7 @@ use yuyib::{
     character_3d::CharacterInput3d,
     physics::{
         Vec2,
-        queries3d::{Filter, KinematicPose, Limits, QueryResult, SceneQueries},
+        queries3d::{Filter, KinematicPose, KinematicTransform, Limits, QueryResult, SceneQueries},
     },
 };
 
@@ -115,7 +115,7 @@ fn characters(q: &SceneQueries<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn turntable() -> Result<(), Box<dyn Error>> {
+fn turntable(tilt: f32) -> Result<(), Box<dyn Error>> {
     let mut scene = RapierDynamicsWorld3d::new(DynamicsWorldConfig3d::earth_60hz())?;
     let deck = scene.insert_kinematic_position_cuboid([0., -0.1, 0.], [8., 0.1, 8.])?;
     let mut riders = Vec::new();
@@ -134,23 +134,43 @@ fn turntable() -> Result<(), Box<dyn Error>> {
         batch.clone_from(&riders);
         for tick in 1_u16..=60 {
             let yaw = std::f32::consts::TAU * f32::from(tick % 60) / 60.;
-            scene
-                .set_next_kinematic_pose(
-                    deck,
-                    KinematicPose {
-                        translation: Vec3::new(0., -0.1, 0.),
-                        yaw_radians: yaw,
-                    },
-                )
-                .unwrap();
+            let roll = yaw.sin() * tilt;
+            let translation = Vec3::new(0., -0.1, 0.);
+            if tilt == 0. {
+                scene
+                    .set_next_kinematic_pose(
+                        deck,
+                        KinematicPose {
+                            translation,
+                            yaw_radians: yaw,
+                        },
+                    )
+                    .unwrap();
+            } else {
+                let (sy, cy) = (0.5 * yaw).sin_cos();
+                let (sr, cr) = (0.5 * roll).sin_cos();
+                scene
+                    .set_next_kinematic_transform(
+                        deck,
+                        KinematicTransform {
+                            translation,
+                            rotation_xyzw: [sy * sr, sy * cr, cy * sr, cy * cr],
+                        },
+                    )
+                    .unwrap();
+            }
             scene.step(None).unwrap();
             let q = scene.queries(Limits::default()).unwrap();
             let (s, c) = yaw.sin_cos();
+            let (sr, cr) = roll.sin_cos();
             for (rider, at) in &mut batch {
                 let frame = rider.step_with_queries(idle, &q).unwrap();
                 assert_eq!(frame.support, Some(deck));
                 max_casts = max_casts.max(frame.casts);
-                let expected = Vec3::new(c * at.x + s * at.z, at.y, c * at.z - s * at.x);
+                let height = at.y - translation.y;
+                let x = cr * at.x - sr * height;
+                let expected = translation
+                    + Vec3::new(c * x + s * at.z, sr * at.x + cr * height, c * at.z - s * x);
                 max_error = max_error.max(
                     (rider.controller().position() - expected)
                         .length_squared()
@@ -159,9 +179,10 @@ fn turntable() -> Result<(), Box<dyn Error>> {
             }
         }
     });
-    assert!(max_error < 0.0001, "{max_error}");
+    let tolerance = if tilt == 0. { 0.0001 } else { 0.001 };
+    assert!(max_error < tolerance, "{max_error}");
     println!(
-        "turntable, 256 capsules x 60 ticks, {:.3} ms/tick including world step, max {max_casts} casts, position error {max_error:.8} m",
+        "turntable, tilt {tilt} rad, 256 capsules x 60 ticks, {:.3} ms/tick including world step, max {max_casts} casts, position error {max_error:.8} m",
         ns / 60_000_000.
     );
     Ok(())
@@ -242,5 +263,6 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             characters(&q)?;
         }
     }
-    turntable()
+    turntable(0.)?;
+    turntable(0.55)
 }

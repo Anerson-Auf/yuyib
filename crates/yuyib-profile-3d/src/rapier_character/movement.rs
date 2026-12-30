@@ -94,7 +94,7 @@ impl RapierCharacter3d {
         let support = if let Some(body) = probe.report.support {
             Some(Support {
                 body,
-                pose: queries.kinematic_pose(body, probe.filter)?,
+                pose: queries.kinematic_transform(body, probe.filter)?,
             })
         } else {
             None
@@ -127,18 +127,17 @@ impl Probe<'_, '_> {
         else {
             return Ok(Vec3::ZERO);
         };
-        let Some(now) = self.queries.kinematic_pose(body, self.filter)? else {
+        let Some(now) = self.queries.kinematic_transform(body, self.filter)? else {
             return Ok(Vec3::ZERO);
         };
-        let travel = now.translation - before.translation;
-        let offset = at - before.translation;
-        let angle = (now.yaw_radians - before.yaw_radians) % std::f32::consts::TAU;
-        let yaw = if angle.abs() > std::f32::consts::PI {
-            angle - angle.signum() * std::f32::consts::TAU
-        } else {
-            angle
-        };
-        if yaw == 0. || (offset.x == 0. && offset.z == 0.) {
+        // На опоре закреплён центр нижней полусферы. Ось капсулы остаётся
+        // вертикальной при любом повороте платформы.
+        let motion = before
+            .point_motion(now, at)
+            .map_err(|_| Fault::InvalidMotion)?;
+        let error = motion.chord_error_bound();
+        if error == 0. {
+            let travel = motion.displacement_at(1.);
             if travel != Vec3::ZERO
                 && let Some(hit) = self.sweep(Some(body), at, travel, self.radius, self.filter)?
             {
@@ -146,9 +145,6 @@ impl Probe<'_, '_> {
             }
             return Ok(travel);
         }
-        // Ошибка линейной интерполяции не больше max |p''| / (8 n²).
-        // Центр движется равномерно, вторая производная возникает только от дуги.
-        let error = offset.x.hypot(offset.z) * yaw * yaw * 0.125;
         if !error.is_finite() {
             return Err(Fault::InvalidMotion);
         }
@@ -164,13 +160,7 @@ impl Probe<'_, '_> {
         let mut carried = Vec3::ZERO;
         for i in 1..=parts {
             let t = f32::from(i) / f32::from(parts);
-            let (s, c) = (yaw * t).sin_cos();
-            let next = travel * t
-                + Vec3::new(
-                    (c - 1.) * offset.x + s * offset.z,
-                    0.,
-                    (c - 1.) * offset.z - s * offset.x,
-                );
+            let next = motion.displacement_at(t);
             if let Some(hit) =
                 self.sweep(Some(body), at + carried, next - carried, radius, filter)?
             {

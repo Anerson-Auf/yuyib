@@ -2,6 +2,7 @@ use super::*;
 mod fixed_tick;
 mod limits;
 mod surfaces;
+mod tilt;
 mod turntable;
 use yuyib_character_3d::{
     CharacterControllerConfig3d, CharacterControllerEvent3d, CharacterInput3d,

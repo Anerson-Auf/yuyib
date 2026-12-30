@@ -31,7 +31,7 @@ pub struct RapierCharacterConfig3d {
     pub groups: CollisionGroups3d,
     /// Собственное тело персонажа, если оно уже представлено в мире.
     pub exclude: Option<BodyId3d>,
-    /// Учитывать кинематические тела, сдвиг опоры и её поворот вокруг Y.
+    /// Учитывать кинематические тела, сдвиг, вращение и наклон опоры.
     pub include_kinematics: bool,
     /// Бюджет запросов за тик, включая лучи на кромке и перенос.
     pub max_casts: u8,
@@ -157,7 +157,7 @@ impl From<QueryError> for RapierCharacterError3d {
 struct Support {
     body: BodyId3d,
     #[cfg(feature = "rapier")]
-    pose: Option<yuyib_physics::queries3d::KinematicPose>,
+    pose: Option<yuyib_physics::queries3d::KinematicTransform>,
 }
 
 /// Владеет состоянием одного персонажа. Мир и порядок фиксированных тиков принадлежат приложению.

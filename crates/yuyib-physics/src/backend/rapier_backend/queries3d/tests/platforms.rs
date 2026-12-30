@@ -1,6 +1,86 @@
 use super::*;
 
 #[test]
+fn malformed_quaternions_do_not_replace_the_pending_transform() {
+    let mut scene = world();
+    let deck = scene
+        .insert_kinematic_position_cuboid([0.; 3], [3., 0.25, 2.])
+        .unwrap();
+    let (s, c) = 0.3_f32.sin_cos();
+    let target = KinematicTransform {
+        translation: Vec3::new(1., 2., 3.),
+        rotation_xyzw: [s, 0., 0., c],
+    };
+    scene.set_next_kinematic_transform(deck, target).unwrap();
+    for rotation_xyzw in [
+        [0.; 4],
+        [0., 0., 0., 1.1],
+        [f32::NAN, 0., 0., 1.],
+        [0., f32::INFINITY, 0., 0.],
+    ] {
+        assert_eq!(
+            scene.set_next_kinematic_transform(
+                deck,
+                KinematicTransform {
+                    rotation_xyzw,
+                    ..target
+                }
+            ),
+            Err(KinematicPoseError::InvalidPose)
+        );
+    }
+    let pose = |w: &RapierDynamicsWorld3d| {
+        w.queries(Limits::default())
+            .unwrap()
+            .kinematic_transform(deck, Filter::default())
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(pose(&scene), KinematicTransform::default());
+    scene.step(None).unwrap();
+    near(pose(&scene).translation, target.translation);
+    for (a, b) in pose(&scene)
+        .rotation_xyzw
+        .into_iter()
+        .zip(target.rotation_xyzw)
+    {
+        close(a, b);
+    }
+    let q = scene.queries(Limits::default()).unwrap();
+    let down = ray([1., 4., 3.], DOWN);
+    let (sin, cos) = 0.6_f32.sin_cos();
+    for half in [0., 0.5] {
+        let hit = q
+            .sweep_upright(down, half, 0.3, 4., Filter::default(), None)
+            .unwrap()
+            .hit
+            .unwrap();
+        near(hit.normal, Vec3::new(0., cos, sin));
+        close(hit.distance, 2. - half - 0.55 / cos);
+        near(
+            hit.position,
+            Vec3::new(1., 4. - hit.distance - half, 3.) - hit.normal * 0.3,
+        );
+    }
+}
+
+#[test]
+fn equivalent_rotations_choose_the_same_half_turn() {
+    let at = Vec3::new(0., 1., 0.);
+    for sign in [1., -1.] {
+        let pose = KinematicTransform {
+            rotation_xyzw: [sign, 0., 0., 0.],
+            ..KinematicTransform::default()
+        };
+        let path = KinematicTransform::default()
+            .point_motion(pose, at)
+            .unwrap();
+        near(at + path.displacement_at(0.5), Vec3::new(0., 0., 1.));
+        near(at + path.displacement_at(1.), Vec3::new(0., -1., 0.));
+    }
+}
+
+#[test]
 fn vertical_sweeps_find_submillimeter_gaps_above_a_rotating_deck() {
     let mut scene = world();
     let deck = scene

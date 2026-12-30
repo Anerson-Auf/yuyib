@@ -19,7 +19,7 @@ use crate::Vec3;
 
 mod cast;
 mod platform;
-pub use platform::{KinematicPose, KinematicPoseError};
+pub use platform::{KinematicPointMotion, KinematicPose, KinematicPoseError, KinematicTransform};
 #[cfg(test)]
 mod tests;
 
@@ -259,7 +259,8 @@ impl SceneQueries<'_> {
             .map(|pose| pose.translation))
     }
 
-    /// Текущие центр и поворот вокруг Y для кинематической опоры.
+    /// Текущие центр и составляющая вращения вокруг Y для кинематической опоры.
+    /// Для наклонной поверхности используйте [`Self::kinematic_transform`].
     /// Отложенная цель видна только после шага мира. Исключённые фильтром
     /// и некинематические тела возвращают `None`.
     ///
@@ -271,6 +272,26 @@ impl SceneQueries<'_> {
         body: BodyId3d,
         filter: Filter,
     ) -> Result<Option<KinematicPose>, QueryError> {
+        Ok(self.kinematic_transform(body, filter)?.map(|pose| {
+            let [_, y, _, w] = pose.rotation_xyzw;
+            KinematicPose {
+                translation: pose.translation,
+                yaw_radians: 2. * y.atan2(w),
+            }
+        }))
+    }
+
+    /// Текущая поза опоры с полным вращением. Цель следующего тика не учитывается.
+    /// Для некинематического тела или исключённой опоры возвращает `None`.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`QueryError::UnknownBody`] для отсутствующего тела или исключения.
+    pub fn kinematic_transform(
+        &self,
+        body: BodyId3d,
+        filter: Filter,
+    ) -> Result<Option<KinematicTransform>, QueryError> {
         let pipe = self.pipeline(filter)?;
         let rigid = handle_from_body_id(body)
             .and_then(|handle| pipe.bodies.get(handle))
@@ -284,10 +305,9 @@ impl SceneQueries<'_> {
             return Ok(None);
         }
         let t = rigid.translation();
-        let r = rigid.rotation();
-        Ok(Some(KinematicPose {
+        Ok(Some(KinematicTransform {
             translation: Vec3::new(t.x, t.y, t.z),
-            yaw_radians: 2. * r.y.atan2(r.w),
+            rotation_xyzw: rigid.rotation().to_array(),
         }))
     }
 

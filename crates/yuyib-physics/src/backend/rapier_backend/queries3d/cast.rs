@@ -383,6 +383,12 @@ impl Path<'_> {
         shape: &dyn Shape,
         inside: bool,
     ) -> Result<Option<Contact>, QueryError> {
+        if (target.pose.rotation.x != 0. || target.pose.rotation.z != 0.)
+            && let Some(block) = target.shape.as_cuboid()
+            && let Some(contact) = self.tilted_face(target.pose, block, shape)
+        {
+            return Ok(Some(contact));
+        }
         let start = Pose::from_translation(self.ray.origin);
         if inside && let Some(contact) = initial_contact(target, &start, shape)? {
             return Ok(Some(Contact {
@@ -429,6 +435,43 @@ impl Path<'_> {
         }))
     }
 
+    // На наклонной плоской грани ошибка общего поиска сравнима с зазором
+    // опоры. Проверяем время входа в плоскость по ближайшему концу оси
+    // капсулы. За границей грани остаётся обычный запрос к рёбрам и углам.
+    fn tilted_face(&self, pose: &Pose, block: &Cuboid, shape: &dyn Shape) -> Option<Contact> {
+        let (height, radius) = upright_dimensions(shape)?;
+        let local = self.ray.inverse_transform_by(pose);
+        let up = pose.rotation.inverse() * Vector::Y;
+        let half = block.half_extents;
+        for i in 0..3 {
+            if local.dir[i] == 0. {
+                continue;
+            }
+            let sign = -local.dir[i].signum();
+            let gap = sign * local.origin[i] - half[i] - height * up[i].abs() - radius;
+            if gap < 0. {
+                continue;
+            }
+            let distance = gap / local.dir[i].abs();
+            if !distance.is_finite() {
+                continue;
+            }
+            let mut normal = Vector::ZERO;
+            normal[i] = sign;
+            let mut point = local.point_at(distance) - up * (height * (sign * up[i]).signum());
+            point[i] = sign * half[i];
+            if point.abs().cmple(half).all() {
+                return Some(Contact {
+                    distance,
+                    position: pose.transform_point(point),
+                    normal: pose.rotation * normal,
+                    penetration: 0.,
+                });
+            }
+        }
+        None
+    }
+
     // У почти касающихся форм общий поиск иногда пропускает плоскую
     // грань повёрнутого блока. При вертикальном ходе расстояние до его
     // проекции в XZ постоянно, в том числе у рёбер и углов.
@@ -438,13 +481,7 @@ impl Path<'_> {
         block: &Cuboid,
         shape: &dyn Shape,
     ) -> Result<Option<Contact>, QueryError> {
-        let (height, radius) = if let Some(ball) = shape.as_ball() {
-            (0., ball.radius)
-        } else if let Some(capsule) = shape.as_capsule() {
-            (capsule.segment.b.y.abs(), capsule.radius)
-        } else {
-            return Err(QueryError::UnsupportedShape);
-        };
+        let (height, radius) = upright_dimensions(shape).ok_or(QueryError::UnsupportedShape)?;
         let half = block.half_extents;
         let local = pose.inverse_transform_point(self.ray.origin);
         let nearest = local.clamp(-half, half);
@@ -472,6 +509,14 @@ impl Path<'_> {
             penetration: 0.,
         }))
     }
+}
+
+fn upright_dimensions(shape: &dyn Shape) -> Option<(f32, f32)> {
+    if let Some(ball) = shape.as_ball() {
+        return Some((0., ball.radius));
+    }
+    let capsule = shape.as_capsule()?;
+    Some((capsule.segment.b.y.abs(), capsule.radius))
 }
 
 fn initial_contact(
