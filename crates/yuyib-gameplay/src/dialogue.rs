@@ -1,8 +1,7 @@
 //! Renderer-neutral dialogue graphs, story flags, and choice sessions.
 //!
-//! This module owns branching narrative state only: nodes, choices, flag
-//! conditions, and effects (`SetFlag` / `EmitQuestSignal`). It does not build
-//! `UiTree`, own Winit, or load JSON assets (asset authoring is a later bite).
+//! Use `dialogue-json` for the optional, explicitly registered JSON asset importer.
+//! UI construction and the window lifecycle belong to the host.
 
 #![allow(
     clippy::doc_markdown,
@@ -16,6 +15,9 @@ use std::{
 };
 
 use crate::quest::{QuestBook, QuestSignal, QuestTransition};
+
+#[cfg(feature = "dialogue-json")]
+pub mod json;
 
 macro_rules! identifier {
     ($name:ident, $description:literal) => {
@@ -562,18 +564,15 @@ impl DialogueSession {
         let mut quest_events =
             apply_effects(&choice.effects, flags, quests.as_deref_mut());
 
-        match choice.next {
-            Some(next) => {
-                let (entered, more_quests) = self.enter_node(next, flags, quests);
-                events.extend(entered);
-                quest_events.extend(more_quests);
-            }
-            None => {
-                self.current = None;
-                events.push(DialogueEvent::Ended {
-                    dialogue: self.graph.id.clone(),
-                });
-            }
+        if let Some(next) = choice.next {
+            let (entered, more_quests) = self.enter_node(next, flags, quests);
+            events.extend(entered);
+            quest_events.extend(more_quests);
+        } else {
+            self.current = None;
+            events.push(DialogueEvent::Ended {
+                dialogue: self.graph.id.clone(),
+            });
         }
         Ok((events, quest_events))
     }

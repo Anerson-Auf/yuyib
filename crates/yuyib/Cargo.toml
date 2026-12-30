@@ -35,6 +35,7 @@ profile-3d = ["three-d"]
 ## Enabled with `two-d`; this alias keeps smoke examples explicit.
 profile-2d = ["two-d"]
 gameplay = ["dep:yuyib-gameplay", "ecs", "physics"]
+dialogue-json = ["gameplay", "assets", "yuyib-gameplay/dialogue-json"]
 net = ["dep:yuyib-net", "yuyib-net/ecs"]
 audio = ["dep:yuyib-audio"]
 
@@ -212,6 +213,11 @@ required-features = ["gameplay"]
 name = "dialogue_choice_flow"
 path = "examples/dialogue_choice_flow.rs"
 required-features = ["gameplay"]
+
+[[example]]
+name = "dialogue_asset"
+path = "examples/dialogue_asset.rs"
+required-features = ["dialogue-json", "ui"]
 
 [[example]]
 name = "gltf_material_policy"

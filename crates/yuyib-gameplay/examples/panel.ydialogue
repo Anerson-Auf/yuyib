@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "id": "panel.test",
+  "start": "panel",
+  "nodes": [
+    {
+      "id": "panel",
+      "speaker": "Проверка панели",
+      "text": "Выберите действие",
+      "enter": [{ "op": "add_counter", "id": "visits", "amount": 1 }],
+      "choices": [
+        {
+          "id": "test",
+          "text": "Проверить индикатор",
+          "next": "panel",
+          "requires": [{ "op": "flag_clear", "id": "tested" }],
+          "effects": [
+            { "op": "set_flag", "id": "tested" },
+            { "op": "emit_quest_signal", "event": "indicator.test", "amount": 1 }
+          ]
+        },
+        {
+          "id": "result",
+          "text": "Показать результат",
+          "next": "report",
+          "requires": [
+            { "op": "flag_set", "id": "tested" },
+            { "op": "counter_at_least", "id": "visits", "minimum": 2 }
+          ]
+        },
+        { "id": "cancel", "text": "Закрыть" }
+      ]
+    },
+    {
+      "id": "report",
+      "text": "Индикатор проверен",
+      "enter": [
+        { "op": "clear_flag", "id": "tested" },
+        { "op": "set_counter", "id": "visits", "value": 0 }
+      ]
+    }
+  ]
+}

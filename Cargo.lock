@@ -5921,6 +5921,9 @@ name = "yuyib-gameplay"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "serde",
+ "serde_json",
+ "yuyib-assets",
  "yuyib-ecs",
  "yuyib-physics",
 ]
