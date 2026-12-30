@@ -1,6 +1,9 @@
 //! One map for the native tile renderer and a volumetric blockout.
 
-use super::{Result, floor, pack, route::Query};
+use super::{
+    Result, floor, pack,
+    route::{self, Query, Strip},
+};
 use std::{
     fs::{self, File},
     io::Read,
@@ -9,7 +12,9 @@ use std::{
 use yuyib::{
     assets::{Assets, ImportSource},
     ecs::prelude::{ViewMask, World},
-    game_2d::{DrawBudget2d, Game2dScene, Game2dSceneConfig, Sprite2d, TextureCacheConfig2d},
+    game_2d::{
+        DrawBudget2d, Game2dScene, Game2dSceneConfig, Sprite2d, TextureCacheConfig2d, TileNavGrid2d,
+    },
     game_3d::{DirectionalLight3d, Model3d, Transform3d},
     image::{DecodePolicy, decode_bytes, encode_png_rgba8},
     model::{Material, Model, ModelHandle},
@@ -38,7 +43,7 @@ pub(super) struct Map {
     pub white: TextureRegion,
 }
 
-fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
@@ -61,7 +66,11 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 fn atlas_name(name: &str) -> Result<&str> {
-    let (stem, ext) = name.rsplit_once('.').ok_or("missing PNG extension")?;
+    sibling_name(name, &["png"]).map_err(|_| "use a local PNG filename next to the map".into())
+}
+
+pub(super) fn sibling_name<'a>(name: &'a str, extensions: &[&str]) -> Result<&'a str> {
+    let (stem, ext) = name.rsplit_once('.').ok_or("missing file extension")?;
     let first = stem
         .split('.')
         .next()
@@ -79,14 +88,14 @@ fn atlas_name(name: &str) -> Result<&str> {
             )
         })
     });
-    if !ext.eq_ignore_ascii_case("png")
+    if !extensions.iter().any(|e| ext.eq_ignore_ascii_case(e))
         || first.is_empty()
         || device
         || !stem
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
     {
-        return Err("use a local PNG filename next to the map".into());
+        return Err("expected a local sibling filename".into());
     }
     Ok(name)
 }
@@ -120,21 +129,71 @@ pub(super) fn source(path: &Path) -> Result<Source> {
     Ok(Source { tmx, map, png })
 }
 
+pub(super) fn read_parts(path: &Path) -> Result<(ImportedTiledMap, Vec<u8>)> {
+    if pack::is_pack(path) {
+        pack::read(&read_file(path, MAX_PACK_BYTES)?)
+    } else {
+        let Source { map, png, .. } = source(path)?;
+        Ok((map, png))
+    }
+}
+
+/// Single source for wall drawing, floor gaps and route blockers.
+pub(super) struct Terrain {
+    walls: Vec<bool>,
+    coverage: Option<Vec<bool>>,
+}
+
+impl Terrain {
+    pub fn new(map: &ImportedTiledMap, routing: bool) -> Result<Self> {
+        let mut solid = map.solid().to_vec();
+        for layer in map
+            .visual_layers()
+            .iter()
+            .filter(|l| l.name().eq_ignore_ascii_case("walls"))
+        {
+            if layer.offset_px() != [0.0; 2] || layer.parallax() != [1.0; 2] {
+                return Err("walls must be aligned with the map grid".into());
+            }
+            for (wall, tile) in solid.iter_mut().zip(layer.cells()) {
+                *wall |= tile.is_some();
+            }
+        }
+        Ok(Self {
+            walls: solid,
+            coverage: floor::coverage(map, routing)?,
+        })
+    }
+
+    pub fn nav(&self, grid: [u32; 2]) -> Result<TileNavGrid2d> {
+        route::navigation(grid, &self.walls, self.coverage.as_deref())
+    }
+}
+
 impl Map {
     pub fn load(path: &Path, route: Option<Query>) -> Result<Self> {
-        let (map, png) = if pack::is_pack(path) {
-            pack::read(&read_file(path, MAX_PACK_BYTES)?)?
-        } else {
-            let Source { map, png, .. } = source(path)?;
-            (map, png)
-        };
+        let (map, png) = read_parts(path)?;
         Self::from_parts(map, &png, route)
     }
 
     pub(super) fn from_parts(
         map: ImportedTiledMap,
         png: &[u8],
-        route: Option<Query>,
+        query: Option<Query>,
+    ) -> Result<Self> {
+        let terrain = Terrain::new(&map, query.is_some())?;
+        let strips = match query {
+            Some(query) => query.plan(&terrain.nav(map.grid())?, MAX_MODELS)?,
+            None => Vec::new(),
+        };
+        Self::assemble(map, png, terrain, strips)
+    }
+
+    pub(super) fn assemble(
+        map: ImportedTiledMap,
+        png: &[u8],
+        terrain: Terrain,
+        route: Vec<Strip>,
     ) -> Result<Self> {
         let size = map.grid().map(|n| n as f32);
         let image = decode_bytes(
@@ -163,6 +222,7 @@ impl Map {
         let mut models = Assets::<Model>::new();
         let white = blockout(
             &map,
+            terrain,
             route,
             &mut world,
             &mut models,
@@ -232,7 +292,8 @@ fn block(world: &mut World, model: ModelHandle, center: [f32; 3], size: [f32; 3]
 
 fn blockout(
     map: &ImportedTiledMap,
-    query: Option<Query>,
+    terrain: Terrain,
+    route: Vec<Strip>,
     world: &mut World,
     models: &mut Assets<Model>,
     textures: &mut Assets<Texture>,
@@ -240,25 +301,8 @@ fn blockout(
 ) -> Result<TextureRegion> {
     let [width, _] = map.grid();
     let [w, d] = map.grid().map(|n| n as f32);
-    let mut solid = map.solid().to_vec();
-    for layer in map
-        .visual_layers()
-        .iter()
-        .filter(|l| l.name().eq_ignore_ascii_case("walls"))
-    {
-        if layer.offset_px() != [0.0; 2] || layer.parallax() != [1.0; 2] {
-            return Err("walls must be aligned with the map grid".into());
-        }
-        for (wall, tile) in solid.iter_mut().zip(layer.cells()) {
-            *wall |= tile.is_some();
-        }
-    }
-    let coverage = floor::coverage(map, query.is_some())?;
-    let route = match query {
-        Some(query) => query.plan(map.grid(), &solid, coverage.as_deref(), MAX_MODELS)?,
-        None => Vec::new(),
-    };
-    let walls = rectangles(solid, width as usize);
+    let Terrain { walls, coverage } = terrain;
+    let walls = rectangles(walls, width as usize);
     let [tw, th] = map.tile_pixel_size().map(|n| n as f32);
     let mut markers = Vec::new();
     for layer in map.object_layers().iter().filter(|l| l.visible()) {
@@ -305,17 +349,31 @@ fn blockout(
     let region = TextureRegion::new(handle, size, PixelPoint::default(), size)?;
     scene.queue_texture(handle, white)?;
     if !route.is_empty() {
-        let trail = material(models, [0.015, 0.99, 0.39])?;
+        let mut materials = [None; 3];
         for strip in route {
             let [x, z] = strip.center;
             let [w, d] = strip.size;
-            block(world, trail, [x, 0.035, z], [w, 0.04, d]);
+            let (index, elevation, layer, rgb) = match strip.mark {
+                route::Mark::Path => (0, 0.035, 90, [0.015, 0.99, 0.39]),
+                route::Mark::Exit => (1, 0.085, 91, [0.015, 0.5, 1.0]),
+                route::Mark::Arrival => (2, 0.085, 91, [0.58, 0.14, 1.0]),
+            };
+            let model = match materials[index] {
+                Some(model) => model,
+                None => {
+                    let model = material(models, rgb)?;
+                    materials[index] = Some(model);
+                    model
+                }
+            };
+            let tint = [rgb[0], rgb[1], rgb[2], 1.0];
+            block(world, model, [x, elevation, z], [w, 0.04, d]);
             world.spawn((
                 Sprite2d::new(region)
                     .with_position(strip.center)
                     .with_size(strip.size)
-                    .with_layer(90)
-                    .with_tint([0.015, 0.99, 0.39, 1.0]),
+                    .with_layer(layer)
+                    .with_tint(tint),
                 MARKERS,
             ));
         }

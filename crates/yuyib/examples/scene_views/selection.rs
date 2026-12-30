@@ -51,7 +51,10 @@ impl Controls {
         {
             return None;
         }
-        let cell = point.map(|n| n.floor() as u32);
+        self.select_cell(parent, point.map(|n| n.floor() as u32))
+    }
+
+    pub(super) fn select_cell(&mut self, parent: RenderViewport, cell: [u32; 2]) -> Option<()> {
         let plan = if self.mode == Mode::Volume {
             self.split[1].resolve(parent)?
         } else {

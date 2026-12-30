@@ -29,21 +29,7 @@ impl Query {
         })
     }
 
-    pub fn plan(
-        self,
-        grid: [u32; 2],
-        walls: &[bool],
-        floor: Option<&[bool]>,
-        budget: usize,
-    ) -> Result<Vec<Strip>> {
-        let mut solid = walls.to_vec();
-        if let Some(floor) = floor {
-            for (blocked, occupied) in solid.iter_mut().zip(floor) {
-                *blocked |= !occupied;
-            }
-        }
-        let collision = TileCollision2d::new(grid, solid)?;
-        let nav = TileNavGrid2d::from_collision(grid, &collision)?;
+    pub fn plan(self, nav: &TileNavGrid2d, budget: usize) -> Result<Vec<Strip>> {
         let path = nav
             .find_path(self.start, self.goal)
             .ok_or("route blocked or outside map")?;
@@ -51,14 +37,47 @@ impl Query {
     }
 }
 
+pub(super) fn navigation(
+    grid: [u32; 2],
+    walls: &[bool],
+    floor: Option<&[bool]>,
+) -> Result<TileNavGrid2d> {
+    let mut solid = walls.to_vec();
+    if let Some(floor) = floor {
+        for (blocked, occupied) in solid.iter_mut().zip(floor) {
+            *blocked |= !occupied;
+        }
+    }
+    let collision = TileCollision2d::new(grid, solid)?;
+    Ok(TileNavGrid2d::from_collision(grid, &collision)?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    Path,
+    Exit,
+    Arrival,
+}
+
 /// A box on the 3D floor and a flat sprite share one footprint. Adjacent runs
 /// overlap by half their thickness on each side so corners remain closed.
 pub(super) struct Strip {
     pub center: [f32; 2],
     pub size: [f32; 2],
+    pub mark: Mark,
 }
 
-fn strips(path: &[[u32; 2]], budget: usize) -> Result<Vec<Strip>> {
+impl Strip {
+    pub fn portal(cell: [u32; 2], exit: bool) -> Self {
+        Self {
+            center: cell.map(|v| v as f32 + 0.5),
+            size: [0.76; 2],
+            mark: if exit { Mark::Exit } else { Mark::Arrival },
+        }
+    }
+}
+
+pub(super) fn strips(path: &[[u32; 2]], budget: usize) -> Result<Vec<Strip>> {
     let (&start, &goal) = path.first().zip(path.last()).ok_or("empty path")?;
     let limit = "route exceeds the shared model budget";
     if budget == 0 {
@@ -68,6 +87,7 @@ fn strips(path: &[[u32; 2]], budget: usize) -> Result<Vec<Strip>> {
     let pin = |p| Strip {
         center: center(p),
         size: [0.97; 2],
+        mark: Mark::Path,
     };
     let mut result = vec![pin(start)];
     if start == goal {
@@ -83,6 +103,7 @@ fn strips(path: &[[u32; 2]], budget: usize) -> Result<Vec<Strip>> {
         }
         result.push(Strip {
             center: [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5],
+            mark: Mark::Path,
             size: [(b[0] - a[0]).abs() + 0.24, (b[1] - a[1]).abs() + 0.24],
         });
         a = b;
@@ -133,7 +154,8 @@ mod tests {
                 .import_map(ImportSource::new("probe.tmx", xml.as_bytes()))?
                 .asset;
             let floor = super::super::floor::coverage(&map, true)?;
-            query.plan(map.grid(), map.solid(), floor.as_deref(), 3)
+            let nav = navigation(map.grid(), map.solid(), floor.as_deref())?;
+            query.plan(&nav, 3)
         };
         assert_eq!(plan("floor", "", "1")?.len(), 3);
         assert_eq!(plan("decoration", "", "0")?.len(), 3);

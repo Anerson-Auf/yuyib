@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.10" orientation="orthogonal" renderorder="right-down" width="17" height="11" tilewidth="32" tileheight="32" infinite="0" nextlayerid="4" nextobjectid="5">
+ <tileset firstgid="1" name="post07" tilewidth="32" tileheight="32" tilecount="2" columns="2">
+  <image source="post07.png" width="64" height="32"/>
+ </tileset>
+ <layer id="1" name="floor" width="17" height="11">
+  <data encoding="csv">
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+  </data>
+ </layer>
+ <layer id="2" name="walls" width="17" height="11">
+  <data encoding="csv">
+2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
+2,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,2,
+2,0,0,0,2,0,0,0,2,0,0,0,2,0,0,0,2,
+2,2,2,0,2,2,0,0,2,0,0,2,2,0,2,2,2,
+2,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,2,
+2,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,2,
+2,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,2,
+2,2,2,0,2,2,0,0,2,0,0,2,2,0,2,2,2,
+2,0,0,0,2,0,0,0,2,0,0,0,2,0,0,0,2,
+2,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,2,
+2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2
+  </data>
+ </layer>
+ <objectgroup id="3" name="logic">
+  <object id="1" name="origin" type="Anchor" x="112" y="176">
+   <properties>
+    <property name="label" value="Начало"/>
+   </properties>
+   <point/>
+  </object>
+  <object id="2" name="target" type="Anchor" x="432" y="176">
+   <properties>
+    <property name="label" value="Цель"/>
+   </properties>
+   <point/>
+  </object>
+  <object id="3" name="survey_a" type="Survey" x="80" y="80">
+   <properties>
+    <property name="label" value="Замер А"/>
+   </properties>
+   <point/>
+  </object>
+  <object id="4" name="survey_b" type="Survey" x="464" y="272">
+   <properties>
+    <property name="label" value="Замер Б"/>
+   </properties>
+   <point/>
+  </object>
+ </objectgroup>
+</map>

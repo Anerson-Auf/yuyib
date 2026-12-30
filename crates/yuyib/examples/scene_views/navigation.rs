@@ -10,6 +10,9 @@ pub(super) fn command(physical: PhysicalKey, logical: &Key) -> Option<KeyCode> {
     if let Key::Named(name) = logical {
         match name {
             NamedKey::Home => return Some(KeyCode::Home),
+            NamedKey::PageUp => return Some(KeyCode::PageUp),
+            NamedKey::PageDown => return Some(KeyCode::PageDown),
+            NamedKey::Enter => return Some(KeyCode::Enter),
             NamedKey::ArrowUp => return Some(KeyCode::ArrowUp),
             NamedKey::ArrowDown => return Some(KeyCode::ArrowDown),
             NamedKey::ArrowLeft => return Some(KeyCode::ArrowLeft),
