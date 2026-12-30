@@ -1,9 +1,11 @@
-//! View the same TMX map as a 2D floor plan and a 3D blockout in one frame.
+//! View a TMX or a self-contained map pack as a 2D plan and a 3D blockout.
 
 #![forbid(unsafe_code)]
 
 #[path = "scene_views/map.rs"]
 mod map;
+#[path = "scene_views/pack.rs"]
+mod pack;
 #[path = "scene_views/route.rs"]
 mod route;
 #[cfg(test)]
@@ -34,7 +36,8 @@ const WIDTH: u32 = 1360;
 const HEIGHT: u32 = 820;
 const CLEAR: ClearColor = ClearColor::linear(0.009, 0.016, 0.027, 1.0);
 const HELP: &str =
-    "scene_views [map.tmx] [--mode split|2d|3d] [--route x,y x,y] [--headless] [--output new.png]
+    "scene_views [map.tmx|map.ypack] [--mode split|2d|3d] [--route x,y x,y] [--headless] [--output new.png]
+scene_views [map.tmx] --pack new.ypack
 Tab cycles views, Left/Right orbit, Up/Down zoom, click the plan to focus, Home resets, Esc exits.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -320,7 +323,8 @@ fn main() -> Result<()> {
     let mut input = None;
     let mut output = None;
     let mut headless = false;
-    let mut mode = Mode::Split;
+    let mut mode = None;
+    let mut package = None;
     let mut route = None;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
@@ -328,13 +332,15 @@ fn main() -> Result<()> {
             return Ok(());
         } else if arg == "--route" && route.is_none() {
             route = Some(route::Query::parse(&mut args)?);
-        } else if arg == "--mode" {
-            mode = match args.next().as_deref().and_then(|v| v.to_str()) {
+        } else if arg == "--pack" && package.is_none() {
+            package = Some(PathBuf::from(args.next().ok_or(HELP)?));
+        } else if arg == "--mode" && mode.is_none() {
+            mode = Some(match args.next().as_deref().and_then(|v| v.to_str()) {
                 Some("split") => Mode::Split,
                 Some("3d") => Mode::Volume,
                 Some("2d") => Mode::Plan,
                 _ => return Err(HELP.into()),
-            };
+            });
         } else if arg == "--output" && output.is_none() {
             let path = PathBuf::from(args.next().ok_or(HELP)?);
             if !path
@@ -357,7 +363,15 @@ fn main() -> Result<()> {
         Some(path) => path,
         None => sample()?,
     };
-    let mut preview = Preview::new(map::Map::load(&path, route)?, mode)?;
+    if let Some(output) = package {
+        if headless || mode.is_some() || route.is_some() {
+            return Err(HELP.into());
+        }
+        let length = pack::publish(&path, &output)?;
+        println!("Packed {} bytes into {}", length, output.display());
+        return Ok(());
+    }
+    let mut preview = Preview::new(map::Map::load(&path, route)?, mode.unwrap_or(Mode::Split))?;
     if !headless {
         return preview.run();
     }

@@ -1,6 +1,6 @@
-//! One TMX source for the native tile renderer and a volumetric blockout.
+//! One map for the native tile renderer and a volumetric blockout.
 
-use super::{Result, route::Query};
+use super::{Result, pack, route::Query};
 use std::{
     fs::{self, File},
     io::Read,
@@ -13,14 +13,21 @@ use yuyib::{
     game_3d::{DirectionalLight3d, Model3d, Transform3d},
     image::{DecodePolicy, decode_bytes, encode_png_rgba8},
     model::{Material, Model, ModelHandle},
-    tiled::{ImportedTiledMap, TiledImportLimits, TiledMapImporter},
+    tiled::{
+        ImportedTiledMap, TiledImportLimits, TiledMapImporter,
+        cook::atlas::{MAX_PACK_BYTES, MAX_PNG_BYTES},
+    },
     two_d::{PixelPoint, Texture, TextureRegion},
 };
 
-const MAX_PNG: usize = 16 * 1024 * 1024;
 const MAX_RGBA: usize = 4096 * 4096 * 4;
-pub(super) const MAX_MODELS: usize = 8192;
 const MAX_MARKERS: usize = 512;
+// At 128² a wall consumes two boxes. A path visits only non-wall cells
+// and needs at most one more strip than visited cells, including both pins.
+// The base, slab and grid use width + height boxes, each marker another three.
+const EDITOR_SIDE: usize = 128;
+pub(super) const MAX_MODELS: usize =
+    2 * EDITOR_SIDE * EDITOR_SIDE + 1 + 2 * EDITOR_SIDE + 3 * MAX_MARKERS;
 const MARKERS: ViewMask = ViewMask::from_bits(2);
 
 pub(super) struct Map {
@@ -83,28 +90,58 @@ fn atlas_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+pub(super) fn limits() -> TiledImportLimits {
+    TiledImportLimits {
+        max_width: 256,
+        max_height: 256,
+        max_tilesets: 1,
+        max_objects_per_layer: MAX_MARKERS,
+        max_object_layers: 8,
+        ..Default::default()
+    }
+}
+
+pub(super) struct Source {
+    pub tmx: Vec<u8>,
+    pub map: ImportedTiledMap,
+    pub png: Vec<u8>,
+}
+
+pub(super) fn source(path: &Path) -> Result<Source> {
+    let tmx = read_file(path, limits().max_manifest_bytes)?;
+    let map = TiledMapImporter::new(limits())?
+        .import_map(ImportSource::new("preview.tmx", &tmx))?
+        .asset;
+    let png = read_file(
+        &path.with_file_name(atlas_name(map.image_uri())?),
+        MAX_PNG_BYTES,
+    )?;
+    Ok(Source { tmx, map, png })
+}
+
 impl Map {
     pub fn load(path: &Path, route: Option<Query>) -> Result<Self> {
-        let limits = TiledImportLimits {
-            max_width: 256,
-            max_height: 256,
-            max_tilesets: 1,
-            max_objects_per_layer: MAX_MARKERS,
-            max_object_layers: 8,
-            ..Default::default()
+        let (map, png) = if pack::is_pack(path) {
+            pack::read(&read_file(path, MAX_PACK_BYTES)?)?
+        } else {
+            let Source { map, png, .. } = source(path)?;
+            (map, png)
         };
-        let bytes = read_file(path, limits.max_manifest_bytes)?;
-        let map = TiledMapImporter::new(limits)?
-            .import_map(ImportSource::new("preview.tmx", &bytes))?
-            .asset;
+        Self::from_parts(map, &png, route)
+    }
+
+    pub(super) fn from_parts(
+        map: ImportedTiledMap,
+        png: &[u8],
+        route: Option<Query>,
+    ) -> Result<Self> {
         let size = map.grid().map(|n| n as f32);
-        let png = read_file(&path.with_file_name(atlas_name(map.image_uri())?), MAX_PNG)?;
         let image = decode_bytes(
-            &png,
+            png,
             DecodePolicy::default()
                 .with_max_width(4096)
                 .with_max_height(4096)
-                .with_max_encoded_bytes(MAX_PNG)
+                .with_max_encoded_bytes(MAX_PNG_BYTES)
                 .with_max_pixels(4096 * 4096)
                 .with_max_rgba_bytes(MAX_RGBA),
         )?;
@@ -309,6 +346,34 @@ fn blockout(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn full_size_plan(walls: bool) -> Result<Map> {
+    let data = (0..128 * 128)
+        .map(|i| {
+            if walls && (i + i / 128) % 2 == 0 {
+                "2"
+            } else {
+                "0"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let tmx = format!(
+        r#"<map orientation="orthogonal" width="128" height="128" tilewidth="32" tileheight="32">
+      <tileset firstgid="1" name="tiles" tilewidth="32" tileheight="32" tilecount="2" columns="2">
+      <image source="tiles.png" width="64" height="32"/></tileset>
+      <layer name="floor" width="128" height="128"><data encoding="csv">{}</data></layer>
+      <layer name="walls" width="128" height="128"><data encoding="csv">{data}</data></layer>
+      </map>"#,
+        vec!["1"; 128 * 128].join(",")
+    );
+    let png = include_bytes!("../../../../tools/maps/examples/post07.png");
+    let map = TiledMapImporter::new(limits())?
+        .import_map(ImportSource::new("checker.tmx", tmx.as_bytes()))?
+        .asset;
+    Map::from_parts(map, png, None)
 }
 
 #[cfg(test)]

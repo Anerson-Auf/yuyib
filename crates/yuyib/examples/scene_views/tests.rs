@@ -61,6 +61,45 @@ fn route_reaches_both_cameras_and_survives_view_changes() -> Result<()> {
 }
 
 #[test]
+fn full_size_editor_checkerboard_fits_the_preview() -> Result<()> {
+    let mut map = map::full_size_plan(true)?;
+    assert_eq!(map.size, [128.; 2]);
+    let vp = RenderViewport::new(0, 0, 850, 820)?;
+    let camera = Orbit::initial(map.size).camera(map.size, vp);
+    let config = Game3dSceneConfig::new(map::MAX_MODELS)?.with_camera(camera);
+    let mut scene = Game3dScene::new(".", config)?.with_view_mask(ViewMask::BASE);
+    let snapshot = scene.extract_snapshot(&mut map.world, &map.models, [850, 820])?;
+    assert_eq!(snapshot.models().model_count(), 2 * 8192 + 256);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn full_size_editor_checkerboard_renders_in_both_views() -> Result<()> {
+    let (w, h) = (1024, 512);
+    let mut gpu = OffscreenRenderer::new(w, h)?;
+    let parent = RenderViewport::new(0, 0, w, h)?;
+    let mut empty = Preview::new(map::full_size_plan(false)?, Mode::Split)?;
+    let mut filled = Preview::new(map::full_size_plan(true)?, Mode::Split)?;
+    let edge = filled.controls.plan.viewport(parent).unwrap().x() as usize;
+    let floor = empty.capture(&mut gpu)?;
+    let checker = filled.capture(&mut gpu)?;
+    let mut changed = [0; 2];
+    for (i, (a, b)) in floor
+        .chunks_exact(4)
+        .zip(checker.chunks_exact(4))
+        .enumerate()
+    {
+        if a != b {
+            changed[usize::from(i % w as usize >= edge)] += 1;
+        }
+    }
+    eprintln!("Checkerboard pixels by split column {changed:?}");
+    assert!(changed[0] > 4096 && changed[1] > 4096);
+    Ok(())
+}
+
+#[test]
 fn survey_has_floor_walls_and_object_markers() -> Result<()> {
     let mut map = fixture()?;
     let vp = RenderViewport::new(0, 0, 850, 820)?;
