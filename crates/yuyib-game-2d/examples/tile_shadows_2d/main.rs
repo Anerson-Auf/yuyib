@@ -6,14 +6,16 @@ use yuyib_2d::{PixelPoint, TextureRegion};
 use yuyib_assets::Assets;
 use yuyib_ecs::prelude::{Entity, World};
 use yuyib_game_2d::{
-    Game2dScene, Sprite2d, TileLevel2d, TileLevels2d, TileMapComposer2d, TileQueryCache2d,
-    TileShadowLimits2d, TileStamp2d,
+    Game2dScene, Sprite2d, TileCacheLimits2d, TileLevel2d, TileLevels2d, TileMapComposer2d,
+    TileQueryCache2d, TileShadowLimits2d, TileStamp2d,
 };
 use yuyib_image::{DecodePolicy, decode_bytes, encode_png_rgba8};
 use yuyib_render::{ClearColor, OffscreenRenderer, RenderViewport};
 use yuyib_render_2d::{Camera2d, Lighting2d, PointLight2d, SpriteClipRect2d};
 
 mod checks;
+#[cfg(feature = "rapier2d")]
+mod floors;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const CAMERA: Camera2d = Camera2d::new([32.0, 0.0], 2.0);
@@ -90,7 +92,8 @@ fn run(output: Option<&std::path::Path>) -> Result<()> {
         levels.insert(level("A", side, region, true)?)?;
         levels.insert(level("B", 65, region, false)?)?;
         levels.activate("A")?;
-        let id = world.spawn((levels, TileQueryCache2d::default())).id();
+        let cache = TileQueryCache2d::retaining(TileCacheLimits2d::default(), 1024);
+        let id = world.spawn((levels, cache)).id();
         world.spawn(
             Sprite2d::new(region)
                 .with_position([42.0, 0.0])
@@ -155,7 +158,7 @@ fn run(output: Option<&std::path::Path>) -> Result<()> {
             }
         }
         let cache = world.get::<TileQueryCache2d>(id).unwrap().stats();
-        assert_eq!((cache.rebuilds, cache.patched_cells), (3, 6));
+        assert_eq!((cache.rebuilds, cache.patched_cells), (2, 6));
         if side == 1024 {
             timed_edits(&scene, &mut world, id)?;
             checks::full_hd(&mut world, id, region, &image, &reference[..2], output)?;
@@ -190,7 +193,7 @@ fn timed_edits(scene: &Game2dScene, world: &mut World, id: Entity) -> Result<()>
     let cache = world.get::<TileQueryCache2d>(id).unwrap().stats();
     assert_eq!(
         (cache.rebuilds, cache.patched_cells),
-        (3, 6 + 2 * (128 + 1024))
+        (2, 6 + 2 * (128 + 1024))
     );
     times.sort_unstable();
     println!(

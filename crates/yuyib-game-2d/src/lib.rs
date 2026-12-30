@@ -1344,6 +1344,7 @@ struct SelectedTiles<'a> {
     map: &'a TileMap2d,
     collision: Option<&'a TileCollision2d>,
     changes: Option<&'a TileChanges2d>,
+    registration: Option<&'a Arc<str>>,
 }
 
 fn tile_source((entity, map, collision, levels): TileSource<'_>) -> Option<SelectedTiles<'_>> {
@@ -1354,6 +1355,7 @@ fn tile_source((entity, map, collision, levels): TileSource<'_>) -> Option<Selec
             map: &level.map,
             collision: Some(&level.collision),
             changes: levels.last_changes(),
+            registration: levels.active_registration(),
         })
     } else {
         Some(SelectedTiles {
@@ -1361,6 +1363,7 @@ fn tile_source((entity, map, collision, levels): TileSource<'_>) -> Option<Selec
             map: map?,
             collision,
             changes: None,
+            registration: None,
         })
     }
 }

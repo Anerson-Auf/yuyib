@@ -103,6 +103,8 @@ pub(super) fn full_hd(
     let mut light = lighting();
     light.budget.max_pixel_tests = 3_000_000;
     light.clip = Some(SpriteClipRect2d::new(4, 4, 1912, 1072));
+    #[cfg(feature = "rapier2d")]
+    let mut frames = Vec::new();
     for (i, name) in ["closed_1080p", "open_1080p"].into_iter().enumerate() {
         {
             let mut levels = world.get_mut::<TileLevels2d>(id).unwrap();
@@ -139,6 +141,8 @@ pub(super) fn full_hd(
                 &reference[i][small..small + 480]
             );
         }
+        #[cfg(feature = "rapier2d")]
+        frames.push(frame.pixels().to_vec());
         if let Some(dir) = output {
             File::create_new(dir.join(format!("{name}.png")))?.write_all(&encode_png_rgba8(
                 1920,
@@ -147,6 +151,8 @@ pub(super) fn full_hd(
             )?)?;
         }
     }
+    #[cfg(feature = "rapier2d")]
+    floors::compare(&mut target, &mut scene, world, id, light, &frames)?;
     Ok(())
 }
 

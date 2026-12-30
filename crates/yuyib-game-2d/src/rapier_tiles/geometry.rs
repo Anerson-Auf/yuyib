@@ -5,7 +5,7 @@ use yuyib_physics::{Aabb2d, RapierDynamicsWorld2d, StaticAabb2d, Vec2};
 use super::{SIDE, TileLevel2d, TileRapierError2d};
 use crate::{
     TileMap2d,
-    cache::{rectangles::Layout, validate_map},
+    cache::{Chunk, rectangles::Layout, validate_map},
 };
 
 pub(super) fn validate_bounds(map: &TileMap2d) -> Result<(), TileRapierError2d> {
@@ -32,6 +32,7 @@ pub(super) fn chunk(
     level: &TileLevel2d,
     index: usize,
     budget: usize,
+    indexed: Option<&Chunk>,
 ) -> Result<(Vec<StaticAabb2d>, usize), TileRapierError2d> {
     let map = &level.map;
     let [width, height] = map.grid;
@@ -40,14 +41,19 @@ pub(super) fn chunk(
     let y0 = (index / columns) as u32 * SIDE;
     let w = (width - x0).min(SIDE) as usize;
     let h = (height - y0).min(SIDE) as usize;
-    let mut rows = [0u32; SIDE as usize];
-    for (y, mask) in rows[..h].iter_mut().enumerate() {
-        let offset = (y0 as usize + y) * width as usize + x0 as usize;
-        let cells = &level.collision.solid()[offset..offset + w];
-        for (x, &solid) in cells.iter().enumerate() {
-            *mask |= u32::from(solid) << x;
+    let (rows, scanned) = if let Some(chunk) = indexed {
+        (*chunk.solid_rows(), 0)
+    } else {
+        let mut rows = [0u32; SIDE as usize];
+        for (y, mask) in rows[..h].iter_mut().enumerate() {
+            let offset = (y0 as usize + y) * width as usize + x0 as usize;
+            let cells = &level.collision.solid()[offset..offset + w];
+            for (x, &solid) in cells.iter().enumerate() {
+                *mask |= u32::from(solid) << x;
+            }
         }
-    }
+        (rows, w * h)
+    };
 
     let mut rects = Vec::new();
     Layout::CenterHalf.visit(map, [x0, y0], rows, |key, [cx, cy], [hx, hy]| {
@@ -63,5 +69,5 @@ pub(super) fn chunk(
         rects.push(rect);
         Ok(())
     })?;
-    Ok((rects, w * h))
+    Ok((rects, scanned))
 }

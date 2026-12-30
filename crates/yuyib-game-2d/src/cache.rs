@@ -10,6 +10,7 @@ use crate::{
 
 mod collision;
 pub(crate) mod rectangles;
+mod retained;
 pub(crate) mod shadows;
 pub use collision::extract_tile_collisions_in_2d;
 pub(super) use collision::{all_collisions, movement_candidates};
@@ -161,12 +162,17 @@ impl Mask {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Chunk {
+pub(super) struct Chunk {
     visual: Mask,
     solid: Mask,
 }
 
 impl Chunk {
+    #[cfg(feature = "rapier2d")]
+    pub(super) const fn solid_rows(&self) -> &[u32; SIDE as usize] {
+        &self.solid.columns
+    }
+
     fn set(&mut self, [x, y]: [u32; 2], visual: bool, solid: bool) {
         self.visual.set(x % SIDE, y % SIDE, visual);
         self.solid.set(x % SIDE, y % SIDE, solid);
@@ -182,6 +188,7 @@ pub(super) enum Cells {
 struct Versions {
     tiles: Arc<()>,
     solid: Option<Arc<()>>,
+    registration: Option<Arc<str>>,
 }
 
 impl Versions {
@@ -206,6 +213,7 @@ impl Versions {
 /// [`Self::rebuild`]. Одну правку активного уровня следующий запрос подхватит
 /// сам. Для нескольких правок подряд передавайте каждую в [`Self::apply_changes`].
 /// При пропуске правок или смене карты следующий запрос заново читает обе сетки.
+/// Для частых переходов между этажами используйте [`Self::retaining`].
 /// Индекс не хранит текстуры, спрайты или копию истории.
 /// Для [`crate::Game2dScene::render_lit`] он по запросу собирает стены из масок
 /// столкновений. Лимиты и порядок обновления описаны в [`crate::LitSceneSnapshot2d`].
@@ -249,6 +257,7 @@ pub struct TileQueryCache2d {
     columns: usize,
     chunks: Vec<Chunk>,
     shadows: shadows::ShadowCache,
+    retained: retained::Retained,
 }
 
 impl TileQueryCache2d {
@@ -283,6 +292,15 @@ impl TileQueryCache2d {
         &mut self,
         map: &TileMap2d,
         collision: Option<&TileCollision2d>,
+    ) -> Result<(), TileCacheError2d> {
+        self.build(map, collision, None)
+    }
+
+    fn build(
+        &mut self,
+        map: &TileMap2d,
+        collision: Option<&TileCollision2d>,
+        registration: Option<&Arc<str>>,
     ) -> Result<(), TileCacheError2d> {
         validate_map(map, map.position)?;
         if map.tiles.len() > self.limits.max_cells {
@@ -320,13 +338,12 @@ impl TileQueryCache2d {
                 index += 1;
             }
         }
-        self.columns = columns;
-        self.chunks = chunks;
-        self.shadows = shadows::ShadowCache::default();
-        self.versions = Some(Versions {
+        let versions = Versions {
             tiles: Arc::clone(&map.cell_version),
             solid: collision.map(|mask| Arc::clone(&mask.cell_version)),
-        });
+            registration: registration.filter(|_| self.retained.budget > 0).cloned(),
+        };
+        self.install(versions, columns, chunks)?;
         self.stats.rebuilds = self.stats.rebuilds.saturating_add(1);
         self.stats.indexed_cells = self.stats.indexed_cells.saturating_add(index as u64);
         Ok(())
@@ -363,6 +380,9 @@ impl TileQueryCache2d {
         }
         versions.tiles = Arc::clone(&changes.current);
         versions.solid = Some(Arc::clone(&changes.current));
+        if self.retained.budget > 0 {
+            versions.registration = Some(Arc::clone(&changes.registration));
+        }
         self.stats.patched_cells = self
             .stats
             .patched_cells
@@ -371,19 +391,40 @@ impl TileQueryCache2d {
     }
 
     fn sync(&mut self, source: &SelectedTiles<'_>) -> Result<(), TileCacheError2d> {
-        let map = source.map;
-        let collision = source.collision;
-        if self.versions.as_ref().is_some_and(|versions| {
-            versions.matches(&map.cell_version, collision.map(|mask| &mask.cell_version))
-        }) {
+        self.sync_grid(
+            source.map,
+            source.collision,
+            source.changes,
+            source.registration,
+        )
+    }
+
+    fn sync_grid(
+        &mut self,
+        map: &TileMap2d,
+        collision: Option<&TileCollision2d>,
+        changes: Option<&TileChanges2d>,
+        registration: Option<&Arc<str>>,
+    ) -> Result<(), TileCacheError2d> {
+        let current =
+            |v: &Versions| v.matches(&map.cell_version, collision.map(|mask| &mask.cell_version));
+        if self.versions.as_ref().is_some_and(current) || self.restore(current)? {
             return Ok(());
         }
-        if let Some(changes) = source.changes
-            && self.apply_changes(changes).is_ok()
-        {
-            return Ok(());
+        if let Some(delta) = changes {
+            // Два этажа могут начинаться с клона одной карты. Не расходуем
+            // сохранённый индекс соседа на первую правку такой копии.
+            let previous = |v: &Versions| {
+                v.matches(&delta.previous[0], Some(&delta.previous[1]))
+                    && v.registration
+                        .as_ref()
+                        .is_none_or(|id| Arc::ptr_eq(id, &delta.registration))
+            };
+            if self.versions.as_ref().is_some_and(previous) || self.restore(previous)? {
+                return self.apply_changes(delta);
+            }
         }
-        self.rebuild(map, collision)
+        self.build(map, collision, registration)
     }
 
     pub(super) fn visit<E: From<TileCacheError2d>>(

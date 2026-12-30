@@ -109,6 +109,31 @@ fn shared_walls_are_patched_once_and_snapshots_survive_floor_changes() {
 }
 
 #[test]
+fn returning_to_a_cached_floor_never_reuses_another_floors_shadow_rectangles() {
+    let (mut world, entity) = setup();
+    *world.get_mut::<TileQueryCache2d>(entity).unwrap() =
+        TileQueryCache2d::retaining(TileCacheLimits2d::default(), 8);
+    let scene = Game2dScene::default();
+    let light = Lighting2d::new([0.1; 3], &LIGHTS, &[]);
+    let extract = |world: &mut World| scene.extract_lit_snapshot(world, view(), light).unwrap();
+    let first = extract(&mut world);
+    {
+        let mut levels = world.get_mut::<TileLevels2d>(entity).unwrap();
+        levels.activate("b").unwrap();
+        paint(&mut levels, [63, 31], HIDDEN);
+    }
+    assert_eq!(extract(&mut world).shadows().occluders, 1);
+    world
+        .get_mut::<TileLevels2d>(entity)
+        .unwrap()
+        .activate("a")
+        .unwrap();
+    assert_eq!(extract(&mut world).shadows(), first.shadows());
+    assert_eq!(extract(&mut world).shadows().rebuilt_chunks, 0);
+    assert_eq!(stats(&world, entity).rebuilds, 2);
+}
+
+#[test]
 fn missing_index_only_matters_for_visible_maps_reached_by_lights() {
     let (mut world, id) = setup();
     world.entity_mut(id).remove::<TileQueryCache2d>();

@@ -8,6 +8,8 @@ use yuyib_physics::{
     Ray2d, Vec2, raycast_aabb_2d,
 };
 
+mod indexed;
+
 const WALL: TileStamp2d = TileStamp2d {
     tile: None,
     solid: true,

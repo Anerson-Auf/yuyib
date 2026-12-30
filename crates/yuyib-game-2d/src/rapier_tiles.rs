@@ -6,7 +6,9 @@ use yuyib_ecs::prelude::Component;
 use yuyib_physics::{RapierDynamicsWorld2d, RapierFixedChunks2d, RapierFixedError2d};
 
 use crate::{
-    TileChanges2d, TileEditLimits2d, TileLevel2d, TileLevels2d, TileMapComposer2d, cache::SIDE,
+    TileChanges2d, TileEditLimits2d, TileLevel2d, TileLevels2d, TileMap2d, TileMapComposer2d,
+    TileQueryCache2d,
+    cache::{Chunk, SIDE},
 };
 
 mod geometry;
@@ -22,7 +24,8 @@ pub struct TileRapierLimits2d {
     pub max_chunks: usize,
     /// Все клетки одной операции, включая смену плитки или ориентации.
     pub max_edit_cells: usize,
-    /// Чанки с изменённой маской за одну правку. При полной загрузке действует `max_chunks`.
+    /// Чанки с изменённой маской за одну правку или сравнение двух индексов.
+    /// При полной загрузке действует `max_chunks`.
     pub max_dirty_chunks: usize,
     /// Общее число прямоугольников после применения, включая нетронутые чанки.
     pub max_colliders: usize,
@@ -43,13 +46,13 @@ impl Default for TileRapierLimits2d {
 /// Объём одной успешной синхронизации. Повтор возвращает нулевые счётчики.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TileRapierSync2d {
-    /// Прочитан весь этаж.
+    /// Заменена вся таблица чанков, включая пустые.
     pub rebuilt: bool,
     /// Проверенные записи журнала при локальной правке.
     pub examined_changes: usize,
     /// Чанки, для которых заново прочитана маска.
     pub updated_chunks: usize,
-    /// Фактически прочитанные клетки, без дополнения на краях карты.
+    /// Клетки, прочитанные напрямую из карты. Готовые битовые маски сюда не входят.
     pub scanned_cells: usize,
     /// Прямоугольники, снятые с мира.
     pub removed_colliders: usize,
@@ -121,6 +124,36 @@ impl std::error::Error for TileRapierError2d {
 struct Source {
     registration: Arc<str>,
     version: Arc<()>,
+    tiles: Arc<()>,
+    placement: Placement,
+}
+
+#[derive(Debug, PartialEq)]
+struct Placement {
+    grid: [u32; 2],
+    size: [f32; 2],
+    origin: [f32; 2],
+}
+
+impl From<&TileMap2d> for Placement {
+    fn from(map: &TileMap2d) -> Self {
+        Self {
+            grid: map.grid,
+            size: map.tile_size,
+            origin: map.position,
+        }
+    }
+}
+
+impl Source {
+    fn new(level: &TileLevel2d, registration: &Arc<str>) -> Self {
+        Self {
+            registration: Arc::clone(registration),
+            version: Arc::clone(&level.collision.cell_version),
+            tiles: Arc::clone(&level.map.cell_version),
+            placement: Placement::from(&level.map),
+        }
+    }
 }
 
 /// Неподвижные стены одного активного уровня в существующем мире.
@@ -173,8 +206,45 @@ impl TileRapier2d {
         world: &mut RapierDynamicsWorld2d,
         levels: &TileLevels2d,
     ) -> Result<TileRapierSync2d, TileRapierError2d> {
+        self.sync(world, levels, None)
+    }
+
+    /// Читает битовые маски после [`TileQueryCache2d::sync_active`].
+    /// При смене этажа с тем же размером сетки, шагом и началом координат
+    /// сравнивает два доступных индекса. Тела одинаковых чанков сохраняют ID.
+    /// Если прежний индекс вытеснен, заменяет все стены по новому индексу.
+    ///
+    /// # Errors
+    ///
+    /// Отсутствие нужной версии в кэше даёт [`TileRapierError2d::StaleChanges`].
+    /// Ограничения [`Self::sync_active`] действуют и здесь. Если разница
+    /// превышает `max_dirty_chunks`, можно явно вызвать [`Self::rebuild_active`].
+    pub fn sync_indexed(
+        &mut self,
+        world: &mut RapierDynamicsWorld2d,
+        levels: &TileLevels2d,
+        cache: &TileQueryCache2d,
+    ) -> Result<TileRapierSync2d, TileRapierError2d> {
+        self.sync(world, levels, Some(cache))
+    }
+
+    fn sync(
+        &mut self,
+        world: &mut RapierDynamicsWorld2d,
+        levels: &TileLevels2d,
+        cache: Option<&TileQueryCache2d>,
+    ) -> Result<TileRapierSync2d, TileRapierError2d> {
         self.chunks.check_world(world)?;
         let level = levels.active().ok_or(TileRapierError2d::NoActiveLevel)?;
+        let masks = if let Some(cache) = cache {
+            Some(
+                cache
+                    .masks(&level.map.cell_version, &level.collision.cell_version)
+                    .ok_or(TileRapierError2d::StaleChanges)?,
+            )
+        } else {
+            None
+        };
         if let Some(source) = &self.source
             && levels
                 .active_registration()
@@ -187,10 +257,33 @@ impl TileRapier2d {
                 && Arc::ptr_eq(&source.version, &delta.previous[1])
                 && Arc::ptr_eq(&delta.current, &level.collision.cell_version)
             {
-                return self.apply_changes(world, levels, delta);
+                return self.apply(world, levels, delta, masks);
             }
         }
-        self.rebuild_active(world, levels)
+        if let (Some(source), Some(cache), Some(current)) = (&self.source, cache, masks)
+            && source.placement == Placement::from(&level.map)
+            && let Some(previous) = cache.masks(&source.tiles, &source.version)
+        {
+            let id = levels
+                .active_registration()
+                .ok_or(TileRapierError2d::NoActiveLevel)?;
+            let mut dirty = Vec::new();
+            for (i, (old, new)) in previous.iter().zip(current).enumerate() {
+                if old.solid_rows() != new.solid_rows() {
+                    if dirty.len() >= self.limits.max_dirty_chunks {
+                        return Err(TileRapierError2d::DirtyChunkLimit);
+                    }
+                    dirty
+                        .try_reserve(1)
+                        .map_err(|_| TileRapierError2d::Allocation)?;
+                    dirty.push(i);
+                }
+            }
+            let report = self.replace_dirty(world, level, dirty, 0, masks)?;
+            self.source = Some(Source::new(level, id));
+            return Ok(report);
+        }
+        self.rebuild(world, levels, masks)
     }
 
     /// Загружает весь активный этаж в пределах бюджетов карты и коллайдеров.
@@ -202,6 +295,15 @@ impl TileRapier2d {
         &mut self,
         world: &mut RapierDynamicsWorld2d,
         levels: &TileLevels2d,
+    ) -> Result<TileRapierSync2d, TileRapierError2d> {
+        self.rebuild(world, levels, None)
+    }
+
+    fn rebuild(
+        &mut self,
+        world: &mut RapierDynamicsWorld2d,
+        levels: &TileLevels2d,
+        masks: Option<&[Chunk]>,
     ) -> Result<TileRapierSync2d, TileRapierError2d> {
         self.chunks.check_world(world)?;
         let level = levels.active().ok_or(TileRapierError2d::NoActiveLevel)?;
@@ -225,11 +327,8 @@ impl TileRapier2d {
             removed_colliders: self.collider_count(),
             ..Default::default()
         };
-        let report = self.install(world, level, 0..count, report)?;
-        self.source = Some(Source {
-            registration: Arc::clone(id),
-            version: Arc::clone(&level.collision.cell_version),
-        });
+        let report = self.install(world, level, 0..count, report, masks)?;
+        self.source = Some(Source::new(level, id));
         Ok(report)
     }
 
@@ -245,6 +344,16 @@ impl TileRapier2d {
         world: &mut RapierDynamicsWorld2d,
         levels: &TileLevels2d,
         changes: &TileChanges2d,
+    ) -> Result<TileRapierSync2d, TileRapierError2d> {
+        self.apply(world, levels, changes, None)
+    }
+
+    fn apply(
+        &mut self,
+        world: &mut RapierDynamicsWorld2d,
+        levels: &TileLevels2d,
+        changes: &TileChanges2d,
+        masks: Option<&[Chunk]>,
     ) -> Result<TileRapierSync2d, TileRapierError2d> {
         self.chunks.check_world(world)?;
         let level = levels.active().ok_or(TileRapierError2d::NoActiveLevel)?;
@@ -295,6 +404,19 @@ impl TileRapier2d {
         }
         dirty.sort_unstable();
         dirty.dedup();
+        let report = self.replace_dirty(world, level, dirty, examined, masks)?;
+        self.source = Some(Source::new(level, &changes.registration));
+        Ok(report)
+    }
+
+    fn replace_dirty(
+        &mut self,
+        world: &mut RapierDynamicsWorld2d,
+        level: &TileLevel2d,
+        dirty: Vec<usize>,
+        examined: usize,
+        masks: Option<&[Chunk]>,
+    ) -> Result<TileRapierSync2d, TileRapierError2d> {
         if dirty.len() > self.limits.max_dirty_chunks {
             return Err(TileRapierError2d::DirtyChunkLimit);
         }
@@ -304,16 +426,11 @@ impl TileRapier2d {
             removed_colliders: dirty.iter().map(|&i| self.chunks.chunk_len(i)).sum(),
             ..Default::default()
         };
-        let report = if dirty.is_empty() {
-            report
+        if dirty.is_empty() {
+            Ok(report)
         } else {
-            self.install(world, level, dirty.into_iter(), report)?
-        };
-        self.source = Some(Source {
-            registration: Arc::clone(&changes.registration),
-            version: Arc::clone(end),
-        });
-        Ok(report)
+            self.install(world, level, dirty.into_iter(), report, masks)
+        }
     }
 
     fn install(
@@ -322,6 +439,7 @@ impl TileRapier2d {
         level: &TileLevel2d,
         indices: impl Iterator<Item = usize>,
         mut report: TileRapierSync2d,
+        masks: Option<&[Chunk]>,
     ) -> Result<TileRapierSync2d, TileRapierError2d> {
         let retained = self.collider_count() - report.removed_colliders;
         let mut room = self
@@ -333,7 +451,7 @@ impl TileRapier2d {
         plan.try_reserve_exact(report.updated_chunks)
             .map_err(|_| TileRapierError2d::Allocation)?;
         for index in indices {
-            let (rects, scanned) = geometry::chunk(level, index, room)?;
+            let (rects, scanned) = geometry::chunk(level, index, room, masks.map(|c| &c[index]))?;
             report.scanned_cells += scanned;
             report.inserted_colliders += rects.len();
             room -= rects.len();
