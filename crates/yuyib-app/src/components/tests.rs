@@ -128,6 +128,47 @@ fn resize_or_external_edit_discards_only_stale_hit_tests() {
 }
 
 #[test]
+fn cancelling_a_press_keeps_queued_keys_focus_and_the_next_stationary_click() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = seen.clone();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEW, move |action, _, _| {
+        if let Some(value) = action {
+            record.borrow_mut().push(value);
+        }
+        Ok(column(ROOT)
+            .child(button(id(0), "First", 1))
+            .child(button(id(1), "Second", 2)))
+    })
+    .unwrap();
+    let _ = input(&mut ui)
+        .handle_cursor_position(PhysicalPosition::new(4., 4.))
+        .unwrap();
+    let press = |ui: &mut ApplicationUi, state| {
+        let _ = input(ui).handle_mouse_button(state, MouseButton::Left);
+    };
+    press(&mut ui, ElementState::Pressed);
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert_eq!(ui.input_state().unwrap().pressed(), Some(id(0)));
+    press(&mut ui, ElementState::Released);
+    tab(&mut ui);
+    enter(&mut ui);
+    ui.discard_pointer_input();
+    assert_eq!(ui.input_state().unwrap().pressed(), None);
+    assert_eq!(ui.input_state().unwrap().focused(), Some(id(0)));
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert_eq!(*seen.borrow(), [2]);
+    press(&mut ui, ElementState::Pressed);
+    ui.discard_pointer_input();
+    press(&mut ui, ElementState::Released);
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert_eq!(*seen.borrow(), [2]);
+    press(&mut ui, ElementState::Pressed);
+    press(&mut ui, ElementState::Released);
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert_eq!(*seen.borrow(), [2, 1]);
+}
+
+#[test]
 fn closing_a_panel_discards_the_remaining_commands_even_if_reopened() {
     let active = Rc::new(Cell::new(true));
     let open = active.clone();

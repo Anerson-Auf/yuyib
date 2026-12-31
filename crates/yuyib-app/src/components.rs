@@ -73,9 +73,7 @@ impl super::ApplicationUiInput {
         } else if !resized {
             return;
         }
-        self.adapter.discard_pointer_input();
-        self.state.clear_pointer();
-        self.pixel_remainder = 0.0;
+        self.discard_pointer_input();
     }
 }
 

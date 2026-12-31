@@ -938,6 +938,13 @@ struct ApplicationUiInput {
 
 #[cfg(feature = "ui")]
 impl ApplicationUiInput {
+    fn discard_pointer_input(&mut self) {
+        self.adapter.discard_pointer_input();
+        self.state.clear_pointer();
+        self.pixel_remainder = 0.0;
+        self.suppress_inertia = false;
+    }
+
     fn reset_pointer(&mut self, policy: UiDpiPolicy) -> Result<(), WinitUiError> {
         self.adapter = WinitUiAdapter::new(policy)?;
         self.state.clear_pointer();
@@ -1654,6 +1661,18 @@ impl ApplicationUi {
     #[must_use]
     pub fn input_state(&self) -> Option<&UiInputState> {
         self.input.as_ref().map(|input| &input.state)
+    }
+
+    /// Cancel capture, hover and scrolling, including all pending pointer
+    /// events. Keeps keyboard focus, queued keys and the adapter's last
+    /// cursor position so a fresh click works without a preceding move.
+    ///
+    /// Use when the host cancels an interaction, for example on Escape.
+    /// Clear any gesture stored by a custom control at the same time.
+    pub fn discard_pointer_input(&mut self) {
+        if let Some(input) = &mut self.input {
+            input.discard_pointer_input();
+        }
     }
 
     /// Stops the current wheel continuation without moving the viewport.
