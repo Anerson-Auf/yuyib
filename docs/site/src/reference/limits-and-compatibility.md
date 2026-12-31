@@ -122,12 +122,22 @@ allocation.
 
 ## Текущие audio limits
 
-`AudioLoadLimits` жёстко ограничивает retained encoded bytes, а
-`AudioEngine` явно и fallibly владеет default output device. Этот byte budget
-не ограничивает decoded duration, codec CPU или внутреннюю память decoder;
-для untrusted media host обязан добавить content/duration policy. Нет device
-enumeration, capture, spatial audio, buses/effects или asset streaming cache.
-См. [Audio guide](../guides/audio.md).
+`AudioLoadLimits` ограничивает объём исходных данных. Для внешних
+файлов отдельно ограничивайте длительность и стоимость декодирования.
+`AudioEngine` открывает устройство по умолчанию, а `AudioMixer::headless`
+работает в памяти. Оба пути используют один [контракт шин и паузы](../guides/audio.md#пауза-игрового-мира).
+
+| Параметр | По умолчанию | Верхняя граница |
+| --- | ---: | ---: |
+| Шины сверх `MASTER_BUS` | 16 | 64 |
+| Голоса, включая приостановленные | 64 | 256 |
+| Кадры одного источника | 480 000 | 4 194 304 |
+| Кадры всех активных источников | 4 194 304 | 16 777 216 |
+
+Частота составляет от 8 000 до 192 000 Гц. Один вызов
+`MixerOutput::render_into` обрабатывает до 4 096 стереокадров.
+Каждый голос расходует бюджет полной длины источника, даже если
+несколько голосов читают один `PreparedAudio`.
 
 ## Текущие 2D limits
 
@@ -207,6 +217,11 @@ caller владеет Tokio runtime и оборачивает operations в со
 игровом кадре. `InputProfile` хранит привязки клавиатуры, мыши и геймпада.
 `WinitUiAdapter` передаёт указатель, колесо и клавиши навигации дереву UI.
 Текст и IME обрабатывает [поле ввода](../guides/native-text-layout.md).
+
+В пакете `yuyib` флаг [`gamepad-2d`](../guides/input-character-quests.md#геймпад-в-2d-и-ui)
+открывает доступ к контроллеру без 3D. Он не включает графику и HUD.
+В «Дальнем свете» активен один контроллер, роли кнопок заданы примером.
+Для игры без физического устройства достаточно мыши и клавиатуры.
 
 В `yuyib-input` расчёт движения и камеры доступен без 3D-рендерера.
 `FreeCameraController3d::forward()` даёт направление из углов поворота,

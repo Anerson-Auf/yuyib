@@ -55,6 +55,8 @@ Explore an island and light three beacons with a [native minimap and dynamic rou
 cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d
 ```
 
+For [controller navigation](docs/site/src/guides/beacons-2d.md#геймпад) and positional effects, add `,gamepad-2d,audio` to the feature list and append `-- --gamepad --sound`. Both are opt-in.
+
 On Windows, try [search and keyboard navigation across 100,000 layers](docs/site/src/guides/native-components.md#поиск-по-слоям-в-windows).
 
 ```powershell
@@ -157,6 +159,8 @@ fn main() -> Result<(), yuyib::app::ApplicationError> {
 ```powershell
 cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d
 ```
+
+Для [управления с геймпада](docs/site/src/guides/beacons-2d.md#геймпад) и позиционного звука дополните список флагов `,gamepad-2d,audio` и передайте игре `-- --gamepad --sound`. Обе возможности можно включать отдельно.
 
 На Windows попробуйте [поиск и навигацию с клавиатуры по 100 000 слоёв](docs/site/src/guides/native-components.md#поиск-по-слоям-в-windows).
 

@@ -42,6 +42,45 @@ assert_eq!(events.len(), 1);
 `Canceled`. Это предотвращает stuck movement после alt-tab. Event order
 stable: по `ActionId`, не по порядку OS callbacks.
 
+## Геймпад в 2D и UI
+
+У пакета `yuyib` включите `gamepad-2d` при выключенных стандартных
+features. Для рабочего [примера](beacons-2d.md#геймпад) нужны также
+`two-d-runtime` и `ui`. Прежний `gamepad` по-прежнему включает
+`three-d`. Математика `GamepadNavigation2d` доступна уже с `ui`,
+без открытия устройства.
+
+1. Вызовите `GilrsGamepadAdapter2d::with_default_stick()`. В игровой
+   итерации выберите один способ чтения. `pump()` обновляет локальные
+   оси и кнопки. `pump_into(&mut profile)` дополнительно передаёт события
+   в `WinitProfileAdapter`, который применяет собственную мёртвую зону.
+2. `button_held(key)` показывает удержание. `take_button_pressed(key)`
+   забирает накопленное нажатие, включая короткий щелчок между опросами.
+   Несколько нажатий одной кнопки до чтения объединяются. У
+   `take_jump_pressed()` и `take_button_pressed(GamepadButton::South)`
+   общий флаг.
+3. Сразу после опроса читайте `take_disconnected()`. Между двумя
+   опросами устройство могло отключиться и подключиться снова, поэтому
+   одного `has_gamepad()` недостаточно. Снимите ожидающее подтверждение
+   и сбросьте навигацию. При возврате фокуса сначала вычитайте события,
+   накопившиеся в фоне, затем вызовите `reset_controls()`. Профилю,
+   если он подключён, отдельно сообщите `disconnect_gamepad()`.
+4. Для карты передайте в `GamepadNavigation2d::update` левый стик,
+   направление крестовины в виде пары `[i8; 2]` и время от прошлого
+   опроса. Оси направлены вправо и вниз. Крестовина имеет приоритет.
+   Стик срабатывает на 0,55 и удерживает направление до 0,35.
+   Первый повтор происходит через 350 мс, остальные через 100 мс.
+   После задержки выдаётся не более одного шага.
+5. Если кнопки доступны через [виртуальный ввод](native-components.md#управление-фокусом-из-приложения),
+   запомните цель подтверждения при чтении контроллера. Если к моменту
+   отправки команды фокус уже перешёл на другую кнопку, отмените действие.
+
+В окне по требованию `ApplicationUiLayer::poll_input` получает текущее
+время перед ожиданием. `UiPoll::next` задаёт момент следующего опроса,
+`redraw` заказывает кадр только при изменениях. Верните
+`UiPoll::default()`, пока окно скрыто или не в фокусе. Если срок
+подсказки в `RedrawTimer` наступит раньше, окно проснётся для неё.
+
 ## Fixed-step character motor
 
 `CharacterMotor3d` не читает keyboard и не знает о camera. Caller переводит
@@ -248,9 +287,10 @@ authority acceptance и progression objective. Он намеренно не от
 
 ## Limits & Caveats
 
-- Input adapter поддерживает только identified physical keyboard `KeyCode`.
-  Mouse, gamepad, text/IME, touch, rebinding UI и persistent bindings пока не
-  входят в contract.
+- `WinitKeyboardAdapter` получает физические клавиши `KeyCode`.
+  Для сохранения раскладки клавиатуры, мыши и геймпада используйте
+  `InputProfile`. Текст и IME обрабатывает [поле ввода](native-text-layout.md).
+  Профиль обслуживает одного игрока.
 - `CharacterMotor3d` сохраняет прежний простой infinite-ground-plane режим.
   `CharacterController3d` добавляет static triangle-map стены/пол,
   настраиваемый max walkable slope (`max_walkable_slope_radians`) и kinematic
