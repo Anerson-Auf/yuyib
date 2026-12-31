@@ -45,10 +45,13 @@ fn partial_step_is_retained_even_when_reversing_or_targeting_its_endpoint() {
     route.advance(&nav, ms(125)).unwrap();
     let endpoint = route.preview(&nav, [2, 0]).unwrap();
     assert_eq!(endpoint.plan.outcome, Ready(1));
+    assert_eq!(endpoint.remaining_duration(), Some(ms(75)));
     assert_eq!(endpoint.plan.stats.processed, 1);
     assert_eq!(endpoint.remaining().collect::<Vec<_>>(), [[2, 0]]);
     let turn = route.preview(&nav, [0, 0]).unwrap();
     assert_eq!(turn.plan.outcome, Ready(3));
+    assert_eq!(turn.remaining_duration(), Some(ms(275)));
+    assert_eq!(route.remaining_duration(), Some(ms(375)));
     assert_eq!(turn.plan.stats.processed, 3);
     assert_eq!(
         turn.remaining().collect::<Vec<_>>(),
@@ -63,9 +66,12 @@ fn partial_step_is_retained_even_when_reversing_or_targeting_its_endpoint() {
     );
 
     assert_eq!(route.move_to(&nav, [0, 0]).unwrap(), turn.plan);
+    assert_eq!(route.remaining_duration(), turn.remaining_duration());
     assert!(route.remaining().eq(turn.remaining()));
     assert!(route.advance(&nav, ms(74)).unwrap().entered.is_empty());
     assert_eq!(route.advance(&nav, ms(1)).unwrap().entered, [[2, 0]]);
+    assert_eq!(route.remaining_duration(), Some(ms(200)));
+    assert_eq!(turn.remaining_duration(), Some(ms(275)));
     assert_eq!(turn.remaining().len(), 3);
 }
 
@@ -126,7 +132,9 @@ fn refusals_never_return_the_old_queue_or_disturb_motion() {
         assert_eq!(hint.plan.outcome, outcome);
         assert_eq!(hint.plan.stats.processed, processed);
         assert_eq!(hint.remaining().len(), 0);
+        assert_eq!(hint.remaining_duration(), None);
         assert_eq!(route.move_to(&nav, goal).unwrap(), hint.plan);
+        assert_eq!(route.remaining_duration(), Some(ms(160)));
     }
     assert_eq!(route.preview(&nav, [8, 0]), Err(TileRouteError2d::Outside));
     assert_eq!(
@@ -146,6 +154,7 @@ fn zero_steps_is_a_success_and_clears_the_old_goal_only_on_move() {
     route.advance(&nav, ms(100)).unwrap();
     let hint = route.preview(&nav, [1, 0]).unwrap();
     assert_eq!(hint.plan.outcome, Ready(0));
+    assert_eq!(hint.remaining_duration(), Some(Duration::ZERO));
     assert_eq!(hint.remaining().len(), 0);
     assert_eq!(route.destination(), Some([3, 0]));
     assert_eq!(route.move_to(&nav, [1, 0]).unwrap(), hint.plan);
