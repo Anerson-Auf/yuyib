@@ -29,6 +29,7 @@ mod minimap;
 mod navigation;
 #[cfg(test)]
 mod tests;
+mod tooltip;
 mod view;
 #[cfg(test)]
 mod view_tests;
@@ -38,6 +39,7 @@ pub(crate) use list::MountedList;
 pub use list::{ListKeys, UniformList, VisibleListRow};
 pub use minimap::{Minimap, MinimapAction, MinimapProjection};
 pub use navigation::{Choice, Navigation, menu_button, tabs};
+pub use tooltip::{Tooltip, TooltipPlacement};
 pub use view::{View, ViewLayer, ViewState};
 
 use super::{
