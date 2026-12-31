@@ -1,5 +1,9 @@
 //! Правки карты и поиск пути без окна. Для замеров добавьте `--release` и `-- --bench`.
 //! `cargo run --locked -p yuyib-game-2d --example map_edits_2d`
+//! Для полного кадра с ожиданием GPU передайте `-- --frames`.
+
+#[path = "map_edits_2d/frames.rs"]
+mod frames;
 
 use std::{
     error::Error,
@@ -10,7 +14,7 @@ use yuyib_2d::{PixelPoint, Texture, TextureRegion, TextureSize};
 use yuyib_assets::Assets;
 use yuyib_game_2d::{
     TileChanges2d, TileChunkConfig2d, TileLevel2d, TileLevels2d, TileMapComposer2d, TileNavGrid2d,
-    TileNavLimits2d, TileNavOutcome2d, TileNavSync2d, TileStamp2d,
+    TileNavLimits2d, TileNavOutcome2d, TileNavSearch2d, TileNavSync2d, TileStamp2d,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -30,8 +34,12 @@ fn make_levels() -> Result<TileLevels2d> {
     let handle = textures.insert(Texture::new(size));
     let tile = TextureSize::new(8, 8)?;
     let region = |x| TextureRegion::new(handle, size, PixelPoint { x, y: 0 }, tile);
+    levels_from_regions(vec![region(0)?, region(8)?])
+}
+
+fn levels_from_regions(regions: Vec<TextureRegion>) -> Result<TileLevels2d> {
     // В перегородке два прохода. Нижний добавляет к маршруту 8 шагов в каждую сторону.
-    let (map, collision) = TileMapComposer2d::new(GRID, [8.0; 2], vec![region(0)?, region(8)?])?
+    let (map, collision) = TileMapComposer2d::new(GRID, [8.0; 2], regions)?
         .stamp([GATE[0], 0, 1, GRID[1]], |_, y| {
             (y != GATE[1] && y != GATE[1] + 8).then_some(WALL)
         })?
@@ -117,57 +125,85 @@ fn path_length(outcome: &TileNavOutcome2d) -> Result<Option<usize>> {
     }
 }
 
-fn replay() -> Result<Vec<Sample>> {
-    let mut levels = make_levels()?;
-    let limits = TileNavLimits2d::default();
-    let mut nav = TileNavGrid2d::from_active(&levels, limits)?;
-    let chunks = TileChunkConfig2d::new([16, 16], 8192)?;
-    let initial = nav.find_path_bounded(START, GOAL, NODE_LIMIT)?;
-    assert_eq!(path_length(&initial.outcome)?, Some(96));
+struct Update {
+    changes: TileChanges2d,
+    sync: TileNavSync2d,
+    route: TileNavSearch2d,
+    times: [Duration; 3],
+}
 
-    let mut samples = Vec::with_capacity(SERIES.len());
-    for (name, action, expected) in SERIES {
+impl Update {
+    fn apply(action: Action, levels: &mut TileLevels2d, nav: &mut TileNavGrid2d) -> Result<Self> {
         let start = Instant::now();
-        let changes = action.apply(&mut levels)?;
+        let changes = action.apply(levels)?;
         let edited = Instant::now();
         let sync = nav.apply_changes(&changes)?;
         let patched = Instant::now();
         let route = nav.find_path_bounded(START, GOAL, NODE_LIMIT)?;
         let searched = Instant::now();
+        Ok(Self {
+            changes,
+            sync,
+            route,
+            times: [edited - start, patched - edited, searched - patched],
+        })
+    }
 
+    fn check(
+        &self,
+        name: &str,
+        expected: Option<usize>,
+        levels: &TileLevels2d,
+        nav: &mut TileNavGrid2d,
+    ) -> Result<Work> {
         // Сначала сравниваем весь снимок, чтобы sync_active не мог скрыть пропуск.
-        let rebuilt = TileNavGrid2d::from_active(&levels, limits)?;
+        let rebuilt = TileNavGrid2d::from_active(levels, TileNavLimits2d::default())?;
         assert!(
-            nav == rebuilt,
+            *nav == rebuilt,
             "сетка расходится с полным пересчётом на шаге {name}"
         );
         assert_eq!(
-            route,
+            self.route,
             rebuilt.find_path_bounded(START, GOAL, NODE_LIMIT)?,
             "{name}"
         );
-        assert_eq!(
-            nav.sync_active(&levels)?,
-            TileNavSync2d::Unchanged,
-            "{name}"
-        );
-        let steps = path_length(&route.outcome)?;
+        assert_eq!(nav.sync_active(levels)?, TileNavSync2d::Unchanged, "{name}");
+        let steps = path_length(&self.route.outcome)?;
         assert_eq!(steps, expected, "{name}");
-        let examined = changes.cells().len();
-        let updated = changes
+        let examined = self.changes.cells().len();
+        let updated = self
+            .changes
             .cells()
             .filter(|c| c.before.solid != c.after.solid)
             .count();
-        assert_eq!(sync, TileNavSync2d::Patched { examined, updated }, "{name}");
+        assert_eq!(
+            self.sync,
+            TileNavSync2d::Patched { examined, updated },
+            "{name}"
+        );
+        let chunks = TileChunkConfig2d::new([16, 16], 8192)?;
+        Ok(Work {
+            examined,
+            updated,
+            chunks: self.changes.chunks(chunks).count(),
+            steps,
+            nodes: self.route.stats.processed,
+        })
+    }
+}
+
+fn replay() -> Result<Vec<Sample>> {
+    let mut levels = make_levels()?;
+    let mut nav = TileNavGrid2d::from_active(&levels, TileNavLimits2d::default())?;
+    let initial = nav.find_path_bounded(START, GOAL, NODE_LIMIT)?;
+    assert_eq!(path_length(&initial.outcome)?, Some(96));
+
+    let mut samples = Vec::with_capacity(SERIES.len());
+    for (name, action, expected) in SERIES {
+        let update = Update::apply(action, &mut levels, &mut nav)?;
         samples.push(Sample {
-            work: Work {
-                examined,
-                updated,
-                chunks: changes.chunks(chunks).count(),
-                steps,
-                nodes: route.stats.processed,
-            },
-            times: [edited - start, patched - edited, searched - patched],
+            work: update.check(name, expected, &levels, &mut nav)?,
+            times: update.times,
         });
     }
     Ok(samples)
@@ -207,7 +243,8 @@ fn main() -> Result<()> {
         [] => false,
         [arg] if arg == "--check" => false,
         [arg] if arg == "--bench" => true,
-        _ => return Err("допустимые аргументы map_edits_2d [--check | --bench]".into()),
+        [arg] if arg == "--frames" => return frames::run(),
+        _ => return Err("допустимые аргументы map_edits_2d [--check | --bench | --frames]".into()),
     };
     let checked = replay()?;
     println!("grid=128x64 chunk=16x16 initial_steps=96");
