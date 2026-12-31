@@ -3,6 +3,8 @@ use super::*;
 use crate::{TextEditLimits, TextMovement};
 use accesskit_consumer::Tree;
 
+mod sliders;
+
 pub(super) fn editor(text: &str) -> TextEditor {
     let mut field = TextEditor::new(text, TextEditLimits::default()).unwrap();
     field.set_focused(true);
@@ -34,6 +36,19 @@ pub(super) fn button() -> Node {
     button.set_label("Применить");
     button.set_bounds(Rect::new(1.0, 3.0, 201.0, 31.0));
     button
+}
+
+pub(super) fn slider(steps: u32, value: u32) -> Node {
+    let mut node = Node::new(Role::Slider);
+    node.set_label("Громкость");
+    node.set_bounds(Rect::new(1.0, 3.0, 201.0, 31.0));
+    node.set_min_numeric_value(0.0);
+    node.set_max_numeric_value(f64::from(steps));
+    node.set_numeric_value(f64::from(value));
+    node.set_numeric_value_step(1.0);
+    node.set_numeric_value_jump(f64::from(steps.div_ceil(10)));
+    node.add_action(Action::Click); // The snapshot must replace builder actions.
+    node
 }
 
 #[test]
