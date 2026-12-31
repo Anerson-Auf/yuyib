@@ -18,6 +18,10 @@ use super::{
 #[path = "world/light.rs"]
 mod light;
 
+#[cfg(test)]
+#[path = "world/tests.rs"]
+mod tests;
+
 struct Gpu {
     key: (RenderDeviceId, TextureFormat),
     renderer: SpriteRenderer,
@@ -30,7 +34,6 @@ pub struct World {
     handle: TextureHandle,
     pixels: Vec<u8>,
     regions: Vec<TextureRegion>,
-    ground: Vec<u32>,
     draws: Vec<SpriteDraw>,
     light: light::IslandLight,
     gpu: Option<Gpu>,
@@ -43,7 +46,8 @@ fn ground(game: &Game, [x, y]: Cell) -> u32 {
             .enumerate()
             .fold(0, |bits, (i, [dx, dy])| {
                 let p = [x.wrapping_add_signed(dx), y.wrapping_add_signed(dy)];
-                if p[0] < GRID[0] && p[1] < GRID[1] && test(game.tiles[index(p)]) {
+                // Unknown and off-map neighbours cannot shape the visible tile.
+                if game.fog.is_explored(p) && test(game.tiles[index(p)]) {
                     bits | 1 << i
                 } else {
                     bits
@@ -59,7 +63,7 @@ fn ground(game: &Game, [x, y]: Cell) -> u32 {
 }
 
 impl World {
-    pub fn new(game: &Game) -> Result<Self> {
+    pub fn new(_game: &Game) -> Result<Self> {
         let size = TextureSize::new(art::EDGE, art::EDGE)?;
         let tile = TextureSize::new(art::TILE, art::TILE)?;
         let mut textures = Assets::new();
@@ -78,7 +82,6 @@ impl World {
             handle,
             regions,
             pixels: art::atlas(),
-            ground: cells().map(|p| ground(game, p)).collect(),
             draws: Vec::with_capacity(1500),
             light: light::IslandLight::default(),
             gpu: None,
@@ -125,11 +128,7 @@ impl World {
         for p in visible() {
             if game.fog.is_explored(p) {
                 let raised = p == DRAWBRIDGE && game.status.raised;
-                let tile = if raised {
-                    art::RAISED
-                } else {
-                    self.ground[index(p)]
-                };
+                let tile = if raised { art::RAISED } else { ground(game, p) };
                 let color = if raised { [1.; 4] } else { tint(p) };
                 self.draws
                     .push(sprite(tile, center(p), [1.; 2]).with_tint(color));
