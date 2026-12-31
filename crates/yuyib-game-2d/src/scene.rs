@@ -9,9 +9,9 @@ use std::{
 use yuyib_2d::TextureHandle;
 use yuyib_ecs::{ViewMask, prelude::World};
 use yuyib_image::DecodedImage;
-use yuyib_render::RenderFrame;
+use yuyib_render::{RenderFrame, wgpu};
 use yuyib_render_2d::{
-    Camera2d, GpuSpriteTexture, PreparedSpriteBatch, SpriteDraw, SpriteRenderError, SpriteRenderer,
+    Camera2d, GpuSpriteTexture, SpriteArrayError2d, SpriteDraw, SpriteRenderError, SpriteRenderer,
     TextureUploadError,
 };
 
@@ -20,6 +20,9 @@ use crate::{
     TileChunkExtractError, TileMapError, TileViewport2d, VisibleSpriteExtractError,
     extract_view_sprites, extract_view_tiles,
 };
+
+mod lighting;
+pub use lighting::{LitSceneError2d, LitSceneSnapshot2d, LitSceneStats2d};
 
 /// Bounded GPU residency and per-frame upload policy for a [`Game2dScene`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -209,7 +212,10 @@ pub struct Game2dScene {
     config: Game2dSceneConfig,
     mask: ViewMask,
     renderer: Option<SpriteRenderer>,
+    light_renderer: Option<Box<yuyib_render_2d::LightRenderer2d>>,
+    shadow_limits: crate::TileShadowLimits2d,
     resident: HashMap<TextureHandle, GpuSpriteTexture>,
+    array_aliases: HashMap<TextureHandle, TextureHandle>,
     pending: VecDeque<PendingTexture>,
     pending_bytes: usize,
 }
@@ -251,7 +257,10 @@ impl Game2dScene {
             config,
             mask: ViewMask::ALL,
             renderer: None,
+            light_renderer: None,
+            shadow_limits: crate::TileShadowLimits2d::default(),
             resident: HashMap::new(),
+            array_aliases: HashMap::new(),
             pending: VecDeque::new(),
             pending_bytes: 0,
         }
@@ -267,6 +276,12 @@ impl Game2dScene {
     /// Change membership for future snapshots without clearing GPU resources.
     pub fn set_view_mask(&mut self, mask: ViewMask) {
         self.mask = mask;
+    }
+
+    /// Камера следующего кадра без извлечения сцены.
+    #[must_use]
+    pub const fn camera(&self) -> Camera2d {
+        self.config.camera
     }
 
     /// Returns the mutable camera used by the next extraction and render.
@@ -291,6 +306,7 @@ impl Game2dScene {
         image: DecodedImage,
     ) -> Result<(), TextureQueueError2d> {
         if self.resident.contains_key(&handle)
+            || self.array_aliases.contains_key(&handle)
             || self.pending.iter().any(|pending| pending.handle == handle)
         {
             return Err(TextureQueueError2d::AlreadyKnown);
@@ -315,9 +331,65 @@ impl Game2dScene {
         Ok(())
     }
 
+    /// Привязывает готовый GPU-массив как один резидентный ресурс.
+    ///
+    /// Передайте слои в порядке загрузки из `yuyib_render_texture` и пару
+    /// `array.view().texture()`, `array.sampler()` с устройства кадра. Каждый
+    /// [`TextureHandle`] остаётся обычным идентификатором в тайлах и спрайтах.
+    /// Только соседние экземпляры одного массива объединяются в вызов отрисовки.
+    /// Очередь декодированных изображений и её бюджет загрузки не затрагиваются.
+    ///
+    /// # Errors
+    /// При занятом идентификаторе, нехватке места или ошибке
+    /// [`SpriteRenderer::bind_texture_array`] ни один слой не публикуется.
+    pub fn bind_texture_array(
+        &mut self,
+        frame: &RenderFrame<'_>,
+        handles: &[TextureHandle],
+        texture: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
+    ) -> Result<(), TextureArrayBindError2d> {
+        let maximum = self.config.texture_cache.max_resident_textures;
+        if self.resident.len() >= maximum {
+            return Err(TextureArrayBindError2d::ResidentLimit { maximum });
+        }
+        let renderer = self
+            .renderer
+            .get_or_insert_with(|| SpriteRenderer::new_for_frame(frame));
+        let binding = renderer
+            .bind_texture_array(handles, texture, sampler)
+            .map_err(TextureArrayBindError2d::Array)?;
+        for &handle in handles {
+            if self.resident.contains_key(&handle) || self.array_aliases.contains_key(&handle) {
+                return Err(TextureArrayBindError2d::AlreadyKnown(handle));
+            }
+        }
+        if let Some(pending) = self
+            .pending
+            .iter()
+            .find(|p| binding.layer_index(p.handle).is_some())
+        {
+            return Err(TextureArrayBindError2d::AlreadyKnown(pending.handle));
+        }
+        let primary = binding.asset();
+        for &handle in &handles[1..] {
+            self.array_aliases.insert(handle, primary);
+        }
+        self.resident.insert(primary, binding);
+        Ok(())
+    }
+
+    fn primary(&self, handle: TextureHandle) -> TextureHandle {
+        self.array_aliases.get(&handle).copied().unwrap_or(handle)
+    }
+
     /// Removes a resident or pending texture and returns whether it was known.
+    /// Удаление любого слоя освобождает весь массив и все его идентификаторы.
     pub fn remove_texture(&mut self, handle: TextureHandle) -> bool {
-        if self.resident.remove(&handle).is_some() {
+        if let Some(binding) = self.resident.remove(&self.primary(handle)) {
+            for alias in &binding.assets()[1..] {
+                self.array_aliases.remove(alias);
+            }
             return true;
         }
         let Some(index) = self
@@ -333,7 +405,7 @@ impl Game2dScene {
         true
     }
 
-    /// Returns the number of GPU-resident textures.
+    /// Число текстур на GPU. Один массив занимает одно место.
     #[must_use]
     pub fn resident_texture_count(&self) -> usize {
         self.resident.len()
@@ -372,6 +444,7 @@ impl Game2dScene {
     }
 
     /// Cull and sort against the target view without uploading textures or drawing.
+    /// Maps with [`crate::TileQueryCache2d`] skip empty cells through their occupancy index.
     ///
     /// # Errors
     /// Rejects invalid camera data and over-budget sprite or tile extraction.
@@ -396,17 +469,25 @@ impl Game2dScene {
             self.mask,
         )?;
 
-        let mut draws = Vec::with_capacity(sprites.sprite_count() + tiles.len());
-        draws.extend_from_slice(tiles.draws());
+        let tile_count = tiles.len();
+        let mut draws = tiles.draws;
+        draws.reserve_exact(sprites.sprite_count());
         for batch in sprites.batches() {
             draws.extend_from_slice(batch.draws());
         }
-        draws.sort_by_key(|draw| draw.layer);
+        // Оба диапазона упорядочены. На общем слое тайлы остаются перед спрайтами.
+        if tile_count > 0
+            && draws
+                .get(tile_count)
+                .is_some_and(|s| s.layer < draws[tile_count - 1].layer)
+        {
+            draws.sort_by_key(|draw| draw.layer);
+        }
         Ok(SceneSnapshot2d {
             size,
             camera: self.config.camera,
             sprites: sprites.sprite_count(),
-            tiles: tiles.len(),
+            tiles: tile_count,
             draws,
         })
     }
@@ -422,6 +503,15 @@ impl Game2dScene {
         frame: &mut RenderFrame<'_>,
         snapshot: &SceneSnapshot2d,
     ) -> Result<Game2dSceneStats, Game2dSceneError> {
+        self.submit_snapshot(frame, snapshot, false)
+    }
+
+    fn submit_snapshot(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        snapshot: &SceneSnapshot2d,
+        require_complete: bool,
+    ) -> Result<Game2dSceneStats, Game2dSceneError> {
         if snapshot.size != frame.draw_size()
             || snapshot.sprites > self.config.draw_budget.sprites
             || snapshot.tiles > self.config.draw_budget.tiles
@@ -434,7 +524,13 @@ impl Game2dScene {
         let mut stats = self.upload_pending(frame)?;
         stats.visible_sprites = snapshot.sprites;
         stats.visible_tiles = snapshot.tiles;
-        self.draw_batches(frame, snapshot.camera, &snapshot.draws, &mut stats)?;
+        self.draw_batches(
+            frame,
+            snapshot.camera,
+            &snapshot.draws,
+            &mut stats,
+            require_complete,
+        )?;
         Ok(stats)
     }
 
@@ -490,56 +586,41 @@ impl Game2dScene {
         camera: Camera2d,
         draws: &[SpriteDraw],
         stats: &mut Game2dSceneStats,
+        require_complete: bool,
     ) -> Result<(), Game2dSceneError> {
-        let mut jobs: Vec<(TextureHandle, PreparedSpriteBatch)> = Vec::new();
+        let mut jobs = Vec::new();
         let mut start = 0;
         while start < draws.len() {
-            let texture_handle = draws[start].region.texture();
-            let end = draws[start..]
-                .iter()
-                .position(|draw| draw.region.texture() != texture_handle)
-                .map_or(draws.len(), |relative| start + relative);
-            let count = end - start;
+            let texture_handle = self.primary(draws[start].region.texture());
             let Some(texture) = self.resident.get(&texture_handle) else {
-                stats.missing_texture_draws += count;
-                start = end;
+                stats.missing_texture_draws += 1;
+                start += 1;
                 continue;
             };
-            if stats.draw_calls == self.config.draw_budget.draw_calls {
+            if jobs.len() == self.config.draw_budget.draw_calls {
                 stats.budget_limited_draws += draws.len() - start;
                 break;
             }
-            let renderer = self
-                .renderer
-                .as_mut()
-                .ok_or(Game2dSceneError::InvalidInternalPolicy)?;
-            let batch = renderer.prepare(
-                texture_handle,
-                texture.size(),
-                draws[start..end].iter().copied(),
-            )?;
-            jobs.push((texture_handle, batch));
-            // One GPU pass will submit every remaining job together; count each
-            // texture batch against the draw-call budget up front.
-            stats.draw_calls += 1;
-            start = end;
+            let batch = texture.prepare_ordered_run(&draws[start..])?;
+            start += batch.len();
+            jobs.push((texture, batch));
         }
-        if jobs.is_empty() {
+        if jobs.is_empty()
+            || (require_complete
+                && (stats.missing_texture_draws > 0 || stats.budget_limited_draws > 0))
+        {
             return Ok(());
         }
         let renderer = self
             .renderer
             .as_mut()
             .ok_or(Game2dSceneError::InvalidInternalPolicy)?;
-        let mut prepared: Vec<(&GpuSpriteTexture, &PreparedSpriteBatch)> =
-            Vec::with_capacity(jobs.len());
-        for (handle, batch) in &jobs {
-            let Some(texture) = self.resident.get(handle) else {
-                continue;
-            };
-            prepared.push((texture, batch));
-        }
+        let prepared: Vec<_> = jobs
+            .iter()
+            .map(|(texture, batch)| (*texture, batch))
+            .collect();
         let submitted = renderer.draw_prepared_batches(frame, camera, &prepared)?;
+        stats.draw_calls = submitted.draw_calls as usize;
         stats.drawn_sprites += submitted.sprites as usize;
         Ok(())
     }
@@ -574,6 +655,42 @@ pub struct Game2dSceneStats {
     pub pending_textures: usize,
     /// Textures resident after this frame.
     pub resident_textures: usize,
+}
+
+/// Ошибка регистрации готового массива в [`Game2dScene`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TextureArrayBindError2d {
+    /// Нет свободного места для ещё одной GPU-текстуры.
+    ResidentLimit {
+        /// Лимит физических текстур, включая массивы.
+        maximum: usize,
+    },
+    /// Слой уже зарегистрирован или ожидает загрузки.
+    AlreadyKnown(TextureHandle),
+    /// Некорректные слои или GPU-ресурсы.
+    Array(SpriteArrayError2d),
+}
+
+impl fmt::Display for TextureArrayBindError2d {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ResidentLimit { maximum } => {
+                write!(f, "2D scene texture limit {maximum} reached")
+            }
+            Self::AlreadyKnown(handle) => write!(f, "2D scene already knows {handle:?}"),
+            Self::Array(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for TextureArrayBindError2d {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Array(error) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 /// Failure to admit decoded texture work into a scene cache.

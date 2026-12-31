@@ -10,6 +10,11 @@
 //! resource, which is the safe update path when dimensions, colour space or
 //! sampler settings change.
 //!
+//! Для тайлов одного размера подготовьте [`PreparedTextureArrayUpload`] на CPU.
+//! [`TextureUploader`] публикует все слои за одну запись на каждый mip и
+//! повторно использует sampler для обычных текстур и массивов одного устройства.
+//! Проверка с отрисовкой и чтением пикселей доступна в примере `tile_array_2d`.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -26,6 +31,14 @@
 //! ```
 
 #![forbid(unsafe_code)]
+
+mod array;
+mod uploader;
+
+pub use array::{
+    GpuTextureArray, PreparedTextureArrayUpload, TextureArrayError, TextureArrayLimits,
+};
+pub use uploader::TextureUploader;
 
 use std::{collections::HashMap, error::Error, fmt};
 
@@ -247,7 +260,8 @@ impl PreparedTextureUpload {
         pixels: &[u8],
         sampler: TextureSampler,
     ) -> Result<Self, TextureUploadError> {
-        Self::rgba8_owned(metadata, pixels.to_vec(), sampler)
+        validate_rgba8(metadata, pixels)?;
+        Ok(Self::from_validated(metadata, pixels.to_vec(), sampler))
     }
 
     /// Owned equivalent of [`Self::rgba8`] that reuses level-zero storage.
@@ -263,49 +277,47 @@ impl PreparedTextureUpload {
         sampler: TextureSampler,
     ) -> Result<Self, TextureUploadError> {
         validate_rgba8(metadata, &pixels)?;
+        Ok(Self::from_validated(metadata, pixels, sampler))
+    }
+
+    // Уровень хранит полные слои подряд. Для обычной D2 здесь ровно один слой.
+    fn from_validated(metadata: &Texture, pixels: Vec<u8>, sampler: TextureSampler) -> Self {
         let size = metadata.size();
-        let maximum_levels = match sampler.mipmaps {
-            TextureMipmapPolicy::Disabled => 1,
-            TextureMipmapPolicy::Generate => full_mip_level_count(size.width(), size.height()),
-        };
-        let mut mip_levels = Vec::new();
+        let maximum_levels = mip_count(size, sampler);
+        let mut mip_levels = Vec::with_capacity(maximum_levels as usize);
         mip_levels.push(PreparedMipLevel {
             width: size.width(),
             height: size.height(),
             pixels,
         });
-        if sampler.mipmaps == TextureMipmapPolicy::Generate {
-            while let Some(previous) = mip_levels.last() {
-                if previous.width == 1 && previous.height == 1 {
-                    break;
-                }
-                let width = (previous.width / 2).max(1);
-                let height = (previous.height / 2).max(1);
-                let pixels = downsample_rgba8(
-                    &previous.pixels,
-                    previous.width,
-                    previous.height,
-                    width,
-                    height,
-                    metadata.color_space(),
-                );
-                mip_levels.push(PreparedMipLevel {
-                    width,
-                    height,
-                    pixels,
-                });
-            }
+        for index in 1..maximum_levels as usize {
+            let previous = &mip_levels[index - 1];
+            let width = (previous.width / 2).max(1);
+            let height = (previous.height / 2).max(1);
+            let pixels = downsample_rgba8(
+                &previous.pixels,
+                previous.width,
+                previous.height,
+                width,
+                height,
+                metadata.color_space(),
+            );
+            mip_levels.push(PreparedMipLevel {
+                width,
+                height,
+                pixels,
+            });
         }
         let resident_bytes = mip_levels.iter().fold(0_u64, |total, level| {
             total.saturating_add(u64::try_from(level.pixels.len()).unwrap_or(u64::MAX))
         });
-        Ok(Self {
+        Self {
             metadata: metadata.clone(),
             sampler,
             mip_levels,
             resident_bytes,
             mip_level_count: maximum_levels,
-        })
+        }
     }
 
     /// Total uncompressed bytes across every prepared mip level.
@@ -543,6 +555,8 @@ impl TextureCache {
             frame.queue(),
             prepared,
             frame.supports_anisotropic_filtering(),
+            None,
+            None,
         )?;
         let outcome = if self.textures.insert(handle, texture).is_some() {
             TextureCacheUpdate::Replaced
@@ -632,6 +646,15 @@ pub enum TextureUploadError {
         /// Image width.
         width: u32,
     },
+    /// Устройство не поддерживает запрошенное число слоёв.
+    ArrayLayersUnsupported {
+        /// Число подготовленных слоёв.
+        layers: u32,
+        /// Лимит активного устройства.
+        maximum: u32,
+    },
+    /// Для `ClampToBorder` требуется включённая возможность `ADDRESS_MODE_CLAMP_TO_BORDER`.
+    ClampToBorderUnsupported,
 }
 
 impl fmt::Display for TextureUploadError {
@@ -660,6 +683,15 @@ impl fmt::Display for TextureUploadError {
             Self::RowPitchOverflow { width } => {
                 write!(formatter, "RGBA8 row pitch overflows for width {width}")
             }
+            Self::ArrayLayersUnsupported { layers, maximum } => {
+                write!(
+                    formatter,
+                    "{layers} texture layers exceed GPU limit {maximum}"
+                )
+            }
+            Self::ClampToBorderUnsupported => {
+                formatter.write_str("ClampToBorder requires ADDRESS_MODE_CLAMP_TO_BORDER")
+            }
         }
     }
 }
@@ -675,26 +707,34 @@ fn create_gpu_texture(
     anisotropy_supported: bool,
 ) -> Result<GpuTexture, TextureUploadError> {
     let prepared = PreparedTextureUpload::rgba8(metadata, pixels, sampler_settings)?;
-    create_prepared_gpu_texture(device, queue, &prepared, anisotropy_supported)
+    create_prepared_gpu_texture(device, queue, &prepared, anisotropy_supported, None, None)
+}
+
+fn rgba8_len(size: TextureSize) -> Result<usize, TextureUploadError> {
+    let width = size.width();
+    let height = size.height();
+    let len = (u64::from(width) * u64::from(height))
+        .checked_mul(4)
+        .and_then(|len| usize::try_from(len).ok())
+        .filter(|&len| isize::try_from(len).is_ok())
+        .ok_or(TextureUploadError::ByteSizeOverflow { width, height })?;
+    width
+        .checked_mul(4)
+        .ok_or(TextureUploadError::RowPitchOverflow { width })?;
+    Ok(len)
 }
 
 fn validate_rgba8(metadata: &Texture, pixels: &[u8]) -> Result<(), TextureUploadError> {
     let size = metadata.size();
-    let width = size.width();
-    let height = size.height();
-    let expected = usize::try_from(u64::from(width) * u64::from(height) * 4)
-        .map_err(|_| TextureUploadError::ByteSizeOverflow { width, height })?;
+    let expected = rgba8_len(size)?;
     if pixels.len() != expected {
         return Err(TextureUploadError::ByteLengthMismatch {
-            width,
-            height,
+            width: size.width(),
+            height: size.height(),
             actual: pixels.len(),
             expected,
         });
     }
-    let _row_pitch = width
-        .checked_mul(4)
-        .ok_or(TextureUploadError::RowPitchOverflow { width })?;
     Ok(())
 }
 
@@ -703,11 +743,14 @@ fn create_prepared_gpu_texture(
     queue: &wgpu::Queue,
     prepared: &PreparedTextureUpload,
     anisotropy_supported: bool,
+    array_layers: Option<u32>,
+    samplers: Option<&mut uploader::SamplerCache>,
 ) -> Result<GpuTexture, TextureUploadError> {
     let size = prepared.metadata.size();
     let width = size.width();
     let height = size.height();
-    let maximum = device.limits().max_texture_dimension_2d;
+    let limits = device.limits();
+    let maximum = limits.max_texture_dimension_2d;
     if width > maximum || height > maximum {
         return Err(TextureUploadError::DimensionUnsupported {
             width,
@@ -715,16 +758,24 @@ fn create_prepared_gpu_texture(
             maximum,
         });
     }
+    let layers = array_layers.unwrap_or(1);
+    if layers > limits.max_texture_array_layers {
+        return Err(TextureUploadError::ArrayLayersUnsupported {
+            layers,
+            maximum: limits.max_texture_array_layers,
+        });
+    }
     let format = format_for(prepared.metadata.color_space());
     let mip_level_count = prepared.mip_level_count();
     let sampling_diagnostics =
         resolve_sampling(prepared.sampler, mip_level_count, anisotropy_supported);
+    let sampler = uploader::sampler_for(device, prepared.sampler, sampling_diagnostics, samplers)?;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("yuyib sampled RGBA8 texture"),
         size: wgpu::Extent3d {
             width,
             height,
-            depth_or_array_layers: 1,
+            depth_or_array_layers: layers,
         },
         mip_level_count,
         sample_count: 1,
@@ -738,26 +789,13 @@ fn create_prepared_gpu_texture(
             queue,
             &texture,
             u32::try_from(mip_level).expect("RGBA8 mip count always fits u32"),
-            level.width,
-            level.height,
-            level.width * 4,
-            &level.pixels,
+            level,
+            layers,
         );
     }
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("yuyib sampled texture sampler"),
-        address_mode_u: prepared.sampler.address_mode_u,
-        address_mode_v: prepared.sampler.address_mode_v,
-        address_mode_w: prepared.sampler.address_mode_w,
-        mag_filter: prepared.sampler.mag_filter,
-        min_filter: prepared.sampler.min_filter,
-        mipmap_filter: prepared.sampler.mipmap_filter,
-        lod_max_clamp: f32::from(
-            u16::try_from(mip_level_count.saturating_sub(1))
-                .expect("RGBA8 mip count always fits u16"),
-        ),
-        anisotropy_clamp: sampling_diagnostics.effective_anisotropy,
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        // При одном слое WGPU по умолчанию выбрал бы D2.
+        dimension: array_layers.map(|_| wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
     Ok(GpuTexture {
@@ -775,10 +813,8 @@ fn write_mip_level(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     mip_level: u32,
-    width: u32,
-    height: u32,
-    row_pitch: u32,
-    pixels: &[u8],
+    level: &PreparedMipLevel,
+    layers: u32,
 ) {
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -787,18 +823,25 @@ fn write_mip_level(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        pixels,
+        &level.pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(row_pitch),
-            rows_per_image: Some(height),
+            bytes_per_row: Some(level.width * 4),
+            rows_per_image: Some(level.height),
         },
         wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
+            width: level.width,
+            height: level.height,
+            depth_or_array_layers: layers,
         },
     );
+}
+
+fn mip_count(size: TextureSize, sampler: TextureSampler) -> u32 {
+    match sampler.mipmaps {
+        TextureMipmapPolicy::Disabled => 1,
+        TextureMipmapPolicy::Generate => full_mip_level_count(size.width(), size.height()),
+    }
 }
 
 fn full_mip_level_count(width: u32, height: u32) -> u32 {
@@ -850,16 +893,52 @@ fn downsample_rgba8(
     target_height: u32,
     color_space: TextureColorSpace,
 ) -> Vec<u8> {
-    let target_bytes = u64::from(target_width) * u64::from(target_height) * 4;
-    let mut target = Vec::with_capacity(
-        usize::try_from(target_bytes).expect("a downsampled RGBA8 level fits process memory"),
-    );
+    let stride = source_width as usize * source_height as usize * 4;
+    debug_assert!(source.len().is_multiple_of(stride));
+    let layers = source.chunks_exact(stride);
+    // У RGBA8 всего 256 значений канала. На крупном уровне все слои делят
+    // одну таблицу, на мелком выгоднее преобразовать несколько значений напрямую.
+    let decoded = (color_space == TextureColorSpace::Srgb && source.len() >= 4096).then(|| {
+        let mut table = [0.0; 256];
+        for (byte, value) in (0..=u8::MAX).zip(&mut table) {
+            *value = srgb_to_linear(f32::from(byte) / 255.0);
+        }
+        table
+    });
+    let mut target =
+        Vec::with_capacity(layers.len() * target_width as usize * target_height as usize * 4);
+    for layer in layers {
+        downsample_layer(
+            layer,
+            [source_width, source_height],
+            [target_width, target_height],
+            color_space,
+            decoded.as_ref(),
+            &mut target,
+        );
+    }
+    target
+}
+
+fn downsample_layer(
+    source: &[u8],
+    [source_width, source_height]: [u32; 2],
+    [target_width, target_height]: [u32; 2],
+    color_space: TextureColorSpace,
+    decoded: Option<&[f32; 256]>,
+    target: &mut Vec<u8>,
+) {
+    // У длинной узкой текстуры произведение двух координат может превысить u32.
+    let edge = |i: u32, from: u32, to: u32| {
+        u32::try_from(u64::from(i) * u64::from(from) / u64::from(to))
+            .expect("mip boundary is within the source dimension")
+    };
     for target_y in 0..target_height {
-        let start_y = target_y * source_height / target_height;
-        let end_y = ((target_y + 1) * source_height / target_height).max(start_y + 1);
+        let start_y = edge(target_y, source_height, target_height);
+        let end_y = edge(target_y + 1, source_height, target_height);
         for target_x in 0..target_width {
-            let start_x = target_x * source_width / target_width;
-            let end_x = ((target_x + 1) * source_width / target_width).max(start_x + 1);
+            let start_x = edge(target_x, source_width, target_width);
+            let end_x = edge(target_x + 1, source_width, target_width);
             let mut premultiplied = [0.0_f32; 3];
             let mut alpha_sum = 0.0_f32;
             let mut samples = 0_u16;
@@ -871,10 +950,13 @@ fn downsample_rgba8(
                     .expect("validated RGBA8 source offset fits usize");
                     let alpha = f32::from(source[offset + 3]) / 255.0;
                     for channel in 0..3 {
-                        let encoded = f32::from(source[offset + channel]) / 255.0;
-                        let linear = match color_space {
-                            TextureColorSpace::Srgb => srgb_to_linear(encoded),
-                            TextureColorSpace::Linear => encoded,
+                        let byte = source[offset + channel];
+                        let linear = match (decoded, color_space) {
+                            (Some(table), _) => table[usize::from(byte)],
+                            (None, TextureColorSpace::Srgb) => {
+                                srgb_to_linear(f32::from(byte) / 255.0)
+                            }
+                            (None, TextureColorSpace::Linear) => f32::from(byte) / 255.0,
                         };
                         premultiplied[channel] += linear * alpha;
                     }
@@ -899,7 +981,6 @@ fn downsample_rgba8(
             target.push(float_to_unorm8(alpha));
         }
     }
-    target
 }
 
 fn srgb_to_linear(value: f32) -> f32 {

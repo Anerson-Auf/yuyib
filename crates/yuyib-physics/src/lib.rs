@@ -44,7 +44,11 @@ pub use backend::{
 pub use backend::RapierDynamicsWorld3d;
 
 #[cfg(feature = "rapier2d")]
-pub use backend::RapierDynamicsWorld2d;
+pub use backend::{
+    CastShape2d, RapierDynamicsWorld2d, RapierFixedChunks2d, RapierFixedError2d, ShapeCastError2d,
+    ShapeCastHit2d, ShapeCastOptions2d, ShapeCastResult2d, TopDownMove2d, TopDownMoveError2d,
+    TopDownMoveOptions2d, TopDownMoveStatus2d,
+};
 
 use std::fmt;
 
@@ -2394,7 +2398,8 @@ pub fn resolve_kinematic_aabb_2d(
 }
 
 /// Keep movers a hair outside static AABBs so float error cannot nest into a wall.
-const KINEMATIC_AABB_CONTACT_SKIN_2D: f32 = 0.5;
+/// A broadphase feeding [`resolve_kinematic_aabb_2d`] must include this gap.
+pub const KINEMATIC_AABB_CONTACT_SKIN_2D: f32 = 0.5;
 
 fn sweep_aabb_axis_2d(
     center: Vec2,

@@ -15,6 +15,8 @@ mod location_stack;
 mod playable_loop;
 #[cfg(feature = "character-2d")]
 mod platformer_playable;
+#[cfg(feature = "character-2d")]
+mod top_down_playable;
 
 pub use camera_director::{CameraCut2d, CameraDirector2d};
 pub use camera_follow::{
@@ -28,6 +30,10 @@ pub use playable_loop::{PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d}
 #[cfg(feature = "character-2d")]
 pub use platformer_playable::{
     PlatformerPlayable2d, PlatformerPlayableDesc2d, PlatformerPlayableError2d, physics_to_sprite,
+};
+#[cfg(feature = "character-2d")]
+pub use top_down_playable::{
+    TopDownFrame2d, TopDownPlayable2d, TopDownPlayableDesc2d, TopDownPlayableError2d, TopDownPose2d,
 };
 
 use std::{error::Error, fmt, time::Duration};

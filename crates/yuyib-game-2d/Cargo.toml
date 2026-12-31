@@ -7,6 +7,14 @@ authors.workspace = true
 repository.workspace = true
 description = "ECS-facing 2D sprite extraction for Yuyib."
 
+[features]
+default = []
+rapier2d = ["yuyib-physics/rapier2d"]
+
+[[example]]
+name = "rapier_tiles_2d"
+required-features = ["rapier2d"]
+
 [dependencies]
 bevy_ecs.workspace = true
 yuyib-2d = { path = "../yuyib-2d" }
