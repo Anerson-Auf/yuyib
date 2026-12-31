@@ -1,5 +1,6 @@
 use super::*;
 
+mod frames;
 mod resume;
 
 const HOME: [u32; 2] = [0, 0];
