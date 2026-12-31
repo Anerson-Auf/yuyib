@@ -31,9 +31,15 @@ function Wait-BoardControl([int]$Number, [string]$Label,
         try {
             $node = $window.FindFirst($scope, [Windows.Automation.PropertyCondition]::new($key, $id))
             if (!$node) { return $State -in 'Absent', 'Inactive' }
-            if ($node.Current.ProcessId -ne $owner -or $node.Current.AutomationId -cne $id -or
-                $node.Current.HasKeyboardFocus) { throw "Unexpected dialogue control $id" }
-            if ($State -eq 'Absent' -or $node.Current.Name -cne $Label) { return $false }
+            # While a modal closes UIA can still return a retiring provider.
+            # For absence only a missing result counts. Never act on stale data.
+            if ($State -eq 'Absent') { return $false }
+            $actualOwner = $node.Current.ProcessId
+            $actualId = $node.Current.AutomationId
+            if (!$actualOwner -or !$actualId) { return $false }
+            if ($actualOwner -ne $owner -or $actualId -cne $id -or
+                $node.Current.HasKeyboardFocus) { throw "Unexpected dialogue control $id (PID $actualOwner, id $actualId)" }
+            if ($node.Current.Name -cne $Label) { return $false }
             return $State -eq 'Present' -or $node.Current.IsEnabled -eq ($State -eq 'Ready')
         } catch [Windows.Automation.ElementNotAvailableException] {
             # A new scene replaced the element during a read. Never retry an action.
@@ -61,6 +67,24 @@ function Invoke-BoardControl([int]$Number, [string]$Label) {
         $node, @([Windows.Automation.InvokePattern]::Pattern.Id))
     if (!$provider) { throw "Missing Invoke pattern for $id" }
     $null = $invoke.Invoke($provider, @())
+}
+
+function Wait-BoardField([bool]$Visible) {
+    $overlayMatch = [Windows.Automation.PropertyCondition]::new($key, 'overlay')
+    Wait-TextCondition {
+        try {
+            $field = $window.FindFirst($scope, $overlayMatch)
+            if (!$Visible) { return !$field }
+            if (!$field) { return $false }
+            if ($field.Current.ProcessId -ne $owner -or $field.Current.AutomationId -cne 'overlay' -or
+                $field.Current.HasKeyboardFocus) { throw 'Unexpected dialogue draft owner or focus' }
+            return $field.Current.Name -ceq 'Текст реплики' -and
+                $field.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -and $field.Current.IsEnabled
+        } catch [Windows.Automation.ElementNotAvailableException] {
+            return $false
+        }
+    } "Dialogue draft did not change visibility to $Visible"
+    Assert-BoardIsolation
 }
 
 function Assert-BoardRadio {
@@ -130,10 +154,26 @@ Wait-BoardControl 14 'Пройти'
 Wait-BoardControl 12 'Отменить' Inactive
 Invoke-BoardControl 23 'Текст'
 Wait-BoardControl 50 'Применить' Present
+Wait-BoardField $true
+$value = Get-TextValueProvider $key 'overlay'
+$current = $automation.GetType('UIAutomationClient.IUIAutomationValuePattern').GetProperty('CurrentValue')
+$original = $current.GetValue($value)
+if (!$original) { throw 'Missing original dialogue text' }
+Assert-BoardIsolation
+$draft = 'Пробный сигнал. Маяк слышит?'
+$null = $set.Invoke($value, @($draft))
+Wait-TextCondition { $current.GetValue($value) -ceq $draft } 'The draft was not editable'
 Invoke-BoardControl 51 'Отмена'
+Wait-BoardField $false
 Wait-BoardControl 51 '' Absent
 Wait-BoardControl 50 '' Absent
 Wait-BoardControl 23 'Текст'
+Invoke-BoardControl 23 'Текст'
+Wait-BoardField $true
+$reopened = Get-TextValueProvider $key 'overlay'
+if ($current.GetValue($reopened) -cne $original) { throw 'Cancelled draft was retained' }
+Invoke-BoardControl 51 'Отмена'
+Wait-BoardField $false
 Wait-BoardControl 12 'Отменить' Inactive
 Wait-BoardControl 13 'Повторить' Inactive
 Wait-BoardControl 22 'В начало' Inactive
@@ -159,5 +199,5 @@ Wait-BoardControl 13 'Повторить'
 Wait-BoardControl 12 'Отменить' Inactive
 Assert-BoardStart Radio
 Assert-BoardIsolation
-Write-Output 'Verified hidden choices, rewind, ending, text cancellation and start change with undo/redo/undo'
+Write-Output 'Verified hidden choices, rewind, ending, draft editing with UIA Value, cancellation and start change with undo/redo/undo'
 Write-Output 'Only the hidden dialogue HWND was queried. AutoSetFocus stayed off and the editor never reported focus.'

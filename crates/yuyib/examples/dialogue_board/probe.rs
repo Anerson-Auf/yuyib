@@ -7,7 +7,7 @@ use yuyib::{app::WindowsTextAccess, platform::winit};
 #[path = "../../../yuyib-ui-text/examples/windows_text_access/transport.rs"]
 mod transport;
 
-pub(super) fn run(app: Application) -> Result<()> {
+pub(super) fn run(app: Application, overlay: Rc<std::cell::RefCell<super::Session>>) -> Result<()> {
     let result = Rc::new(OnceCell::new());
     let rejected = Rc::clone(&result);
     let finished = Rc::clone(&result);
@@ -43,7 +43,7 @@ pub(super) fn run(app: Application) -> Result<()> {
             let _ = finished.set(outcome);
             ControlFlow::Break(())
         });
-    app.run_with_accessible_ui(access)?;
+    app.run_with_accessible_text_overlay(overlay, access)?;
     result
         .get()
         .cloned()

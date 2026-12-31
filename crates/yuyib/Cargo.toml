@@ -234,6 +234,11 @@ path = "examples/dialogue_asset.rs"
 required-features = ["dialogue-json", "ui"]
 
 [[example]]
+name = "dialogue_board"
+path = "examples/dialogue_board.rs"
+required-features = ["dialogue-json", "ui"]
+
+[[example]]
 name = "gltf_material_policy"
 path = "examples/gltf_material_policy.rs"
 required-features = ["app", "three-d"]

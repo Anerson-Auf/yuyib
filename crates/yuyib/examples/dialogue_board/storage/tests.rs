@@ -201,3 +201,54 @@ fn symbolic_links_are_rejected_on_input_and_preserved_on_output() {
     assert!(!input.exists());
     assert_eq!(dir.count(), 1);
 }
+
+#[test]
+fn editor_exports_numbered_revisions_and_recovers_from_an_occupied_first_name() {
+    use crate::model::{Action, Board, Confirm, Field};
+    let dir = TestDir::new("series");
+    let input = dir.0.join("original.ydialogue");
+    let out = dir.0.join("Порт.ночь.ydialogue");
+    fs::write(&input, SOURCE).unwrap();
+    let mut b = Board::new(
+        read_dialogue(&input).unwrap(),
+        Some(input.clone()),
+        Some(out.clone()),
+    );
+    let edit = |b: &mut Board, text: &str| {
+        b.perform(Action::Write(Field::Text));
+        b.submit(text.to_owned());
+        assert!(b.history.dirty());
+        b.perform(Action::Save);
+    };
+    edit(&mut b, "Первый");
+    assert_eq!(b.last_copy.as_ref(), Some(&out));
+    assert!(!b.history.dirty());
+    let taken = dir.0.join("Порт.ночь-2.ydialogue");
+    fs::write(&taken, b"unrelated").unwrap();
+    edit(&mut b, "Второй");
+    let next = dir.0.join("Порт.ночь-3.ydialogue");
+    assert_eq!(b.last_copy.as_ref(), Some(&next));
+    assert!(!b.history.dirty());
+    assert_eq!(read_dialogue(&out).unwrap().nodes[0].text, "Первый");
+    assert_eq!(read_dialogue(&next).unwrap().nodes[0].text, "Второй");
+    let mut reopened = Board::new(
+        read_dialogue(&input).unwrap(),
+        Some(input.clone()),
+        Some(out.clone()),
+    );
+    edit(&mut reopened, "Третий");
+    assert_eq!(reopened.confirm, Some(Confirm::SaveNumbered));
+    reopened.perform(Action::Cancel);
+    assert!(reopened.history.dirty());
+    reopened.perform(Action::Save);
+    reopened.perform(Action::Accept);
+    assert_eq!(
+        reopened.last_copy,
+        Some(dir.0.join("Порт.ночь-4.ydialogue"))
+    );
+    assert!(!reopened.history.dirty());
+    assert_eq!(fs::read(taken).unwrap(), b"unrelated");
+    assert_eq!(fs::read(input).unwrap(), SOURCE);
+    assert_eq!(read_dialogue(&out).unwrap().nodes[0].text, "Первый");
+    assert_eq!(dir.count(), 5);
+}

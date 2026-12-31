@@ -127,7 +127,7 @@ pub(super) fn save_copy(
     input: Option<&Path>,
     out: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let mut target = match out {
+    let target = match out {
         Some(path) if Some(path) == input => {
             return Err("Для копии выберите имя, отличное от исходного файла.".into());
         }
@@ -142,17 +142,41 @@ pub(super) fn save_copy(
         }
         None => edited_path(input, 1)?,
     };
+    publish(
+        file,
+        target,
+        if out.is_some() { 1..=1 } else { 1..=MAX_COPIES },
+    )
+}
+
+/// Continue a series next to an explicit destination. Only the first export
+/// may use that exact name, even if it has since been moved to another folder.
+pub(super) fn save_next(file: &DialogueFile, target: &Path) -> Result<PathBuf, String> {
+    publish(file, target.to_owned(), 2..=MAX_COPIES)
+}
+
+fn publish(
+    file: &DialogueFile,
+    target: PathBuf,
+    numbers: std::ops::RangeInclusive<usize>,
+) -> Result<PathBuf, String> {
     let bytes = file.encode().map_err(dialogue_error)?;
     let staging = stage(&target, &bytes)?;
-    for number in 1..=MAX_COPIES {
-        if number > 1 {
-            target = edited_path(input, number)?;
-        }
+    let stem = target.file_stem().ok_or("Укажите имя копии.")?;
+    let exact = numbers.end() == &1;
+    for number in numbers {
+        let target = if number == 1 {
+            target.clone()
+        } else {
+            let mut name = stem.to_owned();
+            name.push(format!("-{number}.ydialogue"));
+            target.with_file_name(name)
+        };
         // The link itself arbitrates collisions. Never rename over a racing writer.
         match fs::hard_link(&staging.0, &target) {
             Ok(()) => return Ok(target),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                if out.is_some() {
+                if exact {
                     return Err("Файл уже существует. Выберите другое имя копии.".into());
                 }
             }

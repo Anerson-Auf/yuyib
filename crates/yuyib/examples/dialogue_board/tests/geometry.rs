@@ -15,11 +15,11 @@ fn check_controls(e: &Editor) {
         let id = widget.get();
         let region = match id {
             _ if widget == CANVAS => areas.graph,
-            10..=16 => Rect {
+            11..=16 => Rect {
                 origin: Point::new(0, 0),
                 size: Size::new(size.width, areas.graph.origin.y.try_into().unwrap()),
             },
-            40..=43 => areas.tools,
+            10 | 40..=43 => areas.tools,
             20..=27 | 30..=33 | 70 | 71 | 83 | 100..=131 | 200..=231 => areas.detail,
             _ => continue,
         };
