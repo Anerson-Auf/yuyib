@@ -2,9 +2,9 @@ use std::cell::{Cell, RefCell};
 
 use super::{EMPTY, WALL, paint, selected};
 use crate::{
-    TileCollision2d, TileNavGrid2d,
+    TileCollision2d, TileNavError2d, TileNavGrid2d,
     TileNavOutcome2d::{BudgetExhausted, Found, Unreachable},
-    TileNavSearch2d, TileNavStats2d, TileNavUpdateError2d,
+    TileNavSearch2d, TileNavStats2d,
 };
 
 fn grid(size: [u32; 2], mask: Vec<bool>) -> TileNavGrid2d {
@@ -20,7 +20,7 @@ fn start_validation_precedes_budget_and_target_checks() {
     for outside in [[3, 0], [0, 1], [u32::MAX; 2]] {
         assert_eq!(
             nav.find_nearest_where(outside, 0, never, never),
-            Err(TileNavUpdateError2d::OutOfBounds)
+            Err(TileNavError2d::OutOfBounds)
         );
     }
     let rejected = TileNavSearch2d {

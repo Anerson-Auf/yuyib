@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use super::{
     Route, Routes, TileNavGrid2d, TileNavOutcome2d, TileNavSearch2d, TileNavStats2d, reconstruct,
 };
-use crate::TileNavUpdateError2d;
+use crate::TileNavError2d;
 
 impl TileNavGrid2d {
     /// Кратчайший путь от `start` до первой достижимой клетки, подходящей
@@ -22,7 +22,7 @@ impl TileNavGrid2d {
     ///
     /// # Errors
     ///
-    /// [`TileNavUpdateError2d::OutOfBounds`] при старте вне сетки, до вызова предикатов.
+    /// [`TileNavError2d::OutOfBounds`] при старте вне сетки, до вызова предикатов.
     ///
     /// # Examples
     ///
@@ -46,10 +46,10 @@ impl TileNavGrid2d {
         max_nodes: usize,
         allowed: impl Fn([u32; 2]) -> bool,
         target: impl Fn([u32; 2]) -> bool,
-    ) -> Result<TileNavSearch2d, TileNavUpdateError2d> {
+    ) -> Result<TileNavSearch2d, TileNavError2d> {
         use TileNavOutcome2d::{BudgetExhausted, Found, Unreachable};
 
-        let first = self.index(start).ok_or(TileNavUpdateError2d::OutOfBounds)?;
+        let first = self.index(start).ok_or(TileNavError2d::OutOfBounds)?;
         let empty = |outcome| TileNavSearch2d {
             outcome,
             stats: TileNavStats2d::default(),
@@ -97,7 +97,7 @@ impl TileNavGrid2d {
                 let Some(index) = self.index(next) else {
                     continue;
                 };
-                if routes.improve::<TileNavUpdateError2d>(index, step, || {
+                if routes.improve::<TileNavError2d>(index, step, || {
                     Ok(self.open(index) && allowed(next))
                 })? {
                     queue.push_back(next);
