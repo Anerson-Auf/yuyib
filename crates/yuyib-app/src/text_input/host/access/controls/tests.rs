@@ -3,7 +3,7 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 use yuyib_input::{UiDpiPolicy, WinitUiAdapter, WinitUiUpdate};
 use yuyib_platform::winit::{
     dpi::PhysicalPosition,
-    event::{DeviceId, ElementState, MouseScrollDelta, TouchPhase, WindowEvent},
+    event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     keyboard::KeyCode,
 };
 use yuyib_ui::{
@@ -639,6 +639,64 @@ fn native_and_assistive_input_use_the_same_action_map_and_preserve_focus() {
     assert_eq!(calls.get(), 2);
 }
 
+fn flush_primary(ui: &mut ApplicationUi, state: ElementState) {
+    assert!(ui.handle_window_event(&WindowEvent::MouseInput {
+        device_id: DeviceId::dummy(),
+        state,
+        button: MouseButton::Left,
+    }));
+    assert!(!ui.update_input(VIEWPORT.size, Duration::ZERO).unwrap());
+    assert_eq!(ui.input.as_ref().unwrap().adapter.pending_len(), 0);
+}
+
+#[test]
+fn pointer_capture_rejects_uia_until_a_single_native_click() {
+    let calls = Rc::new(Cell::new(0));
+    let seen = calls.clone();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEWPORT.size, move |cmd, _, _| {
+        if let Some(id) = cmd {
+            assert_eq!(id, BUTTON);
+            seen.set(seen.get() + 1);
+        }
+        Ok(column(WidgetId::new(0))
+            .child(button(BUTTON, "Слой", BUTTON).with_constraints(row()))
+            .child(button(CHECK, "Сетка", CHECK).with_constraints(row())))
+    })
+    .unwrap();
+    let mut bridge = Controls::default();
+    assert!(ui.handle_window_event(&WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(12., 8.),
+    }));
+    flush_primary(&mut ui, ElementState::Pressed);
+    // Publish the new pointer focus so a stale snapshot cannot mask capture.
+    snapshot(&mut bridge, &mut ui, VIEWPORT);
+    let down = ui.input_state().unwrap().clone();
+    assert_eq!(down.pressed(), Some(BUTTON));
+    assert_eq!(down.focused(), Some(BUTTON));
+    let invoke = request(&bridge, BUTTON, Action::Click);
+    let focus = request(&bridge, CHECK, Action::Focus);
+    for event in [&invoke, &focus] {
+        assert!(matches!(
+            bridge.dispatch(&mut ui, VIEWPORT.size, event, false, true),
+            Err(ApplicationUiError::TextAccess(WindowsTextError::Control(
+                UiAccessError::InputPending
+            )))
+        ));
+        assert_eq!(ui.input_state(), Some(&down));
+        assert_eq!(calls.get(), 0);
+    }
+    flush_primary(&mut ui, ElementState::Released);
+    assert_eq!(ui.input_state().unwrap().pressed(), None);
+    assert_eq!(calls.get(), 1);
+    snapshot(&mut bridge, &mut ui, VIEWPORT);
+    bridge
+        .dispatch(&mut ui, VIEWPORT.size, &focus, false, true)
+        .unwrap();
+    assert_eq!(ui.input_state().unwrap().focused(), Some(CHECK));
+    assert_eq!(calls.get(), 1);
+}
+
 #[test]
 fn one_native_frame_uses_one_action_map_even_if_the_first_action_removes_a_control() {
     let (tree, actions) = column(WidgetId::new(0))
@@ -875,6 +933,52 @@ fn rows(state: &mut UiInputState) -> UiTree {
         .build()
         .unwrap()
         .0
+}
+
+#[test]
+fn pointer_capture_on_scroll_thumb_preserves_the_editor_during_uia_requests() {
+    use crate::text_input::{
+        host::{Field, Single, TextSurface},
+        tests::bounds,
+    };
+    use std::cell::RefCell;
+    use yuyib_ui_text::TextEditor;
+    let field = Rc::new(RefCell::new(Field {
+        input: input("Слой", Default::default(), Default::default()),
+        failure: None,
+    }));
+    let responses = Cell::new(0);
+    let mut surface = Single {
+        field: field.clone(),
+        bounds: |_: Size| bounds(),
+        on_response: |_: &TextEditor, _| responses.set(responses.get() + 1),
+    };
+    let mut ui = app(rows(&mut UiInputState::default()));
+    assert!(ui.handle_window_event(&WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(318., 4.),
+    }));
+    flush_primary(&mut ui, ElementState::Pressed);
+    let mut bridge = Controls::default();
+    let mut window = surface.snapshot("Имя", VIEWPORT).unwrap();
+    bridge.append(&mut ui, VIEWPORT, &mut window).unwrap();
+    let down = ui.input_state().unwrap().clone();
+    assert_eq!(down.pressed(), None);
+    assert_eq!(down.scroll_dragging(), Some(WidgetId::new(7)));
+    for action in [Action::Focus, Action::Click] {
+        let event = request(&bridge, list().row_id("0"), action);
+        assert!(matches!(
+            bridge.apply(&mut ui, &mut surface, VIEWPORT.size, &event, false, true),
+            Err(ApplicationUiError::TextAccess(WindowsTextError::Control(
+                UiAccessError::InputPending
+            )))
+        ));
+        assert_eq!(responses.get(), 0);
+        assert!(field.borrow().input.editor().is_focused());
+        assert_eq!(ui.input_state(), Some(&down));
+    }
+    flush_primary(&mut ui, ElementState::Released);
+    assert_eq!(ui.input_state().unwrap().scroll_dragging(), None);
 }
 
 #[test]

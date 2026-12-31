@@ -313,7 +313,12 @@ impl Controls {
             .logical_size(size)
             .map_err(|_| UiAccessError::LogicalCoordinates)?;
         let input = ui.input.as_mut().ok_or(UiAccessError::MissingInput)?;
-        if input.adapter.pending_len() != 0 || input.pending_error.is_some() {
+        // A flushed press still owns the gesture until release or cancellation.
+        if input.adapter.pending_len() != 0
+            || input.pending_error.is_some()
+            || input.state.pressed().is_some()
+            || input.state.scroll_dragging().is_some()
+        {
             return Err(UiAccessError::InputPending.into());
         }
         let (cached_size, scroll, layout) = ui
