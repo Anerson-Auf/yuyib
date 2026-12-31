@@ -29,6 +29,7 @@ mod level_nav;
 mod location_stack;
 mod map_camera;
 mod playable_loop;
+mod tile_route;
 
 #[cfg(feature = "character-2d")]
 mod platformer_playable;
@@ -46,6 +47,10 @@ pub use location_stack::{
 };
 pub use map_camera::MapCamera2d;
 pub use playable_loop::{PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d};
+pub use tile_route::{
+    TileRoute2d, TileRouteConfig2d, TileRouteError2d, TileRouteOutcome2d, TileRoutePlan2d,
+    TileRouteUpdate2d,
+};
 
 #[cfg(feature = "character-2d")]
 pub use platformer_playable::{

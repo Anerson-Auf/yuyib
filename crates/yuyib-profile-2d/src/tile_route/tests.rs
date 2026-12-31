@@ -1,0 +1,175 @@
+use super::*;
+use TileRouteOutcome2d::{BudgetExhausted, Ready, Unreachable};
+use yuyib_game_2d::{TileCollision2d, TileFog2d, TileVision2d};
+
+fn grid(size: [u32; 2]) -> TileNavGrid2d {
+    let c = TileCollision2d::new(size, vec![false; (size[0] * size[1]) as usize]).unwrap();
+    TileNavGrid2d::from_collision(size, &c).unwrap()
+}
+
+fn config() -> TileRouteConfig2d {
+    TileRouteConfig2d {
+        step: Duration::from_millis(100),
+        ..Default::default()
+    }
+}
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+#[test]
+fn continuous_retarget_and_cancel_do_not_skip_triggers() {
+    let nav = grid([8, 3]);
+    let mut r = TileRoute2d::new(&nav, [0, 1], config()).unwrap();
+    assert_eq!(r.move_to(&nav, [6, 1]).unwrap().outcome, Ready(6));
+    assert!(r.advance(&nav, ms(50)).unwrap().entered.is_empty());
+    assert_eq!(r.position(), [1.0, 1.5]);
+    assert_eq!(r.move_to(&nav, [1, 0]).unwrap().outcome, Ready(2));
+    assert_eq!(r.position(), [1.0, 1.5]);
+    assert_eq!(r.remaining().collect::<Vec<_>>(), [[1, 1], [1, 0]]);
+    let frame = r.advance(&nav, ms(150)).unwrap();
+    assert_eq!(frame.entered, [[1, 1], [1, 0]]);
+    assert!(frame.arrived);
+    assert_eq!(r.position(), [1.5, 0.5]);
+    assert_eq!(r.destination(), None);
+    assert_eq!(
+        r.advance(&nav, ms(600)).unwrap(),
+        TileRouteUpdate2d::default()
+    );
+    assert_eq!(r.move_to(&nav, [1, 0]).unwrap().outcome, Ready(0));
+    r.move_to(&nav, [6, 0]).unwrap();
+    r.advance(&nav, ms(180)).unwrap();
+    r.cancel();
+    assert_eq!(r.position(), [2.5, 0.5]);
+    assert_eq!(r.remaining().len(), 0);
+}
+
+#[test]
+fn bounded_catch_up_matches_small_updates_and_loses_no_substep_time() {
+    let nav = grid([12, 1]);
+    let mut slow = TileRoute2d::new(&nav, [0, 0], config()).unwrap();
+    slow.move_to(&nav, [11, 0]).unwrap();
+    slow.advance(&nav, ms(30)).unwrap();
+    let mut fast = slow.clone();
+    let a = slow.advance(&nav, ms(833)).unwrap();
+    assert_eq!(a.entered.len(), 4);
+    assert_eq!(a.dropped, ms(433));
+    let mut entered = Vec::new();
+    for dt in [123, 5, 205, 67] {
+        entered.extend(fast.advance(&nav, ms(dt)).unwrap().entered);
+    }
+    assert_eq!(a.entered, entered);
+    assert_eq!(slow.position(), fast.position());
+    assert_eq!(slow.advance(&nav, ms(70)).unwrap().entered, [[5, 0]]);
+}
+
+#[test]
+fn disappearing_passage_reroutes_once_or_stops_outside_the_blocker() {
+    let mut nav = grid([5, 3]);
+    let mut r = TileRoute2d::new(&nav, [0, 1], config()).unwrap();
+    r.move_to(&nav, [4, 1]).unwrap();
+    nav.set_obstacle(1, [2, 1]).unwrap();
+    let frame = r.advance(&nav, ms(250)).unwrap();
+    assert_eq!(frame.replan.unwrap().outcome, Ready(5));
+    assert_eq!(frame.entered[0], [1, 1]);
+    assert_ne!(frame.entered[1], [2, 1]);
+    assert_eq!(r.remaining().len(), 4);
+    assert_eq!(r.destination(), Some([4, 1]));
+    let blocked = r.remaining().next().unwrap();
+    nav.set_obstacle(2, blocked).unwrap();
+    for y in 0..3 {
+        nav.set_obstacle(10 + u64::from(y), [2, y]).unwrap();
+    }
+    let stopped = r.advance(&nav, Duration::ZERO).unwrap();
+    assert_eq!(stopped.replan.unwrap().outcome, Unreachable);
+    assert!(!stopped.arrived);
+    assert_eq!(r.cell(), frame.entered[1]);
+    assert_eq!(r.destination(), None);
+    assert!(r.advance(&nav, ms(200)).unwrap().replan.is_none());
+}
+
+#[test]
+fn restricted_paths_follow_exploration_and_respect_per_agent_rules() {
+    let nav = grid([5, 3]);
+    let mut f = TileFog2d::new(nav.grid(), Default::default()).unwrap();
+    let cells = [[0, 1], [0, 2], [1, 2], [2, 2], [3, 2], [4, 2], [4, 1]];
+    let guards = cells.map(|cell| TileVision2d { cell, radius: 0 });
+    f.update(&nav, &guards).unwrap();
+    let mut r = TileRoute2d::new(&nav, [0, 1], config()).unwrap();
+    let known = |cell| f.is_explored(cell);
+    assert_eq!(
+        r.move_to_where(&nav, [2, 1], known).unwrap().outcome,
+        Unreachable
+    );
+    assert_eq!(
+        r.move_to_where(&nav, [4, 1], known).unwrap().outcome,
+        Ready(6)
+    );
+    assert_eq!(r.remaining().collect::<Vec<_>>(), cells[1..]);
+    assert_eq!(nav.find_path([0, 1], [4, 1]).unwrap().len(), 5);
+    let frame = r.advance_where(&nav, ms(400), known).unwrap();
+    assert_eq!(frame.entered, cells[1..5]);
+    let frame = r
+        .advance_where(&nav, ms(200), |cell| known(cell) && cell != [4, 2])
+        .unwrap();
+    assert_eq!(frame.replan.unwrap().outcome, Unreachable);
+    assert!(frame.entered.is_empty());
+}
+
+#[test]
+fn rejected_click_keeps_existing_goal_and_progress() {
+    let mut nav = grid([8, 2]);
+    nav.set_obstacle(1, [1, 1]).unwrap();
+    let mut r = TileRoute2d::new(
+        &nav,
+        [0, 0],
+        TileRouteConfig2d {
+            max_nodes: 3,
+            ..config()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.move_to(&nav, [2, 0]).unwrap().outcome, Ready(2));
+    r.advance(&nav, ms(40)).unwrap();
+    let pos = r.position();
+    assert_eq!(r.move_to(&nav, [1, 1]).unwrap().outcome, Unreachable);
+    let plan = r.move_to(&nav, [7, 0]).unwrap();
+    assert_eq!(plan.outcome, BudgetExhausted);
+    assert_eq!(plan.stats.processed, 3);
+    assert_eq!(r.move_to(&nav, [8, 0]), Err(TileRouteError2d::Outside));
+    assert_eq!(
+        r.advance(&grid([7, 2]), ms(210)),
+        Err(TileRouteError2d::WrongGrid)
+    );
+    assert_eq!(r.position(), pos);
+    assert_eq!(r.destination(), Some([2, 0]));
+    assert!(r.advance(&nav, ms(160)).unwrap().arrived);
+}
+
+#[test]
+fn zero_cost_and_invalid_spawn_are_rejected() {
+    let mut nav = grid([3, 3]);
+    for cfg in [
+        TileRouteConfig2d {
+            step: Duration::ZERO,
+            ..config()
+        },
+        TileRouteConfig2d {
+            max_steps: 0,
+            ..config()
+        },
+    ] {
+        assert!(matches!(
+            TileRoute2d::new(&nav, [0, 0], cfg),
+            Err(TileRouteError2d::InvalidTiming)
+        ));
+    }
+    nav.set_obstacle(1, [1, 1]).unwrap();
+    for at in [[1, 1], [0, 3]] {
+        assert!(matches!(
+            TileRoute2d::new(&nav, at, config()),
+            Err(TileRouteError2d::InvalidStart)
+        ));
+    }
+}

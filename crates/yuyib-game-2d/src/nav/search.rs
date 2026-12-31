@@ -123,15 +123,36 @@ impl TileNavGrid2d {
         goal: [u32; 2],
         max_nodes: usize,
     ) -> Result<TileNavSearch2d, TileNavError2d> {
+        self.find_path_where(start, goal, max_nodes, |_| true)
+    }
+
+    /// Applies a per-query movement rule in addition to the grid's walls
+    /// and temporary obstacles. The rule covers both endpoints and must be
+    /// stable during the search. For example, use it to keep a route on
+    /// explored tiles without cloning the map or modifying other agents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TileNavError2d::OutOfBounds`] before invoking the predicate
+    /// when either endpoint is outside the grid.
+    pub fn find_path_where(
+        &self,
+        start: [u32; 2],
+        goal: [u32; 2],
+        max_nodes: usize,
+        allowed: impl Fn([u32; 2]) -> bool,
+    ) -> Result<TileNavSearch2d, TileNavError2d> {
         let first = self.index(start).ok_or(TileNavError2d::OutOfBounds)?;
         let last = self.index(goal).ok_or(TileNavError2d::OutOfBounds)?;
-        if !self.open(first) || !self.open(last) {
+        if !self.open(first) || !self.open(last) || !allowed(start) || !allowed(goal) {
             return Ok(TileNavSearch2d {
                 outcome: TileNavOutcome2d::Unreachable,
                 stats: TileNavStats2d::default(),
             });
         }
-        self.search::<false, _>(first, last, max_nodes, |_, _, index| Ok(self.open(index)))
+        self.search::<false, _>(first, last, max_nodes, |_, cell, index| {
+            Ok(self.open(index) && allowed(cell))
+        })
     }
 
     // Оба конца уже проверены вызывающим кодом. Для обычного поиска сохраняем

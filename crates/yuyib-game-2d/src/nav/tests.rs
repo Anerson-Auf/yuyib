@@ -45,6 +45,35 @@ fn paint(levels: &mut TileLevels2d, cell: [u32; 2], stamp: TileStamp2d) -> TileC
 }
 
 #[test]
+fn per_query_filter_covers_endpoints_and_leaves_the_grid_untouched() {
+    let c = TileCollision2d::new([3, 2], vec![false; 6]).unwrap();
+    let grid = TileNavGrid2d::from_collision([3, 2], &c).unwrap();
+    let start = [0, 0];
+    let end = [2, 0];
+    for deny in [start, end] {
+        let result = grid
+            .find_path_where(start, end, 6, |cell| cell != deny)
+            .unwrap();
+        assert_eq!(result.outcome, TileNavOutcome2d::Unreachable);
+        assert_eq!(result.stats.processed, 0);
+    }
+    let detour = |cell| cell != [1, 0];
+    assert_eq!(
+        grid.find_path_where(start, end, 4, detour).unwrap().outcome,
+        TileNavOutcome2d::BudgetExhausted
+    );
+    assert_eq!(
+        grid.find_path_where(start, end, 5, detour).unwrap().outcome,
+        TileNavOutcome2d::Found(vec![start, [0, 1], [1, 1], [2, 1], end])
+    );
+    assert_eq!(grid.find_path(start, end).unwrap(), [start, [1, 0], end]);
+    assert_eq!(
+        grid.find_path_where(start, [3, 0], 5, |_| panic!("validate first")),
+        Err(TileNavError2d::OutOfBounds)
+    );
+}
+
+#[test]
 fn finds_path_around_wall() {
     // 3x3 with center solid
     let solid = vec![
