@@ -189,22 +189,63 @@ impl SliderWheel {
     /// and ineligible targets clear the remainder and return `false`.
     #[must_use]
     pub fn apply(&mut self, slider: &mut Slider, state: &UiInputState, lines: f64) -> bool {
+        if !slider.enabled() || slider.dragging() {
+            self.clear();
+            return false;
+        }
+        let Some(value) = self.value_for(slider.id, slider.range, state, lines) else {
+            return false;
+        };
+        slider.set_value(value);
+        true
+    }
+
+    /// Resolve wheel input against a mounted [range](Widget::slider_range)
+    /// without changing the model. One positive vertical line adds one step.
+    /// The host checks visibility, enabled state and handler ownership first.
+    /// Call [`Self::clear`] if the target becomes ineligible between events.
+    ///
+    /// `None` lets the parent scroll. A focused, hovered target without pointer
+    /// or scrollbar capture consumes finite nonzero input. `Some(current)` means
+    /// a partial step or a limit. Dispatch only changed values, then read the
+    /// owner's published range before the next event. A different ID, value,
+    /// maximum or direction discards the previous fraction.
+    ///
+    /// ```
+    /// use yuyib_ui::{UiBehaviorRegistry, UiInputState, UiSliderRange, WidgetId, components::SliderWheel};
+    /// # fn on_wheel(wheel: &mut SliderWheel, id: WidgetId, range: UiSliderRange,
+    /// #             state: &UiInputState, lines: f64, registry: &mut UiBehaviorRegistry,
+    /// #             refresh: impl FnOnce()) -> bool {
+    /// let Some(value) = wheel.value_for(id, range, state, lines) else {
+    ///     return false;
+    /// };
+    /// if value != range.value() && registry.dispatch_slider_value(id, range, value) {
+    ///     refresh();
+    /// }
+    /// true
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn value_for(
+        &mut self,
+        id: WidgetId,
+        range: UiSliderRange,
+        state: &UiInputState,
+        lines: f64,
+    ) -> Option<u32> {
         if !lines.is_finite()
             || lines == 0.0
-            || !slider.enabled()
-            || slider.dragging()
-            || state.focused() != Some(slider.id)
-            || state.hovered() != Some(slider.id)
+            || state.focused() != Some(id)
+            || state.hovered() != Some(id)
             || state.pressed().is_some()
             || state.scroll_dragging().is_some()
         {
             self.clear();
-            return false;
+            return None;
         }
 
         let up = lines > 0.0;
-        if self.source != Some((slider.id, slider.range)) || self.remainder.is_sign_positive() != up
-        {
+        if self.source != Some((id, range)) || self.remainder.is_sign_positive() != up {
             self.clear();
         }
         // Compensate for rounding so ten successive tenths reach a full line.
@@ -217,15 +258,15 @@ impl SliderWheel {
         // u32::MAX, enough to cross even the widest range in one operation.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let distance = total.abs() as u32;
-        let value = slider.range.shifted(up, distance);
-        slider.set_value(value);
-        let limit = if up { slider.steps() } else { 0 };
+        let value = range.shifted(up, distance);
+        let limit = if up { range.steps() } else { 0 };
         if value == limit || self.remainder == 0.0 {
             self.clear();
         } else {
-            self.source = Some((slider.id, slider.range));
+            // Carry the fraction only if the owner publishes the requested value.
+            self.source = Some((id, UiSliderRange { value, ..range }));
         }
-        true
+        Some(value)
     }
 }
 
