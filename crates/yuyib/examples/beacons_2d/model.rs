@@ -3,8 +3,8 @@
 use std::time::Duration;
 use yuyib::{
     prelude::{
-        DaylightClock2d, MapCamera2d, Minimap, MinimapAction, Slider, SliderWheel, TileCollision2d,
-        TileFog2d, TileFogLimits2d, TileNavGrid2d, TileRoute2d, TileRouteConfig2d,
+        DaylightClock2d, FogFade2d, MapCamera2d, Minimap, MinimapAction, Slider, SliderWheel,
+        TileCollision2d, TileFog2d, TileFogLimits2d, TileNavGrid2d, TileRoute2d, TileRouteConfig2d,
         TileRouteOutcome2d, TileVisibility2d, TileVision2d, WorldBounds2d,
     },
     render::RenderViewport,
@@ -23,6 +23,8 @@ mod checkpoint;
 mod preview;
 #[path = "model/sky.rs"]
 mod sky;
+#[path = "model/visibility.rs"]
+mod visibility;
 pub use checkpoint::MAX_SLOT_BYTES;
 
 pub const MAP: WidgetId = WidgetId::new(10);
@@ -83,6 +85,7 @@ impl Status {
 pub struct Game {
     pub tiles: Vec<Tile>,
     pub fog: TileFog2d,
+    pub fade: FogFade2d,
     pub route: TileRoute2d,
     pub camera: MapCamera2d,
     pub map: Minimap,
@@ -151,6 +154,8 @@ impl Game {
             chart_edits: Vec::new(),
             route,
             fog,
+            fade: FogFade2d::new(Duration::from_millis(160), 512)
+                .expect("short visibility transition"),
             map,
             daylight,
             wheel: SliderWheel::default(),
@@ -177,51 +182,6 @@ impl Game {
         };
         game.reveal(START)?;
         Ok(game)
-    }
-
-    fn publish_chart(&self) -> Result<()> {
-        let pixels: Vec<_> = cells().flat_map(|cell| self.pixel(cell)).collect();
-        self.images
-            .insert_rgba8(CHART, Size::new(GRID[0], GRID[1]), &pixels)?;
-        Ok(())
-    }
-
-    fn reveal(&mut self, cell: Cell) -> Result<()> {
-        let mut sources = [TileVision2d { cell, radius: 10 }; 4];
-        let mut count = 1;
-        for (lit, cell) in self.status.lit.into_iter().zip(LIGHTS) {
-            if lit {
-                sources[count] = TileVision2d { cell, radius: 6 };
-                count += 1;
-            }
-        }
-        self.fog
-            .update_with(&sources[..count], |p| self.tiles[index(p)].opaque())?;
-        Ok(())
-    }
-
-    pub(super) fn pixel(&self, cell: Cell) -> [u8; 4] {
-        let visibility = self.fog.visibility(cell);
-        let [r, g, b]: [u8; 3] = match self.tiles[index(cell)] {
-            Tile::Sea => [29, 100, 129],
-            Tile::Pine => [26, 72, 75],
-            Tile::Rock => [85, 111, 121],
-            Tile::Grass => [72, 154, 119],
-            Tile::Trail => [211, 170, 104],
-            Tile::Bridge => [241, 150, 73],
-        };
-        match visibility {
-            Some(TileVisibility2d::Visible) => [r, g, b, 255],
-            Some(TileVisibility2d::Explored) => [r / 2, g / 2 + 8, b / 2 + 20, 255],
-            _ => [13, 29, 47, 255],
-        }
-    }
-
-    fn collect_chart_changes(&mut self) {
-        for (cell, _) in self.fog.changes() {
-            let at = Point::new(cell[0] as i32, cell[1] as i32);
-            self.chart_edits.push((at, self.pixel(cell)));
-        }
     }
 
     pub fn resize(&mut self, view: RenderViewport) {
@@ -412,12 +372,20 @@ impl Game {
 
     pub fn tick(&mut self, delta: Duration) -> Result<()> {
         // Never charge a new route (or a resumed one) for idle window time.
-        if std::mem::take(&mut self.fresh) || !self.moving() {
+        if std::mem::take(&mut self.fresh) || self.status.paused {
+            return Ok(());
+        }
+        if !self.moving() {
+            if self.fade.is_active() {
+                self.advance_transitions(delta);
+                self.flush_chart()?;
+            }
             return Ok(());
         }
         // Predict the stopping cell without applying a later beacon's
         // vision to earlier steps of the same frame.
         let mut preview = self.status;
+        let mut to_next = STEP - self.route.segment_elapsed();
         let frame = self.route.advance_until(
             &self.nav,
             delta,
@@ -431,18 +399,24 @@ impl Game {
         self.time = self.time.saturating_add(travelled);
         self.travel_time(travelled);
         let previous_lights = self.status.lit;
-        self.chart_edits.clear();
+        // Account for each crossing at its exact time, even in a long frame.
+        // The last fade may finish after arrival, without running the clock.
+        let mut left = if frame.arrived || preview.won() {
+            delta
+        } else {
+            travelled
+        };
         for cell in frame.entered {
+            self.advance_transitions(to_next);
+            left = left.saturating_sub(to_next);
+            to_next = STEP;
             self.steps = self.steps.saturating_add(1);
             self.status.visit(cell);
             self.reveal(cell)?;
             self.collect_chart_changes();
         }
-        // Keep every intermediate discovery. Multiple simulation steps
-        // still publish only one image revision for the frame.
-        if !self.chart_edits.is_empty() {
-            self.images.patch_pixels_rgba8(CHART, &self.chart_edits)?;
-        }
+        self.advance_transitions(left);
+        self.flush_chart()?;
         self.track();
         if self.status.won() {
             self.status.message = "Все маяки горят!";

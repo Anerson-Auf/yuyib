@@ -24,7 +24,12 @@ impl IslandLight {
     // False skips both the shader and the split sprite run at full daylight.
     pub(super) fn update(&mut self, game: &Game) -> bool {
         let sample = self.cycle.sample(game.sky_time());
-        self.ambient = sample.ambient;
+        // Even in remembered terrain, keep the coast and the path legible
+        // by moonlight. Only the terrain receives this small blue fill.
+        self.ambient = std::array::from_fn(|i| {
+            let channel = sample.ambient[i];
+            channel + (1. - channel) * [0.12, 0.16, 0.19][i] * sample.intensity
+        });
         self.lights.clear();
         self.cones.clear();
         self.walls.clear();

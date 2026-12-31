@@ -118,18 +118,20 @@ impl World {
                 .with_position(at)
                 .with_size(size)
         };
-        let tint = |p| {
-            if game.fog.visibility(p) == Some(TileVisibility2d::Visible) {
-                [1.; 4]
-            } else {
-                [0.46, 0.55, 0.73, 1.]
-            }
+        let tint = |light: f32| {
+            [
+                0.46 + light * 0.54,
+                0.55 + light * 0.45,
+                0.73 + light * 0.27,
+                1.,
+            ]
         };
         for p in visible() {
             if game.fog.is_explored(p) {
                 let raised = p == DRAWBRIDGE && game.status.raised;
                 let tile = if raised { art::RAISED } else { ground(game, p) };
-                let color = if raised { [1.; 4] } else { tint(p) };
+                let light = game.visibility_amount(p);
+                let color = if raised { [1.; 4] } else { tint(light) };
                 self.draws
                     .push(sprite(tile, center(p), [1.; 2]).with_tint(color));
                 // Soften the chart edge only on already known land. Never
@@ -138,7 +140,13 @@ impl World {
                     let next = [p[0].wrapping_add_signed(dx), p[1].wrapping_add_signed(dy)];
                     let alpha = match game.fog.visibility(next) {
                         Some(TileVisibility2d::Unknown) => 1.,
-                        Some(TileVisibility2d::Explored) if color[0] == 1. && !raised => 0.44,
+                        Some(state) if !raised && light > 0. => {
+                            let shade = light - game.fade.amount(next, state);
+                            if shade <= 0. {
+                                continue;
+                            }
+                            0.44 * shade
+                        }
                         _ => continue,
                     };
                     self.draws.push(
@@ -161,8 +169,9 @@ impl World {
             };
             self.draws
                 .push(sprite(art::SHADOW, [x + 0.12, y + 0.14], [1.32, 0.58]));
-            self.draws
-                .push(sprite(key, [x, y + offset], [size; 2]).with_tint(tint(p)));
+            self.draws.push(
+                sprite(key, [x, y + offset], [size; 2]).with_tint(tint(game.visibility_amount(p))),
+            );
         }
         let terrain_end = self.draws.len();
         for p in game.route.remaining() {

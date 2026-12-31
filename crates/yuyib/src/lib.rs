@@ -169,7 +169,7 @@ pub mod prelude {
     pub use crate::profile_2d::{
         CameraCut2d, CameraDirector2d, CameraFollow2d, CameraFollowRuntime2d, CameraShake2d,
         DaylightClock2d, DaylightCycle2d, DaylightError2d, DaylightKey2d, DaylightSample2d,
-        Game2dProfile, Game2dProfileError, LevelCell2d, LevelFlow2d, LevelFlowUpdate2d, LevelNav2d,
+        FogFade2d, Game2dProfile, Game2dProfileError, LevelCell2d, LevelFlow2d, LevelFlowUpdate2d, LevelNav2d,
         LevelNavError2d, LocationFrame2d, LocationPortal2d, LocationPortalAction2d,
         LocationStack2d, LocationStackError2d, MapCamera2d, PlayableLoop2d, PlayableLoopDesc2d,
         PlayableLoopError2d, TileRoute2d, TileRouteConfig2d, TileRouteError2d, TileRouteOutcome2d,

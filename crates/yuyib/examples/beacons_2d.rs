@@ -234,7 +234,11 @@ impl Demo {
         if (!self.focused || self.occluded) && game.moving() {
             game.command(Command::Pause);
         }
-        game.tick(delta)?;
+        game.tick(if self.focused && !self.occluded {
+            delta
+        } else {
+            Duration::ZERO
+        })?;
         #[cfg(feature = "gamepad-2d")]
         if self.pad_route != game.status.target {
             self.pad_route = None;
@@ -320,7 +324,9 @@ impl ApplicationUiLayer for Demo {
             .map_err(ApplicationError::UiLayer)?;
         // Inspect the destination *after* input. A button or an assistive
         // action can start motion while an on-demand window was asleep.
-        Ok(self.game.borrow().moving())
+        let game = self.game.borrow();
+        Ok(game.moving()
+            || (self.focused && !self.occluded && !game.status.paused && game.fade.is_active()))
     }
 
     fn draw_ui(
