@@ -2,7 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     error::Error,
     ops::ControlFlow,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
@@ -13,7 +13,7 @@ use yuyib_app::{
 };
 use yuyib_platform::{WindowConfig, winit};
 use yuyib_render::ClearColor;
-use yuyib_ui_text::{FontSet, FontSource, TextEditLimits, TextEditor, TextLimits};
+use yuyib_ui_text::{FontSet, FontSource, TextEditLimits, TextEditor, TextError, TextLimits};
 
 use super::{
     model::Layers,
@@ -26,7 +26,10 @@ mod transport;
 pub const BACKGROUND: ClearColor = ClearColor::linear(0.005, 0.008, 0.014, 1.0);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-pub fn build(layers: Rc<RefCell<Layers>>) -> Result<(ApplicationUi, NativeTextInput)> {
+pub fn build(
+    layers: Rc<RefCell<Layers>>,
+    fallback: Option<&Path>,
+) -> Result<(ApplicationUi, NativeTextInput)> {
     let dir = PathBuf::from(std::env::var_os("WINDIR").ok_or("WINDIR")?).join("Fonts");
     let face = FontSource::file(dir.join("segoeui.ttf"));
     let fonts = FontSet::new(
@@ -44,9 +47,18 @@ pub fn build(layers: Rc<RefCell<Layers>>) -> Result<(ApplicationUi, NativeTextIn
         },
     )?;
     editor.set_focused(true);
+    // Keep an optional, potentially large collection local to the editor.
+    // The panel has a fixed vocabulary and its own smaller glyph atlas.
+    let search_font = match fallback {
+        Some(path) => FontSource::Set(FontSet::new(
+            [face, FontSource::file(path)],
+            TextLimits::default().max_font_bytes,
+        )?),
+        None => face,
+    };
     let search = NativeTextInput::new(
         editor,
-        NativeUiTextConfig::new(face).with_metrics(15.0, 20.0),
+        NativeUiTextConfig::new(search_font).with_metrics(15.0, 20.0),
         panel::search(SIZE),
     )?;
     Ok((ui, search))
@@ -55,6 +67,9 @@ pub fn build(layers: Rc<RefCell<Layers>>) -> Result<(ApplicationUi, NativeTextIn
 pub fn update(layers: &mut Layers, editor: &TextEditor, response: TextInputResponse) -> bool {
     let notice = match response {
         TextInputResponse::Rejected(_) => Some("Сократите запрос"),
+        TextInputResponse::LayoutRejected(TextError::MissingGlyph { .. }) => {
+            Some("Нет знака в шрифте")
+        }
         TextInputResponse::LayoutRejected(_) => Some("Измените запрос"),
         TextInputResponse::ClipboardRejected(_) => Some("Буфер недоступен"),
         _ => None,
@@ -62,9 +77,9 @@ pub fn update(layers: &mut Layers, editor: &TextEditor, response: TextInputRespo
     layers.edit(editor.text(), editor.display_text().is_empty(), notice)
 }
 
-pub fn run(probe: bool) -> Result<()> {
+pub fn run(probe: bool, fallback: Option<&Path>) -> Result<()> {
     let layers = Rc::new(RefCell::new(Layers::new()?));
-    let (ui, search) = build(layers.clone())?;
+    let (ui, search) = build(layers.clone(), fallback)?;
     let refresh = ui.component_refresh().ok_or("Missing component layer")?;
     let mut group = NativeTextGroup::new();
     #[cfg(feature = "windows-clipboard")]

@@ -489,7 +489,7 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
 | Возможность | Воспроизводимая проверка | Что ещё проверить |
 | --- | --- | --- |
 | [Компоненты](../site/src/guides/native-components.md) | `native_components_window` для вкладок и меню, `native_layers` для поиска, сортировки и изменения размера | Проход по полю, фильтрам и списку с диктором |
-| [Ввод текста](../site/src/guides/native-text-layout.md) | `native_text_input --headless` для графем и выделения, `native_ui_access --ime` для программной композиции и блокировки команд | Кандидаты, подтверждение и отмена в системной IME |
+| [Ввод текста](../site/src/guides/native-text-layout.md) | `native_text_input --headless` для графем и выделения, `native_ui_access --ime` для блокировки команд, [проверка глифов IME](../site/src/guides/native-components.md#поиск-с-ime) в `native_layers` | Кандидаты, подтверждение и отмена в системной IME |
 | Доступность списка | В скрытом окне `native_ui_access` проверяет номер строки, общее число строк и активацию по ключу. `native_layers --probe` меняет запрос через UI Automation | Озвучивание текущей строки, её номера и состояния флажка после изменения размеров |
 | Прокрутка и изображения | Вложенные области `ScrollView`, отсечение текста и прямоугольников, перенос ползунка, `ApplicationUi::extract_image_draw_list` | [Текстуры на GPU и инерция](https://github.com/Anerson-Auf/yuyib/pull/18) на разных DPI |
 

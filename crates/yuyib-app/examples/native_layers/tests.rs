@@ -123,6 +123,114 @@ fn a_row_click_changes_its_check_state_and_the_filter_leaves_no_stale_actions() 
 
 #[cfg(windows)]
 #[test]
+fn composition_defers_search_and_rejected_glyphs_keep_the_last_preview() {
+    use super::window;
+    use yuyib_app::TextInputResponse;
+    use yuyib_platform::winit::event::Ime;
+    use yuyib_ui_text::TextError;
+
+    let data = Rc::new(RefCell::new(Layers::new().unwrap()));
+    let fallback = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap())
+        .join("Fonts")
+        .join("seguisym.ttf");
+    let (mut ui, mut field) = window::build(data.clone(), Some(&fallback)).unwrap();
+    let refresh = ui.component_refresh().unwrap();
+    let mut send = |ime, missing| {
+        let response = field.handle_window_event(&WindowEvent::Ime(ime));
+        if missing {
+            assert!(matches!(
+                response,
+                TextInputResponse::LayoutRejected(TextError::MissingGlyph { .. })
+            ));
+        } else {
+            assert!(matches!(
+                response,
+                TextInputResponse::Updated | TextInputResponse::Ignored
+            ));
+        }
+        if window::update(&mut data.borrow_mut(), field.editor(), response) {
+            refresh.request();
+        }
+        ui.layout_for(SIZE).unwrap();
+        field.editor().display_text().to_owned()
+    };
+    send(Ime::Enabled, false);
+    assert_eq!(send(Ime::Preedit("Фон".into(), None), false), "Фон");
+    assert_eq!(data.borrow().keys.len(), COUNT as usize);
+    assert!(!data.borrow().hint);
+    assert_eq!(
+        send(Ime::Preedit("Фон\u{10ffff}".into(), None), true),
+        "Фон"
+    );
+    assert!(data.borrow().notice.is_some());
+    assert_eq!(send(Ime::Disabled, false), "");
+    assert!(data.borrow().notice.is_none());
+    assert!(data.borrow().hint);
+    send(Ime::Enabled, false);
+    send(Ime::Preedit("Фонари".into(), Some((12, 12))), false);
+    assert_eq!(data.borrow().keys.len(), COUNT as usize);
+    send(Ime::Preedit(String::new(), None), false);
+    assert_eq!(send(Ime::Commit("Фонари".into()), false), "Фонари");
+    assert_eq!(data.borrow().keys.len(), 10_000);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Windows MS Gothic (msgothic.ttc) and WGPU readback"]
+fn cjk_preedit_paints_distinct_glyphs_and_tracks_the_candidate_anchor() {
+    use super::window::{self, BACKGROUND};
+    use yuyib_app::TextInputResponse;
+    use yuyib_platform::winit::event::Ime;
+    use yuyib_render::OffscreenRenderer;
+
+    let data = Rc::new(RefCell::new(Layers::new().unwrap()));
+    let fallback = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap())
+        .join("Fonts")
+        .join("msgothic.ttc");
+    let (_, mut field) = window::build(data, Some(&fallback)).unwrap();
+    let size = Size::new(244, 270);
+    let slot = panel::search(size);
+    let mut gpu = OffscreenRenderer::new(size.width, size.height).unwrap();
+    field.handle_window_event(&WindowEvent::Ime(Ime::Enabled));
+    let mut masks = Vec::new();
+    for character in ["東", "京"] {
+        let response =
+            field.handle_window_event(&WindowEvent::Ime(Ime::Preedit(character.into(), None)));
+        assert!(matches!(response, TextInputResponse::Updated));
+        field.set_bounds(slot).unwrap();
+        let snapshot = field.access_snapshot("Поиск", slot).unwrap();
+        assert_eq!(snapshot.text(), character);
+        assert_eq!(snapshot.composition_utf16(), Some(0..1));
+        assert_eq!(field.editor().text(), "");
+        assert!(field.caret().is_none());
+        let candidate = field.ime_area_with_clip(slot).unwrap();
+        assert!(slot.contains(candidate.origin));
+        assert!(candidate.origin.x > slot.origin.x + 12);
+        let frame = gpu
+            .render_and_capture_rgba8(BACKGROUND, |frame| field.draw(frame).unwrap())
+            .unwrap();
+        // Exclude the blue outline and IME underline. Two missing-glyph
+        // boxes have the same mask even if the accessibility text differs.
+        let mask: Vec<_> = frame
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|rgba| rgba[0] > 170 && rgba[1] > 170)
+            .collect();
+        assert!(mask.iter().filter(|&&ink| ink).count() > 10);
+        masks.push(mask);
+    }
+    let difference = masks[0]
+        .iter()
+        .zip(&masks[1])
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(difference > 10, "indistinguishable CJK glyphs");
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "Windows fonts and a WGPU adapter for offscreen readback"]
 fn search_and_rows_paint_together_before_and_after_a_narrow_resize() {
     use super::window::{self, BACKGROUND};
@@ -130,7 +238,7 @@ fn search_and_rows_paint_together_before_and_after_a_narrow_resize() {
     use yuyib_render::OffscreenRenderer;
 
     let data = Rc::new(RefCell::new(Layers::new().unwrap()));
-    let (mut ui, mut field) = window::build(data.clone()).unwrap();
+    let (mut ui, mut field) = window::build(data.clone(), None).unwrap();
     let refresh = ui.component_refresh().unwrap();
     let mut gpu = OffscreenRenderer::new(SIZE.width, SIZE.height).unwrap();
     for (size, query) in [

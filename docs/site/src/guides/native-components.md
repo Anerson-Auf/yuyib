@@ -222,7 +222,7 @@ Enter меняет отметку избранного. Измените выс�
 ```text
 cargo run --locked -p yuyib-app --features windows-accessibility --example native_layers
 cargo run --locked -p yuyib-app --features windows-accessibility --example native_layers -- --probe
-cargo test --locked -p yuyib-app --features windows-accessibility --example native_layers -- --include-ignored --test-threads=1
+cargo test --locked -p yuyib-app --features windows-accessibility --example native_layers -- --include-ignored --skip cjk_preedit --test-threads=1
 ```
 
 Интерактивный пример подключает системный буфер обмена, если добавить
@@ -230,6 +230,27 @@ cargo test --locked -p yuyib-app --features windows-accessibility --example nati
 клиент [UI Automation](native-text-layout.md#windows-ui-automation)
 для скрытого окна и проверяет фильтрацию без захвата системного фокуса.
 Тест с чтением пикселей требует WGPU и шрифты Segoe UI и Segoe UI Symbol.
+
+### Поиск с IME
+
+Для ввода символов за пределами Segoe UI передайте путь к резервному
+шрифту поля. Например, на Windows с установленным MS Gothic выполните
+в PowerShell
+
+```powershell
+cargo run --locked -p yuyib-app --features windows-accessibility --example native_layers -- --fallback-font "$env:WINDIR\Fonts\msgothic.ttc"
+cargo test --locked -p yuyib-app --features windows-accessibility --example native_layers -- cjk_preedit --ignored --test-threads=1
+```
+
+Первая команда открывает окно. Наберите запрос через системную IME.
+До подтверждения меняется только текст поля. При отмене восстанавливается
+предыдущий запрос. При подтверждении обновляется список. С резервным
+шрифтом поле проверяет покрытие каждой графемы. Если её нет в обоих
+шрифтах, остаётся последняя корректная строка и появляется подсказка.
+
+Вторая команда воспроизводит события Winit программно. Тест сравнивает
+пиксели «東» и «京», диапазон композиции в AccessKit и положение точки
+привязки окна кандидатов после сужения поля. Системные языки не меняются.
 
 ## Пример без окна
 
