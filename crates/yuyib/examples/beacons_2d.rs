@@ -3,6 +3,8 @@
 //! Run with `cargo run -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d`.
 //! Add `-- --check` to complete a deterministic expedition without a window or GPU.
 //! F5/F9 use memory by default. Pass `-- --slot <file>` for a persistent local save.
+//! Use T for lighting presets, the pause slider for quarter hours, or `-- --time 21:00`.
+//! C or `--cycle` advances the light by one hour per second of travel.
 //! Opt into controller input with feature `gamepad-2d` and `--gamepad`, or
 //! sound effects with feature `audio` and `--sound`. Both are off by default.
 
@@ -329,6 +331,10 @@ fn check() -> Result<()> {
 impl Demo {
     fn open(&mut self, play: options::Play) {
         let mut game = self.game.borrow_mut();
+        if let Some(step) = play.time_step {
+            game.daylight.set_value(step);
+        }
+        game.set_automatic(play.cycle);
         let mut slot = self.slot.borrow_mut();
         if let Some(path) = play.slot
             && let Err(error) = slot.open(path, &mut game)

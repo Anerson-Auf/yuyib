@@ -2,7 +2,7 @@
 //! The chart handles capture and focus separately through ApplicationUi.
 
 use super::{
-    model::{Command, Game, MAP, SlotAction},
+    model::{Command, Game, MAP, SlotAction, TIME},
     terrain::GRID,
 };
 use yuyib::{
@@ -11,7 +11,7 @@ use yuyib::{
         event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
         keyboard::{KeyCode, PhysicalKey},
     },
-    ui::components::Navigation,
+    ui::{WidgetId, components::Navigation},
 };
 
 #[derive(Default)]
@@ -38,6 +38,7 @@ impl Input {
     fn clear(&mut self, game: &mut Game) {
         *self = Self::default();
         game.map.cancel_pointer();
+        game.daylight.cancel_pointer();
         game.hover = None;
     }
 
@@ -137,9 +138,8 @@ impl Input {
                     if code == KeyCode::Escape && !event.repeat && self.cancel_press(game, ui) {
                         return true;
                     }
-                    let map_focused =
-                        ui.input_state().and_then(|state| state.focused()) == Some(MAP);
-                    self.key(game, map_focused, code, event.repeat);
+                    let focused = ui.input_state().and_then(|state| state.focused());
+                    self.key(game, focused, code, event.repeat);
                 }
             }
             _ => return false,
@@ -147,9 +147,9 @@ impl Input {
         true
     }
 
-    pub fn key(&mut self, game: &mut Game, map_focused: bool, code: KeyCode, repeat: bool) {
+    pub fn key(&mut self, game: &mut Game, focused: Option<WidgetId>, code: KeyCode, repeat: bool) {
         use KeyCode::*;
-        if map_focused {
+        if focused == Some(MAP) || (focused == Some(TIME) && game.status.paused) {
             let navigation = match code {
                 ArrowLeft => Some(Navigation::Left),
                 ArrowRight => Some(Navigation::Right),
@@ -162,8 +162,12 @@ impl Input {
                 _ => None,
             };
             if let Some(direction) = navigation {
-                game.map.cancel_pointer();
-                game.map.navigate(direction);
+                if focused == Some(TIME) {
+                    game.daylight.navigate(direction);
+                } else {
+                    game.map.cancel_pointer();
+                    game.map.navigate(direction);
+                }
                 return;
             }
         }
@@ -184,6 +188,10 @@ impl Input {
         if repeat {
             return;
         }
+        if code == KeyT {
+            game.cycle_daylight();
+            return;
+        }
         let command = match code {
             Digit1 => Command::Visit(0),
             Digit2 => Command::Visit(1),
@@ -191,6 +199,7 @@ impl Input {
             KeyF => Command::Focus,
             KeyM => Command::Overview,
             KeyB => Command::Bridge,
+            KeyC => Command::Automatic(!game.automatic()),
             KeyE => Command::Explore,
             KeyP => Command::Pause,
             F5 => Command::Checkpoint(SlotAction::Save),

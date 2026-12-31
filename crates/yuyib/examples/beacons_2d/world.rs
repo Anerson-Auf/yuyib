@@ -1,9 +1,9 @@
-//! One texture and one ordered sprite batch. A resized surface does not
-//! invalidate the atlas, a replacement device does.
+//! One atlas, with an optional lighting pass between terrain and markers.
+//! A resized surface does not invalidate the atlas, a replacement device does.
 
 use yuyib::{
     assets::Assets,
-    prelude::TileVisibility2d,
+    prelude::{LightRenderer2d, TileVisibility2d},
     render::{RenderDeviceId, RenderFrame, wgpu::TextureFormat},
     render_2d::{GpuSpriteTexture, SpriteDraw, SpriteRenderer},
     two_d::{PixelPoint, Texture, TextureColorSpace, TextureHandle, TextureRegion, TextureSize},
@@ -15,10 +15,14 @@ use super::{
     terrain::{Cell, DRAWBRIDGE, GRID, LIGHTS, Tile, cells, center, index, seed},
 };
 
+#[path = "world/light.rs"]
+mod light;
+
 struct Gpu {
     key: (RenderDeviceId, TextureFormat),
     renderer: SpriteRenderer,
     texture: GpuSpriteTexture,
+    lights: Option<LightRenderer2d>,
 }
 
 pub struct World {
@@ -28,6 +32,7 @@ pub struct World {
     regions: Vec<TextureRegion>,
     ground: Vec<u32>,
     draws: Vec<SpriteDraw>,
+    light: light::IslandLight,
     gpu: Option<Gpu>,
 }
 
@@ -75,6 +80,7 @@ impl World {
             pixels: art::atlas(),
             ground: cells().map(|p| ground(game, p)).collect(),
             draws: Vec::with_capacity(1500),
+            light: light::IslandLight::default(),
             gpu: None,
         })
     }
@@ -90,6 +96,7 @@ impl World {
                 key,
                 renderer,
                 texture,
+                lights: None,
             });
         }
         let camera = game.camera.camera(game.view);
@@ -158,6 +165,7 @@ impl World {
             self.draws
                 .push(sprite(key, [x, y + offset], [size; 2]).with_tint(tint(p)));
         }
+        let terrain_end = self.draws.len();
         for p in game.route.remaining() {
             self.draws.push(sprite(art::DOT, center(p), [0.29; 2]));
         }
@@ -232,10 +240,25 @@ impl World {
         ));
 
         let gpu = self.gpu.as_mut().expect("uploaded");
-        let batch = gpu.texture.prepare_ordered_run(&self.draws)?;
-        debug_assert_eq!(batch.len(), self.draws.len());
-        frame.with_viewport(game.view, |sub| {
-            gpu.renderer.draw(sub, camera, &gpu.texture, &batch)
+        let shade = self.light.update(game)
+            && !self
+                .light
+                .tint_if_oversized(game, &mut self.draws[..terrain_end]);
+        let mut sprites = self.draws.as_slice();
+        frame.with_viewport(game.view, |sub| -> Result<()> {
+            if shade {
+                let (terrain, markers) = sprites.split_at(terrain_end);
+                let batch = gpu.texture.prepare_ordered_run(terrain)?;
+                gpu.renderer.draw(sub, camera, &gpu.texture, &batch)?;
+                let lights = gpu
+                    .lights
+                    .get_or_insert_with(|| LightRenderer2d::new_for_frame(sub));
+                self.light.draw(lights, sub, camera)?;
+                sprites = markers;
+            }
+            let batch = gpu.texture.prepare_ordered_run(sprites)?;
+            gpu.renderer.draw(sub, camera, &gpu.texture, &batch)?;
+            Ok(())
         })??;
         Ok(())
     }

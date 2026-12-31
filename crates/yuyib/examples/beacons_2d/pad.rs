@@ -292,20 +292,15 @@ impl Demo {
                 .and_then(|l| l.visible_bounds(id))
                 .is_some()
         };
-        let on_time =
-            focused == Some(TIME) && visible(TIME) && self.game.borrow().daylight.enabled();
         let mut show_tip = false;
         match action {
             Intent::Move {
                 direction: direction @ (Navigation::Left | Navigation::Right),
                 paused: true,
-            } if on_time => {
+            } if focused == Some(TIME) => {
                 // Consume both directions even at the ends. Up/Down and the
                 // bumpers remain available to leave the slider.
-                if self.game.borrow_mut().daylight.navigate(direction) {
-                    self.ui.component_refresh().expect("typed HUD").request();
-                }
-                show_tip = true;
+                show_tip = self.ui.navigate_slider(size, direction)?;
             }
             Intent::Move { direction, .. } if playing && visible(MAP) => {
                 if focused == Some(MAP) || self.ui.focus_control(size, MAP)? {

@@ -74,6 +74,7 @@ fn the_forecast_finishes_at_the_last_light_even_for_a_more_distant_goal() {
     assert_eq!(game.preview_outcome(), Some(TileRouteOutcome2d::Ready(1)));
     assert_eq!(game.preview_goal(), Some(LIGHTS[2]));
     assert!(game.preview_cells().eq([LIGHTS[2]]));
+    assert_eq!(game.preview_duration(), Some(STEP));
     game.travel(goal);
     finish(&mut game);
     assert_eq!(game.route.cell(), LIGHTS[2]);
@@ -96,7 +97,7 @@ fn exploration_takes_the_previewed_steps_and_reveals_new_ground_until_exhausted(
         let path: Vec<_> = game.preview_cells().collect();
         assert!(path.iter().all(|&p| game.fog.is_explored(p)));
         assert_eq!(game.fog.stats().explored, known);
-        input.key(&mut game, false, KeyCode::KeyE, false);
+        input.key(&mut game, None, KeyCode::KeyE, false);
         if path.is_empty() {
             assert!(!game.moving());
             assert_eq!(game.status.message, "Всё доступное разведано");
@@ -109,7 +110,7 @@ fn exploration_takes_the_previewed_steps_and_reveals_new_ground_until_exhausted(
         game.tick(STEP / 3).unwrap();
         let before = game.checkpoint().unwrap();
         // An accidental second press must not discard a partially walked edge.
-        input.key(&mut game, false, KeyCode::KeyE, false);
+        input.key(&mut game, None, KeyCode::KeyE, false);
         assert_eq!(game.checkpoint().unwrap(), before);
         game.command(Command::Stop);
         game.restore(&before).unwrap();

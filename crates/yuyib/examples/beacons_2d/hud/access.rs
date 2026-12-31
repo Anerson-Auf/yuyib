@@ -13,6 +13,8 @@ pub struct Announcements {
     cursor: Cell,
     known: bool,
     pad: bool,
+    time_step: u32,
+    automatic: bool,
 }
 
 impl Announcements {
@@ -34,6 +36,8 @@ impl Announcements {
             cursor,
             known: game.fog.is_explored(cursor),
             pad: game.pad_hints,
+            time_step: game.daylight.value(),
+            automatic: game.automatic(),
         }
     }
 }

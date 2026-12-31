@@ -13,10 +13,10 @@ fn the_next_key_sees_an_unflushed_chart_activation() {
     // No frame between clicking the chart and pressing an arrow.
     assert_ne!(demo.ui.input_state().unwrap().focused(), Some(model::MAP));
     assert!(demo.flush_for_key());
-    let chart = demo.ui.input_state().unwrap().focused() == Some(model::MAP);
+    let focused = demo.ui.input_state().unwrap().focused();
     demo.input.key(
         &mut demo.game.borrow_mut(),
-        chart,
+        focused,
         KeyCode::ArrowRight,
         false,
     );
@@ -69,7 +69,7 @@ fn pausing_while_a_control_is_held_retires_its_release_and_exposes_the_slot() {
             Some(WidgetId::new(hud::BRIDGE))
         );
         demo.input
-            .key(&mut demo.game.borrow_mut(), false, KeyCode::KeyP, false);
+            .key(&mut demo.game.borrow_mut(), None, KeyCode::KeyP, false);
         demo.update(size, Duration::ZERO).unwrap();
         assert_eq!(demo.ui.input_state().unwrap().pressed(), None);
         assert!(
@@ -93,11 +93,11 @@ fn loading_in_the_background_never_starts_the_clock() {
         let mut demo = Demo::new(size).unwrap();
         button(&mut demo, size, hud::VISIT);
         demo.input
-            .key(&mut demo.game.borrow_mut(), false, KeyCode::F5, false);
+            .key(&mut demo.game.borrow_mut(), None, KeyCode::F5, false);
         demo.update(size, Duration::ZERO).unwrap();
         demo.game.borrow_mut().command(Command::Stop);
         demo.input
-            .key(&mut demo.game.borrow_mut(), false, KeyCode::F9, false);
+            .key(&mut demo.game.borrow_mut(), None, KeyCode::F9, false);
         demo.event(&event);
         for _ in 0..3 {
             demo.update(size, STEP * 4).unwrap();

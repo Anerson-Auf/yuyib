@@ -3,9 +3,9 @@
 use std::time::Duration;
 use yuyib::{
     prelude::{
-        MapCamera2d, Minimap, MinimapAction, TileCollision2d, TileFog2d, TileFogLimits2d,
-        TileNavGrid2d, TileRoute2d, TileRouteConfig2d, TileRouteOutcome2d, TileVisibility2d,
-        TileVision2d, WorldBounds2d,
+        DaylightClock2d, MapCamera2d, Minimap, MinimapAction, Slider, TileCollision2d, TileFog2d,
+        TileFogLimits2d, TileNavGrid2d, TileRoute2d, TileRouteConfig2d, TileRouteOutcome2d,
+        TileVisibility2d, TileVision2d, WorldBounds2d,
     },
     render::RenderViewport,
     ui::{Point, Size, UiCustomEvent, UiImageId, WidgetId},
@@ -21,9 +21,12 @@ use super::{
 mod checkpoint;
 #[path = "model/preview.rs"]
 mod preview;
+#[path = "model/sky.rs"]
+mod sky;
 pub use checkpoint::MAX_SLOT_BYTES;
 
 pub const MAP: WidgetId = WidgetId::new(10);
+pub const TIME: WidgetId = WidgetId::new(37);
 pub const CHART: UiImageId = UiImageId::new(1);
 pub const STEP: Duration = Duration::from_millis(145);
 fn home_zoom(view: RenderViewport) -> f32 {
@@ -41,6 +44,7 @@ pub enum SlotAction {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Checkpoint(SlotAction),
+    Automatic(bool),
     Visit(usize),
     Explore,
     Focus,
@@ -82,6 +86,9 @@ pub struct Game {
     pub route: TileRoute2d,
     pub camera: MapCamera2d,
     pub map: Minimap,
+    /// Local time of day in quarter hours. Independent of expedition time.
+    pub daylight: Slider,
+    clock: Option<DaylightClock2d>,
     pub images: UiImages,
     pub view: RenderViewport,
     pub hover: Option<Cell>,
@@ -132,6 +139,8 @@ impl Game {
         }
         let mut map = Minimap::new(MAP, GRID).expect("fixed island grid");
         map.set_cursor(START);
+        let mut daylight = Slider::new(TIME, 24 * 4).expect("quarter hours");
+        daylight.set_value(12 * 4);
         let bounds = WorldBounds2d::new([0.0; 2], GRID.map(|n| n as f32))?;
         let mut camera = MapCamera2d::new(bounds, 1.0, 5.0)?;
         camera.focus_at(view, center(START), home_zoom(view));
@@ -142,6 +151,8 @@ impl Game {
             route,
             fog,
             map,
+            daylight,
+            clock: None,
             images,
             camera,
             view,
@@ -215,6 +226,7 @@ impl Game {
         let home = self.following && (self.camera.zoom() - home_zoom(self.view)).abs() < 0.001;
         self.view = view;
         self.map.cancel_pointer();
+        self.daylight.cancel_pointer();
         self.hover = None;
         if home {
             self.focus();
@@ -281,6 +293,7 @@ impl Game {
         self.status.feedback = None;
         match command {
             Command::Checkpoint(action) => self.request = Some(action),
+            Command::Automatic(enabled) => self.set_automatic(enabled),
             Command::Focus => {
                 self.focus();
                 self.map.set_cursor(self.route.cell());
@@ -294,13 +307,17 @@ impl Game {
             Command::Bridge if !self.status.paused && !self.status.won() => self.toggle_bridge(),
             Command::Replay if self.status.won() => {
                 let hints = self.pad_hints;
+                let (time, clock) = (self.daylight.value(), self.clock);
                 *self = Self::new(self.view, self.images.clone()).expect("same island and chart");
                 self.pad_hints = hints;
+                self.daylight.set_value(time);
+                self.clock = clock;
             }
             Command::Pause if !self.status.won() => {
                 self.status.paused = !self.status.paused;
                 self.fresh = true;
                 self.map.cancel_pointer();
+                self.daylight.cancel_pointer();
             }
             Command::Stop if !self.status.won() && !self.status.paused => {
                 self.route.cancel();
@@ -406,7 +423,9 @@ impl Game {
                 preview.won()
             },
         )?;
-        self.time = self.time.saturating_add(delta - frame.dropped);
+        let travelled = delta - frame.dropped;
+        self.time = self.time.saturating_add(travelled);
+        self.travel_time(travelled);
         let previous_lights = self.status.lit;
         self.chart_edits.clear();
         for cell in frame.entered {

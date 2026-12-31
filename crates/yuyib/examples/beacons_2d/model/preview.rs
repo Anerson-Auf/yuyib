@@ -1,7 +1,7 @@
 //! A hint is local to this game, never serialized or uploaded as terrain.
 //! Preview and command share the terminal rule used by the simulation.
 
-use super::{Cell, Game, TileRouteOutcome2d, TileVisibility2d};
+use super::{Cell, Game, STEP, TileRouteOutcome2d, TileVisibility2d};
 use std::time::Duration;
 use yuyib::prelude::TileNavOutcome2d;
 
@@ -25,6 +25,9 @@ pub(super) struct Hint {
     key: Query,
     path: Vec<Cell>,
     outcome: TileRouteOutcome2d,
+    // At the start of the first edge, so sub-cell progress stays live
+    // without re-running the pathfinder on every frame.
+    from_start: Option<Duration>,
 }
 
 impl Game {
@@ -96,27 +99,44 @@ impl Game {
         if self.hint.as_ref().is_some_and(|hint| hint.key == key) {
             return false;
         }
-        let (mut outcome, mut path) = match aim {
+        // Use the same terminal trigger as advance_until. A click beyond
+        // the final light stops at its door even for a longer request.
+        let mut status = self.status;
+        let mut stop_at = |cell| {
+            status.visit(cell);
+            status.won()
+        };
+        let (outcome, path, from_start) = match aim {
             Aim::Travel(goal) => {
-                let plan = self
+                let mut plan = self
                     .route
                     .preview_where(&self.nav, goal, |cell| self.fog.is_explored(cell))
                     .expect("known destination on this island");
-                (plan.plan.outcome, plan.into_cells())
+                plan.truncate_at_first(stop_at);
+                let duration = plan
+                    .remaining_duration()
+                    .and_then(|d| d.checked_add(self.route.segment_elapsed()));
+                (plan.plan.outcome, plan.into_cells(), duration)
             }
-            Aim::Explore => self.frontier(),
+            Aim::Explore => {
+                let (mut outcome, mut path) = self.frontier();
+                if let Some(i) = path.iter().copied().position(&mut stop_at) {
+                    path.truncate(i + 1);
+                    outcome = TileRouteOutcome2d::Ready(path.len());
+                }
+                let duration = match outcome {
+                    TileRouteOutcome2d::Ready(n) => STEP.checked_mul(n as u32),
+                    _ => None,
+                };
+                (outcome, path, duration)
+            }
         };
-        // Apply the same terminal trigger as advance_until. A click beyond
-        // the final light stops at its door even if the request was longer.
-        let mut status = self.status;
-        if let Some(i) = path.iter().position(|&cell| {
-            status.visit(cell);
-            status.won()
-        }) {
-            path.truncate(i + 1);
-            outcome = TileRouteOutcome2d::Ready(path.len());
-        }
-        self.hint = Some(Hint { key, path, outcome });
+        self.hint = Some(Hint {
+            key,
+            path,
+            outcome,
+            from_start,
+        });
         true
     }
 
@@ -154,6 +174,11 @@ impl Game {
 
     pub fn preview_outcome(&self) -> Option<TileRouteOutcome2d> {
         self.hint.as_ref().map(|hint| hint.outcome)
+    }
+
+    pub fn preview_duration(&self) -> Option<Duration> {
+        let duration = self.hint.as_ref()?.from_start?;
+        duration.checked_sub(self.route.segment_elapsed())
     }
 
     pub fn preview_goal(&self) -> Option<Cell> {

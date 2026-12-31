@@ -79,7 +79,7 @@ fn chart_tips_hide_unknown_terrain_and_keyboard_shows_the_selected_cell_immediat
     );
     demo.input.key(
         &mut demo.game.borrow_mut(),
-        true,
+        Some(model::MAP),
         KeyCode::ArrowRight,
         false,
     );
@@ -93,7 +93,13 @@ fn chart_tips_hide_unknown_terrain_and_keyboard_shows_the_selected_cell_immediat
     );
     assert!(demo.tips.timer.deadline().is_none());
     assert_eq!(demo.game.borrow().preview_goal(), Some([16, 14]));
-    assert!(demo.tips.visible().unwrap().text.ends_with("\n1 шаг"));
+    assert!(
+        demo.tips
+            .visible()
+            .unwrap()
+            .text
+            .ends_with("\n1 шаг  ·  0,2 с")
+    );
     demo.event(&WindowEvent::Focused(false));
     assert!(demo.tips.visible().is_none());
     demo.update(hud::SIZE, Duration::ZERO).unwrap();
@@ -124,7 +130,7 @@ fn world_tip_and_pick_share_the_same_logical_anchor_across_zoom_and_fractional_d
         let tip = demo.tips.visible().unwrap();
         let (heading, detail) = tip.text.split_once('\n').unwrap();
         assert_eq!(heading, "Тихая заводь  ·  3");
-        assert_eq!(detail, "20 шагов");
+        assert_eq!(detail, "20 шагов  ·  2,9 с");
         let center_x = tip.anchor.origin.x + tip.anchor.size.width as i32 / 2;
         assert!((f64::from(center_x) - p[0] / factor).abs() <= 1.);
         demo.event(&WindowEvent::CursorLeft {
@@ -244,7 +250,7 @@ fn showing_a_help_label_keeps_the_chart_resident_and_button_clickable() {
         let panel = bounds(&mut demo, logical, 1);
         let tip = demo.tips.visible().unwrap();
         assert!(tip.text.contains("Лисья бухта"));
-        assert_eq!(tip.text.lines().nth(1), Some("25 шагов"));
+        assert_eq!(tip.text.lines().nth(1), Some("25 шагов  ·  3,7 с"));
         let suggested: Vec<_> = demo.game.borrow().preview_cells().collect();
         let placement = tip
             .placement

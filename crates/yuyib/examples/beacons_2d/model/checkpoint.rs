@@ -143,6 +143,11 @@ impl Game {
         // chart once: updating observers has replaced the restore deltas.
         next.fresh = true;
         next.publish_chart()?;
+        // Loading retires a live gesture but keeps the player's lighting
+        // preference. It is not part of the expedition or the save format.
+        self.daylight.cancel_pointer();
+        next.daylight.set_value(self.daylight.value());
+        next.clock = self.clock;
         *self = next;
         Ok(())
     }

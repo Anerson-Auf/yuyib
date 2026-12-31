@@ -200,7 +200,7 @@ fn disabled_beacon_shortcuts_cannot_replace_the_active_route() {
     finish(&mut game);
     game.command(Command::Visit(1));
     let mut input = input::Input::default();
-    input.key(&mut game, false, KeyCode::Digit1, false);
+    input.key(&mut game, None, KeyCode::Digit1, false);
     assert_eq!(game.route.destination(), Some(LIGHTS[1]));
     // Returning to a known cell explicitly remains possible.
     game.travel(LIGHTS[0]);
@@ -211,19 +211,19 @@ fn disabled_beacon_shortcuts_cannot_replace_the_active_route() {
 fn repeated_input_does_not_starve_steps_and_focus_changes_arrow_semantics() {
     let mut game = game();
     let mut input = input::Input::default();
-    input.key(&mut game, true, KeyCode::ArrowRight, false);
+    input.key(&mut game, Some(model::MAP), KeyCode::ArrowRight, false);
     assert_eq!(game.map.cursor(), [16, 14]);
     assert!(!game.moving());
     for i in 0..5 {
-        input.key(&mut game, false, KeyCode::ArrowLeft, i > 0);
+        input.key(&mut game, None, KeyCode::ArrowLeft, i > 0);
         game.tick(STEP / 4).unwrap();
     }
     assert_eq!(game.route.cell(), [14, 14]);
-    input.key(&mut game, false, KeyCode::Digit3, false);
-    input.key(&mut game, false, KeyCode::Escape, false);
+    input.key(&mut game, None, KeyCode::Digit3, false);
+    input.key(&mut game, None, KeyCode::Escape, false);
     assert!(!game.moving());
     assert!(!game.status.paused);
-    input.key(&mut game, false, KeyCode::Escape, false);
+    input.key(&mut game, None, KeyCode::Escape, false);
     assert!(game.status.paused);
 }
 
@@ -231,5 +231,7 @@ fn repeated_input_does_not_starve_steps_and_focus_changes_arrow_semantics() {
 #[path = "tests/surface.rs"]
 pub(crate) mod surface;
 
+#[path = "tests/daylight.rs"]
+mod daylight;
 #[path = "tests/preview.rs"]
 mod preview;

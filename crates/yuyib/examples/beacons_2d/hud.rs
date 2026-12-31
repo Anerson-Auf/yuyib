@@ -18,13 +18,15 @@ use yuyib::{
 
 use super::{
     Result, art,
-    model::{CHART, Command, Game, MAP, SlotAction, Status},
+    model::{CHART, Command, Game, MAP, SlotAction, Status, TIME},
     terrain::{DRAWBRIDGE, LIGHTS, NAMES},
 };
 
 #[path = "hud/access.rs"]
 mod access;
 pub use access::Announcements;
+#[path = "hud/dial.rs"]
+mod dial;
 #[path = "hud/layout.rs"]
 mod layout;
 pub use layout::{SIZE, viewport};
@@ -45,6 +47,7 @@ pub const BRIDGE: u64 = 33;
 pub const SAVE: u64 = 34;
 pub const LOAD: u64 = 35;
 pub const EXPLORE: u64 = 36;
+pub const AUTO: u64 = 38;
 
 fn box_at(x: u32, y: u32, w: u32, h: u32) -> Rect {
     Rect {
@@ -306,6 +309,7 @@ pub fn build(
         chart(&paint.borrow(), ctx.bounds(), ctx.is_focused(), canvas)
     });
     let mut behavior = UiBehaviorRegistry::default();
+    dial::install(&game, &mut painters, &mut behavior);
     let input = game.clone();
     behavior.on_event(MAP, move |event| input.borrow_mut().map_event(event));
     let adapter = WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 1. })?;

@@ -132,10 +132,19 @@ impl Tips {
                 Some(TileRouteOutcome2d::Ready(0)) => self.text.push_str("\nВы уже здесь"),
                 Some(TileRouteOutcome2d::Ready(n)) => {
                     let _ = write!(self.text, "\n{n} {}", steps(n));
+                    if let Some(duration) = game.preview_duration() {
+                        let tenths = duration.as_nanos().div_ceil(100_000_000);
+                        let _ = write!(self.text, "  ·  {},{} с", tenths / 10, tenths % 10);
+                        if let Some(arrival) = game.arrival_time(duration) {
+                            let minutes = arrival.as_secs() / 60;
+                            let _ =
+                                write!(self.text, "  ·  к {:02}:{:02}", minutes / 60, minutes % 60);
+                        }
+                    }
                     if id.get() == EXPLORE {
-                        self.text.push_str(" до границы тумана");
+                        self.text.push_str("\nдо границы тумана");
                     } else if game.preview_goal() != goal {
-                        self.text.push_str(" до последнего маяка");
+                        self.text.push_str("\nдо последнего маяка");
                     }
                 }
                 Some(TileRouteOutcome2d::Unreachable) if id.get() == EXPLORE => {

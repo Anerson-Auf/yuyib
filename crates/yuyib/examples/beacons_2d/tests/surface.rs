@@ -3,6 +3,10 @@ use super::*;
 mod boundary;
 #[path = "hints.rs"]
 mod hints;
+#[path = "lit_route.rs"]
+mod lit_route;
+#[path = "night.rs"]
+mod night;
 use yuyib::{
     platform::winit::{
         dpi::PhysicalPosition,
@@ -212,14 +216,14 @@ fn pause_buttons_and_hotkeys_share_a_slot_and_loading_cancels_stale_capture() {
         assert!(demo.game.borrow().status.paused);
         demo.game.borrow_mut().command(Command::Pause);
         demo.input
-            .key(&mut demo.game.borrow_mut(), false, KeyCode::F5, false);
+            .key(&mut demo.game.borrow_mut(), None, KeyCode::F5, false);
         demo.update(size, Duration::ZERO).unwrap();
         demo.game.borrow_mut().command(Command::Stop);
         let at = marker(&mut demo, size, LIGHTS[0]);
         pointer(&mut demo, at);
         mouse(&mut demo, ElementState::Pressed);
         demo.input
-            .key(&mut demo.game.borrow_mut(), false, KeyCode::F9, false);
+            .key(&mut demo.game.borrow_mut(), None, KeyCode::F9, false);
         assert!(demo.event(&WindowEvent::RedrawRequested));
         demo.update(size, Duration::from_secs(999)).unwrap();
         assert_eq!(demo.game.borrow().route.position(), position);
