@@ -195,6 +195,148 @@ fn voice_bus_and_master_controls_are_independent() -> Result<(), MixError> {
     Ok(())
 }
 
+fn routed(bus: &str) -> VoiceOptions<'_> {
+    VoiceOptions {
+        bus,
+        ..VoiceOptions::default()
+    }
+}
+
+#[test]
+fn bus_pause_freezes_world_while_hud_advances() -> Result<(), MixError> {
+    let (mixer, mut out) = headless();
+    mixer.add_bus("world")?;
+    mixer.add_bus("hud")?;
+    let left = mixer.prepare_stereo(&[[0.125, 0.0], [0.25, 0.0], [0.5, 0.0]])?;
+    let right = mixer.prepare_stereo(&[[0.0, 0.125], [0.0, 0.25], [0.0, 0.375], [0.0, 0.5]])?;
+    let world = mixer.play(&left, routed("world"))?;
+    let hud = mixer.play(&right, routed("hud"))?;
+    close(sample(&mut out), [0.125; 2]);
+
+    let control = mixer.clone();
+    control.set_bus_paused("world", true)?;
+    control.set_bus_paused("world", true)?;
+    let mut block = [[1.0; 2]; 2];
+    out.render_into(&mut block)?;
+    assert_eq!(block, [[0.0, 0.25], [0.0, 0.375]]);
+    assert_eq!((world.position_frames()?, hud.position_frames()?), (1, 3));
+    assert_eq!(mixer.stats()?.active_frames, 7);
+
+    mixer.set_bus_paused("world", false)?;
+    out.render_into(&mut block)?;
+    assert_eq!(block, [[0.25, 0.5], [0.5, 0.0]]);
+    assert!(world.is_finished() && hud.is_finished());
+    Ok(())
+}
+
+#[test]
+fn bus_pause_follows_current_routing_for_new_and_moved_voices() -> Result<(), MixError> {
+    let (mixer, mut out) = headless();
+    mixer.add_bus("world")?;
+    mixer.add_bus("hud")?;
+    mixer.set_bus_paused("world", true)?;
+    let pcm = mixer.prepare_mono(&[0.25, -0.5, 0.75])?;
+    let held = mixer.play(&pcm, routed("world"))?;
+    let moving = mixer.play(&pcm, routed("hud"))?;
+    close(sample(&mut out), [0.25; 2]);
+    assert_eq!(held.position_frames()?, 0);
+    moving.set_bus("world")?;
+    held.set_bus("hud")?;
+    close(sample(&mut out), [0.25; 2]);
+    assert_eq!((held.position_frames()?, moving.position_frames()?), (1, 1));
+    held.stop()?;
+    moving.set_bus(MASTER_BUS)?;
+    close(sample(&mut out), [-0.5; 2]);
+    Ok(())
+}
+
+#[test]
+fn bus_pause_composes_with_master_and_personal_pause() -> Result<(), MixError> {
+    let (mixer, mut out) = headless();
+    mixer.add_bus("world")?;
+    let pcm = mixer.prepare_mono(&[0.25, 0.5, -0.5])?;
+    let voice = mixer.play(&pcm, routed("world"))?;
+    let direct = mixer.play(&pcm, VoiceOptions::default())?;
+    mixer.set_bus_paused(MASTER_BUS, true)?;
+    close(sample(&mut out), [0.0; 2]);
+    assert_eq!(
+        (voice.position_frames()?, direct.position_frames()?),
+        (0, 0)
+    );
+
+    mixer.set_bus_paused("world", true)?;
+    mixer.set_bus_paused(MASTER_BUS, false)?;
+    close(sample(&mut out), [0.25; 2]);
+    voice.set_paused(true)?;
+    mixer.set_bus_paused("world", false)?;
+    close(sample(&mut out), [0.5; 2]);
+    assert_eq!(voice.position_frames()?, 0);
+    voice.set_paused(false)?;
+    close(sample(&mut out), [-0.25; 2]);
+    assert_eq!(voice.position_frames()?, 1);
+    Ok(())
+}
+
+#[test]
+fn bus_pause_preserves_mutes_and_gain_but_mute_alone_advances() -> Result<(), MixError> {
+    let (mixer, mut out) = headless();
+    mixer.add_bus("world")?;
+    let pcm = mixer.prepare_mono(&[0.25, 0.5, 0.75, -1.0])?;
+    let voice = mixer.play(&pcm, routed("world"))?;
+    voice.set_volume(0.5)?;
+    mixer.set_volume("world", 0.5)?;
+    mixer.set_volume(MASTER_BUS, 0.5)?;
+    for (index, bus) in ["world", MASTER_BUS].into_iter().enumerate() {
+        mixer.set_muted(bus, true)?;
+        mixer.set_bus_paused(bus, true)?;
+        close(sample(&mut out), [0.0; 2]);
+        assert_eq!(voice.position_frames()?, index);
+        mixer.set_bus_paused(bus, false)?;
+        close(sample(&mut out), [0.0; 2]);
+        assert_eq!(voice.position_frames()?, index + 1);
+        mixer.set_muted(bus, false)?;
+    }
+    voice.set_muted(true)?;
+    mixer.set_bus_paused("world", true)?;
+    close(sample(&mut out), [0.0; 2]);
+    assert_eq!(voice.position_frames()?, 2);
+    mixer.set_bus_paused("world", false)?;
+    close(sample(&mut out), [0.0; 2]);
+    assert_eq!(voice.position_frames()?, 3);
+    voice.set_muted(false)?;
+    close(sample(&mut out), [-0.125; 2]);
+    Ok(())
+}
+
+#[test]
+fn bus_pause_rejects_bad_routes_without_releasing_held_input() -> Result<(), MixError> {
+    let (mixer, mut out) = headless();
+    mixer.add_bus("world")?;
+    let voice = mixer.play(&mixer.prepare_mono(&[0.5])?, routed("world"))?;
+    mixer.set_bus_paused("world", true)?;
+    assert_eq!(
+        mixer.set_bus_paused("world ", false),
+        Err(MixError::InvalidBusName)
+    );
+    assert_eq!(
+        mixer.set_bus_paused("World", false),
+        Err(MixError::UnknownBus)
+    );
+    let mut block = vec![[1.0; 2]; MAX_BLOCK_FRAMES];
+    out.render_into(&mut block)?;
+    assert!(block.iter().all(|frame| *frame == [0.0; 2]));
+    mixer.set_bus_paused("world", false)?;
+    out.render_into(&mut [])?;
+    assert_eq!(voice.position_frames()?, 0);
+    close(sample(&mut out), [0.5; 2]);
+    drop(out);
+    assert_eq!(
+        mixer.set_bus_paused("world", true),
+        Err(MixError::OutputClosed)
+    );
+    Ok(())
+}
+
 #[test]
 fn clipping_is_measured_after_summing_and_master_gain() -> Result<(), MixError> {
     let (mixer, mut out) = headless();
@@ -519,6 +661,31 @@ fn streaming_player_and_prepared_voices_share_one_master() -> Result<(), Box<dyn
     }
     assert_eq!(mixer.stats()?.active_voices, 0);
     assert_eq!(stream.volume(), 1.0);
+    Ok(())
+}
+
+#[test]
+fn bus_pause_changes_at_block_boundaries_and_keeps_streams_live() -> Result<(), Box<dyn Error>> {
+    // In-memory rodio sink. Change pause between channels of the first frame in each block.
+    let (engine, mut samples) = attach(2)?;
+    let mixer = &engine.controller;
+    let mut impulses = [0_i16; 192];
+    for i in [0, 64, 128] {
+        impulses[i] = 16_384;
+    }
+    let clip = wav(RATE, 1, &impulses);
+    let _stream = engine.play(clip.decode()?);
+    let prepared = mixer.prepare(clip.decode()?)?;
+    let voice = mixer.play(&prepared, VoiceOptions::default())?;
+    mixer.set_volume(MASTER_BUS, 0.5)?;
+    for (pause, expected, cursor) in [(true, 0.5, 64), (false, 0.25, 64), (false, 0.5, 128)] {
+        let left = samples.next().expect("left channel");
+        mixer.set_bus_paused(MASTER_BUS, pause)?;
+        let right = samples.next().expect("right channel");
+        close([left, right], [expected; 2]);
+        assert!(samples.by_ref().take(126).eq([0.0; 126]));
+        assert_eq!(voice.position_frames()?, cursor);
+    }
     Ok(())
 }
 
