@@ -142,6 +142,7 @@ pub struct UiVisualStyle {
     widget_border: Option<UiBorder>,
     focus_outline: Option<UiBorder>,
     scroll_thumb: Option<Color>,
+    control_tints: Option<[Color; 2]>,
 }
 
 impl UiVisualStyle {
@@ -152,6 +153,7 @@ impl UiVisualStyle {
             widget_border: None,
             focus_outline: None,
             scroll_thumb: None,
+            control_tints: None,
         }
     }
 
@@ -176,6 +178,16 @@ impl UiVisualStyle {
     #[must_use]
     pub const fn with_scroll_thumb(mut self, color: Option<Color>) -> Self {
         self.scroll_thumb = color;
+        self
+    }
+
+    /// Mixes colour into enabled button, toggle and checkbox backgrounds
+    /// at extraction time. Tint alpha sets the strength, leaving the fill's
+    /// own opacity unchanged. A captured press takes priority over hover.
+    /// No extra rectangles, layout changes or label redraws are required.
+    #[must_use]
+    pub const fn with_control_tints(mut self, hovered: Color, pressed: Color) -> Self {
+        self.control_tints = Some([hovered, pressed]);
         self
     }
 
@@ -207,6 +219,7 @@ impl Default for UiVisualStyle {
                 thickness: 2,
             }),
             scroll_thumb: Some(Color::rgba(239, 242, 247, 140)),
+            control_tints: None,
         }
     }
 }
@@ -963,6 +976,7 @@ fn extract_geometry(
             tokens,
             widget_border: visuals.widget_border,
             scroll_thumb: visuals.scroll_thumb,
+            control_tints: visuals.control_tints,
             input,
             focused: input.focused(),
             limits,
@@ -1253,6 +1267,7 @@ struct ExtractionContext<'a> {
     tokens: UiTokens,
     widget_border: Option<UiBorder>,
     scroll_thumb: Option<Color>,
+    control_tints: Option<[Color; 2]>,
     input: &'a UiInputState,
     focused: Option<WidgetId>,
     limits: UiRenderLimits,
@@ -1261,6 +1276,35 @@ struct ExtractionContext<'a> {
     slots: Option<&'a mut paint::Slots>,
     rectangles: &'a mut Vec<UiRectangle>,
     focused_bounds: Option<(yuyib_ui::Rect, Option<UiClipRect>)>,
+}
+
+fn control_fill(widget: &Widget, context: &ExtractionContext<'_>, base: Color) -> Color {
+    let Some([hovered, pressed]) = context.control_tints else {
+        return base;
+    };
+    if !widget.enabled()
+        || !matches!(
+            widget.kind(),
+            WidgetKind::Button(_) | WidgetKind::Checkbox(..) | WidgetKind::Toggle(..)
+        )
+    {
+        return base;
+    }
+    let tint = if context.input.pressed() == Some(widget.id()) {
+        pressed
+    } else if context.input.hovered() == Some(widget.id()) {
+        hovered
+    } else {
+        return base;
+    };
+    let a = u16::from(tint.alpha);
+    let mix = |x: u8, y: u8| ((u16::from(x) * (255 - a) + u16::from(y) * a + 127) / 255) as u8;
+    Color::rgba(
+        mix(base.red, tint.red),
+        mix(base.green, tint.green),
+        mix(base.blue, tint.blue),
+        base.alpha,
+    )
 }
 
 fn extract_widget(
@@ -1286,7 +1330,7 @@ fn extract_widget(
             UiRectangle {
                 widget: widget.id(),
                 bounds,
-                color: context.tokens.colors.resolve(token),
+                color: control_fill(widget, context, context.tokens.colors.resolve(token)),
                 clip,
             },
             context.limits,
@@ -1954,6 +1998,57 @@ mod tests {
             ),
             Err(UiRenderError::TooManyRectangles { .. })
         ));
+    }
+
+    #[test]
+    fn control_tints_preserve_fill_alpha_and_do_not_spend_extra_rectangles() {
+        use yuyib_ui::{Point, PointerInput, handle_input};
+        let target = id("play");
+        let base = Color::rgba(16, 32, 48, 192);
+        let tree = UiBuilder::new(id("root"), LayoutKind::Column)
+            .child(
+                Widget::button(target, "Play").with_style(
+                    WidgetStyle::default()
+                        .with_min_size(Size::new(72, 32))
+                        .with_background(ColorToken::Custom(base)),
+                ),
+            )
+            .build()
+            .unwrap();
+        let layout = yuyib_ui::layout(&tree, Size::new(100, 100)).unwrap();
+        let mut input = UiInputState::default();
+        let tints = UiVisualStyle::none()
+            .with_control_tints(Color::rgba(80, 96, 112, 128), Color::rgb(4, 8, 12));
+        let fill = |state: &UiInputState, style| {
+            let list = extract_draw_list_with_input(
+                tree.root(),
+                &layout,
+                UiTokens::default(),
+                state,
+                style,
+                UiRenderLimits {
+                    max_rectangles: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            list.rectangles()[0].color
+        };
+        assert_eq!(fill(&input, tints), base);
+        let p = Point::new(5, 5);
+        handle_input(&tree, &layout, &mut input, PointerInput::Move(p)).unwrap();
+        assert_eq!(fill(&input, tints), Color::rgba(48, 64, 80, 192));
+        handle_input(&tree, &layout, &mut input, PointerInput::PrimaryDown(p)).unwrap();
+        assert_eq!(fill(&input, tints), Color::rgba(4, 8, 12, 192));
+        assert_eq!(fill(&input, UiVisualStyle::none()), base);
+        handle_input(
+            &tree,
+            &layout,
+            &mut input,
+            PointerInput::PrimaryUp(Point::new(99, 99)),
+        )
+        .unwrap();
+        assert_eq!(fill(&input, tints), base);
     }
 
     #[test]
