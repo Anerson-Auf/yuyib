@@ -193,3 +193,40 @@ fn disabled_and_unbound_sliders_are_readable_but_never_actionable() {
         assert!(log.borrow().is_empty());
     }
 }
+
+#[test]
+fn absolute_and_relative_commands_share_the_latest_retained_range() {
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let log = calls.clone();
+    let mut registry = UiBehaviorRegistry::default();
+    registry.on_slider_value(CHECK, move |n| log.borrow_mut().push(n));
+    let slider = Slider::new(CHECK, 96).unwrap();
+    let (tree, _) = column::<()>(WidgetId::new(0))
+        .child(
+            slider
+                .widget()
+                .with_constraints(row())
+                .with_accessible_label("Время"),
+        )
+        .build()
+        .unwrap();
+    let mut ui = app(tree).with_behaviors(registry);
+    let mut bridge = Controls::default();
+    snapshot(&mut bridge, &mut ui, VIEWPORT);
+    let edit = set(&bridge, 47.);
+    let inc = request(&bridge, CHECK, Action::Increment);
+    for command in [&edit, &inc, &inc] {
+        bridge
+            .dispatch(&mut ui, VIEWPORT.size, command, false, true)
+            .unwrap();
+        assert!(bridge.changed(&ui, VIEWPORT.size));
+        let current = snapshot(&mut bridge, &mut ui, VIEWPORT);
+        let value = current
+            .control(edit.target_node)
+            .unwrap()
+            .numeric_value()
+            .unwrap();
+        assert_eq!(value, f64::from(*calls.borrow().last().unwrap()));
+    }
+    assert_eq!(*calls.borrow(), [47, 48, 49]);
+}

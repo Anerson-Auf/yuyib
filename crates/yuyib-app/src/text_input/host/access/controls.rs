@@ -401,19 +401,13 @@ impl Controls {
             return Ok(());
         }
         if let Some((range, value)) = edit {
-            if value == range.value() {
-                return Ok(());
-            }
-            if !ui
-                .behaviors
-                .as_mut()
-                .is_some_and(|registry| registry.dispatch_slider_value(id, range, value))
-            {
+            if !ui.change_slider_value(id, |mounted| (mounted == range).then_some(value)) {
                 return Err(WindowsTextError::Action(AccessError::WrongTarget).into());
             }
-            input.state.stop_scroll();
-            if let Some(refresh) = ui.component_refresh() {
-                refresh.request();
+            if value != range.value()
+                && let Some(input) = &mut ui.input
+            {
+                input.state.stop_scroll();
             }
             return Ok(());
         }
