@@ -2,7 +2,7 @@
 
 use super::{
     Duration, TileNavGrid2d, TileNavOutcome2d, TileRoute2d, TileRouteError2d, TileRouteOutcome2d,
-    TileRoutePlan2d, TileRoutePreview2d, VecDeque,
+    TileRoutePlan2d, TileRoutePreview2d, VecDeque, motion_duration,
 };
 
 impl TileRoute2d {
@@ -23,6 +23,32 @@ impl TileRoute2d {
     /// one goal while active. Passing a later goal early does not consume it.
     pub fn waypoints(&self) -> impl ExactSizeIterator<Item = [u32; 2]> + DoubleEndedIterator + '_ {
         self.pending().iter().copied()
+    }
+
+    /// Pairs each [pending goal](Self::waypoints) with cumulative motion time
+    /// from the current position. Only the unfinished part of the current
+    /// step counts. Pauses and dropped frame time are excluded.
+    /// The last estimate equals [`Self::remaining_duration`]. Only durations
+    /// beyond [`Duration::MAX`] yield `None`.
+    ///
+    /// Uses the current queue without allocating or replanning. A single goal
+    /// takes constant time. Intermediate goals share one forward scan.
+    pub fn waypoint_arrivals(
+        &self,
+    ) -> impl ExactSizeIterator<Item = ([u32; 2], Option<Duration>)> + '_ {
+        let goals = self.waypoints();
+        let count = goals.len();
+        let mut cells = self.remaining();
+        goals.enumerate().map(move |(index, goal)| {
+            // A legacy resume_where queue may pass the destination early.
+            if index + 1 == count {
+                return (goal, self.remaining_duration());
+            }
+            let found = cells.any(|cell| cell == goal);
+            debug_assert!(found, "intermediate goals occur in queue order");
+            let steps = self.remaining.len() - cells.len();
+            (goal, motion_duration(steps, self.config.step, self.elapsed))
+        })
     }
 
     /// Predicts [travel through ordered goals](Self::move_via_where) with the
