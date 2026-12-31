@@ -1,7 +1,13 @@
 //! One-shot scheduling for an otherwise idle native window.
 
-use std::{cell::Cell, rc::Rc, time::Instant};
+use super::RenderLoop;
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use yuyib_platform::winit::event_loop::ControlFlow;
+use yuyib_render::RenderStatus;
 
 /// One shared, single-shot deadline for [`crate::Application::redraw_timer`].
 /// Clones point to the same timer on the UI thread. Set it in an input,
@@ -43,10 +49,154 @@ impl RedrawTimer {
     }
 }
 
+/// On-demand acquisition retries belong to the surface, independently of
+/// the application's timer. A blocked window always gets one paint on restore.
+#[derive(Default)]
+pub(super) struct RedrawSchedule {
+    policy: RenderLoop,
+    minimized: bool,
+    occluded: bool,
+    retry_at: Option<Instant>,
+    backoff: Duration,
+    // The lifecycle callback already ran. Only UI/render still need this delta.
+    prepared: Option<Duration>,
+    // A native paint observer can ask for a following frame before acquisition.
+    follow_up: bool,
+}
+
+impl RedrawSchedule {
+    const FIRST: Duration = Duration::from_millis(16);
+    const MAX: Duration = Duration::from_millis(250);
+
+    pub(super) fn new(policy: RenderLoop) -> Self {
+        Self {
+            policy,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn drawable(&self) -> bool {
+        self.policy == RenderLoop::Continuous || !(self.minimized || self.occluded)
+    }
+
+    // A restore can race a delayed acquire, including a backend-only occlusion.
+    // The immediate native paint takes over the retry, keeping its prepared frame.
+    fn restored(&mut self, was_drawable: bool) -> bool {
+        if self.drawable() && (!was_drawable || self.retry_at.is_some()) {
+            self.retry_at = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn set_minimized(&mut self, minimized: bool) -> bool {
+        let was_drawable = self.drawable();
+        self.minimized = minimized;
+        self.restored(was_drawable)
+    }
+
+    pub(super) fn set_occluded(&mut self, occluded: bool) -> bool {
+        let was_drawable = self.drawable();
+        self.occluded = occluded;
+        self.restored(was_drawable)
+    }
+
+    /// Fresh input supersedes a pending paint, even before its retry deadline.
+    pub(super) fn request(&mut self) -> bool {
+        self.prepared = None;
+        self.retry_at = None;
+        self.follow_up = false;
+        self.drawable()
+    }
+
+    /// A native paint can satisfy a due timer before `about_to_wait`.
+    pub(super) fn begin(&mut self, now: Instant, timer: Option<&RedrawTimer>) -> Option<Duration> {
+        self.retry_at = None;
+        if timer.is_some_and(|timer| timer.take_due(now)) {
+            self.prepared = None;
+            self.follow_up = false;
+        }
+        self.prepared.take()
+    }
+
+    /// Returns whether another native paint should be requested immediately.
+    pub(super) fn finish(
+        &mut self,
+        status: RenderStatus,
+        now: Instant,
+        delta: Duration,
+        requested: bool,
+    ) -> bool {
+        if self.policy == RenderLoop::Continuous {
+            return requested
+                || matches!(
+                    status,
+                    RenderStatus::Reconfigured | RenderStatus::SurfaceRecreated
+                );
+        }
+        self.follow_up |= requested;
+        match status {
+            RenderStatus::Presented => {
+                self.backoff = Duration::ZERO;
+                std::mem::take(&mut self.follow_up) && self.drawable()
+            }
+            RenderStatus::SkippedTimeout | RenderStatus::SkippedOccluded => {
+                self.prepared = Some(delta);
+                self.backoff = if status == RenderStatus::SkippedOccluded {
+                    // Some platforms never send a corresponding native Occluded event.
+                    Self::MAX
+                } else {
+                    (self.backoff * 2).clamp(Self::FIRST, Self::MAX)
+                };
+                self.retry_at = Some(now + self.backoff);
+                false
+            }
+            RenderStatus::SkippedMinimized => {
+                self.minimized = true;
+                self.prepared = Some(delta);
+                false
+            }
+            RenderStatus::Reconfigured | RenderStatus::SurfaceRecreated => {
+                self.prepared = Some(delta);
+                self.drawable()
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn schedule(
+        &mut self,
+        now: Instant,
+        (mode, due): (ControlFlow, bool),
+    ) -> (ControlFlow, bool) {
+        if self.policy == RenderLoop::Continuous {
+            return (mode, true);
+        }
+        if due {
+            return (mode, self.request());
+        }
+        let Some(at) = self.retry_at.filter(|_| self.drawable()) else {
+            return (mode, false);
+        };
+        if at <= now {
+            self.retry_at = None;
+            return (mode, true);
+        }
+        let wake = match mode {
+            ControlFlow::Wait => ControlFlow::WaitUntil(at),
+            ControlFlow::WaitUntil(other) => ControlFlow::WaitUntil(at.min(other)),
+            _ => mode,
+        };
+        (wake, false)
+    }
+}
+
+#[cfg(test)]
+mod retry_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn unrelated_early_wakes_rearming_and_cancellation_keep_a_single_deadline() {
