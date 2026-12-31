@@ -166,6 +166,26 @@ impl WindowSnapshot {
         self.insert_control(instance, node, focused, Placement::Root)
     }
 
+    /// Publishes a non-interactive status line under the window root.
+    /// Supply a [status](Role::Status) with a label and visible bounds.
+    /// The default live setting is polite. Reuse the registration when
+    /// the message changes so a consumer can announce just that update.
+    /// The node never takes focus or inherits actions from its builder.
+    ///
+    /// # Errors
+    /// Applies the geometry, name and registration limits of [`Self::push_control`]
+    /// and rejects a different role or a checked state.
+    pub fn push_status(
+        &mut self,
+        instance: NonZeroU32,
+        mut node: Node,
+    ) -> Result<NodeId, AccessError> {
+        if node.live().is_none() {
+            node.set_live(accesskit::Live::Polite);
+        }
+        self.insert_control(instance, node, false, Placement::Status)
+    }
+
     /// Appends a named, non-interactive list. Its size includes unmounted
     /// records. Only visible rows need to be [published](Self::push_list_row).
     /// Both the container and each visible control use one slot in the
@@ -224,6 +244,12 @@ impl WindowSnapshot {
         node.clear_size_of_set();
         node.clear_position_in_set();
         let parent = match placement {
+            Placement::Status => {
+                if node.role() != Role::Status || node.toggled().is_some() {
+                    return Err(AccessError::WrongTarget);
+                }
+                None
+            }
             Placement::List(count) => {
                 if node.role() != Role::List
                     || node.toggled().is_some()
@@ -275,11 +301,11 @@ impl WindowSnapshot {
         {
             return Err(AccessError::InvalidGeometry);
         }
-        if self.is_composing() {
+        if self.is_composing() && node.role() != Role::Status {
             node.set_disabled();
         }
         node.clear_actions();
-        if node.role() != Role::List && !node.is_disabled() {
+        if !matches!(node.role(), Role::List | Role::Status) && !node.is_disabled() {
             node.add_action(Action::Focus);
             node.add_action(Action::Click);
         }
@@ -348,6 +374,7 @@ impl WindowSnapshot {
 
 enum Placement {
     Root,
+    Status,
     List(usize),
     Row(NodeId, usize),
 }

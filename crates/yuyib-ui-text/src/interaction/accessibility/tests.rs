@@ -37,6 +37,76 @@ pub(super) fn button() -> Node {
 }
 
 #[test]
+fn live_status_updates_only_the_message_without_moving_focus_or_accepting_actions() {
+    use accesskit::Live;
+    use std::num::NonZeroU32;
+    let make = |name: &str| {
+        let mut line = Node::new(Role::Status);
+        line.set_label(name);
+        line.set_bounds(Rect::new(0., 0., 384., 22.));
+        line.add_action(Action::Click);
+        line.add_action(Action::SetValue);
+        line.add_action(Action::Focus);
+        let mut window = WindowSnapshot::new("Остров").unwrap();
+        let id = window.push_status(NonZeroU32::MIN, line).unwrap();
+        let focus = window
+            .push_control(2.try_into().unwrap(), button(), true)
+            .unwrap();
+        (window, id, focus)
+    };
+    let (before, id, focus) = make("Зажгите три маяка");
+    let (after, current, _) = make("Горит один маяк");
+    assert_eq!(current, id);
+    let node = after.control(id).unwrap();
+    assert_eq!(node.live(), Some(Live::Polite));
+    for action in [Action::Click, Action::Focus, Action::SetValue] {
+        assert!(!node.supports_action(action));
+    }
+    let changed = after.update_from(&before);
+    assert_eq!(changed.focus, focus);
+    assert_eq!(changed.nodes.len(), 2);
+    assert_eq!(changed.nodes[1], (id, node.clone()));
+    assert_eq!(after.update_from(&after).nodes.len(), 1);
+    let tree = Tree::new(after.tree(), true);
+    assert_eq!(tree.state().focus().unwrap().role(), Role::Button);
+}
+
+#[test]
+fn status_registration_is_exclusive_and_validated_before_publication() {
+    use accesskit::Live;
+    use std::num::NonZeroU32;
+    let mut window = WindowSnapshot::new("Остров").unwrap();
+    let key = NonZeroU32::MIN;
+    assert_eq!(
+        window.push_status(key, button()),
+        Err(AccessError::WrongTarget)
+    );
+    let mut line = Node::new(Role::Status);
+    assert_eq!(
+        window.push_status(key, line.clone()),
+        Err(AccessError::InvalidLabel)
+    );
+    line.set_label("Путь изменён");
+    assert_eq!(
+        window.push_status(key, line.clone()),
+        Err(AccessError::InvalidGeometry)
+    );
+    line.set_bounds(Rect::new(4., 1., 192., 19.));
+    line.set_live(Live::Off);
+    assert_eq!(
+        window.push_control(key, line.clone(), true),
+        Err(AccessError::WrongTarget)
+    );
+    let id = window.push_status(key, line).unwrap();
+    assert_eq!(window.control(id).unwrap().live(), Some(Live::Off));
+    assert_eq!(
+        window.push_control(key, button(), false),
+        Err(AccessError::WrongTarget)
+    );
+    assert_eq!(window.tree().focus, ROOT);
+}
+
+#[test]
 fn window_exposes_the_real_order_and_size_of_a_virtual_list() {
     use std::num::NonZeroU32;
     let mut list = Node::new(Role::List);
