@@ -1,5 +1,7 @@
 use super::*;
 
+mod resume;
+
 const HOME: [u32; 2] = [0, 0];
 const BRIDGE: [u32; 2] = [1, 0];
 const CAMP: [u32; 2] = [2, 0];
