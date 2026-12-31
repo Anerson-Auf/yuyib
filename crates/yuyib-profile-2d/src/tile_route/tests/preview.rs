@@ -3,6 +3,107 @@ use std::cell::Cell;
 use super::*;
 
 #[test]
+fn truncate_at_first_matches_actual_trigger_entry_during_a_partial_step() {
+    let nav = grid([6, 1]);
+    let mut route = TileRoute2d::new(&nav, [0, 0], config()).unwrap();
+    let goal = [5, 0];
+    route.move_to(&nav, goal).unwrap();
+    route.advance(&nav, ms(125)).unwrap();
+    let mut hint = route.preview(&nav, goal).unwrap();
+    let stats = hint.plan.stats;
+    let mut visits = Vec::new();
+    assert!(hint.truncate_at_first(|cell| {
+        visits.push(cell);
+        visits.len() == 2
+    }));
+    assert_eq!(visits, [[2, 0], [3, 0]]);
+    assert_eq!(hint.plan.stats, stats);
+    assert_eq!(hint.plan.outcome, Ready(2));
+    assert_eq!(hint.remaining_duration(), Some(ms(175)));
+    assert_eq!(route.remaining_duration(), Some(ms(375)));
+
+    let frame = route
+        .advance_until(&nav, ms(400), |_| true, |cell| cell == [3, 0])
+        .unwrap();
+    assert!(!frame.arrived);
+    assert_eq!(hint.remaining_duration(), Some(ms(400) - frame.dropped));
+    assert_eq!(hint.into_cells(), frame.entered);
+}
+
+#[test]
+fn truncate_at_first_revisits_only_the_retained_prefix_and_keeps_the_match() {
+    let nav = grid([5, 1]);
+    let route = TileRoute2d::new(&nav, [0, 0], config()).unwrap();
+    let mut hint = route.preview(&nav, [4, 0]).unwrap();
+    let stats = hint.plan.stats;
+    assert!(hint.truncate_at_first(|cell| cell == [3, 0]));
+    let shortened = hint.clone();
+    assert!(!hint.truncate_at_first(|cell| cell == [3, 0]));
+    let mut visits = Vec::new();
+    assert!(!hint.truncate_at_first(|cell| {
+        visits.push(cell);
+        cell == [4, 0]
+    }));
+    assert_eq!(visits, [[1, 0], [2, 0], [3, 0]]);
+    assert_eq!(hint, shortened);
+    assert!(hint.truncate_at_first(|_| true));
+    assert_eq!(hint.plan.stats, stats);
+    assert_eq!(hint.plan.outcome, Ready(1));
+    assert_eq!(hint.remaining_duration(), Some(ms(100)));
+    assert_eq!(hint.into_cells(), [[1, 0]]);
+}
+
+#[test]
+fn truncate_at_first_skips_empty_and_failed_previews() {
+    let mut nav = grid([5, 2]);
+    nav.set_obstacle(1, [0, 1]).unwrap();
+    let cfg = TileRouteConfig2d {
+        max_nodes: 2,
+        ..config()
+    };
+    let route = TileRoute2d::new(&nav, [0, 0], cfg).unwrap();
+    for (goal, outcome) in [
+        ([0, 0], Ready(0)),
+        ([0, 1], Unreachable),
+        ([4, 0], BudgetExhausted),
+    ] {
+        let mut hint = route.preview(&nav, goal).unwrap();
+        assert_eq!(hint.plan.outcome, outcome);
+        let before = hint.clone();
+        assert!(!hint.truncate_at_first(|_| panic!("no predicted entry")));
+        assert_eq!(hint, before);
+    }
+}
+
+#[test]
+fn truncate_at_first_recovers_a_finite_duration_at_the_captured_progress() {
+    let nav = grid([3, 1]);
+    let cfg = TileRouteConfig2d {
+        step: Duration::MAX,
+        ..config()
+    };
+    let mut route = TileRoute2d::new(&nav, [0, 0], cfg).unwrap();
+    route.move_to(&nav, [2, 0]).unwrap();
+    route.advance(&nav, ms(25)).unwrap();
+    let captured = route.segment_elapsed();
+    let mut cached = route.preview(&nav, [2, 0]).unwrap();
+    assert_eq!(cached.remaining_duration(), None);
+    route.advance(&nav, ms(30)).unwrap();
+    let mut fresh = route.preview(&nav, [2, 0]).unwrap();
+    for hint in [&mut cached, &mut fresh] {
+        assert!(hint.truncate_at_first(|cell| cell == [1, 0]));
+        assert_eq!(hint.plan.outcome, Ready(1));
+    }
+    assert_eq!(cached.remaining_duration(), Some(Duration::MAX - ms(25)));
+    assert_eq!(fresh.remaining_duration(), Some(Duration::MAX - ms(55)));
+    let progress = route.segment_elapsed() - captured;
+    assert_eq!(
+        cached.remaining_duration().unwrap() - progress,
+        fresh.remaining_duration().unwrap()
+    );
+}
+
+#[test]
 fn explored_detour_matches_one_search_and_the_installed_route() {
     let nav = grid([5, 2]);
     let cells = [[0, 0], [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [4, 0]];
