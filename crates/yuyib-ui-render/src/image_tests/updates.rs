@@ -127,6 +127,75 @@ fn gpu_sparse_corners_keep_uploads_proportional_to_damage() {
 
 #[test]
 #[ignore = "requires a Vulkan or DX12 adapter"]
+fn gpu_ninth_edit_fits_the_upload_budget_alongside_a_new_image() {
+    let images = UiImages::new(UiImageLimits {
+        max_upload_bytes_per_frame: 4 * 1024 * 1024 + 4096,
+        ..Default::default()
+    });
+    let size = Size::new(1024, 1024);
+    let mut expected = vec![[17, 43, 61, 255]; 1024 * 1024];
+    images
+        .insert_rgba8(ICON, size, expected.as_flattened())
+        .unwrap();
+
+    let surface = Size::new(2048, 1024);
+    let map = || {
+        UiBuilder::new(id("root"), LayoutKind::Absolute)
+            .child(Widget::image(id("map"), ICON).with_constraints(at(0, 0, 1024, 1024)))
+    };
+    let first = ordered(&map().build().unwrap(), surface);
+    let mut gpu = OffscreenRenderer::new(surface.width, surface.height).unwrap();
+    let mut renderer = None;
+    gpu.render_frame(BLACK, |frame| {
+        let painter = renderer.get_or_insert_with(|| UiRenderer::new_for_frame(frame));
+        let stats = painter
+            .draw_paint_list(frame, &first, &images, UiScale::default())
+            .unwrap();
+        assert_eq!((stats.uploads, stats.uploaded_bytes), (1, 4_194_304));
+    });
+
+    // Let this renderer miss nine distinct revisions. The far corner must
+    // stay separate so the map fits in the 4 KiB left by the second image.
+    let mut edit = |x: u16, y: u16, color| {
+        let point = Point::new(i32::from(x), i32::from(y));
+        assert_eq!(images.patch_pixels_rgba8(ICON, &[(point, color)]), Ok(1));
+        expected[usize::from(y) * 1024 + usize::from(x)] = color;
+    };
+    for y in 0..2 {
+        for x in 0..4 {
+            edit(u16::from(x) * 260, u16::from(y) * 260, source(x, y));
+        }
+    }
+    edit(1023, 1023, source(4, 2));
+    let second_row = [189, 112, 31, 255].repeat(1024);
+    images
+        .insert_rgba8(SECOND, size, &second_row.repeat(1024))
+        .unwrap();
+    let tree = map()
+        .child(Widget::image(id("second"), SECOND).with_constraints(at(1024, 0, 1024, 1024)))
+        .build()
+        .unwrap();
+    let both = ordered(&tree, surface);
+    let mut painter = renderer.unwrap();
+    let captured = gpu
+        .render_and_capture_rgba8(BLACK, |frame| {
+            let stats = painter
+                .draw_paint_list(frame, &both, &images, UiScale::default())
+                .unwrap();
+            assert_eq!((stats.uploads, stats.uploaded_bytes), (2, 4_194_304 + 1072));
+        })
+        .unwrap();
+    assert_eq!(captured.pixels().len(), 2048 * 1024 * 4);
+    for (y, row) in captured.pixels().chunks_exact(2048 * 4).enumerate() {
+        let (left, right) = row.split_at(1024 * 4);
+        let map_row = &expected[y * 1024..(y + 1) * 1024];
+        assert!(left == map_row.as_flattened(), "map row {y}");
+        assert!(right == second_row.as_slice(), "second image row {y}");
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
 fn gpu_patches_coalesce_across_rows_for_each_renderer_and_expire_safely() {
     let images = UiImages::default();
     let size = Size::new(6, 4);
