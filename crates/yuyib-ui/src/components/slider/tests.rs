@@ -1,7 +1,9 @@
+mod wheel;
+
 use super::*;
 use crate::{
-    Dimension, KeyboardInput, LayoutConstraints, PointerInput, UiAction, UiInputState, UiResponse,
-    UiTree, components::column, handle_input, handle_keyboard_input, layout_with_input_state,
+    Dimension, KeyboardInput, LayoutConstraints, PointerInput, UiAction, UiResponse, UiTree,
+    components::column, handle_input, handle_keyboard_input, layout_with_input_state,
 };
 use PointerInput::{Move, PrimaryDown, PrimaryUp};
 use SliderAction::{Cancelled, Changed, Committed};

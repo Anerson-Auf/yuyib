@@ -40,7 +40,7 @@ pub(crate) use list::MountedList;
 pub use list::{ListKeys, UniformList, VisibleListRow};
 pub use minimap::{Minimap, MinimapAction, MinimapProjection};
 pub use navigation::{Choice, Navigation, menu_button, tabs};
-pub use slider::{Slider, SliderAction, SliderProjection};
+pub use slider::{Slider, SliderAction, SliderProjection, SliderWheel};
 pub use tooltip::{Tooltip, TooltipPlacement};
 pub use view::{View, ViewLayer, ViewState};
 

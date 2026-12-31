@@ -2,8 +2,8 @@
 
 use super::Navigation;
 use crate::{
-    LayoutKind, Point, Rect, Size, UiCustomEvent, UiCustomPointerEventKind, UiSliderRange, Widget,
-    WidgetId, to_i32,
+    LayoutKind, Point, Rect, Size, UiCustomEvent, UiCustomPointerEventKind, UiInputState,
+    UiSliderRange, Widget, WidgetId, to_i32,
 };
 
 #[cfg(test)]
@@ -16,16 +16,23 @@ impl UiSliderRange {
     /// still returns `Some(current_value)`. Escape returns `None`.
     #[must_use]
     pub fn navigated(self, direction: Navigation) -> Option<u32> {
-        let value = match direction {
-            Navigation::Left | Navigation::Down => self.value().saturating_sub(1),
-            Navigation::Right | Navigation::Up => self.value().saturating_add(1),
-            Navigation::PageDown => self.value().saturating_sub(self.jump()),
-            Navigation::PageUp => self.value().saturating_add(self.jump()),
+        Some(match direction {
+            Navigation::Left | Navigation::Down => self.shifted(false, 1),
+            Navigation::Right | Navigation::Up => self.shifted(true, 1),
+            Navigation::PageDown => self.shifted(false, self.jump()),
+            Navigation::PageUp => self.shifted(true, self.jump()),
             Navigation::Home => 0,
             Navigation::End => self.steps(),
             Navigation::Escape => return None,
-        };
-        Some(value.min(self.steps()))
+        })
+    }
+
+    fn shifted(self, increasing: bool, distance: u32) -> u32 {
+        if increasing {
+            self.value().saturating_add(distance).min(self.steps())
+        } else {
+            self.value().saturating_sub(distance)
+        }
     }
 }
 
@@ -137,12 +144,88 @@ impl Press {
         if distance >= remaining {
             return if right { range.steps() } else { 0 };
         }
-        let delta = scale(distance, span, range.steps());
-        if right {
-            range.value().saturating_add(delta).min(range.steps())
-        } else {
-            range.value().saturating_sub(delta)
+        range.shifted(right, scale(distance, span, range.steps()))
+    }
+}
+
+/// Optional wheel input for a [`Slider`]. Keep one accumulator per input
+/// stream and offer the vertical delta to the focused slider before scrolling
+/// its parent. Call [`Self::clear`] on loss of hover, focus or window activity
+/// even if no wheel event arrives during the transition.
+///
+/// ```
+/// use yuyib_ui::{UiInputState, components::{Slider, SliderWheel}};
+///
+/// # fn on_wheel(wheel: &mut SliderWheel, slider: &mut Slider, state: &UiInputState,
+/// #             lines: f64, publish: impl FnOnce(u32), scroll_parent: impl FnOnce(f64)) {
+/// let before = slider.value();
+/// if !wheel.apply(slider, state, lines) {
+///     scroll_parent(lines);
+/// } else if slider.value() != before {
+///     publish(slider.value());
+/// }
+/// # }
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct SliderWheel {
+    source: Option<(WidgetId, UiSliderRange)>,
+    remainder: f64,
+    roundoff: f64,
+}
+
+impl SliderWheel {
+    /// Discards an unfinished step without changing the slider.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// One normalized vertical line equals one step. Positive lines increase
+    /// the value. Only a hovered, focused, enabled slider without pointer or
+    /// scrollbar capture accepts input. A reversal, a different slider or an
+    /// external value or range change starts a fresh accumulation.
+    ///
+    /// Returns `true` when consumed, including fractions and movement against
+    /// a limit, so the surrounding view stays still. Zero, non-finite input
+    /// and ineligible targets clear the remainder and return `false`.
+    #[must_use]
+    pub fn apply(&mut self, slider: &mut Slider, state: &UiInputState, lines: f64) -> bool {
+        if !lines.is_finite()
+            || lines == 0.0
+            || !slider.enabled()
+            || slider.dragging()
+            || state.focused() != Some(slider.id)
+            || state.hovered() != Some(slider.id)
+            || state.pressed().is_some()
+            || state.scroll_dragging().is_some()
+        {
+            self.clear();
+            return false;
         }
+
+        let up = lines > 0.0;
+        if self.source != Some((slider.id, slider.range)) || self.remainder.is_sign_positive() != up
+        {
+            self.clear();
+        }
+        // Compensate for rounding so ten successive tenths reach a full line.
+        let increment = lines - self.roundoff;
+        let total = self.remainder + increment;
+        self.roundoff = (total - self.remainder) - increment;
+        self.remainder = total.fract();
+
+        // Truncate the magnitude to whole steps. Rust saturates the cast at
+        // u32::MAX, enough to cross even the widest range in one operation.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let distance = total.abs() as u32;
+        let value = slider.range.shifted(up, distance);
+        slider.set_value(value);
+        let limit = if up { slider.steps() } else { 0 };
+        if value == limit || self.remainder == 0.0 {
+            self.clear();
+        } else {
+            self.source = Some((slider.id, slider.range));
+        }
+        true
     }
 }
 
