@@ -64,9 +64,41 @@ struct Controls {
     raw: [f32; 2],
     held: u32,
     pressed: u32,
+    disconnected: bool,
 }
 
 impl Controls {
+    // Keep device selection testable with plain IDs, without opening gilrs.
+    fn event<Id: Copy + PartialEq>(
+        &mut self,
+        active: &mut Option<Id>,
+        id: Id,
+        event: EventType,
+        input: Option<&mut WinitProfileAdapter>,
+    ) {
+        if active.is_none() && !matches!(event, EventType::Disconnected) {
+            *active = Some(id);
+        }
+        if *active != Some(id) {
+            return;
+        }
+        match event {
+            EventType::AxisChanged(axis, value, _) => self.axis(axis, value, input),
+            EventType::ButtonPressed(button, _) => {
+                self.button(button, ElementState::Pressed, input);
+            }
+            EventType::ButtonReleased(button, _) => {
+                self.button(button, ElementState::Released, input);
+            }
+            EventType::Disconnected => {
+                *active = None;
+                self.reset(input);
+                self.disconnected = true;
+            }
+            _ => {}
+        }
+    }
+
     fn axis(&mut self, axis: Axis, value: f32, input: Option<&mut WinitProfileAdapter>) {
         if let Some(adapter) = input {
             adapter.handle_gilrs_axis(axis, value);
@@ -108,6 +140,10 @@ impl Controls {
         let pending = self.pressed & bit != 0;
         self.pressed &= !bit;
         pending
+    }
+
+    fn take_disconnected(&mut self) -> bool {
+        std::mem::take(&mut self.disconnected)
     }
 
     fn reset(&mut self, input: Option<&mut WinitProfileAdapter>) {
@@ -198,30 +234,12 @@ impl GilrsGamepadAdapter2d {
                 continue;
             }
             self.gilrs.update(&event);
-            if self.active.is_none() {
-                self.active = Some(event.id);
-            }
-            if self.active != Some(event.id) {
-                continue;
-            }
-            match event.event {
-                EventType::AxisChanged(axis, value, _) => {
-                    self.controls.axis(axis, value, input.as_deref_mut());
-                }
-                EventType::ButtonPressed(button, _) => {
-                    self.controls
-                        .button(button, ElementState::Pressed, input.as_deref_mut());
-                }
-                EventType::ButtonReleased(button, _) => {
-                    self.controls
-                        .button(button, ElementState::Released, input.as_deref_mut());
-                }
-                EventType::Disconnected => {
-                    self.active = None;
-                    self.controls.reset(input.as_deref_mut());
-                }
-                _ => {}
-            }
+            self.controls.event(
+                &mut self.active,
+                event.id,
+                event.event,
+                input.as_deref_mut(),
+            );
         }
     }
 
@@ -250,8 +268,18 @@ impl GilrsGamepadAdapter2d {
         self.take_button_pressed(GamepadButton::South)
     }
 
-    /// Clears local axes, holds and pending presses while keeping the device
-    /// selected. On focus return, drain queued events first, then reset.
+    /// Consumes the pending loss of the selected gamepad. Multiple losses
+    /// coalesce until read or explicitly cleared by [`Self::reset_controls`].
+    /// Check this even when [`Self::has_gamepad`] is true. A replacement can
+    /// connect in the same pump, and later pumps preserve the notification.
+    /// Reading it leaves the new device's input intact.
+    pub fn take_disconnected(&mut self) -> bool {
+        self.controls.take_disconnected()
+    }
+
+    /// Clears local axes, holds, pending presses and the disconnect notification
+    /// while keeping the device selected. On focus return, drain queued events
+    /// first, read [`Self::take_disconnected`] if needed, then reset.
     /// For a separate profile use [`WinitProfileAdapter::disconnect_gamepad`]
     /// to release its gamepad samples too.
     pub fn reset_controls(&mut self) {
