@@ -1,12 +1,12 @@
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 use yuyib_ui::{
-    KeyboardInput, Rect, Size, UiInputState, WidgetId, WidgetKind, components::ListKeys,
+    KeyboardInput, Rect, Size, UiInputState, Widget, WidgetId, WidgetKind, components::ListKeys,
     handle_keyboard_input,
 };
 use yuyib_ui_text::accessibility::{
     AccessError, MAX_WINDOW_CONTROLS, WindowSnapshot,
-    accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId},
+    accesskit::{Action, ActionRequest, Live, Node, NodeId, Role, TreeId},
 };
 
 use crate::{
@@ -34,7 +34,7 @@ impl WindowsTextAccess {
     pub const MAX_MOUNTED_WIDGETS: usize = 4096;
     /// Maximum number of simultaneously visible retained controls per HWND.
     pub const MAX_VISIBLE_CONTROLS: usize = MAX_WINDOW_CONTROLS;
-    /// Maximum UTF-8 bytes in a visible button, checkbox or switch label.
+    /// Maximum UTF-8 bytes in a visible control, list or status name.
     pub const MAX_CONTROL_LABEL_BYTES: usize = 256;
 }
 
@@ -75,6 +75,21 @@ struct Registration {
     instance: NonZeroU32,
     node: NodeId,
     enabled: bool,
+}
+
+// A custom container already exposes its descendants. Only a named leaf
+// represents a single action. Live status text belongs at the window root,
+// never in a named list's set of rows.
+fn control_semantics(widget: &Widget, in_list: bool) -> Option<(Role, &str)> {
+    let name = widget.accessible_label();
+    Some(match widget.kind() {
+        WidgetKind::Button(text) => (Role::Button, name.unwrap_or(text)),
+        WidgetKind::Checkbox(text, _) => (Role::CheckBox, name.unwrap_or(text)),
+        WidgetKind::Toggle(text, _) => (Role::Switch, name.unwrap_or(text)),
+        WidgetKind::Custom(_) if widget.children().is_empty() => (Role::Button, name?),
+        WidgetKind::Label(_) if !in_list => (Role::Status, name?),
+        _ => return None,
+    })
 }
 
 /// Only live registrations survive a publication. An old UIA object cannot
@@ -153,17 +168,14 @@ impl Controls {
                 .get(&id)
                 .filter(|_| matches!(widget.kind(), WidgetKind::ScrollView))
                 .and_then(|label| state.list_keys(id).map(|keys| (label, keys)));
-            if list.is_none() {
+            let (role, label) = if let Some((name, _)) = list {
+                (Role::List, name.as_str())
+            } else {
                 pending.extend(widget.children().iter().rev().map(|child| (child, parent)));
-            }
-            let (role, label, checked) = match widget.kind() {
-                WidgetKind::Button(name) => (Role::Button, name, None),
-                WidgetKind::Checkbox(name, value) => (Role::CheckBox, name, Some(*value)),
-                WidgetKind::Toggle(name, value) => (Role::Switch, name, Some(*value)),
-                _ => match list {
-                    Some((name, _)) => (Role::List, name, None),
-                    None => continue,
-                },
+                let Some(control) = control_semantics(widget, parent.is_some()) else {
+                    continue;
+                };
+                control
             };
             let enabled = widget.enabled() && !composing;
             let bounds = layout
@@ -196,10 +208,10 @@ impl Controls {
                 }
             };
             let mut node = Node::new(role);
-            node.set_label(label.as_str());
+            node.set_label(label);
             node.set_author_id(ApplicationUi::automation_id(id));
             node.set_bounds(bounds);
-            if let Some(value) = checked {
+            if let Some(value) = widget.is_checked() {
                 node.set_toggled(value.into());
             }
             if !enabled {
@@ -218,6 +230,11 @@ impl Controls {
                         .map(|child| (child, Some((group, keys)))),
                 );
                 group
+            } else if role == Role::Status {
+                node.set_live(Live::Polite);
+                window
+                    .push_status(instance, node)
+                    .map_err(WindowsTextError::Snapshot)?
             } else if let Some((group, keys)) = parent
                 && let Some(index) = keys.index_of(id)
             {
@@ -235,7 +252,8 @@ impl Controls {
                     role,
                     instance,
                     node,
-                    enabled: enabled && role != Role::List,
+                    enabled: enabled
+                        && matches!(role, Role::Button | Role::CheckBox | Role::Switch),
                 },
             );
         }

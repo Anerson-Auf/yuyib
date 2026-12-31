@@ -488,6 +488,7 @@ pub struct Widget {
     constraints: LayoutConstraints,
     style: WidgetStyle,
     caption: CaptionStyle,
+    accessible_label: Option<Box<str>>,
     children: Vec<Widget>,
 }
 
@@ -502,6 +503,7 @@ impl Widget {
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default(),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -521,6 +523,7 @@ impl Widget {
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default(),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -537,6 +540,7 @@ impl Widget {
                 .with_foreground(ColorToken::Text)
                 .with_min_size(Size::new(0, 20)),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -555,6 +559,7 @@ impl Widget {
                 .with_padding(Insets::all(8))
                 .with_min_size(Size::new(80, 32)),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -571,6 +576,7 @@ impl Widget {
                 .with_background(ColorToken::SurfaceMuted)
                 .with_min_size(Size::new(0, 2)),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -585,6 +591,7 @@ impl Widget {
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default().with_min_size(Size::new(8, 8)),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -601,6 +608,7 @@ impl Widget {
                 .with_foreground(ColorToken::Text)
                 .with_min_size(Size::new(0, 26)),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -617,6 +625,7 @@ impl Widget {
                 .with_foreground(ColorToken::Text)
                 .with_min_size(Size::new(0, 26)),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -635,6 +644,7 @@ impl Widget {
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default().with_min_size(Size::new(24, 24)),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -649,6 +659,7 @@ impl Widget {
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default(),
             caption: CaptionStyle::default(),
+            accessible_label: None,
             children: Vec::new(),
         }
     }
@@ -690,6 +701,27 @@ impl Widget {
     #[must_use]
     pub const fn caption(&self) -> CaptionStyle {
         self.caption
+    }
+
+    /// Sets an explicit name for assistive technology without changing
+    /// [`Self::text`], layout or input. For example, name a `+` button
+    /// "Zoom in" or describe the selected cell of a custom map.
+    ///
+    /// The Windows adapter exposes named custom leaves as buttons and
+    /// named labels outside accessible lists as polite status messages.
+    /// Published names must be nonblank, NUL-free and fit the adapter's
+    /// UTF-8 byte limit.
+    #[must_use]
+    pub fn with_accessible_label(mut self, label: impl Into<String>) -> Self {
+        self.accessible_label = Some(label.into().into_boxed_str());
+        self
+    }
+
+    /// Returns only the explicit accessible name. Platform adapters choose
+    /// which controls may fall back to their visible caption.
+    #[must_use]
+    pub fn accessible_label(&self) -> Option<&str> {
+        self.accessible_label.as_deref()
     }
 
     /// Appends children.
