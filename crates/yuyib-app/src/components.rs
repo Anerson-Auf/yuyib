@@ -7,7 +7,7 @@ use super::{
 };
 use yuyib_ui::{
     KeyboardInput, UiLayout, UiLimits, UiSliderRange, WidgetId,
-    components::{ActionMap, Element, Navigation},
+    components::{ActionMap, Element, Navigation, SliderWheel},
     handle_keyboard_input,
 };
 
@@ -15,6 +15,8 @@ use yuyib_ui::{
 mod control_navigation;
 #[cfg(test)]
 mod slider_navigation;
+#[cfg(test)]
+mod slider_wheel;
 #[cfg(test)]
 mod tests;
 
@@ -369,6 +371,70 @@ impl ApplicationUi {
             return Ok(false);
         }
         Ok(self.change_slider_value(id, |range| range.navigated(direction)))
+    }
+
+    /// Apply vertical wheel lines to a focused slider under the cursor.
+    /// Call after [`Self::update_input`] with the physical surface size, before
+    /// forwarding unconsumed lines to a parent scroll view. One positive line
+    /// adds one step. Keep `wheel` across events and [clear it](SliderWheel::clear)
+    /// when the pointer leaves the target or the window loses focus.
+    ///
+    /// Returns true for partial steps and limits, too. Only a value change
+    /// invokes the same handler as [`Self::navigate_slider`]. A rejected event
+    /// discards any fraction. A refresh cannot redirect input to another row.
+    ///
+    /// # Errors
+    ///
+    /// Propagates input, scale, layout and hover callback failures.
+    pub fn scroll_slider(
+        &mut self,
+        size: UiSize,
+        wheel: &mut SliderWheel,
+        lines: f64,
+    ) -> Result<bool, ApplicationUiError> {
+        let result = self.scroll_slider_input(size, wheel, lines);
+        if !matches!(result, Ok(true)) {
+            wheel.clear();
+        }
+        result
+    }
+
+    fn scroll_slider_input(
+        &mut self,
+        size: UiSize,
+        wheel: &mut SliderWheel,
+        lines: f64,
+    ) -> Result<bool, ApplicationUiError> {
+        let Some(id) = self.input_state().and_then(UiInputState::focused) else {
+            return Ok(false);
+        };
+        if !lines.is_finite()
+            || lines == 0.0
+            || self
+                .input
+                .as_ref()
+                .and_then(|input| input.adapter.cursor_position())
+                .is_none()
+            || self
+                .behaviors
+                .as_ref()
+                .is_none_or(|registry| !registry.has_slider_handler(id))
+        {
+            return Ok(false);
+        }
+        // A remount clears hover, and a scrolled row can move away from a
+        // stationary cursor. Re-hit first, then check for changes from callbacks.
+        self.refresh_hover(size)?;
+        let Some((_, mut next)) = self.prepare_control_input(size)? else {
+            return Ok(false);
+        };
+        let layout = self
+            .cached_layout()
+            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        if next.focused() != Some(id) || !next.focus(layout, id) {
+            return Ok(false);
+        }
+        Ok(self.change_slider_value(id, |range| wheel.value_for(id, range, &next, lines)))
     }
 
     /// Applies a value request to the current mount. The caller checks input
