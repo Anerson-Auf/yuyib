@@ -287,7 +287,11 @@ fn chart(game: &Game, bounds: Rect, focused: bool, canvas: &mut UiPaintCanvas) {
     }
 }
 
-pub fn build(game: Rc<RefCell<Game>>, size: Size) -> Result<ApplicationUi> {
+pub fn build(
+    game: Rc<RefCell<Game>>,
+    size: Size,
+    displayed: Rc<std::cell::Cell<Announcements>>,
+) -> Result<ApplicationUi> {
     let images = game.borrow().images.clone();
     images.insert_rgba8(BANNER, Size::new(art::SKY[0], art::SKY[1]), &art::sunset())?;
     let mut painters = UiCustomPaintRegistry::default();
@@ -309,7 +313,9 @@ pub fn build(game: Rc<RefCell<Game>>, size: Size) -> Result<ApplicationUi> {
             if let Some(cmd) = cmd {
                 game.command(cmd);
             }
-            Ok(layout::view(&game, size))
+            let tree = layout::view(&game, size);
+            displayed.set(Announcements::from_game(&game));
+            Ok(tree)
         })?
         .with_images(images)
         .with_behaviors(behavior)

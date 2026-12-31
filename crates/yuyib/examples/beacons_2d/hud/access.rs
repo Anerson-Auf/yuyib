@@ -15,6 +15,17 @@ pub struct Announcements {
 }
 
 impl Announcements {
+    // A rebuild for a new caption can wait for release. A button that
+    // disappeared or changed availability must retire capture immediately.
+    pub fn controls_changed(self, previous: Self) -> bool {
+        let a = self.status;
+        let b = previous.status;
+        a.paused != b.paused
+            || a.lit != b.lit
+            || a.raised != b.raised
+            || a.target.is_some() != b.target.is_some()
+    }
+
     pub fn from_game(game: &Game) -> Self {
         let cursor = game.map.cursor();
         Self {
@@ -42,6 +53,7 @@ pub(super) fn chart_widget(game: &Game, area: Rect) -> Widget {
     };
     game.map
         .widget()
+        .with_enabled(!game.status.paused && !game.status.won())
         .with_constraints(at(area))
         .with_accessible_label(format!(
             "Карта острова. {location}. Столбец {}, строка {}. {hint}.",

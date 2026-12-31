@@ -54,7 +54,13 @@ impl Input {
         true
     }
 
-    pub fn event(&mut self, game: &mut Game, ui: &mut ApplicationUi, event: &WindowEvent) -> bool {
+    pub fn event(
+        &mut self,
+        game: &mut Game,
+        ui: &mut ApplicationUi,
+        event: &WindowEvent,
+        viewport_ready: bool,
+    ) -> bool {
         use WindowEvent::*;
         match event {
             CursorLeft { .. }
@@ -93,7 +99,9 @@ impl Input {
                 if self.held {
                     self.dragging = false;
                     self.down = self.cursor.filter(|&[x, y]| {
-                        !game.status.paused && game.view.local_position(x, y).is_some()
+                        viewport_ready
+                            && !game.status.paused
+                            && game.view.local_position(x, y).is_some()
                     });
                 } else {
                     if self.down.take().is_some()
@@ -105,7 +113,7 @@ impl Input {
                     self.dragging = false;
                 }
             }
-            MouseWheel { delta, .. } if !game.status.paused => {
+            MouseWheel { delta, .. } if viewport_ready && !game.status.paused => {
                 let Some(p) = self.cursor else {
                     return false;
                 };

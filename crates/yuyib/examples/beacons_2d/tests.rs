@@ -168,6 +168,20 @@ fn invalid_clicks_do_not_cancel_movement_and_idle_time_is_not_charged() {
 }
 
 #[test]
+fn disabled_beacon_shortcuts_cannot_replace_the_active_route() {
+    let mut game = game();
+    game.command(Command::Visit(0));
+    finish(&mut game);
+    game.command(Command::Visit(1));
+    let mut input = input::Input::default();
+    input.key(&mut game, false, KeyCode::Digit1, false);
+    assert_eq!(game.route.destination(), Some(LIGHTS[1]));
+    // Returning to a known cell explicitly remains possible.
+    game.travel(LIGHTS[0]);
+    assert!(!game.moving());
+}
+
+#[test]
 fn repeated_input_does_not_starve_steps_and_focus_changes_arrow_semantics() {
     let mut game = game();
     let mut input = input::Input::default();

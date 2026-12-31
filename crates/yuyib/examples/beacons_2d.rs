@@ -6,7 +6,7 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use yuyib::{
-    app::{Application, ApplicationError, ApplicationUi, ApplicationUiLayer},
+    app::{Application, ApplicationError, ApplicationUi, ApplicationUiError, ApplicationUiLayer},
     platform::{WindowConfig, winit::event::WindowEvent},
     render::{ClearColor, RenderFrame, RenderViewport, RendererOptions, SurfaceColorFormat},
     ui::{Point, Rect, Size},
@@ -55,7 +55,12 @@ struct Demo {
     slot: Rc<RefCell<slot::Slot>>,
     ui: ApplicationUi,
     world: world::World,
-    displayed: hud::Announcements,
+    displayed: Rc<std::cell::Cell<hud::Announcements>>,
+    surface: Size,
+    viewport_ready: bool,
+    focused: bool,
+    occluded: bool,
+    input_error: Option<ApplicationUiError>,
     #[cfg(test)]
     delta: Duration,
 }
@@ -63,15 +68,20 @@ struct Demo {
 impl Demo {
     fn new(size: Size) -> Result<Self> {
         let game = Game::new(hud::viewport(size), UiImages::default())?;
-        let displayed = hud::Announcements::from_game(&game);
+        let displayed = Rc::new(std::cell::Cell::new(hud::Announcements::from_game(&game)));
         let world = world::World::new(&game)?;
         let game = Rc::new(RefCell::new(game));
-        let ui = hud::build(game.clone(), size)?;
+        let ui = hud::build(game.clone(), size, displayed.clone())?;
         Ok(Self {
             game,
             world,
             ui,
             displayed,
+            surface: size,
+            viewport_ready: true,
+            focused: true,
+            occluded: false,
+            input_error: None,
             input: input::Input::default(),
             tips: tips::Tips::default(),
             slot: Rc::default(),
@@ -81,19 +91,49 @@ impl Demo {
     }
 
     fn event(&mut self, event: &WindowEvent) -> bool {
-        if matches!(event, WindowEvent::RedrawRequested) {
-            return self.game.borrow().request.is_some();
+        match event {
+            WindowEvent::RedrawRequested => return self.game.borrow().request.is_some(),
+            WindowEvent::Focused(focus) => self.focused = *focus,
+            WindowEvent::Occluded(hidden) => self.occluded = *hidden,
+            WindowEvent::Resized(size) => {
+                self.surface = Size::new(size.width, size.height);
+                self.viewport_ready = false;
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.viewport_ready = false,
+            _ => {}
         }
         if self.tips.event(event, self.input.held()) {
             return true;
         }
         let buffered = self.ui.handle_window_event(event);
-        self.input
-            .event(&mut self.game.borrow_mut(), &mut self.ui, event)
-            || buffered
+        // A Tab, click or activation may still be queued when the next
+        // arrow arrives. Resolve it before asking which control owns the key.
+        if let WindowEvent::KeyboardInput { event, .. } = event
+            && event.state.is_pressed()
+            && !self.flush_for_key()
+        {
+            return true;
+        }
+        self.input.event(
+            &mut self.game.borrow_mut(),
+            &mut self.ui,
+            event,
+            self.viewport_ready,
+        ) || buffered
+    }
+
+    fn flush_for_key(&mut self) -> bool {
+        if self.input_error.is_some() || self.surface.width == 0 || self.surface.height == 0 {
+            return false;
+        }
+        self.input_error = self.ui.update_input(self.surface, Duration::ZERO).err();
+        self.input_error.is_none()
     }
 
     fn update(&mut self, size: Size, delta: Duration) -> Result<()> {
+        if let Some(error) = self.input_error.take() {
+            return Err(error.into());
+        }
         // Fit the logical HUD first. Round the shared edge once using the
         // exact same scale as the UI pass. The scene uses physical pixels.
         let scale = self.ui.scale();
@@ -112,6 +152,8 @@ impl Demo {
         if self.game.borrow().view != view {
             self.game.borrow_mut().resize(view);
         }
+        self.surface = size;
+        self.viewport_ready = true;
         self.ui.update_input(size, delta)?;
         let now = std::time::Instant::now();
         let mut game = self.game.borrow_mut();
@@ -121,12 +163,18 @@ impl Demo {
             self.tips.clear();
             self.ui.component_refresh().expect("typed HUD").request();
         }
+        if (!self.focused || self.occluded) && game.moving() {
+            game.command(Command::Pause);
+        }
         game.tick(delta)?;
         self.input.update_hover(&mut game);
         let message = hud::Announcements::from_game(&game);
-        if self.displayed != message && self.ui.input_state().is_none_or(|s| s.pressed().is_none())
-        {
-            self.displayed = message;
+        let displayed = self.displayed.get();
+        if message.controls_changed(displayed) && self.input.held() {
+            self.input.cancel_press(&mut game, &mut self.ui);
+            self.tips.clear();
+        }
+        if displayed != message && self.ui.input_state().is_none_or(|s| s.pressed().is_none()) {
             self.ui.component_refresh().expect("typed HUD").request();
         }
         drop(game);

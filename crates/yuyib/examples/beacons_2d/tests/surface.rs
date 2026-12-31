@@ -1,4 +1,6 @@
 use super::*;
+#[path = "boundary.rs"]
+mod boundary;
 #[path = "hints.rs"]
 mod hints;
 use yuyib::{
@@ -150,6 +152,17 @@ fn real_ui_actions_route_pause_and_replay_at_two_window_sizes() {
         assert_eq!(demo.game.borrow().route.destination(), Some(LIGHTS[0]));
         button(&mut demo, size, hud::PAUSE);
         assert!(demo.game.borrow().status.paused);
+        assert!(
+            !demo
+                .ui
+                .tree()
+                .root()
+                .children()
+                .iter()
+                .find(|widget| widget.id() == model::MAP)
+                .unwrap()
+                .enabled()
+        );
         button(&mut demo, size, hud::PAUSE);
         finish(&mut demo.game.borrow_mut());
         demo.update(size, Duration::ZERO).unwrap();
@@ -159,6 +172,17 @@ fn real_ui_actions_route_pause_and_replay_at_two_window_sizes() {
             demo.update(size, Duration::ZERO).unwrap();
         }
         assert!(demo.game.borrow().status.won());
+        assert!(
+            !demo
+                .ui
+                .tree()
+                .root()
+                .children()
+                .iter()
+                .find(|widget| widget.id() == model::MAP)
+                .unwrap()
+                .enabled()
+        );
         button(&mut demo, size, hud::REPLAY);
         assert_eq!(demo.game.borrow().route.cell(), START);
         assert_eq!(demo.game.borrow().status.lit, [false; 3]);

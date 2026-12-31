@@ -251,6 +251,10 @@ impl Game {
     }
 
     pub fn map_event(&mut self, event: UiCustomEvent) {
+        if self.status.paused || self.status.won() {
+            self.map.cancel_pointer();
+            return;
+        }
         match self.map.handle(event) {
             Some(MinimapAction::Select(cell)) => self.travel(cell),
             Some(MinimapAction::PanTo(cell)) => {
@@ -266,6 +270,11 @@ impl Game {
     }
 
     pub fn command(&mut self, command: Command) {
+        if let Command::Visit(i) = command
+            && (self.status.paused || self.status.lit.get(i) != Some(&false))
+        {
+            return;
+        }
         self.status.feedback = None;
         match command {
             Command::Checkpoint(action) => self.request = Some(action),
