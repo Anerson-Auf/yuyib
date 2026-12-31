@@ -72,9 +72,30 @@ pub(super) fn tools(root: Element<Command>, game: &Game, area: Rect) -> Element<
         )
 }
 
-/// Fill the mapless dock (at least 112 × 42) while a route is active.
+/// Outer bounds in the logical world viewport, excluding the dock below it.
+/// Use the same rectangle to keep world gestures out of the map and its frame.
+pub(super) fn picker_bounds(width: u32, height: u32) -> Rect {
+    // Both the frame and the inset chart use the island's 42:28 aspect ratio.
+    let units = (width.min(210) / 3).min(height / 2);
+    let (w, h) = (3 * units, 2 * units);
+    box_at((width - w) / 2, height - h, w, h)
+}
+
+/// Fill the compact dock (at least 112 × 42) while a route is active.
 pub(super) fn compact(mut root: Element<Command>, game: &Game, area: Rect) -> Element<Command> {
     let w = area.size.width;
+    if game.status.appending {
+        let frame = picker_bounds(w, area.origin.y as u32);
+        let bounds = box_at(
+            frame.origin.x as u32 + 3,
+            frame.origin.y as u32 + 2,
+            frame.size.width - 6,
+            frame.size.height - 4,
+        );
+        root = root
+            .child(panel(44, frame, PANEL))
+            .child(access::chart_widget(game, bounds));
+    }
     let x = area.origin.x as u32 + 4;
     let y = area.origin.y as u32 + 5;
     let stop = if w >= 252 { 48 } else { 0 };

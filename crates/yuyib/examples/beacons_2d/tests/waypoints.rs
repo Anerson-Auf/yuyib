@@ -27,12 +27,43 @@ fn activate(demo: &mut Demo, size: Size, id: u64) {
     demo.update(size, Duration::ZERO).unwrap();
 }
 
+fn check_picker(demo: &Demo, world: Rect, choosing: bool) {
+    let layout = demo.ui.cached_layout().unwrap();
+    let frame_id = WidgetId::new(44);
+    if !choosing {
+        assert!(layout.bounds(frame_id).is_none());
+        assert!(layout.bounds(model::MAP).is_none());
+        return;
+    }
+
+    let frame = layout.bounds(frame_id).unwrap();
+    let chart = layout.bounds(model::MAP).unwrap();
+    assert_eq!(layout.visible_bounds(frame_id), Some(frame));
+    assert_eq!(layout.visible_bounds(model::MAP), Some(chart));
+    assert_eq!(UiClipRect::new(world).intersection(frame), Some(frame));
+    assert_eq!(UiClipRect::new(frame).intersection(chart), Some(chart));
+    assert_eq!(frame.origin.y as u32 + frame.size.height, world.size.height);
+    assert_eq!(
+        frame.origin.x as u32,
+        (world.size.width - frame.size.width) / 2
+    );
+    assert!(frame.size.width <= 210);
+    assert!(chart.size.width >= 84 && chart.size.width < frame.size.width);
+    assert_eq!(chart.size.width * 2, chart.size.height * 3);
+    let map = demo.game.borrow().map.projection(chart).unwrap();
+    assert_eq!(map.bounds(), chart);
+    for cell in LIGHTS {
+        assert_eq!(map.cell_at(map.marker(cell).unwrap()), Some(cell));
+    }
+}
+
 #[test]
 fn route_actions_fit_beside_the_status_map_and_world_across_breakpoints() {
     let mut demo = Demo::new(hud::SIZE).unwrap();
     demo.game.borrow_mut().command(Command::Visit(0));
     for (w, h, dpi) in [
         (112, 120, 1.),
+        (640, 120, 1.),
         (159, 240, 1.),
         (160, 240, 1.),
         (203, 320, 1.),
@@ -53,10 +84,11 @@ fn route_actions_fit_beside_the_status_map_and_world_across_breakpoints() {
         demo.ui.change_scale(dpi).unwrap();
         let logical = demo.ui.scale().logical_size(size).unwrap();
         let viewport = hud::viewport(logical);
-        let world = UiClipRect::new(Rect {
+        let world = Rect {
             origin: Point::new(0, 0),
             size: Size::new(viewport.width(), viewport.height()),
-        });
+        };
+        let compact = logical.height - world.size.height == 42;
         let mut previous = None;
         for choosing in [false, true] {
             if demo.game.borrow().status.appending != choosing {
@@ -64,7 +96,6 @@ fn route_actions_fit_beside_the_status_map_and_world_across_breakpoints() {
             }
             demo.update(size, Duration::ZERO).unwrap();
             let layout = demo.ui.cached_layout().unwrap();
-            let map = layout.bounds(model::MAP).is_some();
             let controls =
                 [APPEND, UNDO, PAUSE].map(|id| layout.bounds(WidgetId::new(id)).unwrap());
             if let Some(before) = previous.replace(controls) {
@@ -73,22 +104,27 @@ fn route_actions_fit_beside_the_status_map_and_world_across_breakpoints() {
                     "buttons moved while choosing at {logical:?}"
                 );
             }
-            if !map {
+            if compact {
+                check_picker(&demo, world, choosing);
                 assert_eq!(
                     layout.bounds(WidgetId::new(32)).is_some(),
                     logical.width >= 252
                 );
+            } else {
+                assert!(layout.visible_bounds(model::MAP).is_some());
+                assert!(layout.bounds(WidgetId::new(44)).is_none());
             }
             for id in [APPEND, UNDO, PAUSE, VISIT, VISIT + 1, VISIT + 2] {
                 let key = WidgetId::new(id);
-                if (VISIT..VISIT + 3).contains(&id) && !map && (!choosing || logical.width < 204) {
+                if (VISIT..VISIT + 3).contains(&id) && compact && (!choosing || logical.width < 204)
+                {
                     assert!(layout.bounds(key).is_none());
                     continue;
                 }
                 let rect = layout.bounds(key).unwrap();
                 assert_eq!(layout.visible_bounds(key), Some(rect), "{logical:?} {id}");
                 assert!(rect.size.width >= 24 && rect.size.height >= 24);
-                assert_eq!(world.intersection(rect), None);
+                assert_eq!(UiClipRect::new(world).intersection(rect), None);
                 for other in demo.ui.tree().root().children() {
                     if other.id() == key || matches!(other.id().get(), 1 | 2) {
                         continue; // Background panels contain the buttons.
@@ -104,6 +140,42 @@ fn route_actions_fit_beside_the_status_map_and_world_across_breakpoints() {
             }
         }
     }
+}
+
+#[test]
+fn smallest_dock_accepts_a_keyboard_waypoint_and_retires_the_map_focus() {
+    let size = Size::new(112, 120);
+    let mut demo = Demo::new(size).unwrap();
+    demo.game.borrow_mut().travel([16, 14]);
+    demo.update(size, Duration::ZERO).unwrap();
+    assert!(
+        demo.ui
+            .cached_layout()
+            .unwrap()
+            .bounds(model::MAP)
+            .is_none()
+    );
+    activate(&mut demo, size, APPEND);
+    assert!(demo.ui.focus_control(size, model::MAP).unwrap());
+    let focus = demo.ui.input_state().unwrap().focused();
+    assert_eq!(focus, Some(model::MAP));
+    demo.input.key(
+        &mut demo.game.borrow_mut(),
+        focus,
+        KeyCode::ArrowRight,
+        false,
+    );
+    assert_eq!(demo.game.borrow().map.cursor(), [17, 14]);
+    activate(&mut demo, size, model::MAP.get());
+
+    let game = demo.game.borrow();
+    assert!(game.travelling());
+    assert_eq!(game.route.waypoints().len(), 2);
+    assert_eq!(game.route.destination(), Some([17, 14]));
+    let layout = demo.ui.cached_layout().unwrap();
+    assert!(layout.bounds(model::MAP).is_none());
+    assert!(layout.bounds(WidgetId::new(44)).is_none());
+    assert_ne!(demo.ui.input_state().unwrap().focused(), Some(model::MAP));
 }
 
 #[test]
@@ -143,6 +215,9 @@ fn compact_picker_activates_named_destinations_undo_cancel_and_pause() {
     activate(&mut demo, size, APPEND);
     assert!(!demo.game.borrow().status.appending);
     assert_eq!(demo.game.borrow().route.waypoints().len(), 1);
+    let layout = demo.ui.cached_layout().unwrap();
+    assert!(layout.bounds(model::MAP).is_none());
+    assert!(layout.bounds(WidgetId::new(44)).is_none());
     activate(&mut demo, size, PAUSE);
     assert!(demo.game.borrow().status.paused);
     assert!(
