@@ -5,6 +5,9 @@ use super::{
     TileRoutePlan2d, TileRoutePreview2d, VecDeque, motion_duration,
 };
 
+#[path = "append.rs"]
+mod append;
+
 impl TileRoute2d {
     /// Maximum number of requested waypoints, including the final destination
     /// and any consecutive duplicates, before normalization.
