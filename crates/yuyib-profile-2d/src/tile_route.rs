@@ -85,6 +85,7 @@ pub struct TileRoutePreview2d {
     /// Outcome and search work, including unsuccessful attempts.
     pub plan: TileRoutePlan2d,
     remaining: VecDeque<[u32; 2]>,
+    step: Duration,
     elapsed: Duration,
 }
 
@@ -102,6 +103,34 @@ impl TileRoutePreview2d {
     pub fn remaining(&self) -> impl ExactSizeIterator<Item = [u32; 2]> + DoubleEndedIterator + '_ {
         self.remaining.iter().copied()
     }
+
+    /// Motion time for the predicted path, counting only the unfinished part
+    /// of a retained step. Excludes pauses and discarded frame time.
+    ///
+    /// Returns `Some(Duration::ZERO)` for `Ready(0)`. Returns `None` if planning
+    /// failed or the duration exceeds [`Duration::MAX`]. Check [`Self::plan`]
+    /// to distinguish the two. Later movement leaves this prediction unchanged.
+    #[must_use]
+    pub fn remaining_duration(&self) -> Option<Duration> {
+        if !matches!(self.plan.outcome, TileRouteOutcome2d::Ready(_)) {
+            return None;
+        }
+        motion_duration(self.remaining.len(), self.step, self.elapsed)
+    }
+}
+
+fn motion_duration(steps: usize, step: Duration, elapsed: Duration) -> Option<Duration> {
+    const NANOS_PER_SECOND: u128 = 1_000_000_000;
+
+    // The full path may exceed Duration::MAX even when its unfinished part fits.
+    // Keep the full queue length and subtract progress before narrowing to seconds.
+    let nanos = step
+        .as_nanos()
+        .checked_mul(steps as u128)?
+        .checked_sub(elapsed.as_nanos())?;
+    let seconds = u64::try_from(nanos / NANOS_PER_SECOND).ok()?;
+    let subsecond = u32::try_from(nanos % NANOS_PER_SECOND).ok()?;
+    Some(Duration::new(seconds, subsecond))
 }
 
 /// Results of one frame. Use every entry in [`Self::entered`] for triggers,
@@ -174,6 +203,18 @@ impl TileRoute2d {
     /// Cells still to enter, beginning with the current segment's endpoint.
     pub fn remaining(&self) -> impl ExactSizeIterator<Item = [u32; 2]> + DoubleEndedIterator + '_ {
         self.remaining.iter().copied()
+    }
+
+    /// Motion time left on the current route, excluding pauses and
+    /// [discarded frame time](TileRouteUpdate2d::dropped). The current step
+    /// contributes only its unfinished part. This constant-time query assumes
+    /// the queued path stays unchanged until arrival.
+    ///
+    /// Returns `Some(Duration::ZERO)` when idle, cancelled or finished, and
+    /// `None` only if the remaining duration exceeds [`Duration::MAX`].
+    #[must_use]
+    pub fn remaining_duration(&self) -> Option<Duration> {
+        motion_duration(self.remaining.len(), self.config.step, self.elapsed)
     }
 
     /// Current destination. Idle, stopped and completed routes have none.
@@ -285,6 +326,7 @@ impl TileRoute2d {
     /// assert_eq!(route.destination(), None);
     /// assert_eq!(route.move_to_where(&nav, [2, 0], known)?, hint.plan);
     /// assert!(route.remaining().eq(hint.remaining()));
+    /// assert_eq!(route.remaining_duration(), hint.remaining_duration());
     /// # Ok(())
     /// # }
     /// ```
@@ -332,6 +374,7 @@ impl TileRoute2d {
                 stats: result.stats,
             },
             remaining,
+            step: self.config.step,
             elapsed,
         })
     }
