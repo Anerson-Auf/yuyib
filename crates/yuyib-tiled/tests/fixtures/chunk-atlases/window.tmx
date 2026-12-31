@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<map orientation="orthogonal" infinite="1" width="0" height="0" tilewidth="8" tileheight="8">
+ <tileset firstgid="1" source="horizontal.tsx"/>
+ <tileset firstgid="17" source="vertical.tsj"/>
+ <group name="offset" offsetx="-8" offsety="-8">
+  <layer name="base">
+   <data encoding="csv">
+    <chunk x="-1" y="0" width="4" height="2">1,17,2147483650,1610612754,1073741841,3758096385,18,2</chunk>
+   </data>
+  </layer>
+  <layer name="collision">
+   <data encoding="csv"><chunk x="0" y="0" width="1" height="1">1</chunk></data>
+  </layer>
+ </group>
+</map>

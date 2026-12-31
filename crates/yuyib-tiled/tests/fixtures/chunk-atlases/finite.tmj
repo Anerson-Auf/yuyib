@@ -1,0 +1,18 @@
+{
+  "type": "map", "orientation": "orthogonal", "infinite": false,
+  "width": 4, "height": 2, "tilewidth": 8, "tileheight": 8,
+  "tilesets": [
+    {"firstgid": 1, "source": "horizontal.tsx"},
+    {"firstgid": 17, "source": "vertical.tsj"}
+  ],
+  "layers": [
+    {
+      "type": "tilelayer", "name": "base", "width": 4, "height": 2,
+      "data": [1, 17, 2147483650, 1610612754, 1073741841, 3758096385, 18, 2]
+    },
+    {
+      "type": "tilelayer", "name": "collision", "width": 4, "height": 2,
+      "data": [0, 1, 0, 0, 0, 0, 0, 0]
+    }
+  ]
+}

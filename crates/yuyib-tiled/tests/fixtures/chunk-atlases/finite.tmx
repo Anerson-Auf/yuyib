@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<map orientation="orthogonal" width="4" height="2" tilewidth="8" tileheight="8">
+ <tileset firstgid="1" source="horizontal.tsx"/>
+ <tileset firstgid="17" source="vertical.tsj"/>
+ <layer name="base" width="4" height="2">
+  <data encoding="csv">1,17,2147483650,1610612754,1073741841,3758096385,18,2</data>
+ </layer>
+ <layer name="collision" width="4" height="2">
+  <data encoding="csv">0,1,0,0,0,0,0,0</data>
+ </layer>
+</map>

@@ -1,4 +1,8 @@
-use std::time::{Duration, Instant};
+use crate::cook::chunks::{ChunkMap, cook_chunk_pack};
+use std::{
+    io::Cursor,
+    time::{Duration, Instant},
+};
 
 use super::*;
 use crate::chunks::tests::{compress, encoded_maps, json, world_json, world_xml, xml};
@@ -36,6 +40,16 @@ fn step(stream: &mut TiledMapStream, x: i32, w: u32) -> TiledStreamFrame {
     next(stream).unwrap()
 }
 
+fn cooked(doc: &str) -> ChunkMap<Cursor<Vec<u8>>> {
+    let bytes = cook_chunk_pack(
+        ImportSource::new("world", doc.as_bytes()),
+        &[ImportSource::new("tiles.png", b"tiles")],
+        TiledImportLimits::default(),
+    )
+    .unwrap();
+    ChunkMap::open(Cursor::new(bytes)).unwrap()
+}
+
 fn row() -> String {
     json(
         r#"{"type":"tilelayer","name":"floor","chunks":[
@@ -50,7 +64,9 @@ fn row() -> String {
 fn streamed_views_match_direct_import_with_groups_objects_and_collision() {
     for doc in [world_json(), world_xml()] {
         let mut stream = open(&doc, 1024);
+        let mut reader = cooked(&doc);
         for window in [
+            TiledRegion::new([-33, -34], [67, 68]),
             TiledRegion::new([-2, -1], [4, 3]),
             TiledRegion::new([2, -1], [1, 3]),
             TiledRegion::new([1_000_000_001, -1_000_000_001], [1, 1]),
@@ -63,6 +79,8 @@ fn streamed_views_match_direct_import_with_groups_objects_and_collision() {
             assert!(stream.request(window).unwrap());
             let frame = next(&mut stream).unwrap();
             assert_eq!(frame.output.asset, expected.asset);
+            let cooked = reader.load(window).unwrap();
+            assert_eq!(cooked.map, frame.output.asset);
             assert_eq!(frame.output.dependencies, expected.dependencies);
             assert_eq!(frame.output.cpu_bytes, expected.cpu_bytes);
             assert!(frame.stats.cache_bytes <= 1024);
@@ -221,10 +239,12 @@ fn all_base64_codecs_load_once_while_visible() {
     for codec in ["", "zlib", "gzip", "zstd"] {
         for doc in encoded_maps(codec, &compress(codec, &raw)) {
             let mut stream = open(&doc, 16);
+            let mut reader = cooked(&doc);
             for (step, x) in [-3, -2, -1, 0].into_iter().enumerate() {
                 let window = TiledRegion::new([x, -1], [1, 1]);
                 stream.request(window).unwrap();
                 let frame = next(&mut stream).unwrap();
+                assert_eq!(reader.load(window).unwrap().map, frame.output.asset);
                 assert_eq!(frame.stats.decoded_chunks, usize::from(step == 0));
                 assert_eq!(frame.stats.cache_hits, usize::from(step != 0));
                 assert_eq!(

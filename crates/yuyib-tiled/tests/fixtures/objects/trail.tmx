@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.10" tiledversion="1.11.2" orientation="orthogonal" renderorder="right-down"
+     width="2" height="2" tilewidth="8" tileheight="16" infinite="0">
+  <tileset firstgid="1" name="ground" tilewidth="8" tileheight="16" tilecount="2" columns="2">
+    <image source="ground.png" width="16" height="16"/>
+  </tileset>
+  <tileset firstgid="17" source="signs.tsx"/>
+  <layer id="1" name="floor" width="2" height="2"><data encoding="csv">1,0,0,1</data></layer>
+  <group id="2" name="trail" offsetx="-10.5" offsety="6" parallaxx="0.5">
+    <group id="3" name="east" offsetx="2" offsety="-3.25" parallaxy="0.75">
+      <objectgroup id="4" name="markers" draworder="index" offsetx="0.5" offsety="-0.75">
+        <object id="1" name="route" class="patrol" x="10.5" y="5.25">
+          <properties><property name="speed" type="float" value="2.5"/></properties>
+          <polyline points="-3.5,0 4.5,0 4.5,8"/>
+        </object>
+        <object id="2" name="sign" type="waypoint" gid="4026531858" x="28" y="28" width="24" height="12">
+          <properties><property name="label" value="East"/></properties>
+        </object>
+        <object id="3" name="marker" x="8" y="14" gid="2"/>
+      </objectgroup>
+    </group>
+  </group>
+  <layer id="5" name="canopy" width="2" height="2"><data encoding="csv">0,0,0,2</data></layer>
+</map>

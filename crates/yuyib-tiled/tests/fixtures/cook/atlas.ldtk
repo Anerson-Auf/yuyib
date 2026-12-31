@@ -1,0 +1,21 @@
+{
+  "jsonVersion": "1.5.3",
+  "defs": {
+    "tilesets": [
+      { "uid": 1, "relPath": "a.png", "pxWid": 20, "pxHei": 10, "tileGridSize": 8, "spacing": 2, "padding": 1 },
+      { "uid": 2, "relPath": "b.png", "pxWid": 8, "pxHei": 16, "tileGridSize": 8 }
+    ]
+  },
+  "levels": [
+    {
+      "identifier": "Single", "layerInstances": [
+        {
+          "__type": "Tiles", "__identifier": "Base", "__cWid": 1, "__cHei": 1,
+          "__gridSize": 8, "__tilesetDefUid": 1,
+          "gridTiles": [{ "px": [0, 0], "src": [1, 1], "f": 0 }]
+        }
+      ]
+    },
+    { "identifier": "Lab", "externalRelPath": "Lab.ldtkl", "layerInstances": null }
+  ]
+}

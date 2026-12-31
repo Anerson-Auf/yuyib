@@ -1,13 +1,34 @@
-//! Tiled objectgroup import (point/rect/ellipse/polygon + properties).
+//! Tiled objectgroup geometry, tile references and properties.
 
+mod tile;
+
+pub use tile::TiledObjectAlignment2d;
+
+use crate::{BoundTiledMap2d, TiledRegion};
 use std::fmt;
 
-use serde::Deserialize;
+#[cfg(feature = "source-import")]
+use super::bounds::bounded_list;
+#[cfg(feature = "source-import")]
+use serde::{Deserialize, Deserializer};
+use yuyib_game_2d::TileFlip2d;
 
-use super::{RawProperty, TiledImportError, TiledImportLimits, TiledRegion};
+#[cfg(feature = "source-import")]
+use super::{RawProperty, ResolvedTileset, TiledImportError, TiledImportLimits};
+#[cfg(feature = "source-import")]
+use TiledImportError::Unsupported;
 
-/// Hard cap on polygon vertices per object (trust budget).
-pub const MAX_POLYGON_POINTS: usize = 64;
+/// Absolute per-layer allocation limit during Tiled document decoding.
+/// The configured soft limit is checked independently.
+pub const MAX_TILED_LAYER_OBJECTS: usize = 16_384;
+
+const MAX_PATH_POINTS: usize = 64;
+
+/// Hard cap on polygon vertices per object.
+pub const MAX_POLYGON_POINTS: usize = MAX_PATH_POINTS;
+
+/// Maximum number of vertices in an open polyline.
+pub const MAX_POLYLINE_POINTS: usize = MAX_PATH_POINTS;
 
 /// Typed Tiled custom property value (bounded import set).
 #[derive(Clone, Debug, PartialEq)]
@@ -45,17 +66,35 @@ pub enum TiledObjectShape2d {
         /// Relative vertex list (at least 3).
         points_px: Vec<[f32; 2]>,
     },
+    /// Open path. Only consecutive vertices form segments.
+    Polyline {
+        /// Ordered vertices relative to the object position, at least two.
+        points_px: Vec<[f32; 2]>,
+    },
+    /// Image from a map tileset, anchored at the authored object position.
+    Tile {
+        /// Map GID without the four reserved high bits.
+        gid: u32,
+        /// Index into the concatenated atlas, as used by tile layers.
+        region_index: u32,
+        /// Orthogonal Tiled flip flags.
+        flip: TileFlip2d,
+        /// Effective tileset alignment.
+        alignment: TiledObjectAlignment2d,
+        /// Rendered top left relative to the anchor, including the scaled tileset offset.
+        draw_offset_px: [f32; 2],
+        /// Rendered image bounds after fitting and diagonal flipping.
+        draw_size_px: [f32; 2],
+    },
 }
 
 /// One imported object from an object layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedTiledObject2d {
-    visible: bool,
+    pub(super) visible: bool,
     name: String,
     class: String,
-    /// Tiled pixel position (top-left for rects/ellipses, origin for polygons/points).
     position_px: [f32; 2],
-    /// Tiled pixel size (`[0, 0]` for points; AABB for polygons).
     size_px: [f32; 2],
     shape: TiledObjectShape2d,
     properties: Vec<(String, TiledPropertyValue)>,
@@ -96,7 +135,7 @@ impl ImportedTiledObject2d {
         }
     }
 
-    /// Overrides geometry kind (ellipse / polygon).
+    /// Overrides geometry kind without changing the authored origin and size.
     #[must_use]
     pub fn with_shape(mut self, shape: TiledObjectShape2d) -> Self {
         self.shape = shape;
@@ -115,16 +154,48 @@ impl ImportedTiledObject2d {
         &self.class
     }
 
-    /// Top-left / point / polygon origin in Tiled pixel space.
+    /// Authored origin after group offsets and window rebasing. This is the anchor
+    /// for tiles, the vertex origin for paths and the top left for rectangles.
     #[must_use]
     pub const fn position_px(&self) -> [f32; 2] {
         self.position_px
     }
 
-    /// Size in Tiled pixel space (AABB for polygons).
+    /// Authored tile size with omitted dimensions filled from the atlas, bounding
+    /// size for paths, or the dimensions of the geometric object, in pixels.
     #[must_use]
     pub const fn size_px(&self) -> [f32; 2] {
         self.size_px
+    }
+
+    /// Top left and size of the visible bounds in map or window pixels.
+    /// The bounds of a path or anchored tile may start away from its origin.
+    #[must_use]
+    pub fn bounds_px(&self) -> ([f32; 2], [f32; 2]) {
+        let (offset, size) = self.relative_bounds();
+        (
+            [
+                self.position_px[0] + offset[0],
+                self.position_px[1] + offset[1],
+            ],
+            size,
+        )
+    }
+
+    fn relative_bounds(&self) -> ([f32; 2], [f32; 2]) {
+        match &self.shape {
+            TiledObjectShape2d::Polygon { points_px }
+            | TiledObjectShape2d::Polyline { points_px } => {
+                let (min, max) = path_bounds(points_px);
+                (min, [max[0] - min[0], max[1] - min[1]])
+            }
+            TiledObjectShape2d::Tile {
+                draw_offset_px,
+                draw_size_px,
+                ..
+            } => (*draw_offset_px, *draw_size_px),
+            _ => ([0.0; 2], self.size_px),
+        }
     }
 
     /// Geometry kind.
@@ -155,7 +226,17 @@ impl ImportedTiledObject2d {
                 (point_px[0] - self.position_px[0]).abs() < f32::EPSILON
                     && (point_px[1] - self.position_px[1]).abs() < f32::EPSILON
             }
-            TiledObjectShape2d::Rect => point_in_aabb(point_px, self.position_px, self.size_px),
+            TiledObjectShape2d::Rect | TiledObjectShape2d::Tile { .. } => {
+                let (origin, size) = self.bounds_px();
+                point_in_aabb(point_px, origin, size)
+            }
+            TiledObjectShape2d::Polyline { points_px } => {
+                let absolute =
+                    |p: [f32; 2]| [p[0] + self.position_px[0], p[1] + self.position_px[1]];
+                points_px
+                    .windows(2)
+                    .any(|pair| on_segment(point_px, absolute(pair[0]), absolute(pair[1])))
+            }
             TiledObjectShape2d::Ellipse => {
                 point_in_ellipse(point_px, self.position_px, self.size_px)
             }
@@ -167,6 +248,47 @@ impl ImportedTiledObject2d {
                 point_in_polygon(point_px, &absolute)
             }
         }
+    }
+}
+
+// Work in f64 so distance products of finite f32 coordinates cannot overflow.
+fn on_segment(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> bool {
+    let relative = |p: [f32; 2]| {
+        [
+            f64::from(p[0]) - f64::from(a[0]),
+            f64::from(p[1]) - f64::from(a[1]),
+        ]
+    };
+    let [x, y] = relative(point);
+    let [dx, dy] = relative(b);
+    let length2 = dx * dx + dy * dy;
+    let t = if length2 == 0.0 {
+        0.0
+    } else {
+        ((x * dx + y * dy) / length2).clamp(0.0, 1.0)
+    };
+    (x - dx * t).hypot(y - dy * t) <= f64::from(f32::EPSILON)
+}
+
+impl BoundTiledMap2d {
+    /// Iterates an open path in window-local world coordinates without allocating.
+    /// Returns None for other shapes. Hidden paths remain accessible to game logic.
+    pub fn object_world_polyline<'a>(
+        &self,
+        object: &'a ImportedTiledObject2d,
+    ) -> Option<impl ExactSizeIterator<Item = [f32; 2]> + 'a> {
+        let TiledObjectShape2d::Polyline { points_px } = object.shape() else {
+            return None;
+        };
+        let origin = object.position_px();
+        let tile = self.tile_pixel_size();
+        let world = self.world_tile_size();
+        let scale = [world[0] / tile[0] as f32, world[1] / tile[1] as f32];
+        Some(
+            points_px
+                .iter()
+                .map(move |p| [(origin[0] + p[0]) * scale[0], (origin[1] + p[1]) * scale[1]]),
+        )
     }
 }
 
@@ -214,9 +336,9 @@ fn point_in_polygon(point: [f32; 2], vertices: &[[f32; 2]]) -> bool {
 /// One imported object layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedTiledObjectLayer2d {
-    visual_layers_before: usize,
-    visible: bool,
-    parallax: [f32; 2],
+    pub(super) visual_layers_before: usize,
+    pub(super) visible: bool,
+    pub(super) parallax: [f32; 2],
     name: String,
     objects: Vec<ImportedTiledObject2d>,
 }
@@ -287,11 +409,12 @@ pub fn world_from_tiled_px(
     (center, size)
 }
 
+#[cfg(feature = "source-import")]
 #[derive(Debug, Deserialize)]
 pub(super) struct RawObject {
     pub(super) visible: Option<bool>,
     #[serde(default)]
-    pub(super) rotation: f32,
+    pub(super) rotation: f64,
     #[serde(default)]
     pub(super) name: String,
     #[serde(default, rename = "type")]
@@ -303,19 +426,21 @@ pub(super) struct RawObject {
     #[serde(default)]
     pub(super) y: f64,
     #[serde(default)]
-    pub(super) width: f32,
+    pub(super) width: f64,
     #[serde(default)]
-    pub(super) height: f32,
+    pub(super) height: f64,
     #[serde(default)]
     pub(super) point: bool,
     #[serde(default)]
     pub(super) ellipse: bool,
-    #[serde(default)]
-    pub(super) polygon: Option<Vec<RawPolygonPoint>>,
-    #[serde(default)]
-    pub(super) polyline: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_points")]
+    pub(super) polygon: Option<Vec<RawPoint>>,
+    #[serde(default, deserialize_with = "deserialize_points")]
+    pub(super) polyline: Option<Vec<RawPoint>>,
+    #[serde(default, deserialize_with = "deserialize_gid")]
     pub(super) gid: Option<u32>,
+    #[serde(default)]
+    pub(super) capsule: bool,
     #[serde(default)]
     pub(super) template: Option<String>,
     #[serde(default)]
@@ -324,10 +449,32 @@ pub(super) struct RawObject {
     pub(super) properties: Option<Vec<RawProperty>>,
 }
 
+#[cfg(feature = "source-import")]
 #[derive(Debug, Deserialize, Clone)]
-pub(super) struct RawPolygonPoint {
+pub(super) struct RawPoint {
     pub(super) x: f32,
     pub(super) y: f32,
+}
+
+#[cfg(feature = "source-import")]
+fn deserialize_gid<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(d).map(Some)
+}
+
+#[cfg(feature = "source-import")]
+fn deserialize_points<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<RawPoint>>, D::Error> {
+    bounded_list(d, MAX_PATH_POINTS, "Tiled path exceeds vertex limit")
+}
+
+#[cfg(feature = "source-import")]
+pub(super) fn deserialize_objects<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<RawObject>>, D::Error> {
+    bounded_list(
+        d,
+        MAX_TILED_LAYER_OBJECTS,
+        "Tiled layer exceeds 16384 objects",
+    )
 }
 
 pub(super) struct ObjectIndex(Vec<IndexedLayer>);
@@ -339,9 +486,11 @@ struct IndexedLayer {
 }
 
 impl ObjectIndex {
+    #[cfg(feature = "source-import")]
     pub(super) fn new(
         layers: &[super::RawLayer],
         limits: &TiledImportLimits,
+        tilesets: &[ResolvedTileset],
     ) -> Result<Self, TiledImportError> {
         let mut out = Vec::new();
         let mut visual_layers_before = 0;
@@ -367,7 +516,7 @@ impl ObjectIndex {
             }
             let mut entries = Vec::with_capacity(objects_raw.len());
             for raw in objects_raw {
-                let mut object = convert_object(raw, limits)?;
+                let mut object = convert_object(raw, limits, tilesets)?;
                 object.visible &= layer.visible != Some(false);
                 entries.push(([raw.x, raw.y], object));
             }
@@ -386,11 +535,70 @@ impl ObjectIndex {
         Ok(Self(out))
     }
 
+    // A regular YMAP uses local f32 pixel positions. Store the original f64
+    // positions separately until the host chooses a window, once per object.
+    #[cfg(feature = "source-import")]
+    pub(super) fn into_templates(self) -> (Vec<ImportedTiledObjectLayer2d>, Vec<[f64; 2]>) {
+        let mut layers = Vec::with_capacity(self.0.len());
+        let mut positions = Vec::new();
+        for mut layer in self.0 {
+            positions.push(layer.offset);
+            for (position, mut object) in layer.entries {
+                positions.push(position);
+                object.position_px = [0.; 2];
+                layer.metadata.objects.push(object);
+            }
+            layers.push(layer.metadata);
+        }
+        (layers, positions)
+    }
+
+    pub(super) fn from_templates(
+        layers: Vec<ImportedTiledObjectLayer2d>,
+        mut positions: impl Iterator<Item = [f64; 2]>,
+    ) -> Result<Self, &'static str> {
+        let mut next = || {
+            positions
+                .next()
+                .filter(|p| p.iter().all(|v| v.is_finite()))
+                .ok_or("missing or non-finite world object coordinates")
+        };
+        let mut out = Vec::with_capacity(layers.len());
+        for mut metadata in layers {
+            let offset = next()?;
+            // Apply the same transform bound as the source layer flattener.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "check the target precision"
+            )]
+            if !offset.into_iter().all(|value| (value as f32).is_finite()) {
+                return Err("unrepresentable object layer offset");
+            }
+            let objects = std::mem::take(&mut metadata.objects);
+            let mut entries = Vec::with_capacity(objects.len());
+            for object in objects {
+                if object.position_px.map(f32::to_bits) != [0; 2] {
+                    return Err("nonzero object template position");
+                }
+                entries.push((next()?, object));
+            }
+            out.push(IndexedLayer {
+                metadata,
+                offset,
+                entries,
+            });
+        }
+        if positions.next().is_some() {
+            return Err("extra object coordinates");
+        }
+        Ok(Self(out))
+    }
+
     pub(super) fn project(
         &self,
         window: TiledRegion,
         tile_size: [u32; 2],
-    ) -> Result<Vec<ImportedTiledObjectLayer2d>, TiledImportError> {
+    ) -> Result<Vec<ImportedTiledObjectLayer2d>, &'static str> {
         let start = [
             f64::from(window.origin[0]) * f64::from(tile_size[0]),
             f64::from(window.origin[1]) * f64::from(tile_size[1]),
@@ -416,13 +624,14 @@ impl ObjectIndex {
         Ok(out)
     }
 
+    #[cfg(feature = "source-import")]
     pub(super) fn into_finite(self) -> Result<Vec<ImportedTiledObjectLayer2d>, TiledImportError> {
         let mut out = Vec::with_capacity(self.0.len());
         for mut layer in self.0 {
-            for (_, mut object) in layer.entries {
-                object.position_px[0] += layer.offset[0] as f32;
-                object.position_px[1] += layer.offset[1] as f32;
-                check_position(&object)?;
+            for (position, mut object) in layer.entries {
+                object.position_px =
+                    std::array::from_fn(|axis| (position[axis] + layer.offset[axis]) as f32);
+                check_position(&object).map_err(Unsupported)?;
                 layer.metadata.objects.push(object);
             }
             out.push(layer.metadata);
@@ -431,11 +640,12 @@ impl ObjectIndex {
     }
 }
 
-fn check_position(object: &ImportedTiledObject2d) -> Result<(), TiledImportError> {
-    if !object.position_px.into_iter().all(f32::is_finite) {
-        return Err(TiledImportError::Unsupported(
-            "object position overflow after layer offset",
-        ));
+fn check_position(object: &ImportedTiledObject2d) -> Result<(), &'static str> {
+    let (min, size) = object.bounds_px();
+    if (0..2)
+        .any(|axis| !object.position_px[axis].is_finite() || !(min[axis] + size[axis]).is_finite())
+    {
+        return Err("object bounds overflow after layer offset");
     }
     Ok(())
 }
@@ -445,102 +655,148 @@ fn intersects_window(
     local: [f64; 2],
     window: TiledRegion,
     tile_size: [u32; 2],
-) -> Result<bool, TiledImportError> {
+) -> Result<bool, &'static str> {
     if !local.into_iter().all(f64::is_finite) || !object.size_px.into_iter().all(f32::is_finite) {
-        return Err(TiledImportError::Unsupported("object bounds overflow"));
+        return Err("object bounds overflow");
+    }
+    let limit = [
+        f64::from(window.size[0]) * f64::from(tile_size[0]),
+        f64::from(window.size[1]) * f64::from(tile_size[1]),
+    ];
+    if let TiledObjectShape2d::Polyline { points_px } = &object.shape {
+        let project = |p: [f32; 2]| [local[0] + f64::from(p[0]), local[1] + f64::from(p[1])];
+        return Ok(points_px
+            .windows(2)
+            .any(|pair| segment_intersects(project(pair[0]), project(pair[1]), limit)));
     }
     let (min, max) = match &object.shape {
-        TiledObjectShape2d::Polygon { points_px } => polygon_bounds(points_px),
-        _ => ([0.0; 2], object.size_px),
+        TiledObjectShape2d::Polygon { points_px } => {
+            let (min, max) = path_bounds(points_px);
+            (min.map(f64::from), max.map(f64::from))
+        }
+        _ => {
+            let (min, size) = object.relative_bounds();
+            let min = min.map(f64::from);
+            (min, std::array::from_fn(|i| min[i] + f64::from(size[i])))
+        }
     };
     Ok((0..2).all(|axis| {
-        let start = local[axis] + f64::from(min[axis]);
-        let end = local[axis] + f64::from(max[axis]);
-        let limit = f64::from(window.size[axis]) * f64::from(tile_size[axis]);
-        start < limit
+        let start = local[axis] + min[axis];
+        start < limit[axis]
             && if min[axis] == max[axis] {
                 start >= 0.0
             } else {
-                end > 0.0
+                local[axis] + max[axis] > 0.0
             }
     }))
 }
 
+// Intersect the segment's parameter interval with each half-open axis.
+// A single point of contact counts only on the left and top edges.
+fn segment_intersects(a: [f64; 2], b: [f64; 2], limit: [f64; 2]) -> bool {
+    let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
+    for axis in 0..2 {
+        let d = b[axis] - a[axis];
+        if d == 0.0 {
+            if a[axis] < 0.0 || a[axis] >= limit[axis] {
+                return false;
+            }
+        } else {
+            let lo = -a[axis] / d;
+            let hi = (limit[axis] - a[axis]) / d;
+            enter = enter.max(lo.min(hi));
+            exit = exit.min(lo.max(hi));
+        }
+    }
+    enter < exit
+        || (enter == exit
+            && (0..2).all(|i| {
+                let point = a[i] + enter * (b[i] - a[i]);
+                point >= 0.0 && point < limit[i]
+            }))
+}
+
+#[cfg(feature = "source-import")]
 fn convert_object(
     raw: &RawObject,
     limits: &TiledImportLimits,
+    tilesets: &[ResolvedTileset],
 ) -> Result<ImportedTiledObject2d, TiledImportError> {
     if raw.name.len() > limits.max_object_name_bytes {
         return Err(TiledImportError::ObjectName);
     }
     if raw.rotation != 0.0 {
-        return Err(TiledImportError::Unsupported(
-            "rotated objects are not supported",
-        ));
+        return Err(Unsupported("rotated objects are not supported"));
     }
-    if raw.polyline.is_some() || raw.gid.is_some() || raw.template.is_some() || raw.text.is_some() {
-        return Err(TiledImportError::Unsupported(
-            "polyline/tile-gid/template/text tiled objects are not supported in this slice",
+    if raw.template.is_some() || raw.text.is_some() || raw.capsule {
+        return Err(Unsupported(
+            "object templates, text and capsules are not supported",
         ));
     }
     if !raw.x.is_finite() || !raw.y.is_finite() || !raw.width.is_finite() || !raw.height.is_finite()
     {
-        return Err(TiledImportError::Unsupported(
-            "object geometry must be finite",
-        ));
+        return Err(Unsupported("object geometry must be finite"));
     }
     if raw.width < 0.0 || raw.height < 0.0 {
-        return Err(TiledImportError::Unsupported(
-            "object size must be non-negative",
+        return Err(Unsupported("object size must be non-negative"));
+    }
+    let dimensions = [raw.width, raw.height].map(|v| v as f32);
+    if !dimensions.into_iter().all(f32::is_finite)
+        || (raw.width > 0.0 && dimensions[0] == 0.0)
+        || (raw.height > 0.0 && dimensions[1] == 0.0)
+    {
+        return Err(Unsupported("object dimensions exceed pixel range"));
+    }
+    let shapes = [
+        raw.point,
+        raw.ellipse,
+        raw.polygon.is_some(),
+        raw.polyline.is_some(),
+        raw.gid.is_some(),
+    ];
+    if shapes.into_iter().filter(|present| *present).count() > 1 {
+        return Err(Unsupported(
+            "object cannot combine multiple shapes or a shape and GID",
         ));
     }
 
-    let shape = if let Some(points) = raw.polygon.as_ref() {
-        if raw.ellipse || raw.point {
-            return Err(TiledImportError::Unsupported(
-                "object cannot combine polygon with ellipse/point",
-            ));
+    let (shape, size_px) = if let Some(raw_gid) = raw.gid {
+        tile::convert(raw, raw_gid, tilesets)?
+    } else if let Some(points) = raw.polyline.as_ref().or(raw.polygon.as_ref()) {
+        let open = raw.polyline.is_some();
+        if open && points.len() < 2 {
+            return Err(Unsupported("polyline requires at least 2 points"));
         }
-        if points.len() < 3 {
-            return Err(TiledImportError::Unsupported(
-                "polygon requires at least 3 points",
-            ));
-        }
-        if points.len() > MAX_POLYGON_POINTS {
-            return Err(TiledImportError::Unsupported(
-                "polygon exceeds vertex limit",
-            ));
+        if !open && points.len() < 3 {
+            return Err(Unsupported("polygon requires at least 3 points"));
         }
         let mut points_px = Vec::with_capacity(points.len());
         for point in points {
             if !point.x.is_finite() || !point.y.is_finite() {
-                return Err(TiledImportError::Unsupported(
-                    "polygon points must be finite",
-                ));
+                return Err(Unsupported("Tiled path vertices must be finite"));
             }
             points_px.push([point.x, point.y]);
         }
-        TiledObjectShape2d::Polygon { points_px }
+        let (min, max) = path_bounds(&points_px);
+        let size = [max[0] - min[0], max[1] - min[1]];
+        if !size.into_iter().all(f32::is_finite) {
+            return Err(Unsupported("Tiled path bounds overflow"));
+        }
+        let shape = if open {
+            TiledObjectShape2d::Polyline { points_px }
+        } else {
+            TiledObjectShape2d::Polygon { points_px }
+        };
+        (shape, size)
     } else if raw.ellipse {
         if raw.width == 0.0 || raw.height == 0.0 {
-            return Err(TiledImportError::Unsupported(
-                "ellipse requires positive width and height",
-            ));
+            return Err(Unsupported("ellipse requires positive width and height"));
         }
-        TiledObjectShape2d::Ellipse
+        (TiledObjectShape2d::Ellipse, dimensions)
     } else if raw.point || (raw.width == 0.0 && raw.height == 0.0) {
-        TiledObjectShape2d::Point
+        (TiledObjectShape2d::Point, [0.0; 2])
     } else {
-        TiledObjectShape2d::Rect
-    };
-
-    let size_px = match &shape {
-        TiledObjectShape2d::Point => [0.0, 0.0],
-        TiledObjectShape2d::Rect | TiledObjectShape2d::Ellipse => [raw.width, raw.height],
-        TiledObjectShape2d::Polygon { points_px } => {
-            let (min, max) = polygon_bounds(points_px);
-            [max[0] - min[0], max[1] - min[1]]
-        }
+        (TiledObjectShape2d::Rect, dimensions)
     };
 
     let class = if !raw.class.is_empty() {
@@ -563,7 +819,10 @@ fn convert_object(
     })
 }
 
-fn polygon_bounds(points_px: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
+fn path_bounds(points_px: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
+    if points_px.is_empty() {
+        return ([0.0; 2], [0.0; 2]);
+    }
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -577,6 +836,7 @@ fn polygon_bounds(points_px: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
     ([min_x, min_y], [max_x, max_y])
 }
 
+#[cfg(feature = "source-import")]
 fn convert_properties(
     raw: &[RawProperty],
     limits: &TiledImportLimits,
@@ -622,25 +882,29 @@ fn convert_properties(
     Ok(out)
 }
 
-/// Parses TMX `points="x,y x,y ..."` into relative polygon vertices.
-pub(super) fn parse_tmx_points(text: &str) -> Result<Vec<RawPolygonPoint>, TiledImportError> {
+#[cfg(feature = "source-import")]
+/// Parses TMX `points="x,y x,y ..."` into relative path vertices.
+pub(super) fn parse_tmx_points(text: &str) -> Result<Vec<RawPoint>, TiledImportError> {
     let mut points = Vec::new();
     for token in text.split_whitespace() {
+        if points.len() == MAX_PATH_POINTS {
+            return Err(Unsupported("Tiled path exceeds vertex limit"));
+        }
         let (x_text, y_text) = token.split_once(',').ok_or(TiledImportError::Unsupported(
-            "tmx polygon points must be x,y pairs",
+            "tmx path points must be x,y pairs",
         ))?;
         let x: f32 = x_text
             .parse()
-            .map_err(|_| TiledImportError::Unsupported("invalid tmx polygon x"))?;
+            .map_err(|_| TiledImportError::Unsupported("invalid tmx path x"))?;
         let y: f32 = y_text
             .parse()
-            .map_err(|_| TiledImportError::Unsupported("invalid tmx polygon y"))?;
+            .map_err(|_| TiledImportError::Unsupported("invalid tmx path y"))?;
         if !x.is_finite() || !y.is_finite() {
             return Err(TiledImportError::Unsupported(
-                "tmx polygon points must be finite",
+                "tmx path points must be finite",
             ));
         }
-        points.push(RawPolygonPoint { x, y });
+        points.push(RawPoint { x, y });
     }
     Ok(points)
 }

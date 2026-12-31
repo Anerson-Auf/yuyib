@@ -1,0 +1,25 @@
+{
+  "jsonVersion": "1.5.3",
+  "worldLayout": "Free",
+  "externalLevels": true,
+  "defs": {
+    "tilesets": [
+      { "uid": 1, "relPath": "../chunk-atlases/wide.png", "pxWid": 16, "pxHei": 8, "tileGridSize": 8 },
+      { "uid": 2, "relPath": "../chunk-atlases/tall.png", "pxWid": 10, "pxHei": 19, "tileGridSize": 8, "padding": 1, "spacing": 1 }
+    ]
+  },
+  "levels": [
+    {
+      "identifier": "Lower", "iid": "00000000-0000-4000-8000-000000000001",
+      "worldX": -32, "worldY": -8, "worldDepth": -1, "pxWid": 32, "pxHei": 24,
+      "__neighbours": [{ "levelIid": "00000000-0000-4000-8000-000000000002", "dir": ">" }],
+      "externalRelPath": "Lower.ldtkl", "layerInstances": null
+    },
+    {
+      "identifier": "Upper", "iid": "00000000-0000-4000-8000-000000000002",
+      "worldX": -24, "worldY": -8, "worldDepth": 0, "pxWid": 32, "pxHei": 24,
+      "__neighbours": [{ "levelIid": "00000000-0000-4000-8000-000000000001", "dir": "<" }],
+      "externalRelPath": "UpperAtlas.ldtkl", "layerInstances": null
+    }
+  ]
+}

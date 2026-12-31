@@ -1,0 +1,50 @@
+{
+  "type": "map", "orientation": "orthogonal", "renderorder": "right-down",
+  "width": 6, "height": 3, "tilewidth": 8, "tileheight": 16,
+  "tilesets": [
+    {
+      "firstgid": 1, "tilecount": 2, "columns": 2, "tilewidth": 8, "tileheight": 16,
+      "image": "base.png", "imagewidth": 16, "imageheight": 16,
+      "tiles": [{"id": 1, "properties": [{"name": "solid", "type": "bool", "value": true}]}]
+    },
+    {
+      "firstgid": 17, "tilecount": 2, "columns": 1, "tilewidth": 8, "tileheight": 16,
+      "image": "walls.png", "imagewidth": 8, "imageheight": 32,
+      "tiles": [{"id": 0, "animation": [{"tileid": 0, "duration": 80}, {"tileid": 1, "duration": 120}]}]
+    }
+  ],
+  "layers": [
+    {"type": "tilelayer", "name": "floor", "data": [
+      1,1,1,1,1,1,
+      1,0,2,1,0,1,
+      1,1,1,1,1,1
+    ]},
+    {"type": "group", "name": "inner", "offsetx": 8, "offsety": -3, "parallaxx": 0.5, "layers": [
+      {"type": "tilelayer", "name": "Walls", "offsetx": -8, "offsety": 3, "parallaxx": 2, "data": [
+        0,0,3758096385,0,0,0,
+        0,0,2147483665,0,1073741842,0,
+        0,0,0,0,0,0
+      ]}
+    ]},
+    {"type": "tilelayer", "name": "decals", "offsetx": 2.5, "parallaxy": 0.25, "data": [
+      0,0,0,0,17,0,
+      0,0,0,0,0,0,
+      0,0,0,0,0,0
+    ]},
+    {"type": "group", "name": "hidden", "visible": false, "layers": [
+      {"type": "tilelayer", "name": "walls", "data": [
+        1,0,0,0,0,0,
+        0,0,0,0,0,0,
+        0,0,0,0,0,0
+      ]},
+      {"type": "tilelayer", "name": "collision", "data": [
+        0,0,0,0,0,0,
+        0,0,0,0,0,0,
+        0,0,0,0,0,17
+      ]}
+    ]},
+    {"type": "objectgroup", "name": "logic", "objects": [
+      {"name": "pin", "x": 4, "y": 8, "point": true}
+    ]}
+  ]
+}

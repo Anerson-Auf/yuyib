@@ -1,4 +1,4 @@
-//! A single base64 payload represents one complete tile grid or chunk.
+//! Bounded decoding for binary tile grids in Tiled source documents.
 
 use std::io::Read;
 

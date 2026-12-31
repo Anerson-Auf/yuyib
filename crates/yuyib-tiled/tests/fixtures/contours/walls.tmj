@@ -1,0 +1,41 @@
+{
+  "type": "map", "version": "1.10", "orientation": "orthogonal", "renderorder": "right-down",
+  "width": 0, "height": 0, "tilewidth": 16, "tileheight": 8, "infinite": true,
+  "tilesets": [{
+    "firstgid": 1, "name": "tiles", "tilewidth": 16, "tileheight": 8, "tilecount": 1,
+    "columns": 1, "image": "atlas.png", "imagewidth": 16, "imageheight": 8
+  }],
+  "layers": [
+    {
+      "id": 1, "type": "tilelayer", "name": "ground", "width": 0, "height": 0,
+      "chunks": [{"x": -3, "y": -1, "width": 2, "height": 1, "data": [1, 1]}]
+    },
+    {
+      "id": 2, "type": "objectgroup", "name": "notes",
+      "objects": [{"id": 1, "name": "marker", "x": 0, "y": 0, "point": true}]
+    },
+    {
+      "id": 3, "type": "group", "name": "building", "offsetx": -5.5, "offsety": 1.5,
+      "layers": [{
+        "id": 4, "type": "group", "name": "room", "offsetx": 2, "offsety": -4,
+        "layers": [{
+          "id": 5, "type": "objectgroup", "name": "barriers", "offsetx": 1.25, "offsety": 0.25,
+          "objects": [
+            {
+              "id": 2, "name": "corner", "x": -29.75, "y": -3.75,
+              "polygon": [
+                {"x": 0, "y": 0}, {"x": 0, "y": 12}, {"x": 16, "y": 12},
+                {"x": 16, "y": 4}, {"x": 48, "y": 4}, {"x": 48, "y": 0}
+              ]
+            },
+            {
+              "id": 3, "name": "divider", "x": 34.25, "y": -3.75, "visible": false,
+              "polyline": [{"x": 0, "y": 0}, {"x": 0, "y": 8}, {"x": 16, "y": 8}]
+            },
+            {"id": 4, "name": "post", "x": -45.75, "y": 12.25, "width": 16, "height": 4}
+          ]
+        }]
+      }]
+    }
+  ]
+}

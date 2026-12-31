@@ -1,0 +1,18 @@
+{
+  "identifier": "Lower", "iid": "00000000-0000-4000-8000-000000000001",
+  "worldX": -32, "worldY": -8, "worldDepth": -1, "pxWid": 32, "pxHei": 24,
+  "__neighbours": [{ "levelIid": "00000000-0000-4000-8000-000000000002", "dir": ">" }],
+  "layerInstances": [
+    {
+      "__type": "IntGrid", "__identifier": "Walls", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+      "intGridCsv": [0,1,1,0, 0,0,1,0, 0,0,0,0]
+    },
+    {
+      "__type": "Tiles", "__identifier": "Grid", "__cWid": 4, "__cHei": 3, "__gridSize": 8,
+      "__tilesetDefUid": 1, "gridTiles": [
+        { "px": [0,0], "src": [8,0], "f": 1 },
+        { "px": [24,16], "src": [0,0], "f": 0 }
+      ]
+    }
+  ]
+}

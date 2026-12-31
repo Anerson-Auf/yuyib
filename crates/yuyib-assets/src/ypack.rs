@@ -85,7 +85,11 @@ impl fmt::Display for YPackError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => {
-                write!(formatter, "ypack I/O failed for {}: {source}", path.display())
+                write!(
+                    formatter,
+                    "ypack I/O failed for {}: {source}",
+                    path.display()
+                )
             }
             Self::Format(message) => write!(formatter, "ypack format error: {message}"),
             Self::ArtifactHashMismatch {
@@ -109,7 +113,9 @@ impl Error for YPackError {
     }
 }
 
-/// Writes a versioned pack file atomically (temp + rename).
+/// Publishes a pack by renaming a private sibling file after syncing the data.
+/// Concurrent writers can replace one another. Each successful rename publishes
+/// one complete pack without using a shared scratch file.
 ///
 /// # Errors
 ///
@@ -125,26 +131,47 @@ pub fn write_ypack(path: impl AsRef<Path>, entries: &[YPackEntry]) -> Result<(),
         })?;
     }
     let payload = encode_ypack(entries)?;
-    let tmp = path.with_extension("ypack.tmp");
-    {
-        let mut file = File::create(&tmp).map_err(|source| YPackError::Io {
-            path: tmp.clone(),
+    let (temporary, mut file) = new_pack_file(path)?;
+    let result = file.write_all(&payload).and_then(|()| file.sync_all());
+    drop(file);
+    let publish = result
+        .map_err(|source| YPackError::Io {
+            path: temporary.clone(),
             source,
-        })?;
-        file.write_all(&payload).map_err(|source| YPackError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| YPackError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
+        })
+        .and_then(|()| {
+            fs::rename(&temporary, path).map_err(|source| YPackError::Io {
+                path: path.to_owned(),
+                source,
+            })
+        });
+    if publish.is_err() {
+        let _ = fs::remove_file(temporary);
     }
-    fs::rename(&tmp, path).map_err(|source| YPackError::Io {
+    publish
+}
+
+fn new_pack_file(path: &Path) -> Result<(PathBuf, File), YPackError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    // Keep each writer on the destination volume and only clean up files we created.
+    for _ in 0..128 {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".ypack-{}-{id}.tmp", std::process::id()));
+        if temp == path {
+            continue;
+        }
+        match File::create_new(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => return Err(YPackError::Io { path: temp, source }),
+        }
+    }
+    Err(YPackError::Io {
         path: path.to_owned(),
-        source,
-    })?;
-    Ok(())
+        source: io::Error::new(io::ErrorKind::AlreadyExists, "no free pack staging file"),
+    })
 }
 
 /// Reads and validates a pack file into ordered entries.
@@ -217,33 +244,71 @@ pub fn encode_ypack(entries: &[YPackEntry]) -> Result<Vec<u8>, YPackError> {
     Ok(out)
 }
 
+/// Host budgets for an in-memory pack. Byte counts exclude the fixed 12-byte header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct YPackDecodeLimits {
+    /// Maximum JSON bytes to accept before parsing the index.
+    pub max_index_bytes: usize,
+    /// Maximum number of entries to materialize after parsing the index.
+    pub max_entries: usize,
+    /// Maximum total bytes across all copied artifact payloads.
+    pub max_artifact_bytes: usize,
+}
+
 /// Decodes pack bytes produced by [`encode_ypack`] / [`write_ypack`].
 ///
 /// # Errors
 ///
 /// Returns [`YPackError`] for header, index, or integrity failures.
 pub fn decode_ypack(bytes: &[u8]) -> Result<Vec<YPackEntry>, YPackError> {
-    if bytes.len() < 12 {
-        return Err(YPackError::Format("truncated header".into()));
-    }
-    if &bytes[..4] != YPACK_MAGIC {
+    decode_ypack_with_limits(
+        bytes,
+        YPackDecodeLimits {
+            max_index_bytes: bytes.len(),
+            max_entries: usize::MAX,
+            max_artifact_bytes: bytes.len(),
+        },
+    )
+}
+
+/// Reads a version-one pack within host limits without accessing any file paths.
+/// Limit the input before reading it into memory. For two-dimensional maps,
+/// also validate each artifact with its corresponding cooker before use.
+///
+/// # Errors
+///
+/// Returns [`YPackError`] for a malformed pack, an exceeded budget or a hash mismatch.
+pub fn decode_ypack_with_limits(
+    bytes: &[u8],
+    limits: YPackDecodeLimits,
+) -> Result<Vec<YPackEntry>, YPackError> {
+    let (header, data) = bytes
+        .split_first_chunk::<12>()
+        .ok_or_else(|| YPackError::Format("truncated header".into()))?;
+    if &header[..4] != YPACK_MAGIC {
         return Err(YPackError::Format("bad magic".into()));
     }
-    let format_version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    let field = |value: &[u8]| {
+        value
+            .try_into()
+            .map(u32::from_le_bytes)
+            .map_err(|_| YPackError::Format("incomplete header field".into()))
+    };
+    let format_version = field(&header[4..8])?;
     if format_version != YPACK_FORMAT_VERSION {
         return Err(YPackError::Format(format!(
             "unsupported format_version {format_version} (expected {YPACK_FORMAT_VERSION})"
         )));
     }
-    let index_len = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
-    let index_start: usize = 12;
-    let index_end = index_start
-        .checked_add(index_len)
-        .ok_or_else(|| YPackError::Format("index length overflow".into()))?;
-    if index_end > bytes.len() {
-        return Err(YPackError::Format("truncated index".into()));
+    let index_len = usize::try_from(field(&header[8..])?)
+        .map_err(|_| YPackError::Format("index length overflow".into()))?;
+    if index_len > limits.max_index_bytes {
+        return Err(YPackError::Format("index byte limit exceeded".into()));
     }
-    let index: YPackIndexFile = serde_json::from_slice(&bytes[index_start..index_end])
+    let (metadata, payload) = data
+        .split_at_checked(index_len)
+        .ok_or_else(|| YPackError::Format("truncated index".into()))?;
+    let index: YPackIndexFile = serde_json::from_slice(metadata)
         .map_err(|error| YPackError::Format(format!("index decode failed: {error}")))?;
     if index.format != YPACK_FORMAT_ID {
         return Err(YPackError::Format(format!(
@@ -257,56 +322,67 @@ pub fn decode_ypack(bytes: &[u8]) -> Result<Vec<YPackEntry>, YPackError> {
             index.format_version
         )));
     }
-    let blob_base = index_end;
-    let mut out = Vec::with_capacity(index.entries.len());
-    for entry in index.entries {
-        let start = blob_base
-            .checked_add(entry.byte_offset as usize)
-            .ok_or_else(|| YPackError::Format("blob offset overflow".into()))?;
-        let end = start
-            .checked_add(entry.byte_length as usize)
-            .ok_or_else(|| YPackError::Format("blob length overflow".into()))?;
-        if end > bytes.len() {
-            return Err(YPackError::Format(format!(
-                "truncated blob for `{}`",
-                entry.relative_path
-            )));
-        }
-        let artifact_bytes = bytes[start..end].to_vec();
-        let actual_hash = content_hash_blake3(&artifact_bytes);
-        if actual_hash != entry.artifact_hash {
-            return Err(YPackError::ArtifactHashMismatch {
-                relative_path: entry.relative_path,
-                expected: entry.artifact_hash,
-                actual: actual_hash,
-            });
-        }
-        if entry.dependencies.len() != entry.dependency_fingerprints.len() {
-            return Err(YPackError::Format(
-                "dependencies and dependency_fingerprints length mismatch".into(),
-            ));
-        }
-        out.push(YPackEntry {
+    if index.entries.len() > limits.max_entries {
+        return Err(YPackError::Format("entry count limit exceeded".into()));
+    }
+    let mut remaining = limits.max_artifact_bytes;
+    index
+        .entries
+        .into_iter()
+        .map(|entry| decode_entry(entry, payload, &mut remaining))
+        .collect()
+}
+
+fn decode_entry(
+    entry: YPackIndexEntry,
+    payload: &[u8],
+    remaining: &mut usize,
+) -> Result<YPackEntry, YPackError> {
+    let start = usize::try_from(entry.byte_offset)
+        .map_err(|_| YPackError::Format("blob offset overflow".into()))?;
+    let length = usize::try_from(entry.byte_length)
+        .map_err(|_| YPackError::Format("blob length overflow".into()))?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| YPackError::Format("blob length overflow".into()))?;
+    let bytes = payload.get(start..end).ok_or_else(|| {
+        YPackError::Format(format!("truncated blob for `{}`", entry.relative_path))
+    })?;
+    *remaining = remaining
+        .checked_sub(length)
+        .ok_or_else(|| YPackError::Format("artifact byte limit exceeded".into()))?;
+    if entry.dependencies.len() != entry.dependency_fingerprints.len() {
+        return Err(YPackError::Format(
+            "dependencies and dependency_fingerprints length mismatch".into(),
+        ));
+    }
+    let actual_hash = content_hash_blake3(bytes);
+    if actual_hash != entry.artifact_hash {
+        return Err(YPackError::ArtifactHashMismatch {
             relative_path: entry.relative_path,
-            artifact: CookedArtifact {
-                bytes: artifact_bytes,
-                manifest: CookManifest {
-                    key: CookKey {
-                        content_hash: entry.content_hash,
-                        importer_id: entry.importer_id,
-                        importer_version: entry.importer_version,
-                        cooker_id: entry.cooker_id,
-                        cooker_version: entry.cooker_version,
-                        options_hash: entry.options_hash,
-                        schema_version: entry.artifact_schema_version,
-                    },
-                    dependencies: entry.dependencies,
-                    dependency_fingerprints: entry.dependency_fingerprints,
-                },
-            },
+            expected: entry.artifact_hash,
+            actual: actual_hash,
         });
     }
-    Ok(out)
+    Ok(YPackEntry {
+        relative_path: entry.relative_path,
+        artifact: CookedArtifact {
+            bytes: bytes.to_vec(),
+            manifest: CookManifest {
+                key: CookKey {
+                    content_hash: entry.content_hash,
+                    importer_id: entry.importer_id,
+                    importer_version: entry.importer_version,
+                    cooker_id: entry.cooker_id,
+                    cooker_version: entry.cooker_version,
+                    options_hash: entry.options_hash,
+                    schema_version: entry.artifact_schema_version,
+                },
+                dependencies: entry.dependencies,
+                dependency_fingerprints: entry.dependency_fingerprints,
+            },
+        },
+    })
 }
 
 /// Collects every valid `.ycook` + sidecar pair under a cook cache root.
@@ -373,18 +449,21 @@ fn collect_ycook_files(
         path: dir.to_owned(),
         source,
     })?;
-    let mut children: Vec<_> = read_dir.filter_map(Result::ok).collect();
-    children.sort_by_key(|entry| entry.file_name());
+    let mut children =
+        read_dir
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|source| YPackError::Io {
+                path: dir.to_owned(),
+                source,
+            })?;
+    children.sort_by_key(fs::DirEntry::file_name);
     for child in children {
         let path = child.path();
         if path.is_dir() {
             collect_ycook_files(cook_root, &path, out)?;
             continue;
         }
-        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".ycook") || name.ends_with(".ycook.tmp") {
+        if path.extension().is_none_or(|ext| ext != "ycook") {
             continue;
         }
         let relative = path
@@ -482,8 +561,8 @@ struct SidecarManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cook::{CookKey, CookManifest, CookedArtifact};
     use crate::CookCache;
+    use crate::cook::{CookKey, CookManifest, CookedArtifact};
 
     fn sample_artifact(label: &str) -> CookedArtifact {
         let bytes = format!("cooked-{label}").into_bytes();
@@ -520,6 +599,160 @@ mod tests {
         let bytes = encode_ypack(&entries).expect("encode");
         let decoded = decode_ypack(&bytes).expect("decode");
         assert_eq!(decoded, entries);
+    }
+
+    fn output_directory() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "yuyib-publish-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir(&root).expect("new directory");
+        root
+    }
+
+    #[test]
+    fn pack_budgets_are_inclusive_and_count_all_entries() {
+        let entries = ["first", "second"].map(|name| YPackEntry {
+            relative_path: format!("{name}.ycook"),
+            artifact: sample_artifact(name),
+        });
+        let bytes = encode_ypack(&entries).expect("encode");
+        let payload = entries
+            .iter()
+            .map(|e| e.artifact.bytes.len())
+            .sum::<usize>();
+        let limits = YPackDecodeLimits {
+            max_index_bytes: bytes.len() - 12 - payload,
+            max_entries: entries.len(),
+            max_artifact_bytes: payload,
+        };
+        assert_eq!(
+            decode_ypack_with_limits(&bytes, limits).expect("exact fit"),
+            entries
+        );
+        for (limit, message) in [
+            (
+                YPackDecodeLimits {
+                    max_index_bytes: limits.max_index_bytes - 1,
+                    ..limits
+                },
+                "index byte",
+            ),
+            (
+                YPackDecodeLimits {
+                    max_entries: 1,
+                    ..limits
+                },
+                "entry count",
+            ),
+            (
+                YPackDecodeLimits {
+                    max_artifact_bytes: payload - 1,
+                    ..limits
+                },
+                "artifact byte",
+            ),
+        ] {
+            assert!(
+                matches!(decode_ypack_with_limits(&bytes, limit), Err(YPackError::Format(reason)) if reason.contains(message))
+            );
+        }
+        let empty = encode_ypack(&[]).expect("empty");
+        let none = YPackDecodeLimits {
+            max_entries: 0,
+            max_artifact_bytes: 0,
+            ..limits
+        };
+        assert_eq!(
+            decode_ypack_with_limits(&empty, none).expect("zero budget"),
+            []
+        );
+    }
+
+    #[test]
+    fn out_of_range_pack_offsets_fail_before_copy() {
+        let first = YPackEntry {
+            relative_path: "scene.ycook".into(),
+            artifact: sample_artifact("scene"),
+        };
+        let bytes = encode_ypack(&[first]).expect("encode");
+        for end in 0..bytes.len() {
+            assert!(decode_ypack(&bytes[..end]).is_err(), "prefix length {end}");
+        }
+        let json_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut index: YPackIndexFile = serde_json::from_slice(&bytes[12..12 + json_len]).unwrap();
+        for (offset, length) in [(u64::MAX, 1), (12, u64::MAX), (1_u64 << 32, 12)] {
+            index.entries[0].byte_offset = offset;
+            index.entries[0].byte_length = length;
+            let index_bytes = serde_json::to_vec(&index).unwrap();
+            let mut malformed = bytes[..8].to_vec();
+            malformed.extend_from_slice(&u32::try_from(index_bytes.len()).unwrap().to_le_bytes());
+            malformed.extend_from_slice(&index_bytes);
+            malformed.extend_from_slice(&bytes[12 + json_len..]);
+            assert!(matches!(
+                decode_ypack(&malformed),
+                Err(YPackError::Format(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn concurrent_publish_keeps_one_complete_pack_and_cleans_failed_staging() {
+        let root = output_directory();
+        let file = root.join("scene.ypack");
+        let writes: Vec<_> = (0..8)
+            .map(|id| {
+                let label = format!("worker-{id}");
+                [YPackEntry {
+                    relative_path: format!("{label}.ycook"),
+                    artifact: sample_artifact(&label),
+                }]
+            })
+            .collect();
+        let start = std::sync::Barrier::new(writes.len());
+        std::thread::scope(|threads| {
+            for entries in &writes {
+                threads.spawn(|| {
+                    start.wait();
+                    write_ypack(&file, entries).expect("publish");
+                });
+            }
+        });
+        let final_pack = read_ypack(&file).expect("complete pack");
+        assert!(writes.iter().any(|entries| final_pack == *entries));
+        let folder = root.join("existing.ypack");
+        fs::create_dir(&folder).expect("folder");
+        assert!(matches!(
+            write_ypack(&folder, &[]),
+            Err(YPackError::Io { .. })
+        ));
+        assert!(folder.is_dir());
+        assert_eq!(fs::read_dir(&root).expect("list").count(), 2);
+        fs::remove_dir_all(&root).expect("test directory");
+    }
+
+    #[test]
+    fn publishing_a_pack_leaves_an_existing_sibling_alone() {
+        let root = output_directory();
+        let sibling = root.join("scene.ypack.tmp");
+        let output = root.join("scene.ypack");
+        fs::write(&sibling, b"another writer").expect("sibling");
+        write_ypack(&output, &[]).expect("initial pack");
+        let entries = [YPackEntry {
+            relative_path: "scene.ycook".into(),
+            artifact: sample_artifact("scene"),
+        }];
+        write_ypack(&output, &entries).expect("replace");
+        assert_eq!(read_ypack(&output).expect("replacement"), entries);
+        let earlier = fs::read(&sibling);
+        let file_count = fs::read_dir(&root).expect("list").count();
+        fs::remove_dir_all(&root).expect("test directory");
+        assert_eq!(earlier.expect("sibling retained"), b"another writer");
+        assert_eq!(file_count, 2);
     }
 
     #[test]
@@ -574,8 +807,14 @@ mod tests {
         assert_eq!(report.entries, 2);
         assert_eq!(report.written, 2);
 
-        let hit_a = empty.get(&first.manifest.key).expect("get a").expect("hit a");
-        let hit_b = empty.get(&second.manifest.key).expect("get b").expect("hit b");
+        let hit_a = empty
+            .get(&first.manifest.key)
+            .expect("get a")
+            .expect("hit a");
+        let hit_b = empty
+            .get(&second.manifest.key)
+            .expect("get b")
+            .expect("hit b");
         assert_eq!(hit_a.bytes, first.bytes);
         assert_eq!(hit_b.bytes, second.bytes);
         let _ = fs::remove_dir_all(&root);
