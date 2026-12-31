@@ -15,9 +15,11 @@
 mod image_tests;
 mod images;
 mod paint;
+mod slider;
 
 pub use images::{UiImageError, UiImageLimits, UiImageOptions, UiImages};
 pub use paint::{UiPaintList, UiPaintStats, UiScale};
+pub use slider::UiSliderStyle;
 
 use std::{collections::BTreeMap, error::Error, fmt, mem::size_of};
 
