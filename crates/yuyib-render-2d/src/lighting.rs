@@ -143,7 +143,8 @@ impl<'a> Lighting2d<'a> {
 
     /// Restricts selected lights to world-space cones. Supply one entry per
     /// original light, including culled lights. `None` keeps a radial light.
-    /// Shadow queries and work budgets conservatively cover the full radius.
+    /// Shadow queries and cell masks still cover the full radius. Narrow
+    /// cones can exclude walls wholly outside the beam before charging pairs.
     ///
     /// # Errors
     /// As for [`Self::prepare`]. An invalid cone or a slice length mismatch
@@ -389,11 +390,23 @@ impl PreparedLights {
                 cells: [x0, y0, x1, y1],
             } = projected;
 
+            let slot = stats.visible_lights as usize;
+            let sector = cones.and_then(|entries| {
+                let Some(cone) = entries[index] else {
+                    self.scene.cones[slot] = [0.0; 4];
+                    return None;
+                };
+                let packed = cone.packed();
+                self.scene.cones[slot] = packed;
+                self.scene.cone_slots = stats.visible_lights + 1;
+                cone::ShadowSector::new(packed)
+            });
             let first = self.walls.len() as u32;
             for wall in input.occluders {
                 // Общий список может содержать стену, нужную только другой лампе.
                 if let Some(bounds) = light.relative_bounds(wall.origin, wall.far())
                     && query.intersects_projected(bounds)
+                    && sector.as_ref().is_none_or(|s| s.intersects(bounds))
                 {
                     check(
                         "shadow pairs",
@@ -408,15 +421,6 @@ impl PreparedLights {
             stats.pixel_tests += pixels * u64::from(1 + end - first);
             check("pixel tests", stats.pixel_tests, view.work_limit)?;
 
-            let slot = stats.visible_lights as usize;
-            if let Some(cones) = cones {
-                self.scene.cones[slot] = if let Some(cone) = cones[index] {
-                    self.scene.cone_slots = stats.visible_lights + 1;
-                    cone.packed()
-                } else {
-                    [0.0; 4]
-                };
-            }
             self.scene.lights[slot] = GpuLight {
                 center,
                 first,
