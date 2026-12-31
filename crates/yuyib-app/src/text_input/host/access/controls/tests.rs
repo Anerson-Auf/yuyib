@@ -15,6 +15,8 @@ use yuyib_ui_text::accessibility::accesskit::{ActionData, Rect as Bounds, Toggle
 use super::*;
 use crate::{Application, ApplicationError, text_input::tests::input};
 
+mod slider;
+
 const VIEWPORT: Rect = Rect {
     origin: Point::new(0, 0),
     size: Size::new(320, 240),

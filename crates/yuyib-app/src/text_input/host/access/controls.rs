@@ -1,12 +1,12 @@
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 use yuyib_ui::{
-    KeyboardInput, Rect, Size, UiInputState, Widget, WidgetId, WidgetKind, components::ListKeys,
-    handle_keyboard_input,
+    KeyboardInput, Rect, Size, UiInputState, UiSliderRange, Widget, WidgetId, WidgetKind,
+    components::ListKeys, handle_keyboard_input,
 };
 use yuyib_ui_text::accessibility::{
     AccessError, MAX_WINDOW_CONTROLS, WindowSnapshot,
-    accesskit::{Action, ActionRequest, Live, Node, NodeId, Role, TreeId},
+    accesskit::{Action, ActionData, ActionRequest, Live, Node, NodeId, Role, TreeId},
 };
 
 use crate::{
@@ -75,10 +75,39 @@ struct Registration {
     instance: NonZeroU32,
     node: NodeId,
     enabled: bool,
+    range: Option<UiSliderRange>,
+}
+
+impl Registration {
+    // Validate against the exact range we published. No rounding and no
+    // implicit Enter for a numeric control, even on a hidden test window.
+    fn slider_edit(
+        &self,
+        request: &ActionRequest,
+    ) -> Result<Option<(UiSliderRange, u32)>, AccessError> {
+        let edit = match (self.range, request.action, request.data.as_ref()) {
+            (_, Action::Focus, None) | (None, Action::Click, None) => return Ok(None),
+            (Some(range), Action::Increment, None) => {
+                (range, range.value().saturating_add(1).min(range.steps()))
+            }
+            (Some(range), Action::Decrement, None) => (range, range.value().saturating_sub(1)),
+            (Some(range), Action::SetValue, Some(ActionData::NumericValue(value)))
+                if (0.0..=f64::from(range.steps())).contains(value) && value.fract() == 0.0 =>
+            {
+                // Every u32 has an exact f64 representation. The guards above
+                // exclude NaN, infinities, negatives and fractional steps.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let value = *value as u32;
+                (range, value)
+            }
+            _ => return Err(AccessError::UnsupportedAction),
+        };
+        Ok(Some(edit))
+    }
 }
 
 // A custom container already exposes its descendants. Only a named leaf
-// represents a single action. Live status text belongs at the window root,
+// represents a single control. Live status text belongs at the window root,
 // never in a named list's set of rows.
 fn control_semantics(widget: &Widget, in_list: bool) -> Option<(Role, &str)> {
     let name = widget.accessible_label();
@@ -86,7 +115,14 @@ fn control_semantics(widget: &Widget, in_list: bool) -> Option<(Role, &str)> {
         WidgetKind::Button(text) => (Role::Button, name.unwrap_or(text)),
         WidgetKind::Checkbox(text, _) => (Role::CheckBox, name.unwrap_or(text)),
         WidgetKind::Toggle(text, _) => (Role::Switch, name.unwrap_or(text)),
-        WidgetKind::Custom(_) if widget.children().is_empty() => (Role::Button, name?),
+        WidgetKind::Custom(_) if widget.children().is_empty() => {
+            let role = if widget.slider_range().is_some() {
+                Role::Slider
+            } else {
+                Role::Button
+            };
+            (role, name?)
+        }
         WidgetKind::Label(_) if !in_list => (Role::Status, name?),
         _ => return None,
     })
@@ -177,7 +213,13 @@ impl Controls {
                 };
                 control
             };
-            let enabled = widget.enabled() && !composing;
+            let range = widget.slider_range().filter(|_| role == Role::Slider);
+            let bound = range.is_none()
+                || ui
+                    .behaviors
+                    .as_ref()
+                    .is_some_and(|registry| registry.has_slider_handler(id));
+            let enabled = widget.enabled() && !composing && bound;
             let bounds = layout
                 .bounds(id)
                 .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
@@ -213,6 +255,13 @@ impl Controls {
             node.set_bounds(bounds);
             if let Some(value) = widget.is_checked() {
                 node.set_toggled(value.into());
+            }
+            if let Some(range) = range {
+                node.set_min_numeric_value(0.0);
+                node.set_max_numeric_value(f64::from(range.steps()));
+                node.set_numeric_value(f64::from(range.value()));
+                node.set_numeric_value_step(1.0);
+                node.set_numeric_value_jump(f64::from(range.jump()));
             }
             if !enabled {
                 node.set_disabled();
@@ -252,8 +301,12 @@ impl Controls {
                     role,
                     instance,
                     node,
+                    range,
                     enabled: enabled
-                        && matches!(role, Role::Button | Role::CheckBox | Role::Switch),
+                        && matches!(
+                            role,
+                            Role::Button | Role::CheckBox | Role::Switch | Role::Slider
+                        ),
                 },
             );
         }
@@ -290,24 +343,29 @@ impl Controls {
         has_focus: bool,
     ) -> Result<(), ApplicationUiError> {
         let active = !hidden && has_focus;
-        let isolated_click = hidden && !has_focus && request.action == Action::Click;
-        if !active && !isolated_click {
+        let isolated_edit = hidden
+            && !has_focus
+            && matches!(
+                request.action,
+                Action::Click | Action::SetValue | Action::Increment | Action::Decrement
+            );
+        if !active && !isolated_edit {
             return Err(UiAccessError::InactiveWindow.into());
         }
         if self.changed(ui, size) || !ui.is_active() {
             return Err(WindowsTextError::Action(AccessError::StaleSnapshot).into());
         }
-        if request.target_tree != TreeId::ROOT
-            || request.data.is_some()
-            || !matches!(request.action, Action::Click | Action::Focus)
-        {
+        if request.target_tree != TreeId::ROOT {
             return Err(WindowsTextError::Action(AccessError::UnsupportedAction).into());
         }
-        let (&id, _) = self
+        let (&id, target) = self
             .visible
             .iter()
             .find(|(_, target)| target.enabled && target.node == request.target_node)
             .ok_or(WindowsTextError::Action(AccessError::WrongTarget))?;
+        let edit = target
+            .slider_edit(request)
+            .map_err(WindowsTextError::Action)?;
         let logical_size = ui
             .scale()
             .logical_size(size)
@@ -328,7 +386,7 @@ impl Controls {
         if *cached_size != logical_size || *scroll != input.state.scroll_layout_fingerprint() {
             return Err(WindowsTextError::Action(AccessError::StaleSnapshot).into());
         }
-        // Invoke and Toggle activate a specific target without moving either
+        // Invoke, Toggle and RangeValue affect a specific target without moving either
         // keyboard focus or the editor's selection. Only Focus changes owners.
         let mut isolated = UiInputState::default();
         let state = if request.action == Action::Focus {
@@ -340,6 +398,23 @@ impl Controls {
             return Err(WindowsTextError::Action(AccessError::WrongTarget).into());
         }
         if request.action == Action::Focus {
+            return Ok(());
+        }
+        if let Some((range, value)) = edit {
+            if value == range.value() {
+                return Ok(());
+            }
+            if !ui
+                .behaviors
+                .as_mut()
+                .is_some_and(|registry| registry.dispatch_slider_value(id, range, value))
+            {
+                return Err(WindowsTextError::Action(AccessError::WrongTarget).into());
+            }
+            input.state.stop_scroll();
+            if let Some(refresh) = ui.component_refresh() {
+                refresh.request();
+            }
             return Ok(());
         }
         let response = handle_keyboard_input(&ui.tree, layout, state, KeyboardInput::Enter)
