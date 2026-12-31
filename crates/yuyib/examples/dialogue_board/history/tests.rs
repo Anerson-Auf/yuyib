@@ -36,6 +36,160 @@ fn text(value: &str) -> Edit {
 }
 
 #[test]
+fn speaker_is_trimmed_or_removed_and_invalid_names_preserve_redo() {
+    let mut history = History::new(source());
+    let speaker = |name: &str| Edit::Speaker {
+        node: 0,
+        text: name.into(),
+    };
+    assert!(!history.apply(speaker("  Смотритель ")).unwrap());
+    assert!(history.apply(speaker("\u{2003}Анна Ли\n")).unwrap());
+    assert_eq!(history.file().nodes[0].speaker.as_deref(), Some("Анна Ли"));
+    assert!(history.apply(speaker(" \t\u{2003}")).unwrap());
+    assert!(history.file().nodes[0].speaker.is_none());
+    assert!(!history.apply(speaker("")).unwrap());
+    assert!(history.undo());
+    assert!(history.apply(speaker("Анна\nЛи")).is_err());
+    assert!(history.apply(speaker(&"я".repeat(129))).is_err());
+    assert_eq!(history.file().nodes[0].speaker.as_deref(), Some("Анна Ли"));
+    assert!(history.redo());
+    assert!(history.file().nodes[0].speaker.is_none());
+}
+
+fn effect(choice: Option<usize>, index: Option<usize>, value: Option<Effect>) -> Edit {
+    Edit::Effect {
+        node: 0,
+        choice,
+        index,
+        value,
+    }
+}
+
+fn condition(index: Option<usize>, value: Option<Condition>) -> Edit {
+    Edit::Condition {
+        node: 0,
+        choice: 0,
+        index,
+        value,
+    }
+}
+
+#[test]
+fn ordered_rules_on_entry_and_a_hidden_choice_round_trip_independently() {
+    let mut expected = source();
+    let mut history = History::new(expected.clone());
+    let signal = Effect::EmitQuestSignal {
+        event: "arrived".into(),
+        amount: 1,
+    };
+    let clear = Effect::ClearFlag { id: "key".into() };
+    let set = Effect::SetCounter {
+        id: "visits".into(),
+        value: 3,
+    };
+    let counter = Condition::CounterAtLeast {
+        id: "visits".into(),
+        minimum: 2,
+    };
+    let locked = Condition::FlagClear { id: "open".into() };
+    for edit in [
+        effect(None, None, Some(signal.clone())),
+        effect(Some(0), None, Some(clear.clone())),
+        effect(Some(0), None, Some(signal.clone())),
+        condition(None, Some(counter.clone())),
+        effect(Some(0), Some(0), Some(set.clone())),
+        condition(Some(0), Some(locked.clone())),
+    ] {
+        assert!(history.apply(edit).unwrap());
+    }
+    expected.nodes[0].enter.push(signal.clone());
+    expected.nodes[0].choices[0].effects = vec![set, clear, signal];
+    expected.nodes[0].choices[0].requires = vec![locked, counter];
+    assert_eq!(history.file(), &expected);
+    history.mark_saved();
+
+    for edit in [
+        effect(None, Some(0), None),
+        effect(Some(0), Some(0), None),
+        condition(Some(0), None),
+    ] {
+        assert!(history.apply(edit).unwrap());
+    }
+    let mut removed = expected.clone();
+    removed.nodes[0].enter.remove(0);
+    removed.nodes[0].choices[0].effects.remove(0);
+    removed.nodes[0].choices[0].requires.remove(0);
+    assert_eq!(history.file(), &removed);
+    for _ in 0..3 {
+        assert!(history.undo());
+    }
+    assert_eq!(history.file(), &expected);
+    assert!(!history.dirty());
+    for _ in 0..3 {
+        assert!(history.redo());
+    }
+    assert_eq!(history.file(), &removed);
+    assert!(history.dirty());
+}
+
+#[test]
+fn invalid_rules_and_full_lists_leave_the_source_and_history_intact() {
+    let mut file = source();
+    let node = &mut file.nodes[0];
+    let entry = node.enter[0].clone();
+    node.enter.resize(MAX_RULES, entry.clone());
+    let choice = &mut node.choices[0];
+    let required = choice.requires[0].clone();
+    choice.requires.resize(MAX_RULES, required.clone());
+    choice.effects.resize(MAX_RULES, entry.clone());
+    let mut history = History::new(file.clone());
+    assert!(history.apply(text("Изменено")).unwrap());
+    assert!(history.undo());
+    assert!(
+        !history
+            .apply(effect(None, Some(0), Some(entry.clone())))
+            .unwrap()
+    );
+    for edit in [
+        effect(None, None, Some(entry.clone())),
+        effect(Some(0), None, Some(entry.clone())),
+        condition(None, Some(required)),
+        condition(None, None),
+        effect(None, None, None),
+        effect(Some(2), Some(0), None),
+        effect(None, Some(MAX_RULES), Some(entry)),
+        condition(Some(usize::MAX), None),
+        Edit::Condition {
+            node: 2,
+            choice: 0,
+            index: Some(0),
+            value: None,
+        },
+        condition(
+            Some(0),
+            Some(Condition::FlagSet {
+                id: "два слова".into(),
+            }),
+        ),
+        effect(
+            Some(0),
+            Some(0),
+            Some(Effect::EmitQuestSignal {
+                event: "arrived".into(),
+                amount: 0,
+            }),
+        ),
+    ] {
+        assert!(!history.apply(edit).unwrap_err().is_empty());
+    }
+    assert_eq!(history.file(), &file);
+    assert!(!history.dirty());
+    assert!(!history.can_undo());
+    assert!(history.redo());
+    assert_eq!(history.file().nodes[0].text, "Изменено");
+}
+
+#[test]
 fn edits_round_trip_in_source_order_with_speaker_conditions_and_effects() {
     let original = source();
     let mut history = History::new(original.clone());

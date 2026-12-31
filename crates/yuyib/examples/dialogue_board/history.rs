@@ -2,8 +2,8 @@
 
 use std::{collections::HashSet, sync::Arc};
 use yuyib::gameplay::dialogue::json::{
-    Choice, DialogueFile, DialogueFileError, MAX_CHOICES, MAX_NODES, MAX_OPTIONS, MAX_SOURCE_BYTES,
-    Node,
+    Choice, Condition, DialogueFile, DialogueFileError, Effect, MAX_CHOICES, MAX_NODES,
+    MAX_OPTIONS, MAX_RULES, MAX_SOURCE_BYTES, Node,
 };
 
 #[cfg(test)]
@@ -17,6 +17,7 @@ const NO_NODE: &str = "Реплика не найдена.";
 const NO_CHOICE: &str = "Ответ не найден.";
 
 /// Indices refer to the current source, not a filtered list or the runtime graph.
+/// For rules, omit the index to append or omit the value to remove an existing rule.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Edit {
     Start(usize),
@@ -28,6 +29,24 @@ pub(super) enum Edit {
     Text {
         node: usize,
         text: String,
+    },
+    /// Trim the name. An empty name removes the speaker.
+    Speaker {
+        node: usize,
+        text: String,
+    },
+    /// Without a choice, edit the effects on entering the node.
+    Effect {
+        node: usize,
+        choice: Option<usize>,
+        index: Option<usize>,
+        value: Option<Effect>,
+    },
+    Condition {
+        node: usize,
+        choice: usize,
+        index: Option<usize>,
+        value: Option<Condition>,
     },
     Caption {
         node: usize,
@@ -170,6 +189,23 @@ fn choice_mut(
         .ok_or(NO_CHOICE)
 }
 
+fn edit_rule<T>(
+    rules: &mut Vec<T>,
+    index: Option<usize>,
+    value: Option<T>,
+) -> Result<(), &'static str> {
+    match (index, value) {
+        (None, None) => return Err("Выберите правило для удаления."),
+        (None, Some(rule)) => rules.push(rule),
+        (Some(i), _) if i >= rules.len() => return Err("Правило не найдено."),
+        (Some(i), Some(rule)) => rules[i] = rule,
+        (Some(i), None) => {
+            rules.remove(i);
+        }
+    }
+    Ok(())
+}
+
 // Choice IDs are global, including responses hidden by conditions. Also avoid
 // reusing a hand-authored node ID for a choice or the converse.
 fn fresh_id(file: &DialogueFile, prefix: &str) -> String {
@@ -199,6 +235,31 @@ impl Edit {
                 choice_mut(file, node, choice)?.next = next;
             }
             Self::Text { node, text } => file.nodes.get_mut(node).ok_or(NO_NODE)?.text = text,
+            Self::Speaker { node, text } => {
+                let name = text.trim();
+                file.nodes.get_mut(node).ok_or(NO_NODE)?.speaker =
+                    (!name.is_empty()).then(|| name.to_owned());
+            }
+            Self::Effect {
+                node,
+                choice,
+                index,
+                value,
+            } => {
+                let effects = match choice {
+                    Some(i) => &mut choice_mut(file, node, i)?.effects,
+                    None => &mut file.nodes.get_mut(node).ok_or(NO_NODE)?.enter,
+                };
+                edit_rule(effects, index, value)?;
+            }
+            Self::Condition {
+                node,
+                choice,
+                index,
+                value,
+            } => {
+                edit_rule(&mut choice_mut(file, node, choice)?.requires, index, value)?;
+            }
             Self::Caption { node, choice, text } => choice_mut(file, node, choice)?.text = text,
             Self::AddNode { from, text } => {
                 let id = fresh_id(file, "node");
@@ -262,6 +323,24 @@ fn edit_error(error: &DialogueFileError) -> String {
         DialogueFileError::Invalid { field: "nodes", .. } => {
             format!("В диалоге допускается до {MAX_NODES} реплик.")
         }
+        DialogueFileError::Invalid {
+            field: "speaker", ..
+        } => "Введите имя говорящего в одну строку без управляющих символов, до 256 байт.".into(),
+        DialogueFileError::Invalid { field: "enter", .. }
+        | DialogueFileError::Invalid {
+            field: "choices",
+            choice: Some(_),
+            ..
+        } => {
+            format!("В каждом списке допускается до {MAX_RULES} условий или эффектов.")
+        }
+        DialogueFileError::Invalid {
+            field: "id" | "event",
+            ..
+        } => "Укажите ID до 96 байт. Допустимы буквы, цифры, дефис, точка и подчёркивание.".into(),
+        DialogueFileError::Invalid {
+            field: "amount", ..
+        } => "Для сигнала задания укажите количество больше нуля.".into(),
         DialogueFileError::Invalid {
             field: "choices", ..
         } => {
