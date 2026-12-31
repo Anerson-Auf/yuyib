@@ -1,94 +1,126 @@
 # API Reference и покрытие
 
-> **Статус:** Current public API map  
-> **Source of truth:** public Rust doc comments + local `rustdoc`
+> **Статус** · Experimental
 
-Эта страница — индекс, не вручную поддерживаемая копия каждой сигнатуры. Она
-гарантирует, что у каждой доступной public capability есть discoverable entry
-в wiki, guide/limit context и canonical Rust reference.
+Для выбора модуля и перехода к его Rustdoc откройте
+[карту подсистем](subsystems.md). [Таблица Cargo features](features.md)
+показывает, какие флаги включают этот модуль. Ниже собраны точки входа
+по задачам. Численные бюджеты, границы backend и поведение при превышении
+собраны в [ограничениях и совместимости](limits-and-compatibility.md).
 
 ## Полный API reference
 
+Из корня репозитория выполните
+
 ```powershell
-cargo run -p xtask -- docs
+cargo run --locked -p xtask -- docs
 ```
 
-Команда создаёт wiki и Rustdoc в одном static site. После неё откройте
-[`api/yuyib/index.html`](../api/yuyib/index.html): это entry point facade.
-Reference остальных public crate’ов расположен рядом, например
-`api/yuyib_render/index.html`. В отличие от ручного списка, Rustdoc содержит
-каждый публичный module, type, trait, method, error и constant.
-
-Pipeline документирует только crates из таблицы ниже; internal tooling и
-transitive dependencies намеренно не публикуются как часть API Yuyib.
+Откройте `docs/site/book/index.html` и перейдите в
+[`yuyib`](../api/yuyib/index.html). Публикуются фасад и его прямые SDK-зависимости
+со всеми features. Установку инструментов и быстрый режим описывает
+[контракт документации](../wiki/documentation-contract.md).
 
 ## Покрытие public API
 
-| Facade/module | Public entry points | Wiki context | Limits / статус |
+### Приложение и ресурсы
+
+| Модуль | Точки входа | Руководство | Особенности |
 |---|---|---|---|
-| `yuyib::app` | `Application`, event hook, native UI and feature-gated `ApplicationWebView::with_event_queue` / UI-thread `ApplicationWebViewHandle` | [Native Application](../guides/application.md) | Windows; WebView is a full-client native overlay; outbound events are bounded FIFO, auto-wake redraw and `!Send`/`!Sync` — Experimental |
-| `yuyib::game` | `Game`, `GameFrame`, подготовка ECS-мира и игровой callback | [Игра: окно, ECS и кадр](../guides/game-lifecycle.md) | Один `World`, один window lifecycle; physics/renderer/schedule выбирает приложение — Experimental |
-| `yuyib::core` | `Runtime`, `FrameClock`, `FrameEvents<E>`, `FrameInfo`, `RuntimeEvent` | [Runtime, ECS и события](../concepts/runtime-ecs-events.md) | Frame-boundary delivery — Experimental |
-| `yuyib::tasks` | `TaskPool`, `TaskPoolConfig`, typed `Task<T>` and bounded spawn/shutdown errors | [Tasks](../guides/tasks.md) | Fixed workers; blocking drain on drop; no cancellation/async runtime — Experimental |
-| `yuyib::ecs` | `prelude`, `bevy_ecs` re-export | [Runtime, ECS и события](../concepts/runtime-ecs-events.md) | Backend facade; API follows pinned dependency — Experimental |
-| `yuyib::assets` | `Assets<T>`, `AssetId<T>`, `AssetLoader`, `AssetLoadQueue` | [Assets и импорт](../concepts/assets.md), [загрузка без остановки](../guides/asset-loading.md) | `AssetLoader` публикует CPU-значения в основном потоке; GPU/ECS остаются явным шагом — Experimental |
-| `yuyib::audio` | `AudioClip`, `DecodedAudio`, `AudioEngine`, `AudioPlaybackHandle` | [Audio playback](../guides/audio.md) | Explicit default-device lifecycle; encoded bytes bounded, decoded duration caller-owned — Experimental |
-| `yuyib::platform` | `WindowConfig`, `Window`, platform errors | [Native Application](../guides/application.md) | Host-thread lifecycle — Experimental |
-| `yuyib::render` | `Renderer`, `RenderFrame`, `ClearColor`, `RenderStatus` | [Low-level renderer](../guides/custom-render-passes.md) | Surface status/recovery is explicit — Experimental |
-| `yuyib::two_d` | `Texture`, `TextureSize`, `TextureRegion`, `SpriteSheet`, `SpriteAnimation`, `SpriteAnimationState`, `PlaybackMode` | [2D-ресурсы](../concepts/two-d.md), [sprites](../guides/sprites-and-animation.md) | Metadata only; bounds validated — Experimental |
-| `yuyib::image` | `DecodePolicy`, `ImageFormatPolicy`, `ImageFormat`, `DecodedImage`, decode errors | [Assets](../guides/assets.md) | PNG/JPEG/WebP allow-list and resource budgets — Experimental |
-| `yuyib::gltf` | model/scene import, constrained skins/transform animation, sampled poses, options/limits and structured errors | [glTF import](../guides/gltf-import.md), [glTF scene data](../guides/standard-material-and-scenes.md) | Strict and explicit preview policies; ECS materialization lives in `yuyib::scene`; no morph-target animation — Experimental |
-| `yuyib::model` | `Model`, `Mesh`, `MeshPrimitive`, `Material`, texture/material indices and bindings | [3D model assets](../guides/model-assets.md) | Static CPU data only; no glTF/Hammer/GPU importer — Experimental |
-| `yuyib::game_3d` | `Transform3d`, `Model3d`, deterministic model/light snapshots and `LodGroup3d` selection | [3D GPU mesh path](../guides/3d-renderer.md) | Renderer-neutral; no direct GPU bridge or residency — Experimental |
-| `yuyib::game_2d` animation | `AnimatedSprite2d`, deterministic step and frame/finish events | [2D ECS animation](../guides/ecs-sprite-animation.md) | No asset/GPU/timestep ownership — Experimental |
-| `yuyib::game_2d` sprites | `Sprite2d`, full-world extraction and bounded viewport-culling snapshot | [2D ordinary sprite culling](../guides/sprite-viewport-culling.md) | Conservative rotated AABB; CPU-only, no spatial index/occlusion — Experimental |
-| `yuyib::game_2d` scene | `Game2dScene`, bounded residency/upload/culling/batching diagnostics | [High-level 2D scene](../guides/game-2d-scene.md) | No file I/O on render thread; missing assets degrade explicitly — Experimental |
-| `yuyib::render_3d` scene | `Game3dScene`, hierarchy/camera/light policy, frustum culling, partial PBR-map binding, blend classification, persistent caches and bounded Lambert/PBR residency | [High-level 3D scene](../guides/game-3d-scene.md), [streamed glTF](../guides/streamed-gltf-scene.md) | Cached per-mesh bounds and culling telemetry; partial core PBR sets and effectively-opaque exporter blends are handled, IBL/shadows remain planned — Experimental |
-| `yuyib::game_2d` tilemaps | `TileMap2d`, deterministic snapshots and bounded tile→static-AABB adapter | [2D tilemaps](../guides/tilemaps.md), [kinematic collision](../guides/tilemap-kinematic-physics.md) | One atlas; static AABB prototype, no cache/broadphase/navmesh — Experimental |
-| `yuyib::game_3d` lighting | `DirectionalLight3d`, extracted stable light snapshot | [Lambert lighting](../guides/lit-materials.md) | Directional lights only; no shadows/clustering — Experimental |
-| `yuyib::game_3d` hierarchy | local/world transforms, `Parent3d`, propagation and errors | [3D transforms](../guides/3d-transforms.md), [Scene ECS](../guides/scene-ecs-and-interactions.md) | `WorldTransform3d` is derived; bounds/colliders are separate snapshots; no children cache/automatic despawn policy — Experimental |
-| `yuyib::game_3d` static scene collision | `build_static_scene_collider_3d`, `StaticSceneCollider3d` and explicit extracted-scene variant | [Scene ECS](../guides/scene-ecs-and-interactions.md) | Exact static triangles, currently linear query cost; no moving meshes or broadphase — Experimental |
-| `yuyib::render_2d` | `Camera2d`, `SpriteDraw`, `SpriteRenderer`, upload/render errors | [2D-ресурсы](../concepts/two-d.md) | One-texture batch contract — Experimental |
-| `yuyib::render_3d` | `Camera3d`, mesh/scene renderers, textured Lambert/PBR, skeletal root transforms/depth composition и standard-material selection | [3D GPU mesh path](../guides/3d-renderer.md), [streamed glTF](../guides/streamed-gltf-scene.md), [3D and shaders](../guides/3d-and-shaders.md) | Direct-light normal-mapped PBR + sorted textured blend; skeletal geometry upload is still atomic; no IBL/shadows/instancing — Experimental |
-| `yuyib::render_texture` | `TextureCache`, `GpuTexture`, sampler config and upload errors | [Textured materials](../guides/textured-materials.md) | RGBA8 sampled 2D, one mip and explicit refresh — Experimental |
-| `yuyib::model_assets` | `ModelTextureLoader`, bindings and safe release | [Lambert lighting](../guides/lit-materials.md) | Local files only; explicit material binding — Experimental |
-| `yuyib::scene` | `spawn_scene`, selection, node/camera/light source metadata | [Scene ECS](../guides/scene-ecs-and-interactions.md) | One selected scene; light direction sync explicit — Experimental |
-| `yuyib::gameplay::interaction_3d` | use-raycast config, outcomes and requests | [Scene ECS](../guides/scene-ecs-and-interactions.md) | Sphere-only O(n) query; no authority/controller — Experimental |
-| `yuyib::gameplay::interaction_2d` | pointer/touch action config, explicit outcomes and `InteractionLayer2d` | [2D pointer interaction](../guides/interaction-2d.md) | Inclusive AABB hit, O(n), no screen conversion/broad phase/authority — Experimental |
-| `yuyib::gameplay::world_interaction` | typed target, Enter/Stay/Exit, press/hold progress and authority-request bridge | [World interactions](../guides/world-interactions.md) | One selected target/action per state; spatial selection and authority remain explicit — Experimental |
-| `yuyib::render_3d` lit path | `TexturedLitMeshRenderer3d`, `LitSceneRenderer3d`, `LambertLighting3d` | [Lambert lighting](../guides/lit-materials.md) | Lambert only; no normal maps/PBR/shadows — Experimental |
-| `yuyib::render_3d` standard path | `StandardMaterial3d`, resource bridge and `StandardRenderer3d` | [Standard material](../guides/standard-material-and-scenes.md) | No PBR or mask/blend material phase — Experimental |
-| `yuyib::shader` | `ShaderSource`, `ShaderProgram`, `ShaderPrototype`, explicit interfaces | [3D: scenes, materials и shaders](../guides/3d-and-shaders.md) | Configuration only; no compile/reflection/hot reload — Experimental |
-| `yuyib::gameplay` | semantic actions, interactables, typed world-interaction lifecycle, triggers and events | [Gameplay](../concepts/gameplay.md) | No input binding, hidden physics or authority; specialised 2D/3D query adapters are explicit — Experimental |
-| `yuyib::input` | `KeyboardActionMap`, `KeyBinding`, `WinitKeyboardAdapter` and input updates/errors | [Input, character motor и quests](../guides/input-character-quests.md) | Winit physical keyboard only; focus cancellation is explicit — Experimental |
-| `yuyib::character_3d` | fixed-step motor, automatic indoor/outdoor spawn, triangle-mesh collision, input/configuration, transition events and ECS sync | [Input, character motor и quests](../guides/input-character-quests.md), [streamed glTF](../guides/streamed-gltf-scene.md) | Static triangle world; no dynamic-body solver or broadphase — Experimental |
-| `yuyib::gameplay::quest` | definitions, objective counters, `QuestBook`, signals, transitions and snapshot | [Input, character motor и quests](../guides/input-character-quests.md) | No serialization, UI, authority or replication policy — Experimental |
-| `yuyib::physics` | 2D/3D sphere and AABB queries, triangle-mesh raycast/contact and static-only 2D kinematic AABB sweep | [Physics](../guides/physics.md) | No dynamic solver/general CCD/broadphase/OBB — Experimental |
-| `yuyib::vmf` | bounded Source 1 VMF parser, typed map/brush views, preserved generic blocks and structured diagnostics | [Source 1 / Hammer](../guides/source1-vmf.md) | Text VMF only; no BSP/Source 2/numeric plane conversion — Experimental |
-| `yuyib::vmf_model` | convex brush inputs, bounds and deterministic brush-to-`Model` compiler | [Source 1 / Hammer](../guides/source1-vmf.md) | No VMT/VTF/UV/lightmaps/displacements/entity runtime — Experimental |
-| `yuyib::source1` | Source 1 VMF plane adapter, selection/origins and one-call brush `Model` compilation | [Source 1 / Hammer](../guides/source1-vmf.md) | Geometry only; no entity ECS/VMT/VTF/BSP/Source 2 — Experimental |
-| `yuyib::source1_scene` | VMF entity metadata, selection/origin policy and ECS materialization | [Source 1 / Hammer](../guides/source1-vmf.md) | No prop/brush binding, output routing or gameplay semantics — Experimental |
-| `yuyib::vmt` | bounded Source 1 VMT KeyValues parse and typed material metadata | [Source 1 / Hammer](../guides/source1-vmf.md) | VMT crate has no filesystem/VTF resolution, include/patch behavior or GPU material; `source1_assets` is the separate local resolver — Experimental |
-| `yuyib::vtf` | bounded VTF 7.2 RGBA/BGRA 2D decoder | [Source 1 / Hammer](../guides/source1-vmf.md) | No compressed formats, resources, VPK/filesystem or Source 2 — Experimental |
-| `yuyib::ui` | retained widget tree, tokens, layout, pointer and keyboard focus actions | [Native UI](../guides/native-ui.md) | No text editor/IME/accessibility implementation — Experimental |
-| `yuyib::ui_render` | UI rectangle draw list, image-quad extract, explicit CPU/WGPU rectangular clipping, and alpha-blended WGPU colour pass | [Native UI](../guides/native-ui.md) | No GPU textured UI sampling/nested clip stack/scrolling drag/DPI/window loop — Experimental |
-| `yuyib::ui_text` | bounded explicit-font text shaping, visual glyph runs and metrics | [Native UI](../guides/native-ui.md) | No rasterizer/atlas/system fallback/editor/IME — Experimental |
-| `yuyib::ui_text_render` | bounded explicit-font glyph rasterizer, RGBA8 atlas/UV quads, and explicit WGPU glyph pass | [Native UI](../guides/native-ui.md) | No UiTree binding/nested clipping/scrolling/fallback/editor/IME — Experimental |
-| `yuyib::webview` (feature) | locked local pages, bounded typed router and current-session page events | [WebView Phase 1](../guides/webview-windows.md) | Windows overlay; no GPU texture or raw host capabilities — Experimental |
-| `yuyib::source1_assets` | safe VMT base-texture path resolution and VTF-to-RGBA8 boundary | [Source 1 / Hammer](../guides/source1-vmf.md) | No GPU cache/VPK/includes/PBR/Source 2 — Experimental |
-| `yuyib::net` | `FrameCodec`, `WireFrame`, explicit Tokio TCP bind/connect/accept, `JsonConnection` | [Networking Phase 1](../guides/networking.md) | TCP only; no runtime, global queue, UDP/reliability/ECS replication/auth/TLS — Experimental |
+| `yuyib::prelude` | Общие импорты | [Features](features.md) | Набор зависит от сборки. Специализированные типы импортируйте из именованного модуля |
+| `yuyib::core` | `Runtime`, `FrameClock`, `FrameEvents<E>`, `FrameInfo`, `RuntimeEvent` | [Runtime, ECS и события](../concepts/runtime-ecs-events.md) | События доставляются на границе кадра |
+| `yuyib::tasks` | `TaskPool`, `TaskPoolConfig`, `Task<T>` | [Tasks](../guides/tasks.md) | Фиксированное число потоков, ограниченная очередь. `Drop` дожидается принятых задач |
+| `yuyib::ecs` | `prelude`, `bevy_ecs` | [Runtime, ECS и события](../concepts/runtime-ecs-events.md) | Реэкспорт API закреплённой версии Bevy ECS |
+| `yuyib::platform` | `WindowConfig`, `Window` | [Native Application](../guides/application.md) | События и жизненный цикл окна в потоке приложения |
+| `yuyib::app` | `Application`, `ApplicationUi`, `ApplicationWebView::with_event_queue`, `ApplicationWebViewHandle` | [Native Application](../guides/application.md) | Для WebView требуется `webview`. Ограниченная очередь FIFO будит окно. Handle используется в потоке UI |
+| `yuyib::game` | `Game`, `GameFrame`, `GamePlugin` | [Игра: окно, ECS и кадр](../guides/game-lifecycle.md) | Один `World` и одно окно. Расписания и подсистемы выбирает приложение |
+| `yuyib::views` | `SceneView2d`, `SceneView3d` | [Камеры и слои](../guides/scene-views.md) | `app` и соответствующее измерение |
+| `yuyib::assets` | `Assets<T>`, `AssetId<T>`, `AssetLoader`, `AssetLoadQueue` | [Assets и импорт](../concepts/assets.md), [загрузка без остановки](../guides/asset-loading.md) | Основной поток публикует данные CPU. Загрузку в GPU и обновление ECS планирует приложение |
+| `yuyib::image` | `DecodePolicy`, `ImageFormatPolicy`, `ImageFormat`, `DecodedImage` | [Assets](../guides/assets.md) | PNG, JPEG и WebP. Отдельные бюджеты для входа и RGBA8 |
+| `yuyib::audio` | `AudioClip`, `DecodedAudio`, `AudioEngine`, `AudioPlaybackHandle`, `AudioMixer` | [Audio playback](../guides/audio.md) | Поток устройства или микшер в памяти. Ограничивайте размер входа и длительность записи |
+| `yuyib::net` | `FrameCodec`, `JsonConnection`, `NetClient`, `NetServer`, `MessageRouter`, `NetworkClient`, `NetworkServer` | [Networking](../guides/networking.md), [лимиты](limits-and-compatibility.md#networking-limits) | Приложение владеет Tokio runtime. ECS получает события, репликацию определяет игра |
 
-`yuyib::prelude` re-exports common starting types. Набор неполный:
-reference для specialised API всегда начинается с named module.
+### Карты и сцены 2D
 
-## Проверка покрытия при изменении
+| Модуль | Точки входа | Руководство | Особенности |
+|---|---|---|---|
+| `yuyib::two_d` | `Texture`, `TextureSize`, `TextureRegion`, `SpriteSheet`, `SpriteAnimation`, `SpriteAnimationState`, `PlaybackMode` | [2D-ресурсы](../concepts/two-d.md), [sprites](../guides/sprites-and-animation.md) | Метаданные и проверка границ атласа |
+| `yuyib::animation` | `AnimationSet`, `AnimationStateMachine` | [Анимация ECS](../guides/ecs-sprite-animation.md) | Имена и переходы клипов. Воспроизведение синхронизирует профиль |
+| `yuyib::game_2d` animation | `AnimatedSprite2d`, `SpriteAnimator2d` | [2D ECS animation](../guides/ecs-sprite-animation.md) | Шаг задаёт приложение. События сообщают о смене кадра и завершении клипа |
+| `yuyib::game_2d` sprites | `Sprite2d`, `extract_sprites`, `extract_visible_sprites_2d` | [2D ordinary sprite culling](../guides/sprite-viewport-culling.md) | CPU culling использует ограничивающий AABB повёрнутого спрайта |
+| `yuyib::game_2d` scene | `Game2dScene`, `render_lit`, `bind_texture_array` | [High-level 2D scene](../guides/game-2d-scene.md) | Отдельные бюджеты на загрузку и отрисовку, слои и тени от стен |
+| `yuyib::game_2d` tilemaps | `TileMap2d`, `TileQueryCache2d`, `TileNavGrid2d`, `TileFog2d`, `KinematicSpriteController2d` | [Карты](../guides/tilemaps.md), [столкновения](../guides/tilemap-kinematic-physics.md) | Индекс клеток на сущности карты или этажа. Лимит кандидатов общий для всех карт |
+| `yuyib::tiled` | `ImportedTiledMap`, `cook::decode_map`, `TiledMapStream` | [Слои и карты](../guides/tiled-layers.md) | Пакеты доступны с `two-d-runtime`, импорт исходников с `two-d` |
+| `yuyib::render_2d` | `Camera2d`, `SpriteDraw`, `SpriteRenderer`, `SpriteTarget2d` | [Рендеринг 2D](../guides/render-2d-visibility.md) | Пакет с текстурой или совместимыми слоями массива |
+| `yuyib::character_2d` | `PlatformerController2d`, `PlatformerInput2d` | [Движение персонажа](../guides/tilemap-kinematic-physics.md) | `character-2d` включает Rapier 2D |
+| `yuyib::profile_2d` | `Game2dProfile`, `PlayableLoop2d`, `PlatformerPlayable2d`, `LevelNav2d`, `WorldScene2d` | [Уровни](../guides/levels-2d.md), [карта и видимость](../guides/beacons-2d.md) | Для платформера добавьте `character-2d`, для ZIP используйте `cooked-world` |
 
-Перед тем как считать public API change законченным:
+### Модели и сцены 3D
 
-1. запустите `cargo run -p xtask -- docs` и проверьте docs нового item;
-2. обновите его строку выше или добавьте новую;
-3. добавьте/обновите guide и `Limits & Caveats`, когда user-visible semantics
-   нельзя вывести из одной signature;
-4. пометьте страницу правильным API status.
+| Модуль | Точки входа | Руководство | Особенности |
+|---|---|---|---|
+| `yuyib::model` | `Model`, `Mesh`, `MeshPrimitive`, `Material` | [3D model assets](../guides/model-assets.md) | Геометрия и привязки материалов на CPU |
+| `yuyib::model_assets` | `ModelTextureLoader` | [Lambert lighting](../guides/lit-materials.md) | Загрузка локальных текстур и явное освобождение ресурсов |
+| `yuyib::gltf` | `ImportedAsset`, `ImportOptions`, `AnimationCrossFadeMixer`, `split_static_primitives` | [glTF](../guides/gltf-import.md), [переходы](../guides/animation-crossfade.md) | Строгий импорт статический. Для скелетов и морфов выберите `SkeletalPreview` и проверяйте `ImportReport` |
+| `yuyib::scene` | `spawn_scene`, `SceneNode`, `SceneCamera`, `SceneDirectionalLight` | [Scene ECS](../guides/scene-ecs-and-interactions.md) | Одна выбранная сцена. Камера и освещение требуют синхронизации |
+| `yuyib::game_3d` | `Transform3d`, `Model3d`, `LodGroup3d`, `extract_models` | [3D GPU mesh path](../guides/3d-renderer.md) | Снимок сцены не владеет ресурсами GPU |
+| `yuyib::game_3d` lighting | `DirectionalLight3d`, `extract_directional_lights_for_view` | [Освещение](../guides/lit-materials.md) | Снимок источников. Карты теней создаёт PBR renderer |
+| `yuyib::game_3d` hierarchy | `Parent3d`, `LocalTransform3d`, `LocalMatrixTransform3d`, `propagate_world_transforms` | [3D transforms](../guides/3d-transforms.md), [Scene ECS](../guides/scene-ecs-and-interactions.md) | `WorldTransform3d` вычисляется по иерархии. Коллайдеры используют отдельный снимок |
+| `yuyib::game_3d` static scene collision | `build_static_scene_collider_3d`, `StaticSceneCollider3d` | [Навигация](../guides/static-navigation.md) | Статический BVH. После изменения геометрии обновите снимок |
+| `yuyib::character_3d` | `CharacterMotor3d`, `CharacterController3d` | [Движение](../guides/input-character-quests.md), [пример сцены](../guides/streamed-gltf-scene.md) | Fixed step, статические треугольники или пользовательский обработчик столкновений |
+| `yuyib::profile_3d` | `Game3dProfile`, `Game3dPlayableLoad`, `PlayableLoop3d`, `CharacterGame3d`, `AnimatedCharacter3d` | [Загрузка glTF](../guides/streamed-gltf-scene.md), [физика](../guides/physics.md) | Динамика Rapier подключается отдельно |
 
-Полная policy: [как устроена эта документация](../wiki/documentation-contract.md).
+### Рендеринг
+
+| Модуль | Точки входа | Руководство | Особенности |
+|---|---|---|---|
+| `yuyib::render` | `Renderer`, `RenderFrame`, `RenderGraph`, `OffscreenRenderer`, `GpuTimingMode`, `CookedColorLut` | [Проходы](../guides/custom-render-passes.md), [HDR](../guides/hdr-post-processing.md) | Обрабатывайте `RenderStatus`. GPU timestamps зависят от адаптера |
+| `yuyib::render_texture` | `TextureCache`, `TextureUploader`, `PreparedTextureArrayUpload`, `TextureSamplingPreset` | [Сэмплинг](../guides/texture-sampling.md) | RGBA8, mipmaps, массивы и повторное использование sampler на устройстве |
+| `yuyib::render_3d` scene | `Game3dScene`, `SceneSnapshot3d`, `SnapshotUploadBudget3d`, `ModelPrefetchZone3d` | [3D-сцена](../guides/game-3d-scene.md), [загрузка](../guides/streamed-gltf-scene.md) | CPU frustum culling, публикация видимых моделей и предзагрузка зон по бюджету |
+| `yuyib::render_3d` | `Camera3d`, `PbrLighting3d`, `cook_ggx_specular_ibl`, `DirectionalShadowPolicy`, `SkinnedSceneDraw3d` | [3D GPU](../guides/3d-renderer.md), [лимиты 3D](limits-and-compatibility.md#current-3d-limits) | PBR с IBL, каскадами и скелетными тенями. GPU instancing совместимых соседних примитивов Lambert и PBR |
+| `yuyib::render_3d` lit path | `LitMeshRenderer3d::draw_instances_with_depth_load`, `LitSceneRenderer3d`, `LambertLighting3d` | [Lambert](../guides/lit-materials.md) | Направленный свет, ambient и маски. Окружение IBL настраивается в PBR |
+| `yuyib::render_3d` standard path | `StandardMaterial3d`, `StandardRenderer3d` | [Стандартный материал](../guides/standard-material-and-scenes.md) | Выбор unlit и Lambert. Для metallic/roughness выбирайте PBR |
+| `yuyib::shader` | `ShaderSource`, `ShaderProgram`, `ShaderPrototype` | [3D: scenes, materials и shaders](../guides/3d-and-shaders.md) | Описание WGSL и точек входа. За компиляцию отвечает renderer |
+
+### Физика и игровая логика
+
+| Модуль | Точки входа | Руководство | Особенности |
+|---|---|---|---|
+| `yuyib::physics` | `TriangleMesh3d`, `DynamicsBackend2d`, `DynamicsBackend3d`, `RapierDynamicsWorld2d`, `RapierDynamicsWorld3d` | [Запросы](../guides/physics.md), [динамика](limits-and-compatibility.md#physics-limits) | Адаптеры требуют `physics-rapier2d` или `physics-rapier` |
+| `yuyib::input` | `InputProfile`, `KeyboardActionMap`, `WinitKeyboardAdapter`, `WinitUiAdapter` | [Управление](../guides/input-character-quests.md) | Для геймпада подключите `gamepad-2d` или `gamepad` |
+| `yuyib::gameplay::interaction_3d` | `UseRaycast3dConfig`, `InteractionRequested` | [Scene ECS](../guides/scene-ecs-and-interactions.md) | Поиск ближайшей сферы за O(n). Подтверждение действия остаётся за игровой логикой |
+| `yuyib::gameplay::interaction_2d` | `PointerInteraction2dConfig`, `InteractionLayer2d` | [2D pointer interaction](../guides/interaction-2d.md) | Проверка AABB за O(n). Передавайте точку в мировых координатах |
+| `yuyib::gameplay::world_interaction` | `WorldInteractionState`, `WorldInteractionTarget`, `WorldInteractionEvent` | [World interactions](../guides/world-interactions.md) | Одна выбранная цель и одно действие на состояние. Поддерживаются нажатие и удержание |
+| `yuyib::gameplay` | `ActionStates`, `InteractionRequested`, `DialogueGraph`, `DialogueSession` | [Gameplay](../concepts/gameplay.md) | Привязки физических устройств и подтверждение действий остаются за приложением |
+| `yuyib::gameplay::quest` | `QuestBook`, `QuestSignal`, `QuestSnapshot` | [Input, character motor и quests](../guides/input-character-quests.md) | Формат сохранений, UI и репликацию определяет игра |
+| `yuyib::gameplay::dialogue` | `DialogueSession`, `json::DialogueJsonImporter`, `json::DialogueFile` | [Диалоги](../guides/dialogue-assets.md) | JSON доступен с `dialogue-json`. Состояние диалога хранит игра |
+
+### Интерфейс
+
+| Модуль | Точки входа | Руководство | Особенности |
+|---|---|---|---|
+| `yuyib::ui` | `UiTree`, `components`, `UiScrollInertia` | [Компоненты](../guides/native-components.md) | Дерево и события. Окно подключается через `app` |
+| `yuyib::ui_render` | `UiPaintList`, `UiImages`, `UiImageLimits` | [Native UI](../guides/native-ui.md) | WGPU, отсечение и бюджет загрузки изображений |
+| `yuyib::ui_text` | `TextEngine`, `FontSet`, `TextEditor`, `accessibility` | [Ввод текста](../guides/native-text-layout.md) | Явные шрифты. Мост Windows UI Automation подключается отдельно |
+| `yuyib::ui_text_render` | `TextRasterizer`, `TextGlyphRenderer::update_atlas` | [Native UI](../guides/native-ui.md) | Явное обновление атласа RGBA8 |
+| `yuyib::webview` (feature) | Локальные страницы и типизированные события сессии | [WebView Phase 1](../guides/webview-windows.md) | Windows WebView2 поверх окна. Прямого вывода в GPU-текстуру нет |
+
+### Source 1
+
+| Модуль | Точки входа | Руководство | Особенности |
+|---|---|---|---|
+| `yuyib::vmf` | `VmfMap`, `VmfBlock` | [Source 1 / Hammer](../guides/source1-vmf.md) | Текстовый VMF. Разбор числовых плоскостей вынесен в `source1` |
+| `yuyib::vmf_model` | `compile_brushes`, `compile_brushes_with_texture_sizes` | [Source 1 / Hammer](../guides/source1-vmf.md) | Выпуклые плоские грани. Для вычисления UV передайте размеры текстур |
+| `yuyib::source1` | `adapt_map`, `compile_map`, `Source1AnimationPlayer` | [Source 1 / Hammer](../guides/source1-vmf.md) | Сборка VMF и чтение моделей. Для отрисовки анимации используйте `source1_render_3d` |
+| `yuyib::source1_scene` | `spawn_entities` | [Source 1 / Hammer](../guides/source1-vmf.md) | Метаданные сущностей и координаты. Игровую логику назначает приложение |
+| `yuyib::vmt` | `parse`, `VmtMaterial`, `VmtBlock` | [Source 1 / Hammer](../guides/source1-vmf.md) | Метаданные материала. Файлы текстур разрешает `source1_assets` |
+| `yuyib::vtf` | `decode`, `decode_frames`, `VtfLimits` | [Source 1](limits-and-compatibility.md#current-source-1-vmf-limits) | VTF 7.0–7.5, 2D и несколько кадров, результат RGBA8 |
+| `yuyib::source1_assets` | `Source1MaterialResolver` | [Материалы](../guides/source1-vmf.md) | Локальные VMT и VTF, включая `Patch` для базовой текстуры |
+| `yuyib::bsp` | `Bsp::read`, `Bsp::parse`, `BspLimits` | [Source 1](limits-and-compatibility.md#current-source-1-vmf-limits) | Проверка заголовка VBSP и секций, PAKFILE в памяти |
+| `yuyib::source1_bsp` | `Source1BspLoader`, `LoadedSource1Bsp` | [Source 1](limits-and-compatibility.md#current-source-1-vmf-limits) | Статические поверхности и коллизии. Игровую логику объектов задаёт приложение |
+| `yuyib::source1_render_3d` | `Source1AnimatedModel3d` | [Source 1](limits-and-compatibility.md#current-source-1-vmf-limits) | Подготовка GPU, выбор клипа и отрисовка StudioModel |
+
+## Проверка покрытия
+
+Для сверки индекса с кодом выполните `cargo run --locked -p xtask -- docs --check`.
+Полная сборка дополнительно проверяет опубликованные страницы Rustdoc.

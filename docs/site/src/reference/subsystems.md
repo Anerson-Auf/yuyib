@@ -21,6 +21,8 @@ points и намеренно не является полным API.
 
 | Module | Когда использовать | Guide | Полный API |
 |---|---|---|---|
+| `yuyib::prelude` | Часто используемые типы активной сборки | [Выбор features](features.md) | [`prelude`](../api/yuyib/prelude/index.html) |
+| `yuyib::views` | Адаптеры сцен для нескольких камер | [Scene views](../guides/scene-views.md) | [`views`](../api/yuyib/views/index.html) |
 | `yuyib::core` | frame clock, runtime events | [Runtime and events](../concepts/runtime-ecs-events.md) | [`yuyib_core`](../api/yuyib_core/index.html) |
 | `yuyib::ecs` | entities, components, systems, resources | [Runtime and ECS](../concepts/runtime-ecs-events.md) | [`yuyib_ecs`](../api/yuyib_ecs/index.html) |
 | `yuyib::platform` | window config and low-level window boundary | [Application](../guides/application.md) | [`yuyib_platform`](../api/yuyib_platform/index.html) |
@@ -44,8 +46,11 @@ points и намеренно не является полным API.
 | Module | Когда использовать | Guide | Полный API |
 |---|---|---|---|
 | `yuyib::two_d` | texture metadata, regions, sheets, animation | [2D concepts](../concepts/two-d.md) | [`yuyib_2d`](../api/yuyib_2d/index.html) |
-| `yuyib::game_2d` | ECS sprites, tilemaps, culling, high-level scene | [Game2dScene](../guides/game-2d-scene.md) | [`yuyib_game_2d`](../api/yuyib_game_2d/index.html) |
-| `yuyib::tiled` | Импорт карты или области, привязка атласа | [Импорт Tiled](../guides/tiled-layers.md) | [`yuyib_tiled`](../api/yuyib_tiled/index.html) |
+| `yuyib::profile_2d` | Игровой цикл, уровни, YPACK и ZIP | [Профиль карты](../guides/levels-2d.md) | [`yuyib_profile_2d`](../api/yuyib_profile_2d/index.html) |
+| `yuyib::character_2d` | Платформер на Rapier, прыжки и контакты | [Варианты физики](limits-and-compatibility.md#physics-limits) | [`yuyib_character_2d`](../api/yuyib_character_2d/index.html) |
+| `yuyib::animation` | Именованные клипы и переходы по завершении | [Анимация ECS](../guides/ecs-sprite-animation.md) | [`yuyib_animation`](../api/yuyib_animation/index.html) |
+| `yuyib::game_2d` | Спрайты, `TileQueryCache2d`, уровни, видимость и освещение | [Game2dScene](../guides/game-2d-scene.md) | [`yuyib_game_2d`](../api/yuyib_game_2d/index.html) |
+| `yuyib::tiled` | Пакеты карт и атласы, опциональный импорт Tiled и LDtk | [Импорт Tiled](../guides/tiled-layers.md) | [`yuyib_tiled`](../api/yuyib_tiled/index.html) |
 | `yuyib::render_2d` | low-level sprite GPU upload/draw | [Sprites](../guides/sprites-and-animation.md) | [`yuyib_render_2d`](../api/yuyib_render_2d/index.html) |
 | `yuyib::render_texture` | shared sampled GPU textures | [Textured materials](../guides/textured-materials.md) | [`yuyib_render_texture`](../api/yuyib_render_texture/index.html) |
 
@@ -76,21 +81,22 @@ points и намеренно не является полным API.
 
 | Module | Когда использовать | Guide | Полный API |
 |---|---|---|---|
+| `yuyib::profile_3d` | Загрузка сцены, персонаж, игровая петля и динамика | [Загрузка glTF](../guides/streamed-gltf-scene.md) | [`yuyib_profile_3d`](../api/yuyib_profile_3d/index.html) |
 | `yuyib::game_3d` | models, transforms, hierarchy, bounds, LOD | [3D transforms](../guides/3d-transforms.md) | [`yuyib_game_3d`](../api/yuyib_game_3d/index.html) |
-| `yuyib::render_3d` | high/low-level 3D rendering and streamed glTF | [Game3dScene](../guides/game-3d-scene.md) | [`yuyib_render_3d`](../api/yuyib_render_3d/index.html) |
+| `yuyib::render_3d` | PBR, IBL, instancing, каскады теней, glTF | [Game3dScene](../guides/game-3d-scene.md) | [`yuyib_render_3d`](../api/yuyib_render_3d/index.html) |
 | `yuyib::character_3d` | fixed-step character movement/collision | [Character](../guides/input-character-quests.md) | [`yuyib_character_3d`](../api/yuyib_character_3d/index.html) |
-| `yuyib::input` | semantic keyboard/camera adapters | [Free camera](../guides/free-camera.md) | [`yuyib_input`](../api/yuyib_input/index.html) |
+| `yuyib::input` | Клавиатура, указатель, камеры и опциональный геймпад | [Free camera](../guides/free-camera.md) | [`yuyib_input`](../api/yuyib_input/index.html) |
 | `yuyib::shader` | renderer-neutral WGSL contract | [Shaders](../guides/3d-and-shaders.md) | [`yuyib_shader`](../api/yuyib_shader/index.html) |
 
 ## Gameplay, physics and services
 
 | Module | Когда использовать | Guide | Полный API |
 |---|---|---|---|
-| `yuyib::physics` | primitive colliders, raycasts and triangle mesh queries | [Physics](../guides/physics.md) | [`yuyib_physics`](../api/yuyib_physics/index.html) |
+| `yuyib::physics` | Запросы к BVH, кинематика AABB, опциональная динамика Rapier 2D и 3D | [Physics](../guides/physics.md) | [`yuyib_physics`](../api/yuyib_physics/index.html) |
 | `yuyib::gameplay` | actions, interactions, triggers, quests | [Gameplay](../concepts/gameplay.md) | [`yuyib_gameplay`](../api/yuyib_gameplay/index.html) |
 | `yuyib::tasks` | bounded background CPU pool | [Tasks](../guides/tasks.md) | [`yuyib_tasks`](../api/yuyib_tasks/index.html) |
 | `yuyib::audio` | decode and default-device playback | [Audio](../guides/audio.md) | [`yuyib_audio`](../api/yuyib_audio/index.html) |
-| `yuyib::net` | bounded versioned TCP/JSON transport | [Networking](../guides/networking.md) | [`yuyib_net`](../api/yuyib_net/index.html) |
+| `yuyib::net` | TCP/JSON, клиент и сервер, маршрутизация и ECS | [Networking](../guides/networking.md) | [`yuyib_net`](../api/yuyib_net/index.html) |
 
 ## Native UI and WebView
 
@@ -108,21 +114,22 @@ points и намеренно не является полным API.
 
 | Module | Responsibility | Полный API |
 |---|---|---|
+| `yuyib::bsp` | Чтение VBSP, проверка секций и встроенного PAKFILE | [`yuyib_bsp`](../api/yuyib_bsp/index.html) |
+| `yuyib::source1_bsp` | Импорт статического мира, материалов, коллизий и props | [`yuyib_source1_bsp`](../api/yuyib_source1_bsp/index.html) |
+| `yuyib::source1_render_3d` | Подготовка и отрисовка анимированной StudioModel | [`yuyib_source1_render_3d`](../api/yuyib_source1_render_3d/index.html) |
 | `yuyib::vmf` | bounded VMF parser | [`yuyib_vmf`](../api/yuyib_vmf/index.html) |
 | `yuyib::vmf_model` | convex brush to model compiler | [`yuyib_vmf_model`](../api/yuyib_vmf_model/index.html) |
 | `yuyib::source1` | high-level VMF selection/compile adapter | [`yuyib_source1`](../api/yuyib_source1/index.html) |
 | `yuyib::source1_scene` | VMF entity metadata to ECS | [`yuyib_source1_scene`](../api/yuyib_source1_scene/index.html) |
 | `yuyib::vmt` | bounded VMT metadata parser | [`yuyib_vmt`](../api/yuyib_vmt/index.html) |
-| `yuyib::vtf` | narrow VTF RGBA/BGRA decoder | [`yuyib_vtf`](../api/yuyib_vtf/index.html) |
+| `yuyib::vtf` | Декодирование двухмерных VTF 7.0–7.5 в RGBA8 | [`yuyib_vtf`](../api/yuyib_vtf/index.html) |
 | `yuyib::source1_assets` | safe material/texture resolver | [`yuyib_source1_assets`](../api/yuyib_source1_assets/index.html) |
 
 Общий workflow описан в [Source 1 / Hammer](../guides/source1-vmf.md).
 
 ## Полнота reference
 
-Таблицы перечисляют все 38 named facade modules (плюс сам facade crate
-`yuyib`), но не копируют тысячи signatures. Embedded Rustdoc является
-machine-generated inventory и
-содержит **каждый** public module, type, trait, function, method, associated
-constant и error variant. Такое разделение исключает рассинхронизацию ручной
-Wiki с Rust source.
+Сверьте [точки входа API](api-reference.md) и [флаги сборки](features.md).
+Здесь каждая строка модуля ведёт в его Rustdoc. Список для публикации
+получается из прямых SDK-зависимостей `yuyib` и проверяется против
+реэкспортов фасада при [сборке документации](../wiki/documentation-contract.md).

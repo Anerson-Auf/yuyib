@@ -1,8 +1,10 @@
 # Known issues
 
-Актуально на 2026-08-02. Список фиксирует публично заметные ограничения и
-открытые дефекты foundation. Детальный roadmap — в
-[`docs/architecture/ROADMAP.md`](docs/architecture/ROADMAP.md).
+Здесь собраны открытые дефекты и ограничения, заметные пользователю.
+Для выбора сборки используйте [таблицу features](docs/site/src/reference/features.md),
+для численных лимитов и поведения при превышении —
+[справочник SDK](docs/site/src/reference/limits-and-compatibility.md).
+Планы развития находятся в [roadmap](docs/architecture/ROADMAP.md).
 
 ## Платформа и API
 
@@ -13,16 +15,29 @@
 ## Renderer / 3D
 
 - Device-loss recovery и полный rebuild GPU resources не реализованы.
-- Shadow cascades (CSM): API на 2 cascade есть, playable path использует
-  одну cascade; validated multi-cascade и skinned casters — открыты.
-- TAA / SMAA, GTAO, cooked 3D LUT, true GPU mesh instancing и GPU timestamp
-  queries отложены (см. M2 remainder / v2.0 в roadmap).
-- Array-texture / compressed / HDR mip paths и sampler dedupe — частично.
+- [Instancing Lambert/PBR](docs/site/src/reference/limits-and-compatibility.md#current-3d-limits)
+  объединяет совместимые соседние примитивы. Полупрозрачные материалы
+  сортируются по центрам примитивов. На пересечениях возможны артефакты.
+- Для скелетных теней нужна поза той же модели. Активные морфы в
+  `draw_snapshot_with_skins` не поддерживаются. Карту направленных теней
+  следующая камера перезаписывает.
+- GPU timestamps зависят от адаптера. Полная цепочка mipmaps для RGBA8
+  не распространяется автоматически на сжатые форматы и HDR.
+- TAA, SMAA и GTAO остаются в планах.
 
 ## Physics
 
-- General-purpose dynamic rigid-body solver отсутствует. Сейчас: static mesh /
-  BVH queries и kinematic character. Mature backend facade — milestone **M4**.
+- [Rapier 2D и 3D](docs/site/src/reference/limits-and-compatibility.md#physics-limits)
+  подключаются отдельно. Синхронизацией ECS с динамическим миром управляет приложение.
+- [Кинематический контроллер тайлов](docs/site/src/guides/tilemap-kinematic-physics.md)
+  отклоняет движение из начального пересечения. Без `TileQueryCache2d` в бюджет
+  попадают все твёрдые клетки карты.
+
+## Networking
+
+- [Клиент, сервер и ECS](docs/site/src/reference/limits-and-compatibility.md#networking-limits)
+  передают события по TCP. Репликацию, проверку прав, аутентификацию
+  и защиту соединения обеспечивает приложение.
 
 ## Editor
 
@@ -56,17 +71,20 @@
 
 - Third-party `.glb` / `.gltf` / `.yasset` не хранятся в Git (локальные
   fixtures в `for_tests/` и `editor_tests/*/assets/`).
-- Shipping без source importers (cooked-only feature) — post-core.
+- [Режим без исходных импортёров карт](docs/site/src/reference/features.md#сцены-и-карты)
+  доступен через `two-d-runtime` и `cooked-world` при отключённых defaults.
+  `two-d` или `world-bundle` в графе зависимостей включают их снова.
+  Единого переключателя для всех форматов ресурсов нет.
 - Hot-reload UI / file watchers и полный reverse dependency graph — частично /
   deferred.
 - Source 2 — research only.
 
 ## Документация
 
-- Собранный `docs/site/book/` может отставать от `docs/site/src` до явной
-  пересборки wiki.
-- Отдельные wiki-страницы ещё синхронизируются с закрытыми M2 capabilities
-  (проверяйте ROADMAP и этот файл при сомнении).
+- Локальная копия `docs/site/book/` обновляется при
+  [полной сборке](docs/site/src/wiki/documentation-contract.md). Проверка
+  `docs --check` оставляет прежний сайт на месте. Для перехода из книги
+  к файлам репозитория требуется доступ к GitHub.
 
 ## Как сообщать
 
