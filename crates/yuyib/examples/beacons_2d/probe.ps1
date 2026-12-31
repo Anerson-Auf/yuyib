@@ -6,6 +6,7 @@ $key = [Windows.Automation.AutomationElement]::AutomationIdProperty
 $scope = [Windows.Automation.TreeScope]::Children
 $window = Get-TextWindow
 $islandRangeType = $automation.GetType('UIAutomationClient.IUIAutomationRangeValuePattern')
+$islandToggleType = $automation.GetType('UIAutomationClient.IUIAutomationTogglePattern')
 
 function Get-IslandControl([int]$Number) {
     $id = 'ui:' + $Number.ToString('x16')
@@ -68,6 +69,21 @@ function Assert-IslandTime([int]$ClockValue, [string]$ClockLabel) {
     } "Expected time slider 37 to show $ClockLabel with value $ClockValue"
 }
 
+function Assert-IslandTimeMode([Windows.Automation.ToggleState]$ExpectedState) {
+    Wait-TextCondition {
+        $node = Get-IslandControl 38
+        if (!$node -or !$node.Current.Name.Contains('Смена времени в пути')) { return $false }
+        $provider = Get-IslandPattern 38 ([Windows.Automation.TogglePattern]::Pattern.Id)
+        $state = $islandToggleType.GetProperty('CurrentToggleState').GetValue($provider)
+        $null -ne $state -and [int]$state -eq [int]$ExpectedState
+    } "Expected time toggle 38 to be $ExpectedState"
+}
+
+function Invoke-IslandTimeToggle {
+    $provider = Get-IslandPattern 38 ([Windows.Automation.TogglePattern]::Pattern.Id)
+    $null = $islandToggleType.GetMethod('Toggle').Invoke($provider, @())
+}
+
 Assert-IslandName 6 'Зажгите три маяка'
 $status = Get-IslandControl 6
 if ($status.Current.ControlType -ne [Windows.Automation.ControlType]::StatusBar -or
@@ -94,22 +110,32 @@ Invoke-IslandControl 30
 Assert-IslandName 30 'Продолжить'
 Assert-IslandName 34 'Сохранить'
 Assert-IslandTime 48 '12:00'
+Assert-IslandTimeMode Off
 Invoke-IslandControl 34
 Assert-IslandName 6 'Сохранено в памяти'
 Invoke-IslandControl 30
 Assert-IslandName 30 'Пауза'
 Wait-TextCondition { $null -eq (Get-IslandControl 37) } 'Time slider still present after resume'
+Wait-TextCondition { $null -eq (Get-IslandControl 38) } 'Time toggle still present after resume'
 Invoke-IslandControl 33
 Assert-IslandName 33 'Поднять мост'
 Invoke-IslandControl 30
 Assert-IslandName 35 'Загрузить'
 Assert-IslandTime 48 '12:00'
+Assert-IslandTimeMode Off
 $islandRange = Get-IslandTimeRange
 $null = $islandRangeType.GetMethod('SetValue').Invoke($islandRange, @([double]84))
+Assert-IslandTime 84 '21:00'
+Invoke-IslandTimeToggle
+Assert-IslandTimeMode On
 Assert-IslandTime 84 '21:00'
 Invoke-IslandControl 35
 Assert-IslandName 6 'Игра загружена'
 Assert-IslandName 33 'Опустить мост'
 Assert-IslandName 30 'Продолжить'
+Assert-IslandTimeMode On
+Assert-IslandTime 84 '21:00'
+Invoke-IslandTimeToggle
+Assert-IslandTimeMode Off
 Assert-IslandTime 84 '21:00'
 Write-Output 'Verified chart activation, persistent UIA nodes, status, route, bridge, pause and checkpoint'
