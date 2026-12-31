@@ -8,6 +8,7 @@ use yuyib_ui_text::{FontSource, TextAffinity, TextEditLimits, TextLimits};
 
 mod atlas;
 mod clipboard;
+mod metrics;
 mod routing;
 
 pub(super) fn action(action: Action, value: Option<&str>) -> ActionRequest {

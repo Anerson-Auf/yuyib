@@ -10,8 +10,8 @@ use yuyib_platform::winit::{
 use yuyib_ui::{Point, Rect, Size, UiTokens};
 use yuyib_ui_render::UiRenderer;
 use yuyib_ui_text::{
-    ShapedText, TextCaret, TextEditError, TextEditor, TextError, TextLayout, TextLayoutOptions,
-    TextMovement, TextWrap,
+    ShapedText, TextCaret, TextEditError, TextEditor, TextEngine, TextError, TextLayout,
+    TextLayoutOptions, TextMovement, TextWrap,
     clipboard::{ClipboardAction, ClipboardError, TextClipboard},
 };
 use yuyib_ui_text_render::TextDrawList;
@@ -98,16 +98,18 @@ fn inset(rect: Rect, padding: u32) -> Rect {
 }
 
 fn measure(
-    text: &mut ApplicationUiText,
+    engine: &mut TextEngine,
     editor: &TextEditor,
     content: Rect,
+    font_size: f32,
+    line_height: f32,
     reflow: bool,
 ) -> Result<ShapedText, TextError> {
     let multiline = editor.limits().max_lines > 1;
     let width = content.size.width.saturating_sub(CARET_WIDTH).max(1);
     let options = TextLayoutOptions {
-        font_size: text.config.font_size,
-        line_height: text.config.line_height,
+        font_size,
+        line_height,
         max_width: multiline.then(|| to_f32(width)),
         wrap: if multiline {
             TextWrap::Glyph
@@ -120,16 +122,16 @@ fn measure(
     // preview can fit a width at which the committed text would be rejected.
     if reflow {
         if editor.text() != editor.display_text() {
-            text.engine.shape(editor.text(), options)?;
+            engine.shape(editor.text(), options)?;
         }
         if let Some(original) = editor.original_text()
             && original != editor.text()
             && original != editor.display_text()
         {
-            text.engine.shape(original, options)?;
+            engine.shape(original, options)?;
         }
     }
-    text.engine.shape(editor.display_text(), options)
+    engine.shape(editor.display_text(), options)
 }
 
 impl NativeTextInput {
@@ -145,9 +147,11 @@ impl NativeTextInput {
         let tokens = UiTokens::default();
         let mut text = ApplicationUiText::new(config)?;
         let shaped = measure(
-            &mut text,
+            &mut text.engine,
             &editor,
             inset(bounds, tokens.spacing.medium),
+            text.config.font_size,
+            text.config.line_height,
             true,
         )
         .map_err(NativeUiTextInitError::Shape)?;
@@ -190,14 +194,58 @@ impl NativeTextInput {
     /// Returns a shaping error when the new width exceeds the visual line budget.
     pub fn set_bounds(&mut self, bounds: Rect) -> Result<(), TextError> {
         if bounds.size.width != self.bounds.size.width {
-            self.shaped = measure(
-                &mut self.text,
-                &self.editor,
-                inset(bounds, self.tokens.spacing.medium),
-                true,
-            )?;
-            self.glyphs = None;
+            return self.reflow(
+                self.text.config.font_size,
+                self.text.config.line_height,
+                bounds,
+            );
         }
+        if bounds != self.bounds {
+            self.bounds = bounds;
+            self.reveal_caret();
+        }
+        Ok(())
+    }
+
+    /// Updates font metrics and bounds together, in physical client pixels.
+    ///
+    /// Use this when the window changes scale. The editing session, selection,
+    /// undo/redo history, IME preview and clipboard adapter are preserved.
+    /// Existing scroll offsets are adjusted only to fit the new layout and
+    /// keep the caret or IME anchor in view. Identical inputs are a no-op.
+    ///
+    /// # Errors
+    /// Returns a shaping error for invalid metrics or if the displayed,
+    /// committed or original text exceeds the layout limits. On error the
+    /// previous metrics, bounds and layout remain in effect.
+    pub fn set_metrics_and_bounds(
+        &mut self,
+        font_size: f32,
+        line_height: f32,
+        bounds: Rect,
+    ) -> Result<(), TextError> {
+        let config = &self.text.config;
+        if font_size.to_bits() == config.font_size.to_bits()
+            && line_height.to_bits() == config.line_height.to_bits()
+        {
+            return self.set_bounds(bounds);
+        }
+        self.reflow(font_size, line_height, bounds)
+    }
+
+    fn reflow(&mut self, font_size: f32, line_height: f32, bounds: Rect) -> Result<(), TextError> {
+        let shaped = measure(
+            &mut self.text.engine,
+            &self.editor,
+            inset(bounds, self.tokens.spacing.medium),
+            font_size,
+            line_height,
+            true,
+        )?;
+        self.text.config.font_size = font_size;
+        self.text.config.line_height = line_height;
+        self.shaped = shaped;
+        self.glyphs = None;
         self.bounds = bounds;
         self.reveal_caret();
         Ok(())
@@ -288,7 +336,14 @@ impl NativeTextInput {
                 }
             }
             let content = self.content();
-            match measure(&mut self.text, &next, content, false) {
+            match measure(
+                &mut self.text.engine,
+                &next,
+                content,
+                self.text.config.font_size,
+                self.text.config.line_height,
+                false,
+            ) {
                 Ok(shaped) => Some(shaped),
                 Err(error) => return TextInputResponse::LayoutRejected(error),
             }
