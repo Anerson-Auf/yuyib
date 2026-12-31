@@ -382,6 +382,11 @@ path = "examples/two_d_platformer_playable.rs"
 required-features = ["app", "two-d", "character-2d"]
 
 [[example]]
+name = "beacons_2d"
+path = "examples/beacons_2d.rs"
+required-features = ["two-d-runtime", "ui"]
+
+[[example]]
 name = "two_d_playable_hud"
 path = "examples/two_d_playable_hud.rs"
 required-features = ["app", "two-d", "ui"]

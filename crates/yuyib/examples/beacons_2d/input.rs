@@ -1,0 +1,188 @@
+//! Only a press that starts in the world can turn into a world command.
+//! The chart handles capture and focus separately through ApplicationUi.
+
+use super::{
+    model::{Command, Game, MAP},
+    terrain::GRID,
+};
+use yuyib::{
+    app::ApplicationUi,
+    platform::winit::{
+        event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+        keyboard::{KeyCode, PhysicalKey},
+    },
+    ui::components::Navigation,
+};
+
+#[derive(Default)]
+pub struct Input {
+    cursor: Option<[f64; 2]>,
+    down: Option<[f64; 2]>,
+    dragging: bool,
+    held: bool,
+}
+
+impl Input {
+    pub fn update_hover(&self, game: &mut Game) {
+        game.hover = if self.dragging || game.status.paused {
+            None
+        } else {
+            self.cursor.and_then(|p| game.pick(p))
+        };
+    }
+
+    fn clear(&mut self, game: &mut Game) {
+        *self = Self::default();
+        game.map.cancel_pointer();
+        game.hover = None;
+    }
+
+    // The press may still be waiting for the UI's next frame. In either
+    // case Escape consumes only the gesture, leaving an active route intact.
+    pub fn cancel_press(&mut self, game: &mut Game, ui: &mut ApplicationUi) -> bool {
+        if !self.held {
+            return false;
+        }
+        let cursor = self.cursor;
+        self.clear(game);
+        self.cursor = cursor;
+        ui.discard_pointer_input();
+        true
+    }
+
+    pub fn event(&mut self, game: &mut Game, ui: &mut ApplicationUi, event: &WindowEvent) -> bool {
+        use WindowEvent::*;
+        match event {
+            CursorLeft { .. }
+            | Focused(false)
+            | Occluded(true)
+            | Resized(_)
+            | ScaleFactorChanged { .. } => {
+                self.clear(game);
+                if matches!(event, Focused(false) | Occluded(true)) && game.moving() {
+                    game.command(Command::Pause);
+                }
+            }
+            CursorMoved { position, .. } => {
+                let p = [position.x, position.y];
+                if let Some(start) = self.down
+                    && (self.dragging
+                        || (p[0] - start[0]).abs().max((p[1] - start[1]).abs())
+                            >= 4. * ui.scale().factor())
+                {
+                    game.following = false;
+                    self.dragging = true;
+                    self.down = Some(p);
+                    game.camera.pan_by(
+                        game.view,
+                        [(p[0] - start[0]) as f32, (p[1] - start[1]) as f32],
+                    );
+                }
+                self.cursor = Some(p);
+            }
+            MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.held = *state == ElementState::Pressed;
+                if self.held {
+                    self.dragging = false;
+                    self.down = self
+                        .cursor
+                        .filter(|&[x, y]| game.view.local_position(x, y).is_some());
+                } else {
+                    if self.down.take().is_some()
+                        && !self.dragging
+                        && let Some(cell) = self.cursor.and_then(|p| game.pick(p))
+                    {
+                        game.travel(cell);
+                    }
+                    self.dragging = false;
+                }
+            }
+            MouseWheel { delta, .. } => {
+                let Some(p) = self.cursor else {
+                    return false;
+                };
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, lines) => *lines,
+                    MouseScrollDelta::PixelDelta(px) => (px.y / 90.) as f32,
+                };
+                if game
+                    .camera
+                    .zoom_at(game.view, p, 1.18_f32.powf(steps.clamp(-5., 5.)))
+                {
+                    game.following = false;
+                    self.down = None;
+                    self.dragging = false;
+                }
+            }
+            KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if code == KeyCode::Escape && !event.repeat && self.cancel_press(game, ui) {
+                        return true;
+                    }
+                    let map_focused =
+                        ui.input_state().and_then(|state| state.focused()) == Some(MAP);
+                    self.key(game, map_focused, code, event.repeat);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn key(&mut self, game: &mut Game, map_focused: bool, code: KeyCode, repeat: bool) {
+        use KeyCode::*;
+        if map_focused {
+            let navigation = match code {
+                ArrowLeft => Some(Navigation::Left),
+                ArrowRight => Some(Navigation::Right),
+                ArrowUp => Some(Navigation::Up),
+                ArrowDown => Some(Navigation::Down),
+                Home => Some(Navigation::Home),
+                End => Some(Navigation::End),
+                PageUp => Some(Navigation::PageUp),
+                PageDown => Some(Navigation::PageDown),
+                _ => None,
+            };
+            if let Some(direction) = navigation {
+                game.map.cancel_pointer();
+                game.map.navigate(direction);
+                return;
+            }
+        }
+        let [x, y] = game.route.cell();
+        let goal = match code {
+            KeyA | ArrowLeft => Some([x.saturating_sub(1), y]),
+            KeyD | ArrowRight => Some([(x + 1).min(GRID[0] - 1), y]),
+            KeyW | ArrowUp => Some([x, y.saturating_sub(1)]),
+            KeyS | ArrowDown => Some([x, (y + 1).min(GRID[1] - 1)]),
+            _ => None,
+        };
+        if let Some(p) = goal {
+            if game.route.destination() != Some(p) {
+                game.travel(p);
+            }
+            return;
+        }
+        if repeat {
+            return;
+        }
+        let command = match code {
+            Digit1 => Command::Visit(0),
+            Digit2 => Command::Visit(1),
+            Digit3 => Command::Visit(2),
+            KeyF => Command::Focus,
+            KeyM => Command::Overview,
+            KeyB => Command::Bridge,
+            KeyP => Command::Pause,
+            KeyR => Command::Replay,
+            Escape if game.moving() => Command::Stop,
+            Escape => Command::Pause,
+            _ => return,
+        };
+        game.command(command);
+    }
+}

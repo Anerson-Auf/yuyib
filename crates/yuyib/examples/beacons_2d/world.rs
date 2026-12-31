@@ -1,0 +1,230 @@
+//! One texture and one ordered sprite batch. A resized surface does not
+//! invalidate the atlas, a replacement device does.
+
+use yuyib::{
+    assets::Assets,
+    prelude::TileVisibility2d,
+    render::{RenderDeviceId, RenderFrame, wgpu::TextureFormat},
+    render_2d::{GpuSpriteTexture, SpriteDraw, SpriteRenderer},
+    two_d::{PixelPoint, Texture, TextureColorSpace, TextureHandle, TextureRegion, TextureSize},
+};
+
+use super::{
+    Result, art,
+    model::Game,
+    terrain::{Cell, DRAWBRIDGE, GRID, LIGHTS, Tile, cells, center, index, seed},
+};
+
+struct Gpu {
+    key: (RenderDeviceId, TextureFormat),
+    renderer: SpriteRenderer,
+    texture: GpuSpriteTexture,
+}
+
+pub struct World {
+    textures: Assets<Texture>,
+    handle: TextureHandle,
+    pixels: Vec<u8>,
+    regions: Vec<TextureRegion>,
+    ground: Vec<u32>,
+    draws: Vec<SpriteDraw>,
+    gpu: Option<Gpu>,
+}
+
+fn ground(game: &Game, [x, y]: Cell) -> u32 {
+    let mask = |test: fn(Tile) -> bool| {
+        [[0, -1], [1, 0], [0, 1], [-1, 0]]
+            .into_iter()
+            .enumerate()
+            .fold(0, |bits, (i, [dx, dy])| {
+                let p = [x.wrapping_add_signed(dx), y.wrapping_add_signed(dy)];
+                if p[0] < GRID[0] && p[1] < GRID[1] && test(game.tiles[index(p)]) {
+                    bits | 1 << i
+                } else {
+                    bits
+                }
+            })
+    };
+    match game.tiles[index([x, y])] {
+        Tile::Trail => mask(Tile::path),
+        Tile::Bridge => art::BRIDGE,
+        Tile::Sea => art::WATER + mask(|t| t != Tile::Sea && t != Tile::Bridge),
+        _ => art::GRASS + seed([x, y]) % 4,
+    }
+}
+
+impl World {
+    pub fn new(game: &Game) -> Result<Self> {
+        let size = TextureSize::new(art::EDGE, art::EDGE)?;
+        let tile = TextureSize::new(art::TILE, art::TILE)?;
+        let mut textures = Assets::new();
+        let handle =
+            textures.insert(Texture::new(size).with_color_space(TextureColorSpace::Linear));
+        let mut regions = Vec::new();
+        for key in 0..=art::LAST {
+            let at = PixelPoint {
+                x: key % art::SIDE * art::TILE,
+                y: key / art::SIDE * art::TILE,
+            };
+            regions.push(TextureRegion::new(handle, size, at, tile)?);
+        }
+        Ok(Self {
+            textures,
+            handle,
+            regions,
+            pixels: art::atlas(),
+            ground: cells().map(|p| ground(game, p)).collect(),
+            draws: Vec::with_capacity(1500),
+            gpu: None,
+        })
+    }
+
+    pub fn render(&mut self, game: &Game, frame: &mut RenderFrame<'_>) -> Result<()> {
+        let key = (frame.device_id(), frame.surface_format());
+        if self.gpu.as_ref().is_none_or(|gpu| gpu.key != key) {
+            let renderer = SpriteRenderer::new_for_frame(frame);
+            let meta = self.textures.get(self.handle).expect("retained texture");
+            let texture =
+                renderer.upload_pixels_for_frame(frame, self.handle, meta, &self.pixels)?;
+            self.gpu = Some(Gpu {
+                key,
+                renderer,
+                texture,
+            });
+        }
+        let camera = game.camera.camera(game.view);
+        let (origin, size) = camera.viewport([game.view.width(), game.view.height()])?;
+        // Overscan by the tallest sprite. Otherwise the top of a pine pops
+        // out when its root leaves the view.
+        let range = |i: usize| {
+            let start = (origin[i].floor() - 2.) as u32;
+            let end = (origin[i] + size[i]).ceil() as u32;
+            start..GRID[i].min(end.saturating_add(2))
+        };
+        let visible = || range(1).flat_map(|y| range(0).map(move |x| [x, y]));
+        self.draws.clear();
+        let sprite = |key: u32, at, size| {
+            SpriteDraw::new(self.regions[key as usize])
+                .with_position(at)
+                .with_size(size)
+        };
+        let tint = |p| {
+            if game.fog.visibility(p) == Some(TileVisibility2d::Visible) {
+                [1.; 4]
+            } else {
+                [0.46, 0.55, 0.73, 1.]
+            }
+        };
+        for p in visible() {
+            if game.fog.is_explored(p) {
+                let raised = p == DRAWBRIDGE && game.status.raised;
+                let tile = if raised {
+                    art::RAISED
+                } else {
+                    self.ground[index(p)]
+                };
+                let color = if raised { [1.; 4] } else { tint(p) };
+                self.draws
+                    .push(sprite(tile, center(p), [1.; 2]).with_tint(color));
+                // Soften the chart edge only on already known land. Never
+                // sample or reveal the terrain behind the fog.
+                for (i, [dx, dy]) in [[0, -1], [1, 0], [0, 1], [-1, 0]].into_iter().enumerate() {
+                    let next = [p[0].wrapping_add_signed(dx), p[1].wrapping_add_signed(dy)];
+                    let alpha = match game.fog.visibility(next) {
+                        Some(TileVisibility2d::Unknown) => 1.,
+                        Some(TileVisibility2d::Explored) if color[0] == 1. && !raised => 0.44,
+                        _ => continue,
+                    };
+                    self.draws.push(
+                        sprite(art::HAZE, center(p), [1.; 2])
+                            .with_rotation(i as f32 * std::f32::consts::FRAC_PI_2)
+                            .with_tint([1., 1., 1., alpha]),
+                    );
+                }
+            } else {
+                self.draws
+                    .push(sprite(art::MIST + seed(p) % 4, center(p), [1.; 2]));
+            }
+        }
+        for p in visible().filter(|&p| game.fog.is_explored(p)) {
+            let [x, y] = center(p);
+            let (key, size, offset) = match game.tiles[index(p)] {
+                Tile::Pine => (art::PINE, 1.58, -0.43),
+                Tile::Rock => (art::STONE, 1.1, -0.16),
+                _ => continue,
+            };
+            self.draws
+                .push(sprite(art::SHADOW, [x + 0.12, y + 0.14], [1.32, 0.58]));
+            self.draws
+                .push(sprite(key, [x, y + offset], [size; 2]).with_tint(tint(p)));
+        }
+        for p in game.route.remaining() {
+            self.draws.push(sprite(art::DOT, center(p), [0.29; 2]));
+        }
+        if let Some(p) = game.route.destination() {
+            self.draws
+                .push(sprite(art::DESTINATION, center(p), [0.96; 2]));
+        }
+        for (lit, p) in game.status.lit.into_iter().zip(LIGHTS) {
+            let [x, y] = center(p);
+            self.draws
+                .push(sprite(art::SHADOW, [x, y + 0.13], [1.7, 0.63]));
+            if lit {
+                self.draws.push(sprite(art::GLOW, [x, y - 0.8], [5.; 2]));
+            }
+            self.draws.push(sprite(
+                art::TOWER + u32::from(lit),
+                [x, y - 0.68],
+                [2.12; 2],
+            ));
+            if lit {
+                self.draws.push(sprite(art::GLOW, [x, y - 1.23], [2.7; 2]));
+            } else {
+                self.draws.push(sprite(art::STAR, [x, y - 1.94], [0.61; 2]));
+            }
+        }
+        if let Some(p) = game.hover.or(game.map.hovered()) {
+            let mut cursor = sprite(art::HOVER, center(p), [1.; 2]);
+            if !game.fog.is_explored(p)
+                || game.tiles[index(p)].solid()
+                || (p == DRAWBRIDGE && game.status.raised)
+            {
+                cursor.tint = [1., 0.46, 0.37, 1.];
+            }
+            self.draws.push(cursor);
+        }
+        let [x, y] = game.route.position().map(|v| v as f32);
+        let pose = if game.moving() {
+            1 + (game.time.as_millis() / 115 % 2) as u32
+        } else {
+            0
+        };
+        let offset = if pose == 2 { 0.06 } else { 0. };
+        let facing = if game
+            .route
+            .remaining()
+            .next()
+            .is_some_and(|p| p[0] < game.route.cell()[0])
+        {
+            -1.
+        } else {
+            1.
+        };
+        self.draws.push(sprite(art::GLOW, [x, y - 0.4], [2.6; 2]));
+        self.draws
+            .push(sprite(art::SHADOW, [x, y + 0.13], [1.05, 0.48]));
+        self.draws.push(sprite(
+            art::HERO + pose,
+            [x, y - 0.45 - offset],
+            [1.44 * facing, 1.44],
+        ));
+
+        let gpu = self.gpu.as_mut().expect("uploaded");
+        let batch = gpu.texture.prepare_ordered_run(&self.draws)?;
+        debug_assert_eq!(batch.len(), self.draws.len());
+        frame.with_viewport(game.view, |sub| {
+            gpu.renderer.draw(sub, camera, &gpu.texture, &batch)
+        })??;
+        Ok(())
+    }
+}

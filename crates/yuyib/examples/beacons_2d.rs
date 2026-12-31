@@ -1,0 +1,198 @@
+//! Дальний свет. Explore a charted island and light three beacons.
+//!
+//! Run with `cargo run -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d`.
+//! Add `-- --check` to complete a deterministic expedition without a window or GPU.
+
+use std::{cell::RefCell, rc::Rc, time::Duration};
+use yuyib::{
+    app::{Application, ApplicationUi},
+    platform::{
+        WindowConfig,
+        winit::event::{ElementState, WindowEvent},
+    },
+    render::{ClearColor, RenderFrame, RenderViewport, RendererOptions, SurfaceColorFormat},
+    ui::{Point, Rect, Size},
+    ui_render::{UiImages, UiPaintStats},
+};
+
+#[path = "beacons_2d/art.rs"]
+mod art;
+#[path = "beacons_2d/hud.rs"]
+mod hud;
+#[path = "beacons_2d/input.rs"]
+mod input;
+#[path = "beacons_2d/model.rs"]
+mod model;
+#[path = "beacons_2d/terrain.rs"]
+mod terrain;
+#[cfg(test)]
+#[path = "beacons_2d/tests.rs"]
+mod tests;
+#[path = "beacons_2d/world.rs"]
+mod world;
+
+use model::{Command, Game, Status};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const BACKGROUND: ClearColor = ClearColor::linear(0.0784, 0.1569, 0.2431, 1.);
+
+// Pixel art, text and UI fills share the offscreen RGBA8 palette.
+fn renderer_options() -> RendererOptions {
+    RendererOptions {
+        surface_format: SurfaceColorFormat::Unorm8,
+        ..Default::default()
+    }
+}
+
+struct Demo {
+    game: Rc<RefCell<Game>>,
+    input: input::Input,
+    ui: ApplicationUi,
+    world: world::World,
+    displayed: Status,
+    pending: bool,
+    delta: Duration,
+    error: Option<Box<dyn std::error::Error>>,
+}
+
+impl Demo {
+    fn new(size: Size) -> Result<Self> {
+        let game = Game::new(hud::viewport(size), UiImages::default())?;
+        let displayed = game.status;
+        let world = world::World::new(&game)?;
+        let game = Rc::new(RefCell::new(game));
+        let ui = hud::build(game.clone(), size)?;
+        Ok(Self {
+            game,
+            world,
+            ui,
+            displayed,
+            input: input::Input::default(),
+            pending: false,
+            delta: Duration::ZERO,
+            error: None,
+        })
+    }
+
+    fn event(&mut self, event: &WindowEvent) -> bool {
+        if matches!(event, WindowEvent::RedrawRequested) {
+            // UI commands are drained in render, after this callback. Reserve
+            // another frame on activation so an idle window can start walking.
+            return std::mem::take(&mut self.pending) || self.game.borrow().moving();
+        }
+        let buffered = self.ui.handle_window_event(event);
+        self.pending |= buffered
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    ..
+                } | WindowEvent::KeyboardInput { .. }
+            );
+        self.input
+            .event(&mut self.game.borrow_mut(), &mut self.ui, event)
+            || buffered
+    }
+
+    fn update(&mut self, size: Size, delta: Duration) -> Result<()> {
+        // Fit the logical HUD first. Round the shared edge once using the
+        // exact same scale as the UI pass. The scene uses physical pixels.
+        let scale = self.ui.scale();
+        let area = hud::viewport(scale.logical_size(size)?);
+        let rect = scale.physical_rect(Rect {
+            origin: Point::new(0, 0),
+            size: Size::new(area.width(), area.height()),
+        })?;
+        let view = RenderViewport::new(
+            0,
+            0,
+            rect.size.width.min(size.width).max(1),
+            rect.size.height.min(size.height).max(1),
+        )?;
+        if self.game.borrow().view != view {
+            self.game.borrow_mut().resize(view);
+        }
+        self.ui.update_input(size, delta)?;
+        let mut game = self.game.borrow_mut();
+        game.tick(delta)?;
+        self.input.update_hover(&mut game);
+        if self.displayed != game.status
+            && self.ui.input_state().is_none_or(|s| s.pressed().is_none())
+        {
+            self.displayed = game.status;
+            self.ui.component_refresh().expect("typed HUD").request();
+        }
+        Ok(())
+    }
+
+    fn render(&mut self, frame: &mut RenderFrame<'_>) -> Result<UiPaintStats> {
+        let [w, h] = frame.surface_size();
+        self.update(Size::new(w, h), self.delta)?;
+        self.world.render(&self.game.borrow(), frame)?;
+        Ok(self.ui.render_to_frame(frame)?)
+    }
+}
+
+fn check() -> Result<()> {
+    let mut game = Game::new(hud::viewport(hud::SIZE), UiImages::default())?;
+    for (i, p) in terrain::LIGHTS.into_iter().enumerate() {
+        game.command(Command::Visit(i));
+        let length = game.route.remaining().len();
+        for _ in 0..=length {
+            game.tick(model::STEP)?;
+        }
+        if !game.status.lit[i] || game.route.cell() != p {
+            return Err("Unreachable beacon".into());
+        }
+    }
+    println!(
+        "3/3 beacons, {} steps, {} explored cells",
+        game.steps,
+        game.fog.stats().explored
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    if std::env::args().skip(1).any(|s| s == "--check") {
+        return check();
+    }
+    let demo = Rc::new(RefCell::new(Demo::new(hud::SIZE)?));
+    let input = demo.clone();
+    let tick = demo.clone();
+    let render = demo.clone();
+    Application::new()
+        .renderer_options(renderer_options())
+        .window(WindowConfig {
+            title: "Дальний свет   ·   Yuyib 2D".into(),
+            width: hud::SIZE.width,
+            height: hud::SIZE.height,
+            ..Default::default()
+        })
+        .clear_color(BACKGROUND)
+        .on_window_event(move |event, ctx| {
+            let mut demo = input.borrow_mut();
+            if let Some(scale) = ctx.scale_factor()
+                && let Err(error) = demo.ui.change_scale(scale)
+            {
+                demo.error = Some(error.into());
+            }
+            if demo.error.is_some() {
+                ctx.request_exit();
+            } else if demo.event(event) {
+                ctx.request_redraw();
+            }
+        })
+        .on_frame(move |ctx| tick.borrow_mut().delta = ctx.frame().delta)
+        .on_render(move |frame| {
+            let mut demo = render.borrow_mut();
+            if let Err(error) = demo.render(frame) {
+                eprintln!("Не удалось отрисовать остров. {error}");
+                demo.error = Some(error);
+            }
+        })
+        .run()?;
+    if let Some(error) = demo.borrow_mut().error.take() {
+        return Err(error);
+    }
+    Ok(())
+}

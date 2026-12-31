@@ -170,7 +170,8 @@ pub mod prelude {
         Game2dProfile, Game2dProfileError, LevelCell2d, LevelFlow2d, LevelFlowUpdate2d, LevelNav2d,
         LevelNavError2d, LocationFrame2d, LocationPortal2d, LocationPortalAction2d,
         LocationStack2d, LocationStackError2d, MapCamera2d, PlayableLoop2d, PlayableLoopDesc2d,
-        PlayableLoopError2d, WorldBounds2d, WorldBoundsError2d,
+        PlayableLoopError2d, TileRoute2d, TileRouteConfig2d, TileRouteError2d, TileRouteOutcome2d,
+        TileRoutePlan2d, TileRouteUpdate2d, WorldBounds2d, WorldBoundsError2d,
     };
     #[cfg(all(feature = "two-d-runtime", feature = "character-2d"))]
     pub use crate::profile_2d::{
@@ -196,7 +197,9 @@ pub mod prelude {
         Game2dSceneStats, KinematicSpriteController2d, KinematicSpriteControllerError2d,
         KinematicSpriteMove2d, SceneSnapshot2d, Sprite2d, SpriteAnimationEvent2d, SpriteAnimator2d,
         SpriteAnimatorError2d, SpriteExtractionLimits2d, SpriteFacing2d, SpriteMoveInput2d,
-        SpriteViewport2d, TextureCacheConfig2d, TextureQueueError2d, TileCollision2d,
+        SpriteViewport2d, TextureCacheConfig2d, TextureQueueError2d, TileAnimFrame2d, TileCollision2d,
+        TileFog2d, TileFogError2d, TileFogLimits2d, TileFogStats2d, TileVisibility2d, TileVision2d,
+        TileNavGrid2d, TileNavOutcome2d, TileNavStats2d, TileRegionAnimation2d,
         TileKinematicAabbContact2d, TileKinematicAabbLimits2d, TileKinematicAabbMove2d, TileMap2d,
         TileMapComposer2d, TileMapComposerError2d, TileStamp2d, TileViewport2d, TileFlip2d,
         VelocityFacingPolicy2d, VelocityFacingPose2d, apply_cardinal_clips_2d,
@@ -315,7 +318,7 @@ pub mod prelude {
         ColorGradeConfig, FxaaConfig, FxaaQuality, GraphPassDescriptor, MAX_OFFSCREEN_DIMENSION,
         OFFSCREEN_COLOR_FORMAT, OffscreenRenderer, OffscreenRendererInitError, RenderGraph,
         RenderGraphBuildError, RenderPassId, RenderPhase, RenderResourceId, RenderStatus,
-        RenderViewport, RenderViewportError, Renderer, RendererState,
+        RenderViewport, RenderViewportError, Renderer, RendererOptions, RendererState, SurfaceColorFormat,
         TEXTURE_READBACK_BYTES_PER_ROW_ALIGNMENT, TextureReadbackError, TextureReadbackFormat,
         ToneMapping, padded_bytes_per_row, read_texture_rgba8,
     };
@@ -384,9 +387,12 @@ pub mod prelude {
     };
     #[cfg(feature = "ui")]
     pub use crate::ui::{
-        KeyboardInput, LayoutWithMeasureError, UiAction, UiBuilder, UiInputState, UiMeasurer,
+        CaptionAlign, CaptionStyle, KeyboardInput, LayoutWithMeasureError, UiAction, UiBuilder,
+        UiInputState, UiMeasurer,
         UiTokens, layout_with_measurer,
     };
+    #[cfg(feature = "ui")]
+    pub use crate::ui::components::{Minimap, MinimapAction, MinimapProjection};
     #[cfg(feature = "ui")]
     pub use crate::ui_text::{FontSource, TextEngine, TextLayoutOptions, TextLimits};
     #[cfg(feature = "ui")]
