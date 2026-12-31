@@ -17,6 +17,16 @@ function Get-IslandControl([int]$Number) {
     $node
 }
 
+function Get-IslandFocusId {
+    # Inspect only this HWND and its controls. An inactive window normally has no focus.
+    $focused = [Windows.Automation.AutomationElement]::HasKeyboardFocusProperty
+    $local = [Windows.Automation.TreeScope]::Element -bor $scope
+    $node = $window.FindFirst($local, [Windows.Automation.PropertyCondition]::new($focused, $true))
+    if (!$node) { return }
+    if ($node.Current.ProcessId -ne $owner) { throw 'Unexpected focus owner' }
+    $node.GetRuntimeId() -join ','
+}
+
 function Assert-IslandName([int]$Number, [string]$Expected) {
     Wait-TextCondition {
         $node = Get-IslandControl $Number
@@ -60,7 +70,7 @@ function Get-IslandTimeRange {
 function Assert-IslandTime([int]$ClockValue, [string]$ClockLabel) {
     Wait-TextCondition {
         $node = Get-IslandControl 37
-        if (!$node -or !$node.Current.Name.Contains($ClockLabel)) { return $false }
+        if (!$node -or !$node.Current.Name.Contains("Время суток, $ClockLabel")) { return $false }
         if ($node.Current.ControlType -ne [Windows.Automation.ControlType]::Slider) {
             throw 'Expected a time slider on control 37'
         }
@@ -111,6 +121,17 @@ Assert-IslandName 30 'Продолжить'
 Assert-IslandName 34 'Сохранить'
 Assert-IslandTime 48 '12:00'
 Assert-IslandTimeMode Off
+# Repeating the current value must leave this provider ready for the next change.
+$previousFocus = Get-IslandFocusId
+$islandRange = Get-IslandTimeRange
+$setIslandTime = $islandRangeType.GetMethod('SetValue')
+$null = $setIslandTime.Invoke($islandRange, @([double]48))
+if ($islandRangeType.GetProperty('CurrentValue').GetValue($islandRange) -ne 48) {
+    throw 'Setting noon again changed the time'
+}
+$null = $setIslandTime.Invoke($islandRange, @([double]49))
+Assert-IslandTime 49 '12:15'
+if ($previousFocus -cne (Get-IslandFocusId)) { throw 'Setting the time changed keyboard focus' }
 Invoke-IslandControl 34
 Assert-IslandName 6 'Сохранено в памяти'
 Invoke-IslandControl 30
@@ -121,10 +142,10 @@ Invoke-IslandControl 33
 Assert-IslandName 33 'Поднять мост'
 Invoke-IslandControl 30
 Assert-IslandName 35 'Загрузить'
-Assert-IslandTime 48 '12:00'
+Assert-IslandTime 49 '12:15'
 Assert-IslandTimeMode Off
 $islandRange = Get-IslandTimeRange
-$null = $islandRangeType.GetMethod('SetValue').Invoke($islandRange, @([double]84))
+$null = $setIslandTime.Invoke($islandRange, @([double]84))
 Assert-IslandTime 84 '21:00'
 Invoke-IslandTimeToggle
 Assert-IslandTimeMode On
@@ -139,3 +160,4 @@ Invoke-IslandTimeToggle
 Assert-IslandTimeMode Off
 Assert-IslandTime 84 '21:00'
 Write-Output 'Verified chart activation, persistent UIA nodes, status, route, bridge, pause and checkpoint'
+Write-Output 'Verified RangeValue 48 -> 48 -> 49, focus, 12:15 after resume and pause, Toggle Off -> On -> Off'
