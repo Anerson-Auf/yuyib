@@ -4,6 +4,8 @@ use crate::WorldBounds2d;
 use yuyib_render::RenderViewport;
 use yuyib_render_2d::{Camera2d, SpriteRenderError};
 
+mod framing;
+
 /// Fit a bounded map, zoom about the pointer and drag the map in screen pixels.
 ///
 /// Keep one of these per view. Pass the same physical viewport to input and
