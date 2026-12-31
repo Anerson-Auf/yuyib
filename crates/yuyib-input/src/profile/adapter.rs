@@ -190,30 +190,8 @@ impl WinitProfileAdapter {
     /// Routes a decoded gilrs button transition from the selected device.
     #[cfg(feature = "gamepad")]
     pub fn handle_gilrs_button(&mut self, button: gilrs::Button, state: ElementState) -> bool {
-        use gilrs::Button;
-        let button = match button {
-            Button::South => GamepadButton::South,
-            Button::East => GamepadButton::East,
-            Button::North => GamepadButton::North,
-            Button::West => GamepadButton::West,
-            Button::C => GamepadButton::C,
-            Button::Z => GamepadButton::Z,
-            Button::LeftTrigger => GamepadButton::LeftTrigger,
-            Button::LeftTrigger2 => GamepadButton::LeftTrigger2,
-            Button::RightTrigger => GamepadButton::RightTrigger,
-            Button::RightTrigger2 => GamepadButton::RightTrigger2,
-            Button::Start => GamepadButton::Start,
-            Button::Select => GamepadButton::Select,
-            Button::Mode => GamepadButton::Mode,
-            Button::LeftThumb => GamepadButton::LeftThumb,
-            Button::RightThumb => GamepadButton::RightThumb,
-            Button::DPadLeft => GamepadButton::DPadLeft,
-            Button::DPadRight => GamepadButton::DPadRight,
-            Button::DPadUp => GamepadButton::DPadUp,
-            Button::DPadDown => GamepadButton::DPadDown,
-            Button::Unknown => return false,
-        };
-        self.handle_gamepad_button(button, state)
+        GamepadButton::from_gilrs(button)
+            .is_some_and(|mapped| self.handle_gamepad_button(mapped, state))
     }
 
     /// Updates one raw gilrs component. Converts Y-up to Y-down before
