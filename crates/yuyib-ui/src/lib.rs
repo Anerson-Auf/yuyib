@@ -793,7 +793,7 @@ impl Widget {
         self
     }
 
-    /// Returns the slider snapshot supplied by the last mount.
+    /// Returns the current slider snapshot, initially supplied at mount.
     #[must_use]
     pub const fn slider_range(&self) -> Option<UiSliderRange> {
         self.slider_range
@@ -921,7 +921,8 @@ impl Default for UiLimits {
     }
 }
 
-/// Validated immutable retained UI tree.
+/// Validated retained UI tree with immutable structure. A slider's value
+/// can be updated in place through [`Self::slider_range_mut`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiTree {
     root: Widget,
@@ -934,6 +935,22 @@ impl UiTree {
     #[must_use]
     pub const fn root(&self) -> &Widget {
         &self.root
+    }
+
+    /// Accesses a mounted custom leaf's slider snapshot without rebuilding
+    /// the layout or losing focus. As with [`Widget::slider_range`], a
+    /// disabled slider retains its range. Check input eligibility separately.
+    pub fn slider_range_mut(&mut self, id: WidgetId) -> Option<&mut UiSliderRange> {
+        fn find(widget: &mut Widget, id: WidgetId) -> Option<&mut UiSliderRange> {
+            if widget.id == id {
+                if widget.is_custom() && widget.children.is_empty() {
+                    return widget.slider_range.as_mut();
+                }
+                return None;
+            }
+            widget.children.iter_mut().find_map(|child| find(child, id))
+        }
+        find(&mut self.root, id)
     }
 
     /// Number of validated widgets, including the root and mounted overscan.

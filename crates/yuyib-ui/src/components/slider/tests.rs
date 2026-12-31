@@ -20,6 +20,10 @@ fn slider_range_checks_both_limits_and_matches_keyboard_pages() {
         assert_eq!(maximum.value(), steps);
         assert_eq!(maximum.steps(), steps);
         assert_eq!(maximum.jump(), jump);
+        assert_eq!(maximum.navigated(Navigation::Right), Some(steps));
+        assert_eq!(maximum.navigated(Navigation::PageUp), Some(steps));
+        assert_eq!(maximum.navigated(Navigation::PageDown), Some(steps - jump));
+        assert_eq!(maximum.navigated(Navigation::Escape), None);
         let mut slider = Slider::new(ID, steps).unwrap();
         assert_eq!(slider.widget().slider_range(), UiSliderRange::new(0, steps));
         assert!(slider.navigate(Navigation::PageUp));
@@ -51,6 +55,14 @@ fn slider_range_is_a_custom_widget_snapshot_including_preview_and_disabled_value
     assert!(!disabled.enabled());
     assert_eq!(disabled.slider_range(), Some(range));
     assert_eq!(disabled.accessible_label(), None);
+    let mut tree = mount(&t.slider);
+    assert!(tree.slider_range_mut(WidgetId::new(1)).is_none());
+    assert!(tree.slider_range_mut(WidgetId::new(99)).is_none());
+    let updated = UiSliderRange::new(26, 100).unwrap();
+    *tree.slider_range_mut(ID).unwrap() = updated;
+    assert_eq!(tree.root().children()[0].slider_range(), Some(updated));
+    assert!(!tree.root().children()[0].enabled());
+    assert_eq!(t.slider.value(), 25);
 }
 
 #[test]

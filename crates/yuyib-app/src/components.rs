@@ -6,13 +6,15 @@ use super::{
     UiResponseCallback, UiSize, UiTree, WinitUiAdapter,
 };
 use yuyib_ui::{
-    KeyboardInput, UiLayout, UiLimits, WidgetId,
+    KeyboardInput, UiLayout, UiLimits, UiSliderRange, WidgetId,
     components::{ActionMap, Element, Navigation},
     handle_keyboard_input,
 };
 
 #[cfg(test)]
 mod control_navigation;
+#[cfg(test)]
+mod slider_navigation;
 #[cfg(test)]
 mod tests;
 
@@ -282,6 +284,79 @@ impl ApplicationUi {
             response = focus;
         }
         self.dispatch_control(size, next, response)
+    }
+
+    /// Routes a navigation key to the focused slider after [`Self::update_input`].
+    /// Pass physical surface dimensions. A visible enabled custom leaf needs a
+    /// [slider range](yuyib_ui::Widget::slider_range) and an
+    /// [absolute value handler](yuyib_ui::UiBehaviorRegistry::on_slider_value).
+    /// The accessible name is optional.
+    ///
+    /// Returns true for a handled key, including at a limit where no callback
+    /// runs. Escape, a focus change during refresh, an ineligible target or
+    /// pending native input return false. Capture stays with the pointer.
+    ///
+    /// Update the model in the handler. A [typed layer](Self::from_components)
+    /// reads it back before the next layout or navigation. A plain retained
+    /// tree mirrors the delivered position in its range snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Propagates input adapter, scale, layout and text measurement failures.
+    pub fn navigate_slider(
+        &mut self,
+        size: UiSize,
+        direction: Navigation,
+    ) -> Result<bool, ApplicationUiError> {
+        let Some(id) = self.input_state().and_then(UiInputState::focused) else {
+            return Ok(false);
+        };
+        if direction == Navigation::Escape
+            || self
+                .behaviors
+                .as_ref()
+                .is_none_or(|registry| !registry.has_slider_handler(id))
+        {
+            return Ok(false);
+        }
+        let Some((_, mut next)) = self.prepare_control_input(size)? else {
+            return Ok(false);
+        };
+        let layout = self
+            .cached_layout()
+            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        // Check the old ID against the refreshed layout without moving actual
+        // focus or cancelling scroll on rejection. A keyed row can be replaced.
+        if next.focused() != Some(id) || !next.focus(layout, id) {
+            return Ok(false);
+        }
+        let refresh = self.component_refresh();
+        let (Some(registry), Some(range)) = (&mut self.behaviors, self.tree.slider_range_mut(id))
+        else {
+            return Ok(false);
+        };
+        let Some(updated) = range
+            .navigated(direction)
+            .and_then(|value| UiSliderRange::new(value, range.steps()))
+        else {
+            return Ok(false);
+        };
+        if updated == *range {
+            return Ok(true);
+        }
+        if !registry.dispatch_slider_value(id, *range, updated.value()) {
+            return Ok(false);
+        }
+        if let Some(refresh) = refresh {
+            refresh.request();
+        } else {
+            *range = updated;
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            {
+                self.tree_revision = self.tree_revision.wrapping_add(1);
+            }
+        }
+        Ok(true)
     }
 
     fn prepare_control_input(
