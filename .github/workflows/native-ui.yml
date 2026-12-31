@@ -104,16 +104,18 @@ jobs:
         run: >
           cargo test --locked -p yuyib-game-2d -p yuyib-profile-2d -p yuyib-render-2d
           --lib --features yuyib-profile-2d/packed-maps
-          -- fog:: nav:: tile_route:: region_tile_animation profile_advances_tile_timelines
+          -- fog:: nav:: levels:: tile_route:: region_tile_animation profile_advances_tile_timelines
           imported_flips_and_animation scene_filters_masks clip_uses_rotated_bounds
           clip_keeps_a_rotated_edge large_layered_map
-      - name: Minimap, captions, control feedback and image patches
+      - name: Verify incremental edits, undo and navigation against full rebuilds
+        run: cargo test --locked -p yuyib-game-2d --example map_edits_2d
+      - name: Minimap, tooltips, redraw deadlines, captions and image patches
         run: >
           cargo test --locked -p yuyib-ui -p yuyib-ui-render -p yuyib-app -p yuyib-render
           --lib --features yuyib-app/ui-text
-          -- components::minimap:: image_tests:: images::updates:: control_tints caption:: surface_format::
+          -- components::minimap:: tooltip:: redraw:: image_tests:: images::updates:: control_tints caption:: surface_format::
           application_retains_the_requested_presentation_format dpi_changes_relayout
-      - name: Interactive island without an actual GPU or display
+      - name: Island, save slots and HUD without a GPU or display
         run: >
           cargo test --locked -p yuyib --no-default-features
           --features two-d-runtime,ui --example beacons_2d
@@ -132,6 +134,10 @@ jobs:
           cargo clippy --locked -p yuyib-game-2d -p yuyib-profile-2d -p yuyib-render-2d
           -p yuyib-ui-render -p yuyib --no-default-features --features yuyib/two-d-runtime,yuyib/ui
           --lib --no-deps -- -D clippy::all -A clippy::pedantic
+      - name: Lint the map edit scenario
+        run: >
+          cargo clippy --locked -p yuyib-game-2d --example map_edits_2d
+          --no-deps -- -D clippy::all -A clippy::pedantic
       - name: Lint the island example
         run: >
           cargo clippy --locked -p yuyib --no-default-features --features two-d-runtime,ui
