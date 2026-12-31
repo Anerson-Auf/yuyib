@@ -2,11 +2,16 @@
 use super::Result;
 use std::{ffi::OsString, path::PathBuf};
 
-const USAGE: &str = "beacons_2d [--slot <файл>] [--gamepad] [--sound] | --check | --probe";
+const USAGE: &str =
+    "beacons_2d [--slot <файл>] [--time HH:MM] [--gamepad] [--sound] | --check | --probe";
+const TIME_FORMAT: &str =
+    "Для --time укажите ЧЧ:ММ от 00:00 до 24:00 с шагом 15 минут, например 18:45";
 
 #[derive(Default)]
 pub struct Play {
     pub slot: Option<PathBuf>,
+    /// Quarter-hours since midnight, including 96 for 24:00.
+    pub time_step: Option<u32>,
     pub gamepad: bool,
     pub sound: bool,
 }
@@ -16,6 +21,22 @@ pub enum Launch {
     Check,
     #[cfg(all(windows, feature = "windows-accessibility"))]
     Probe,
+}
+
+fn parse_time(value: &str) -> Option<u32> {
+    let (hour, minute) = value.split_once(':')?;
+    if hour.len() != 2 || !hour.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let quarter = match minute {
+        "00" => 0,
+        "15" => 1,
+        "30" => 2,
+        "45" => 3,
+        _ => return None,
+    };
+    let step = hour.parse::<u32>().ok()? * 4 + quarter;
+    (step <= 96).then_some(step)
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Launch> {
@@ -37,6 +58,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Launch> {
                     .filter(|s| !s.is_empty() && !s.to_string_lossy().starts_with("--"))
                     .ok_or(USAGE)?;
                 options.slot = Some(file.into());
+            }
+            Some("--time") if options.time_step.is_none() => {
+                let step = args
+                    .next()
+                    .and_then(|value| parse_time(value.to_str()?))
+                    .ok_or(TIME_FORMAT)?;
+                options.time_step = Some(step);
             }
             Some("--gamepad") if !options.gamepad => {
                 if !cfg!(feature = "gamepad-2d") {
@@ -70,6 +98,7 @@ mod tests {
             panic!("play")
         };
         assert!(!game.gamepad && !game.sound && game.slot.is_none());
+        assert_eq!(game.time_step, None);
         assert!(matches!(mode(&["--check"]), Ok(Launch::Check)));
         assert_eq!(
             mode(&["--probe"]).is_ok(),
@@ -91,6 +120,71 @@ mod tests {
         }
         assert_eq!(mode(&["--gamepad"]).is_ok(), cfg!(feature = "gamepad-2d"));
         assert_eq!(mode(&["--sound"]).is_ok(), cfg!(feature = "audio"));
+    }
+
+    #[test]
+    fn time_accepts_every_quarter_and_combines_with_slots_in_either_order() {
+        for step in 0..=96 {
+            let value = format!("{:02}:{:02}", step / 4, step % 4 * 15);
+            let Launch::Play(game) = mode(&["--time", &value]).unwrap() else {
+                panic!("play")
+            };
+            assert_eq!(game.time_step, Some(step));
+        }
+        let slot = "Моя бухта.ybcn";
+        for args in [
+            ["--slot", slot, "--time", "23:45"],
+            ["--time", "23:45", "--slot", slot],
+        ] {
+            let Launch::Play(game) = mode(&args).unwrap() else {
+                panic!("play")
+            };
+            assert_eq!(game.slot, Some(PathBuf::from(slot)));
+            assert_eq!(game.time_step, Some(95));
+        }
+    }
+
+    #[test]
+    fn time_rejects_invalid_values_and_non_play_modes() {
+        for value in [
+            "",
+            "0:00",
+            "12:0",
+            "+1:00",
+            "-1:00",
+            "12:01",
+            "12:60",
+            "24:15",
+            "25:00",
+            " 12:00",
+            "12:00 ",
+            "12:00:00",
+            "１２:００",
+            "é:15",
+            "12：30",
+            "--slot",
+        ] {
+            let Err(error) = mode(&["--time", value]) else {
+                panic!("accepted {value:?}")
+            };
+            assert_eq!(error.to_string(), TIME_FORMAT);
+        }
+        assert!(mode(&["--time"]).is_err());
+        assert!(mode(&["--time", "00:00", "--time", "24:00"]).is_err());
+        for flag in ["--check", "--probe"] {
+            assert!(mode(&[flag, "--time", "12:00"]).is_err());
+            assert!(mode(&["--time", "12:00", flag]).is_err());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn time_rejects_non_unicode_os_arguments() {
+        #[cfg(unix)]
+        let value: OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let value: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        assert!(parse([OsString::from("--time"), value]).is_err());
     }
 
     #[cfg(all(feature = "gamepad-2d", feature = "audio"))]
