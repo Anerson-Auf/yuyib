@@ -16,7 +16,7 @@ pub fn show(ui: &mut Ui, ed: &mut Editor, texture: TextureId) -> Option<AtlasAct
         .id_salt("palette")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(4., if compact { 2. } else { 3. });
+            ui.spacing_mut().item_spacing = vec2(4., if compact { 1. } else { 3. });
             caption(ui, "ИНСТРУМЕНТЫ");
             ui.add_space(if compact { 2. } else { 5. });
             for (tool, name, key) in Tool::shortcuts() {
@@ -28,9 +28,10 @@ pub fn show(ui: &mut Ui, ed: &mut Editor, texture: TextureId) -> Option<AtlasAct
                     Tool::Rect => Icon::Rect,
                     Tool::Pan => Icon::Hand,
                     Tool::Region => Icon::Region,
+                    Tool::Route => Icon::Route,
                 };
                 let (r, response) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), if compact { 28. } else { 34. }),
+                    vec2(ui.available_width(), if compact { 26. } else { 34. }),
                     Sense::click(),
                 );
                 let active = ed.tool == tool;
@@ -71,6 +72,7 @@ pub fn show(ui: &mut Ui, ed: &mut Editor, texture: TextureId) -> Option<AtlasAct
                     Tool::Fill => "Заполните или очистите связанную область активного слоя",
                     Tool::Pan => "Тяните мышью. Также работает средняя кнопка или пробел",
                     Tool::Region => "Обведите клетки. Ctrl+C копирует, Ctrl+V показывает вставку",
+                    Tool::Route => "Укажите две клетки. Стены и пропуски пола закрывают путь. ПКМ сбрасывает маршрут",
                 };
                 response
                     .on_hover_cursor(CursorIcon::PointingHand)

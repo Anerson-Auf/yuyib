@@ -44,6 +44,7 @@ mod ids {
     pub const TILE_MAP_2D: &str = "yuyib.tile-map2d";
     pub const KINEMATIC_SPRITE_CONTROLLER_2D: &str = "yuyib.kinematic-sprite-controller2d";
     pub const GAMEPLAY_INTERACTIONS: &str = "yuyib.gameplay-interactions";
+    pub const DIALOGUE_JSON: &str = "yuyib.dialogue-json";
     pub const CUSTOM_RENDER_PASSES: &str = "yuyib.custom-render-passes";
 
     pub const GLTF_IMPORT_SETTINGS: &str = "yuyib.gltf-import-settings";
@@ -58,11 +59,9 @@ mod ids {
 
 /// Registers authoring coverage for the current Yuyib foundation.
 ///
-/// The registration is deterministic and deliberately contains no preview
-/// adapter binary. `yuyib.gltf-import` / `yuyib.gltf-preview` are
-/// [`CoverageStatus::Asset`]; hosts must call `yuyib_gltf_authoring::register`
-/// to attach the production PreviewAdapter. Mesh/material/animation selection
-/// and overlays remain future PreviewFeatures.
+/// The registry stores coverage and navigation metadata. Hosts attach the
+/// glTF preview adapter with `yuyib_gltf_authoring::register`. A project
+/// using dialogue assets opts in with the `dialogue-json` feature.
 ///
 /// # Errors
 ///
@@ -220,6 +219,14 @@ fn register_capabilities(registry: &mut AuthoringRegistry) -> Result<(), Registr
             "yuyib.gameplay",
             "crates/yuyib-gameplay/src/lib.rs",
         ),
+        capability(
+            ids::DIALOGUE_JSON,
+            "Dialogue JSON",
+            CoverageStatus::CodeOnly,
+            "yuyib.gameplay",
+            "crates/yuyib-gameplay/src/dialogue/json.rs",
+        )
+        .with_documentation("docs/site/src/guides/dialogue-assets.md"),
         capability(
             ids::CUSTOM_RENDER_PASSES,
             "Custom render graph passes",
@@ -708,6 +715,29 @@ mod tests {
             registry.validate_coverage_gate(),
             Err(yuyib_authoring::CoverageGateError::MissingPreviewAdapter { .. })
         ));
+    }
+
+    #[test]
+    fn dialogue_json_points_to_code_and_guide_only() {
+        let mut registry = AuthoringRegistry::new();
+        register_foundation(&mut registry).expect("foundation registration");
+        let entry = registry
+            .capability(&capability_id(ids::DIALOGUE_JSON))
+            .expect("dialogue coverage");
+        assert_eq!(
+            entry.surfaces(),
+            &std::collections::BTreeSet::from([CoverageStatus::CodeOnly])
+        );
+        assert_eq!(entry.owner(), &plugin_id("yuyib.gameplay"));
+        assert_eq!(
+            entry.documentation(),
+            Some("docs/site/src/guides/dialogue-assets.md")
+        );
+        assert_eq!(
+            entry.source().expect("importer path").file,
+            "crates/yuyib-gameplay/src/dialogue/json.rs"
+        );
+        assert!(entry.unavailable_reason().is_none());
     }
 
     #[test]

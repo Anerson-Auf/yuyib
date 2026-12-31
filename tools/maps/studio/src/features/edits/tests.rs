@@ -4,6 +4,41 @@ fn fresh() -> Editor {
     Editor::new(Document::new(Map::new(12, 10).unwrap()))
 }
 #[test]
+fn route_retains_endpoints_across_edits_and_refreshes_on_history() {
+    use mapkit::RouteStatus;
+    let mut ed = fresh();
+    let (a, b) = (c(1, 2), c(5, 2));
+    let status = |ed: &Editor| match &ed.route {
+        RoutePreview::Complete(route) => (route.status, route.steps),
+        _ => panic!("missing route"),
+    };
+    ed.set_tool(Tool::Route);
+    ed.begin(a, false).unwrap();
+    ed.begin(b, false).unwrap();
+    assert_eq!(status(&ed), (RouteStatus::Found, Some(4)));
+    assert!(!ed.drawing() && !ed.can_undo() && !ed.doc.changed());
+    ed.set_tool(Tool::Brush);
+    ed.begin(c(3, 0), false).unwrap();
+    ed.drag(c(3, 9));
+    ed.finish();
+    ed.set_tool(Tool::Route);
+    assert_eq!(status(&ed), (RouteStatus::Unreachable, None));
+    ed.undo();
+    assert_eq!(status(&ed), (RouteStatus::Found, Some(4)));
+    ed.redo();
+    assert_eq!(status(&ed), (RouteStatus::Unreachable, None));
+    ed.begin(c(3, 1), false).unwrap();
+    assert_eq!(status(&ed), (RouteStatus::BlockedGoal, None));
+    ed.begin(c(2, 2), false).unwrap();
+    assert_eq!(status(&ed), (RouteStatus::Found, Some(1)));
+    ed.begin(a, true).unwrap();
+    assert!(matches!(ed.route, RoutePreview::Empty));
+    ed.undo();
+    assert!(!ed.doc.changed());
+    assert!(ed.can_redo());
+}
+
+#[test]
 fn temporary_name_collision_preserves_self_reference() {
     let mut m = Map::new(8, 6).unwrap();
     for (x, name) in [(0, "A"), (1, "AB")] {

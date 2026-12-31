@@ -1,5 +1,8 @@
 mod controls;
+mod design;
 mod dialogs;
+mod levels;
+mod preview;
 mod recovery;
 #[cfg(test)]
 mod tests;
@@ -46,6 +49,9 @@ pub struct Studio {
     closing: bool,
     file_title: String,
     drafts: recovery::Autosave,
+    designer: Option<Box<design::Workbench>>,
+    levels: Option<Box<levels::Desk>>,
+    preview: Option<preview::Preview>,
 }
 
 impl Studio {
@@ -77,6 +83,9 @@ impl Studio {
             closing: false,
             file_title: String::new(),
             drafts: recovery::Autosave::default(),
+            designer: None,
+            levels: None,
+            preview: None,
         };
         if !result.ed.issues.is_empty() {
             result.inspector.report()
@@ -152,10 +161,28 @@ impl Studio {
     }
     fn choose(&mut self, ctx: &Context) {
         if let Some(path) = FileDialog::new()
-            .set_title("Открыть карту")
+            .set_title("Открыть карту или просмотреть этажи")
+            .add_filter("Карты и этажи", &["tmx", "ypack", "yworld", "zip"])
             .add_filter("Карта Tiled", &["tmx"])
+            .add_filter("Просмотр 2D и 3D", &["ypack", "yworld", "zip"])
             .pick_file()
         {
+            self.open_file(ctx, path);
+        }
+    }
+
+    fn preview_only(path: &Path) -> bool {
+        path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("yworld")
+                || ext.eq_ignore_ascii_case("ypack")
+                || ext.eq_ignore_ascii_case("zip")
+        })
+    }
+
+    fn open_file(&mut self, ctx: &Context, path: PathBuf) {
+        if Self::preview_only(&path) {
+            self.open_preview(ctx, &path);
+        } else {
             self.request(ctx, Action::Open(path));
         }
     }
@@ -248,16 +275,66 @@ impl Studio {
             }
         }
     }
+    fn guard_close(&mut self, ctx: &Context) {
+        if self.closing || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if !self.needs_save()
+            && !self.designer.as_ref().is_some_and(|desk| desk.has_edits())
+            && !self.levels.as_ref().is_some_and(|desk| desk.dirty())
+        {
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        }
+        if let Some(desk) = &mut self.levels {
+            desk.request_close();
+        } else if let Some(designer) = &mut self.designer {
+            designer.request_close(ctx);
+        } else {
+            self.request(ctx, Action::Quit);
+        }
+        ctx.request_repaint();
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.viewport().close_requested()) && !self.closing && self.needs_save() {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.request(&ctx, Action::Quit);
+        self.poll_preview(&ctx);
+        if self.levels.is_some() {
+            self.draw_levels(ui);
+            return;
+        }
+        if let Some(designer) = self.designer.as_mut() {
+            let exit = designer.draw(ui);
+            self.sync_draft(&ctx);
+            if let Some(exit) = exit {
+                self.designer = None;
+                self.file_title.clear();
+                if exit == design::Exit::Quit {
+                    self.request(&ctx, Action::Quit);
+                }
+                ctx.request_repaint();
+            }
+            return;
         }
         if ctx.text_edit_focused() {
             Self::text_clipboard(&ctx);
         }
         if self.popup.is_none() && !self.inspector.picking() {
+            if !ctx.text_edit_focused()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::L))
+            {
+                self.open_levels(&ctx, None);
+                return;
+            }
+            if !ctx.text_edit_focused()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::D))
+            {
+                self.open_design(&ctx, None);
+                return;
+            }
             self.shortcuts(&ctx)
         }
         if self.file_title != self.name() {
@@ -348,6 +425,11 @@ impl Studio {
     }
 }
 impl eframe::App for Studio {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // A minimized window receives the close event without a UI pass.
+        self.guard_close(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui)
     }

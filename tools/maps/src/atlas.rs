@@ -199,7 +199,8 @@ impl Atlas {
     }
 }
 
-pub(crate) fn valid_name(name: &str) -> Result<()> {
+/// Validate a portable atlas basename before joining it to a local directory.
+pub fn valid_name(name: &str) -> Result<()> {
     let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4

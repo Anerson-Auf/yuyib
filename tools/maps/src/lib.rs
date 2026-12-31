@@ -1,22 +1,26 @@
 //! Offline editing, interchange and validation for a bounded TMX profile.
 mod assets;
 mod atlas;
+mod blockout;
 mod checks;
 mod compare;
 mod exchange;
 mod format;
 mod inspect;
+mod route;
 mod schema;
 mod storage;
+pub mod world;
 
 pub use assets::{AssetIssue, AssetReport, check_assets};
-pub use atlas::{Atlas, encode_rgba};
+pub use atlas::{Atlas, encode_rgba, valid_name as validate_png_name};
 pub use checks::{Issue, Severity};
 pub use compare::{Changes, MarkerChange, TileChange};
 pub use exchange::Output;
 pub use inspect::{Inspection, inspect};
+pub use route::{Route, RouteStatus};
 pub use schema::PropertySchema;
-pub use storage::{Document, is_link, read_map, write_new};
+pub use storage::{Document, is_link, read_limited, read_map, write_new};
 
 use serde::Serialize;
 use std::collections::BTreeMap;

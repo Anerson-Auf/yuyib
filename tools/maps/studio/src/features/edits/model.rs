@@ -1,5 +1,7 @@
 mod region;
+mod route;
 use region::Regions;
+pub use route::RoutePreview;
 
 use mapkit::{Atlas, Cell, Document, Issue, Layer, Map, Marker, Result, Severity};
 use std::collections::VecDeque;
@@ -42,9 +44,10 @@ pub enum Tool {
     Erase,
     Pan,
     Region,
+    Route,
 }
 impl Tool {
-    pub fn shortcuts() -> [(Self, &'static str, &'static str); 7] {
+    pub fn shortcuts() -> [(Self, &'static str, &'static str); 8] {
         [
             (Self::Select, "Выбор", "V"),
             (Self::Brush, "Кисть", "B"),
@@ -53,6 +56,7 @@ impl Tool {
             (Self::Erase, "Ластик", "E"),
             (Self::Pan, "Рука", "H"),
             (Self::Region, "Область", "M"),
+            (Self::Route, "Маршрут", "P"),
         ]
     }
 }
@@ -109,6 +113,7 @@ pub struct Editor {
     pub doc: Document,
     pub plane: Plane,
     pub tool: Tool,
+    pub route: RoutePreview,
     pub visible: [bool; 3],
     pub selected: Option<u32>,
     pub issues: Vec<Issue>,
@@ -127,6 +132,7 @@ impl Editor {
             doc,
             plane: Plane::Walls,
             tool: Tool::Brush,
+            route: RoutePreview::default(),
             visible: [true; 3],
             selected: None,
             issues: Vec::new(),
@@ -158,6 +164,9 @@ impl Editor {
         self.gesture.is_some() || self.regions.dragging.is_some()
     }
     pub fn refresh(&mut self) {
+        if self.tool == Tool::Route {
+            self.route.refresh(&self.doc.map);
+        }
         self.issues = self.map().validate();
         self.errors = self
             .issues
@@ -197,6 +206,7 @@ impl Editor {
         }
     }
     pub fn cancel(&mut self) {
+        self.route = RoutePreview::Empty;
         self.regions.clear();
         let snapshot = self
             .gesture
@@ -250,6 +260,10 @@ impl Editor {
             self.set_plane(Plane::Walls)
         }
         self.tool = tool;
+        if tool == Tool::Route {
+            self.selected = None;
+            self.route.refresh(&self.doc.map);
+        }
     }
     pub fn select(&mut self, id: u32) {
         self.finish();
@@ -277,6 +291,10 @@ impl Editor {
         self.record(previous);
     }
     pub fn delete(&mut self) {
+        if self.tool == Tool::Route {
+            self.route = RoutePreview::Empty;
+            return;
+        }
         self.finish();
         if let Some(id) = self.selected {
             let previous = self.snapshot();
@@ -340,6 +358,10 @@ impl Editor {
         }
         if self.tool == Tool::Region {
             return self.begin_region(cell, erase);
+        }
+        if self.tool == Tool::Route {
+            self.route.pick(&self.doc.map, cell, erase);
+            return Ok(());
         }
         let mut mode = if erase { Tool::Erase } else { self.tool };
         if mode == Tool::Pan {

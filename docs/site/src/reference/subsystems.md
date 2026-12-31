@@ -45,8 +45,32 @@ points и намеренно не является полным API.
 |---|---|---|---|
 | `yuyib::two_d` | texture metadata, regions, sheets, animation | [2D concepts](../concepts/two-d.md) | [`yuyib_2d`](../api/yuyib_2d/index.html) |
 | `yuyib::game_2d` | ECS sprites, tilemaps, culling, high-level scene | [Game2dScene](../guides/game-2d-scene.md) | [`yuyib_game_2d`](../api/yuyib_game_2d/index.html) |
+| `yuyib::tiled` | Импорт карты или области, привязка атласа | [Импорт Tiled](../guides/tiled-layers.md) | [`yuyib_tiled`](../api/yuyib_tiled/index.html) |
 | `yuyib::render_2d` | low-level sprite GPU upload/draw | [Sprites](../guides/sprites-and-animation.md) | [`yuyib_render_2d`](../api/yuyib_render_2d/index.html) |
 | `yuyib::render_texture` | shared sampled GPU textures | [Textured materials](../guides/textured-materials.md) | [`yuyib_render_texture`](../api/yuyib_render_texture/index.html) |
+
+## Инструменты и просмотр
+
+| Точка входа | Задача | Проверка | Граница |
+|---|---|---|---|
+| `Application::view_layers`, `Game::view_layers` | Один мир с несколькими камерами | [scene_views](../guides/scene-views.md) | До 16 видов на окно |
+| `LevelNav2d` | Кратчайший путь по связанным сеткам | [Поиск по этажам](../guides/levels-2d.md#маршруты-по-нескольким-этажам) | 32 этажа, 1 024 направленные связи |
+| `LevelNav2d::flow_to` | Один выход для многих объектов | [level_flow](../guides/levels-2d.md#один-выход-для-многих-объектов), [mapcheck reach](../guides/map-studio.md#проверить-доступность-цели) | До 1 048 576 достижимых клеток |
+| `LevelFlow2d::update_obstacles` | Одновременное изменение нескольких проходов | [Закрыть дверь](../guides/levels-2d.md#закрыть-дверь-и-снова-её-открыть) | Временные препятствия действуют только в данном поле. При превышении бюджета сохраняются прежние пути |
+| `scene_views` и YWORLD | Переходы между планами в 2D и 3D | [Обход стены](../guides/scene-views.md#маршрут-между-этажами) | До 8 карт, 256 переходов, все этажи в памяти |
+| `world_maps::LoadedWorld`, `world_bundle::load` | Загрузить проверенные карты, атласы и путь из памяти | [Комплект этажей](../guides/scene-views.md#открыть-zip-без-распаковки) | `cooked-world` или `world-bundle`, ZIP до 96 МиБ, только метод Store |
+| `WorldScene2d` | Открыть ZIP в одном профиле и сменить этаж после проверки места прибытия | [cooked_world](../guides/levels-2d.md#запуск-2d-сцены-из-zip) | До 8 этажей, один набор тайлов на карту, один слот кэша на уникальный атлас. [При отказе](../guides/levels-2d.md#если-место-прибытия-занято) этаж сохраняется |
+| `MapCamera2d` | Приближение под указателем, сдвиг и выбор точки на плане | [Камера плана](../guides/scene-views.md#координаты-ввод-и-видимость) | Непустые границы, масштаб от 1 до заданного предела |
+| `Camera3d::viewport_ray`, `ViewportRay3d::hit_box` | Выбор модели в 3D и переход к клетке на плане | [Выбор объекта](../guides/scene-views.md#найти-объект-под-указателем) | Перспектива, пересечение луча с параллелепипедом |
+| `mapkit::Map::route`, `mapcheck route` | Проверка проходимости в редакторе и CLI | [Измерить путь](../guides/map-studio.md#измерить-путь) | Четыре направления, до 128 × 128 клеток, без радиуса |
+| `world_file::Manifest`, `mapkit::world::WorldDocument` | Создание переходов и сборка ZIP с картами YPACK | [Редактор этажей](../guides/map-studio.md#связать-этажи) | До 8 карт в одной папке, 256 переходов, 64 КиБ на описание проекта |
+| `yuyib-map-studio`, `mapcheck` | Рисование стен и экспорт GLB с текстурами | [load_blockout](../guides/map-studio.md) | Карта от 3 × 3 до 128 × 128, статические поверхности |
+| `cook::atlas`, `scene_views --pack` | Подготовка и загрузка плана с плитками | [Пакет YPACK](../guides/scene-views.md#передать-карту-одним-файлом) | Один встроенный набор тайлов, загрузка без исходных файлов |
+| `yuyib-ui-layout`, `register_sprite_atlas_importer` | Панели Native UI и клипы спрайтов | [load_design](../guides/map-studio.md) | Форматы YUI и YSPRITE версии 1, обработка событий в приложении |
+| `DialogueJsonImporter`, `DialogueFile` | Развилки и кнопки по условиям | [dialogue_asset](../guides/dialogue-assets.md) | Опция `dialogue-json`, до 256 КиБ и 512 узлов, состояние хранит приложение |
+
+У инструментов отдельный workspace в `tools/maps`. Для сборки приложения
+с несколькими камерами подключать редактор не требуется.
 
 ## 3D
 

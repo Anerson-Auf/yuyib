@@ -71,6 +71,8 @@ impl Studio {
                     for (kind,name,detail) in [
                         (Output::Png,"PNG","Вид всей карты с точками"),
                         (Output::Json,"JSON","Данные слоёв и свойства точек"),
+                        (Output::Glb,"GLB","3D-сцена с текстурами и точками"),
+                        (Output::YPack,"YPACK","Карта и плитки для запуска в Yuyib"),
                         (Output::Zip,"ZIP","Карта TMX, набор плиток, JSON и вид PNG")
                     ]{
                         let (r,rsp)=ui.allocate_exact_size(vec2(ui.available_width(),62.),Sense::click());
@@ -79,7 +81,7 @@ impl Studio {
                         p.text(r.left_center()+vec2(15.,0.),Align2::LEFT_CENTER,name,mono(17.),GOLD);
                         p.text(r.left_center()+vec2(79.,0.),Align2::LEFT_CENTER,detail,body(14.),TEXT);
                         glyph(p,r.right_center()-vec2(20.,0.),Icon::Export,MUTED);
-                        describe(ui,&rsp,detail,None);
+                        describe(ui,&rsp,&format!("{name}, {detail}"),None);
                         if rsp.clicked(){export=Some(kind);done=true}
                         rsp.on_hover_cursor(CursorIcon::PointingHand);
                     }
@@ -98,13 +100,17 @@ impl Studio {
                         ("V   B   R","Выбор, кисть, прямоугольник"),
                         ("G   E   H","Заливка, ластик, рука"),
                         ("M   Ctrl+C/V","Область, копия и вставка"),
+                        ("P   Esc","Маршрут по полу, сброс пути"),
                         ("Пробел + ЛКМ","Передвинуть карту"),
                         ("Колесо   F","Масштаб и вид целиком"),
                         ("Ctrl+Z   Ctrl+Y","Отмена и повтор"),
-                        ("Ctrl+N   Ctrl+O","Создать или открыть"),
+                        ("Ctrl+N   Ctrl+O","Создать или открыть TMX, YPACK, YWORLD"),
                         ("Ctrl+S","Сохранить"),
                         ("Ctrl+Shift+S","Сохранить под новым именем"),
                         ("Ctrl+E","Экспортировать"),
+                        ("F5","Открыть или обновить вид 2D / 3D"),
+                        ("Ctrl+Shift+L","Этажи, переходы и маршруты"),
+                        ("Ctrl+Shift+D","Макеты и анимация спрайтов"),
                         ("Ctrl+Shift+T","Собрать набор плиток"),
                         ("Ctrl+F","Найти точку, стрелки и Enter"),
                         ("Ctrl+L   Alt+←","Выбор ссылки и возврат"),

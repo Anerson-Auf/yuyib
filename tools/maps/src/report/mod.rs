@@ -1,5 +1,8 @@
 pub mod html;
+pub mod reach;
+pub mod route;
 mod scan;
+pub mod world;
 
 use mapkit::{Issue, PROFILE, PropertySchema, Result, Severity, read_map};
 use scan::Batch;

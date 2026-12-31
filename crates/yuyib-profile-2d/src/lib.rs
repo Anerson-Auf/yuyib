@@ -3,16 +3,33 @@
 //! [`Game2dProfile`] owns the repeated playground wiring: one ECS [`World`] and
 //! one [`Game2dScene`]. [`PlayableLoop2d`] adds top-down input → kinematic step
 //! → animation → camera follow → render. With feature `character-2d`,
-//! [`PlatformerPlayable2d`] adds Rapier gravity/jump with sprite↔body sync.
+//! `PlatformerPlayable2d` adds Rapier gravity/jump with sprite↔body sync.
 //! Opt-in [`yuyib_game_2d::SpriteAnimator2d`] state machines are stepped from
 //! [`Game2dProfile::step_animations`].
+//! Use `packed-maps` for prebuilt maps or `cooked-world` for a ZIP of linked
+//! floors. Enable `world-maps` for source TMX or `world-bundle` for both paths.
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "cooked-world")]
+pub mod world_bundle;
+#[cfg(feature = "world-file")]
+pub mod world_file;
+#[cfg(feature = "packed-maps")]
+pub mod world_maps;
+#[cfg(feature = "cooked-world")]
+mod world_scene;
+
+#[cfg(feature = "cooked-world")]
+pub use world_scene::{WorldFloor2d, WorldScene2d};
+
 mod camera_director;
 mod camera_follow;
+mod level_nav;
 mod location_stack;
+mod map_camera;
 mod playable_loop;
+
 #[cfg(feature = "character-2d")]
 mod platformer_playable;
 #[cfg(feature = "character-2d")]
@@ -22,11 +39,14 @@ pub use camera_director::{CameraCut2d, CameraDirector2d};
 pub use camera_follow::{
     CameraFollow2d, CameraFollowRuntime2d, CameraShake2d, WorldBounds2d, WorldBoundsError2d,
 };
+pub use level_nav::{LevelCell2d, LevelFlow2d, LevelFlowUpdate2d, LevelNav2d, LevelNavError2d};
 pub use location_stack::{
     LocationFrame2d, LocationPortal2d, LocationPortalAction2d, LocationStack2d,
     LocationStackError2d,
 };
+pub use map_camera::MapCamera2d;
 pub use playable_loop::{PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d};
+
 #[cfg(feature = "character-2d")]
 pub use platformer_playable::{
     PlatformerPlayable2d, PlatformerPlayableDesc2d, PlatformerPlayableError2d, physics_to_sprite,

@@ -153,6 +153,7 @@ pub struct WindowEventContext {
     exit_requested: bool,
     redraw_requested: bool,
     cursor_control: Option<CursorControl>,
+    title: Option<String>,
 }
 
 impl WindowEventContext {
@@ -164,6 +165,17 @@ impl WindowEventContext {
     /// Requests a later native redraw without exposing the window object.
     pub fn request_redraw(&mut self) {
         self.redraw_requested = true;
+    }
+
+    /// Set the native window title after this callback. The last accepted
+    /// request wins and persists if the window has to be created again.
+    /// Control characters are rejected without changing an earlier request.
+    pub fn set_title(&mut self, title: &str) -> bool {
+        if title.chars().any(char::is_control) {
+            return false;
+        }
+        title.clone_into(self.title.get_or_insert_with(String::new));
+        true
     }
 
     /// Requests cursor behaviour to be applied after this event callback.
@@ -2727,11 +2739,23 @@ impl ApplicationHost {
         context
     }
 
-    fn apply_cursor_request(
+    fn apply_title(&mut self, context: &mut WindowEventContext) {
+        if let Some(title) = context.title.take()
+            && self.application.window.title != title
+        {
+            if let Some(window) = &self.window {
+                window.raw().set_title(&title);
+            }
+            self.application.window.title = title;
+        }
+    }
+
+    fn apply_window_requests(
         &mut self,
         event_loop: &ActiveEventLoop,
-        context: &WindowEventContext,
+        context: &mut WindowEventContext,
     ) -> bool {
+        self.apply_title(context);
         self.apply_cursor_control(event_loop, context.requested_cursor_control())
     }
 
@@ -2839,7 +2863,7 @@ impl ApplicationHandler for ApplicationHost {
         event: WindowEvent,
     ) {
         let mut context = self.dispatch_window_event_hook(&event);
-        if !self.apply_cursor_request(event_loop, &context) {
+        if !self.apply_window_requests(event_loop, &mut context) {
             return;
         }
         // The initial grab is requested immediately after window creation,
@@ -3072,8 +3096,8 @@ impl ApplicationHandler for ApplicationHost {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        let context = self.dispatch_device_event_hook(&event);
-        if !self.apply_cursor_request(event_loop, &context) {
+        let mut context = self.dispatch_device_event_hook(&event);
+        if !self.apply_window_requests(event_loop, &mut context) {
             return;
         }
         if context.exit_requested() {
@@ -3186,6 +3210,27 @@ mod tests {
         context.set_cursor_control(CursorControl::LockedHidden);
 
         assert_eq!(cursor_control, Some(CursorControl::LockedHidden));
+    }
+
+    #[test]
+    fn title_requests_persist_without_a_window_and_reject_control_characters() {
+        let app = Application::new().on_window_event(|_, ctx| {
+            assert!(ctx.set_title("First"));
+            assert!(ctx.set_title("Этаж 2"));
+            assert!(!ctx.set_title("Other\0title"));
+            assert!(!ctx.set_title("Other\ntitle"));
+        });
+        let mut host = ApplicationHost::new(app);
+        let mut ctx = host.dispatch_window_event_hook(&WindowEvent::RedrawRequested);
+        assert_eq!(ctx.title.as_deref(), Some("Этаж 2"));
+        host.apply_title(&mut ctx);
+        assert!(ctx.title.is_none());
+        assert_eq!(host.application.window.title, "Этаж 2");
+        assert!(!ctx.redraw_requested());
+        let mut device = super::WindowEventContext::default();
+        assert!(device.set_title(""));
+        host.apply_title(&mut device);
+        assert_eq!(host.application.window.title, "");
     }
 
     #[test]

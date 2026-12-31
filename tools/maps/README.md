@@ -1,6 +1,6 @@
 # Yuyib Maps
 
-В `tools/maps` находятся [редактор](studio/README.md), утилита `mapcheck` и библиотека `mapkit`. Это отдельный Cargo workspace. Его зависимости не попадают в сборку движка. Для обмена используйте TMX и соседний PNG. Для проверки перед передачей есть схема свойств, сравнение версий и проверка ZIP.
+В `tools/maps` находятся [редактор карт](studio/README.md), [редакторы Native UI и анимаций](studio/docs/DESIGN.md), утилита `mapcheck` и библиотеки `mapkit` и `yuyib-ui-layout`. Это отдельный Cargo workspace. Сборка движка не включает редактор. Для обмена картами используйте TMX и соседний PNG. Перед передачей можно проверить свойства, сравнить версии и проверить ZIP.
 
 [Создание карты в Tiled](docs/TILED.md) | [Формат и диагностика](docs/FORMAT.md) | [Пример карты](examples/survey.tmx)
 
@@ -14,6 +14,10 @@ cargo build --workspace --locked
 .\target\debug\mapcheck.exe check --strict --schema examples/survey.schema.json examples/survey.tmx
 .\target\debug\yuyib-map-studio.exe examples/survey.tmx
 ```
+
+Для правки панелей и анимаций нажмите Ctrl+Shift+D или запустите `yuyib-map-studio.exe --design`. В комплекте есть [панель](examples/panel.yui) и [анимация](examples/rotor.ysprite) с [листом кадров](examples/rotor.png). Команда `cargo run --locked -p yuyib-map-studio --example load_design` проверяет их в движке без окна.
+
+Для [просмотра текущей карты по F5](studio/README.md#посмотреть-карту-в-2d-и-3d) соберите `cargo build --locked --release -p yuyib --example scene_views` в корне репозитория и положите `target/release/examples/scene_views.exe` рядом с исполняемым файлом редактора. Без этого файла редактирование и проверка карт по-прежнему доступны.
 
 В редакторе используйте «Сохранить как» и новую папку. Для проверки обмена без окна выполните следующие команды из `tools/maps` с новыми именами файлов.
 
@@ -32,11 +36,113 @@ cargo build --workspace --locked
 
 Слои `floor` и `walls` визуальные. Слой `walls` сам по себе не заполняет `solid()`. Точки из `logic` доступны через `object_layers()` по имени, классу и координатам центра в пикселях. Ссылки `ref_*` остаются строками. Числовые ID для сравнения храните в исходном TMX. Импортёр по умолчанию принимает до 4 МиБ на карту. Локальный редактор допускает до 16 МиБ. Сохраните исходники для дальнейших правок.
 
+## Этажи в одном окне
+
+Команда `cargo build --locked --release -p yuyib-map-studio --bins` собирает
+редактор и оконный просмотрщик. Положите рядом с ними `scene_views.exe` из
+той же версии движка. Откройте в редакторе `examples/levels.yworld` через
+Ctrl+O или перетащите файл на `yuyib-viewer.exe`. Первый пример использует
+два редактируемых плана, `survey.tmx` и `upper.tmx`. Синяя метка и клавиша
+Enter переводят на другой этаж. Формат и ограничения описаны в
+[руководстве](../../docs/site/src/guides/scene-views.md#маршрут-между-этажами).
+
+## Редактор этажей
+
+Нажмите Ctrl+Shift+L или запустите
+`yuyib-map-studio.exe --world examples/levels.yworld`. В этом режиме Ctrl+O
+открывает проект, Ctrl+N начинает новый с одной карты. Выберите первый TMX
+или YPACK, добавьте второй из той же папки. Нажмите B для двусторонней связи
+или D для односторонней. Укажите по клетке на двух этажах. С помощью P
+задайте начало и конец пути. F5 откроет снимок с активного этажа.
+Нажмите R и укажите цель на плане, чтобы проверить путь из каждой комнаты.
+Кнопка «Без пути» покажет отрезанный участок. Щёлкните с Shift по клетке,
+чтобы временно закрыть или открыть её. F5 покажет обход в 2D и 3D.
+Esc убирает препятствия и возвращает к исходному маршруту. Для проверки
+файла из командной строки используйте `mapcheck reach`.
+
+Ctrl+S сохраняет описание проекта рядом с картами. Ctrl+R обновляет карты
+с диска. Ctrl+E собирает ZIP из YWORLD и встроенных атласов в отдельных
+пакетах YPACK. Готовый ZIP открывается в редакторе этажей через Ctrl+O.
+После правок Ctrl+S создаёт новый ZIP. Для добавления внешней карты
+распакуйте комплект и откройте `world.yworld`. Для просмотра ZIP в 2D
+и 3D соберите `scene_views` с возможностью `world-bundle`.
+В [руководстве](../../docs/site/src/guides/map-studio.md#связать-этажи)
+показаны выбор, отмена и повторная проверка пути.
+
+```powershell
+mapcheck world examples/levels.yworld
+mapcheck world --json examples/levels.yworld
+mapcheck bundle examples/levels.yworld two-floors.zip
+mapcheck world --json two-floors.zip
+mapcheck reach --json two-floors.zip Верх "13,5"
+yuyib-map-studio.exe --world two-floors.zip
+```
+
+Команда `world` возвращает код 0 для корректного проекта со статусом
+`ready` или `found`, 1 для `blocked_portal` или `unreachable`, 2 для
+ошибки чтения или проверки данных. В массиве `visits` каждое посещение
+этажа записано отдельно. Для `bundle` выберите новое имя файла.
+
+Команда `reach` проверяет доступность одной цели из всех проходимых клеток
+за один поиск. Введите ID этажа цели и координаты без пробелов. Код 0 и
+`complete` означают, что к цели есть путь отовсюду. Код 1 соответствует
+`partial`, `blocked_goal` или `blocked_portal`. Ошибки чтения, неизвестное имя
+этажа и выход за пределы карты дают код 2 и `invalid`. Поле `first_unreachable`
+показывает первую клетку без пути при обходе по строкам. Для каждого этажа
+`max_steps` и `farthest` относятся только к достижимым клеткам. Если их нет,
+значения равны `null`. Команда проверяет переданную цель независимо от маршрута
+в YWORLD.
+
+Повторите `--block этаж x,y` для каждой временно закрытой клетки, до 256
+раз за один запуск. Клетки должны быть проходимыми и различными. Они
+попадут в список `blocked` и будут исключены из `walkable`. Если закрыть
+любой конец перехода, пройти по этой связи будет нельзя. Файлы останутся
+без изменений. Тот же список можно передать в `scene_views` для
+[просмотра в 2D и 3D](../../docs/site/src/guides/scene-views.md#временные-препятствия).
+
+## Просмотр без исходников
+
+В редакторе нажмите Ctrl+E и выберите YPACK. Для сохранённого плана используйте
+`mapcheck export examples/survey.tmx hall.ypack`. Пакет хранит подготовленные
+слои и точки вместе с PNG. Перетащите его на `scene_views.exe` или выполните
+`scene_views.exe hall.ypack --route "3,14" "22,14"`. В приложении пакет читает
+[`decode_atlas_pack`](../../crates/yuyib-tiled/src/cook/atlas.rs).
+Исходники для редактирования можно передать через `mapcheck pack`.
+
+## Маршруты
+
+В редакторе нажмите P и укажите две клетки. Для проверки без окна выполните
+
+```powershell
+mapcheck route examples/survey.tmx origin target
+mapcheck route --json examples/survey.tmx "3,14" "22,14"
+```
+
+Числа обозначают столбец и строку от нуля. Имя должно указывать на одну точку.
+Оба примера дают 29 шагов. `Map::route` использует `TileNavGrid2d` движка.
+Нажмите F5 с выбранным путём для проверки в двух камерах. Из командной строки
+используйте `scene_views.exe examples/survey.tmx --route "3,14" "22,14"`.
+Шаг разрешён только на соседнюю по стороне клетку с полом и без стены.
+Точки, видимость слоёв и поля `ref_*` проходимость не меняют.
+Учитывается центр клетки. Для проверки габаритов объекта используйте физику.
+
+Код выхода 0 означает найденный путь. В JSON поля `start`, `goal` и клетки
+`path` содержат `x` и `y`. В `path` включены оба конца, `steps` на единицу меньше
+длины массива. Для одной проходимой клетки это ноль шагов.
+При коде 1 поле `status` вместо `found` содержит `blocked_start`, `blocked_goal`
+или `unreachable`, путь пуст, `steps` равен `null`. При коде 2 проверьте
+диагностику в stderr, имя, границы карты и доступность файлов.
+
 ## Команды
 
 | Команда | Результат |
 | --- | --- |
 | `mapcheck demo sample.tmx` | План 26 × 18 с восемью точками и ссылкой |
+| `mapcheck route sample.tmx origin target` | Кратчайший путь по четырём направлениям |
+| `mapcheck world --json levels.yworld` | Переходы, путь и последовательность этажей |
+| `mapcheck reach --json levels.yworld Верх "13,5"` | Из каких клеток можно попасть в цель |
+| `mapcheck reach examples/levels.yworld Верх "13,5" --block Тоннель "21,14"` | Доступность цели при закрытом выходе |
+| `mapcheck bundle levels.yworld delivery.zip` | Переносимый проект с картами YPACK |
 | `mapcheck new plan.tmx 8 6` | План с заполненным полом |
 | `mapcheck check a.tmx b.tmx` | Проверка нескольких файлов за один запуск |
 | `mapcheck check --strict --json a.tmx` | Машиночитаемый отчёт с учётом предупреждений |
@@ -50,6 +156,8 @@ cargo build --workspace --locked
 | `mapcheck atlas tiles.png` | Проверка размера, имени и читаемости PNG |
 | `mapcheck export a.tmx plan.png` | Полный вид карты с отметками |
 | `mapcheck export a.tmx plan.json` | Слои и объекты для интеграции с другим ПО |
+| `mapcheck export a.tmx plan.glb` | [Объёмная сцена](studio/README.md#перенести-карту-в-3d) с текстурами и именованными точками |
+| `mapcheck export a.tmx plan.ypack` | Карта и атлас в одном файле для движка |
 | `mapcheck pack a.tmx plan.zip` | Пакет с TMX, набором, JSON и предпросмотром |
 | `mapcheck inspect plan.zip --json` | Готовность пакета к передаче, без распаковки на диск |
 
@@ -110,12 +218,21 @@ cargo build --workspace --locked
 
 ## Проверки
 
-Запускайте из `tools/maps`. Зависимости от `yuyib-assets` и `yuyib-tiled` используются только в тестах.
+Запускайте из `tools/maps`. Для последней проверки нужен адаптер Vulkan или DX12.
 
 ```powershell
-cargo fmt -p yuyib-map-tools -p yuyib-map-studio --check
+cargo fmt -p yuyib-map-tools -p yuyib-ui-layout -p yuyib-map-studio --check
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+cargo test --locked -p yuyib-map-studio map_layout_and_sprite_editors -- --ignored --test-threads=1
 ```
 
+Для сквозного теста F5 соберите `scene_views` в корне, как указано выше. Из `tools/maps` выполните `cargo test --locked -p yuyib-map-studio --no-run` и скопируйте собранный `scene_views.exe` рядом с тестовым файлом из строки `Executable`. Запустите `cargo test --locked -p yuyib-map-studio --bin yuyib-map-studio app::preview::tests -- --ignored`. Тесты передают несохранённую карту и проект этажей дочернему процессу и проверяют PNG с обеих камер на GPU без открытия окна.
+
 Для отдельной проверки импорта выполните `cargo test --locked -p yuyib-map-tools --test yuyib`. Для проверки интерфейса используйте [сценарий редактора](studio/docs/ACCEPTANCE.md).
+
+Проверка GLB без GPU доступна через `cargo test --locked -p yuyib-map-tools --test blockout`. [Пример с GPU](studio/examples/load_blockout.rs) сохраняет GLB во временную папку, загружает его через `Game3dProfile`, сверяет высоту коллайдера с каждой клеткой и рисует кадр 1920 × 1080 с двумя каскадами теней. При передаче пути для PNG выберите новое имя.
+
+```powershell
+cargo run --locked -p yuyib-map-studio --example load_blockout -- examples/survey.tmx scene.png
+```

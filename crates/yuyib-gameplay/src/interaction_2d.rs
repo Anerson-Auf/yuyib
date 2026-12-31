@@ -6,8 +6,7 @@
 //! adapter ignores the actor's own collider, selects the topmost hit AABB, and
 //! returns an [`InteractionRequested`] only for a started action.
 //!
-//! [`InteractionLayer2d`](crate::interaction_2d::InteractionLayer2d) is deliberately gameplay metadata rather than a
-//! renderer component. It lets world/UI-style 2D actors establish deterministic
+//! [`InteractionLayer2d`] gives 2D actors a deterministic
 //! pointer priority without coupling interaction selection to `Sprite2d`.
 //! A topmost collider without [`Interactable`] blocks targets below it, matching
 //! the deliberate line-of-sight policy of the 3D use-raycast adapter.

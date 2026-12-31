@@ -15,6 +15,44 @@ fn run(dir: &Path, args: &[&str], expected: i32) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 #[test]
+fn route_accepts_marker_names_or_cells_and_preserves_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    run(d, &["demo", "план.tmx"], 0);
+    let before = fs::read(d.join("план.tmx")).unwrap();
+    let json = |a, b, code| -> serde_json::Value {
+        serde_json::from_str(&run(d, &["route", "--json", "план.tmx", a, b], code)).unwrap()
+    };
+    let route = json("origin", "target", 0);
+    assert_eq!(route["steps"], 29);
+    assert_eq!(route["path"].as_array().unwrap().len(), 30);
+    assert_eq!(route, json("3,14", "22,14", 0));
+    assert_eq!(json("origin", "origin", 0)["steps"], 0);
+    assert_eq!(json("0,0", "target", 1)["status"], "blocked_start");
+    let wall = json("origin", "0,0", 1);
+    assert_eq!(wall["status"], "blocked_goal");
+    assert!(wall["steps"].is_null() && wall["path"].as_array().unwrap().is_empty());
+    for bad in [
+        "missing",
+        "3,4,0",
+        "99999999999,0",
+        "26,17",
+        "0,18",
+        "-1,1",
+        "1,",
+        "1, 0",
+    ] {
+        run(d, &["route", "план.tmx", bad, "target"], 2);
+    }
+    let ambiguous = String::from_utf8(before.clone())
+        .unwrap()
+        .replace("name=\"target\"", "name=\"origin\"");
+    fs::write(d.join("ambiguous.tmx"), ambiguous).unwrap();
+    run(d, &["route", "ambiguous.tmx", "origin", "axis_s"], 2);
+    assert_eq!(fs::read(d.join("план.tmx")).unwrap(), before);
+}
+
+#[test]
 fn command_sequence_in_a_folder_with_spaces() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("Новый проект");

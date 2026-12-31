@@ -7,7 +7,13 @@ authors.workspace = true
 repository.workspace = true
 description = "Backend-neutral gameplay foundations for semantic actions and world interactions."
 
+[features]
+dialogue-json = ["dep:serde", "dep:serde_json", "dep:yuyib-assets"]
+
 [dependencies]
+serde = { version = "1.0.228", features = ["derive"], optional = true }
+serde_json = { version = "1.0.149", optional = true }
+yuyib-assets = { path = "../yuyib-assets", version = "0.1.0", optional = true }
 bevy_ecs.workspace = true
 yuyib-ecs = { path = "../yuyib-ecs" }
 yuyib-physics = { path = "../yuyib-physics", version = "0.1.0" }

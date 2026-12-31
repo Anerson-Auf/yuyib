@@ -86,6 +86,13 @@ impl Transform3d {
         }
     }
 
+    /// Returns the column-major affine matrix used by model extraction.
+    /// The rotation must already be a unit quaternion.
+    #[must_use]
+    pub fn column_major(self) -> [f32; 16] {
+        transform_matrix(self)
+    }
+
     /// Replaces the world-space translation.
     #[must_use]
     pub const fn with_translation(mut self, translation: [f32; 3]) -> Self {

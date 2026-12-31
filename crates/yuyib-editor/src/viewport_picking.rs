@@ -11,12 +11,7 @@ pub const FOUNDATION_CUBE_SELECTION: &str = "editor://foundation-cube";
 
 const EPSILON: f32 = 1.0e-6;
 
-/// A world-space pick ray with a normalized direction.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ViewportRay {
-    pub origin: [f32; 3],
-    pub direction: [f32; 3],
-}
+pub use yuyib_render_3d::ViewportRay3d as ViewportRay;
 
 /// Intersects a ray with the horizontal plane at `y`.
 #[must_use]
@@ -28,11 +23,12 @@ pub fn intersect_horizontal_plane(ray: ViewportRay, y: f32) -> Option<[f32; 3]> 
     if !distance.is_finite() || distance < 0.0 {
         return None;
     }
-    Some([
+    let point = [
         ray.origin[0] + ray.direction[0] * distance,
         y,
         ray.origin[2] + ray.direction[2] * distance,
-    ])
+    ];
+    point.iter().all(|v| v.is_finite()).then_some(point)
 }
 
 /// Builds a world-space ray through one viewport-local logical pixel.
@@ -43,8 +39,8 @@ pub fn intersect_horizontal_plane(ray: ViewportRay, y: f32) -> Option<[f32; 3]> 
 ///
 /// # Errors
 ///
-/// Returns [`ViewportPickError`] when the viewport is empty or the camera
-/// matrix cannot be inverted.
+/// Returns [`ViewportPickError`] for an empty viewport, invalid camera or
+/// non-finite logical coordinates.
 pub fn viewport_ray_from_pointer(
     camera: Camera3d,
     viewport_size: [u32; 2],
@@ -55,50 +51,33 @@ pub fn viewport_ray_from_pointer(
 ) -> Result<ViewportRay, ViewportPickError> {
     if viewport_size[0] == 0
         || viewport_size[1] == 0
+        || !logical_width.is_finite()
+        || !logical_height.is_finite()
         || logical_width <= 0.0
         || logical_height <= 0.0
     {
         return Err(ViewportPickError::EmptyViewport);
     }
-    let ndc_x = (2.0 * local_x / logical_width - 1.0) as f32;
-    let ndc_y = (1.0 - 2.0 * local_y / logical_height) as f32;
-    // Validate the camera early so picking stays aligned with rendering.
+    let ndc = [
+        2.0 * local_x / logical_width - 1.0,
+        1.0 - 2.0 * local_y / logical_height,
+    ];
+    if !ndc.iter().all(|n| n.is_finite()) {
+        return Err(ViewportPickError::DegenerateRay);
+    }
     camera
-        .view_projection(viewport_size)
-        .map_err(ViewportPickError::Camera)?;
-    let forward =
-        normalize3(sub3(camera.target, camera.position)).ok_or(ViewportPickError::DegenerateRay)?;
-    let side = normalize3(cross3(forward, camera.up)).ok_or(ViewportPickError::DegenerateRay)?;
-    let up = cross3(side, forward);
-    let aspect = viewport_size[0] as f32 / viewport_size[1] as f32;
-    let tan_half = (camera.vertical_fov_radians * 0.5).tan();
-    let direction = normalize3([
-        side[0] * ndc_x * aspect * tan_half + up[0] * ndc_y * tan_half + forward[0],
-        side[1] * ndc_x * aspect * tan_half + up[1] * ndc_y * tan_half + forward[1],
-        side[2] * ndc_x * aspect * tan_half + up[2] * ndc_y * tan_half + forward[2],
-    ])
-    .ok_or(ViewportPickError::DegenerateRay)?;
-    Ok(ViewportRay {
-        origin: camera.position,
-        direction,
-    })
+        .ray_from_ndc(viewport_size, ndc)
+        .map_err(ViewportPickError::Camera)
 }
 
-/// Returns the nearest positive ray distance to an axis-aligned proxy cube in
-/// local model space, transformed by `model_matrix`.
+/// Returns the world-space hit distance to a transformed local cube.
 #[must_use]
 pub fn ray_hit_proxy_aabb(
     ray: ViewportRay,
     model_matrix: [f32; 16],
     half_extent: f32,
 ) -> Option<f32> {
-    if !half_extent.is_finite() || half_extent <= 0.0 {
-        return None;
-    }
-    let inverse = invert_affine(model_matrix)?;
-    let local_origin = transform_point(inverse, ray.origin);
-    let local_direction = normalize3(transform_vector(inverse, ray.direction))?;
-    ray_local_aabb(local_origin, local_direction, half_extent)
+    ray.hit_box(model_matrix, [half_extent; 3])
 }
 
 /// Picks the closest target among `(selection_id, model_matrix)` pairs.
@@ -132,7 +111,7 @@ pub fn entity_model_matrix(
         .or_else(|| {
             world
                 .get::<Transform3d>(entity)
-                .map(|transform| transform_matrix(*transform))
+                .map(|transform| transform.column_major())
         })
 }
 
@@ -160,186 +139,6 @@ impl std::error::Error for ViewportPickError {
             _ => None,
         }
     }
-}
-
-fn transform_matrix(transform: Transform3d) -> [f32; 16] {
-    let [x, y, z, w] = transform.rotation;
-    let xx = x * x;
-    let yy = y * y;
-    let zz = z * z;
-    let xy = x * y;
-    let xz = x * z;
-    let yz = y * z;
-    let wx = w * x;
-    let wy = w * y;
-    let wz = w * z;
-    let rotation = [
-        1.0 - 2.0 * (yy + zz),
-        2.0 * (xy + wz),
-        2.0 * (xz - wy),
-        0.0,
-        2.0 * (xy - wz),
-        1.0 - 2.0 * (xx + zz),
-        2.0 * (yz + wx),
-        0.0,
-        2.0 * (xz + wy),
-        2.0 * (yz - wx),
-        1.0 - 2.0 * (xx + yy),
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-    ];
-    [
-        rotation[0] * transform.scale[0],
-        rotation[1] * transform.scale[0],
-        rotation[2] * transform.scale[0],
-        0.0,
-        rotation[4] * transform.scale[1],
-        rotation[5] * transform.scale[1],
-        rotation[6] * transform.scale[1],
-        0.0,
-        rotation[8] * transform.scale[2],
-        rotation[9] * transform.scale[2],
-        rotation[10] * transform.scale[2],
-        0.0,
-        transform.translation[0],
-        transform.translation[1],
-        transform.translation[2],
-        1.0,
-    ]
-}
-
-fn ray_local_aabb(origin: [f32; 3], direction: [f32; 3], half_extent: f32) -> Option<f32> {
-    let mut t_min = f32::NEG_INFINITY;
-    let mut t_max = f32::INFINITY;
-    for axis in 0..3 {
-        let origin_axis = origin[axis];
-        let direction_axis = direction[axis];
-        let min_bound = -half_extent;
-        let max_bound = half_extent;
-        if direction_axis.abs() <= EPSILON {
-            if origin_axis < min_bound || origin_axis > max_bound {
-                return None;
-            }
-            continue;
-        }
-        let t1 = (min_bound - origin_axis) / direction_axis;
-        let t2 = (max_bound - origin_axis) / direction_axis;
-        let (near, far) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
-        t_min = t_min.max(near);
-        t_max = t_max.min(far);
-        if t_min > t_max {
-            return None;
-        }
-    }
-    if t_max < 0.0 {
-        return None;
-    }
-    Some(if t_min >= 0.0 { t_min } else { t_max })
-}
-
-fn transform_point(matrix: [f32; 16], point: [f32; 3]) -> [f32; 3] {
-    let result = multiply_matrix4_vec4(matrix, [point[0], point[1], point[2], 1.0]);
-    [result[0], result[1], result[2]]
-}
-
-fn transform_vector(matrix: [f32; 16], vector: [f32; 3]) -> [f32; 3] {
-    let result = multiply_matrix4_vec4(matrix, [vector[0], vector[1], vector[2], 0.0]);
-    [result[0], result[1], result[2]]
-}
-
-fn multiply_matrix4_vec4(matrix: [f32; 16], vector: [f32; 4]) -> [f32; 4] {
-    [
-        matrix[0] * vector[0]
-            + matrix[4] * vector[1]
-            + matrix[8] * vector[2]
-            + matrix[12] * vector[3],
-        matrix[1] * vector[0]
-            + matrix[5] * vector[1]
-            + matrix[9] * vector[2]
-            + matrix[13] * vector[3],
-        matrix[2] * vector[0]
-            + matrix[6] * vector[1]
-            + matrix[10] * vector[2]
-            + matrix[14] * vector[3],
-        matrix[3] * vector[0]
-            + matrix[7] * vector[1]
-            + matrix[11] * vector[2]
-            + matrix[15] * vector[3],
-    ]
-}
-
-fn invert_affine(matrix: [f32; 16]) -> Option<[f32; 16]> {
-    let determinant = matrix[0] * (matrix[5] * matrix[10] - matrix[9] * matrix[6])
-        - matrix[4] * (matrix[1] * matrix[10] - matrix[9] * matrix[2])
-        + matrix[8] * (matrix[1] * matrix[6] - matrix[5] * matrix[2]);
-    if !determinant.is_finite() || determinant.abs() <= EPSILON {
-        return None;
-    }
-    let inverse = 1.0 / determinant;
-    let inverse_linear = [
-        (matrix[5] * matrix[10] - matrix[9] * matrix[6]) * inverse,
-        (matrix[8] * matrix[6] - matrix[4] * matrix[10]) * inverse,
-        (matrix[4] * matrix[9] - matrix[8] * matrix[5]) * inverse,
-        (matrix[9] * matrix[2] - matrix[1] * matrix[10]) * inverse,
-        (matrix[0] * matrix[10] - matrix[8] * matrix[2]) * inverse,
-        (matrix[8] * matrix[1] - matrix[0] * matrix[9]) * inverse,
-        (matrix[1] * matrix[6] - matrix[5] * matrix[2]) * inverse,
-        (matrix[4] * matrix[2] - matrix[0] * matrix[6]) * inverse,
-        (matrix[0] * matrix[5] - matrix[4] * matrix[1]) * inverse,
-    ];
-    let translation = [matrix[12], matrix[13], matrix[14]];
-    Some([
-        inverse_linear[0],
-        inverse_linear[1],
-        inverse_linear[2],
-        0.0,
-        inverse_linear[3],
-        inverse_linear[4],
-        inverse_linear[5],
-        0.0,
-        inverse_linear[6],
-        inverse_linear[7],
-        inverse_linear[8],
-        0.0,
-        -(inverse_linear[0] * translation[0]
-            + inverse_linear[3] * translation[1]
-            + inverse_linear[6] * translation[2]),
-        -(inverse_linear[1] * translation[0]
-            + inverse_linear[4] * translation[1]
-            + inverse_linear[7] * translation[2]),
-        -(inverse_linear[2] * translation[0]
-            + inverse_linear[5] * translation[1]
-            + inverse_linear[8] * translation[2]),
-        1.0,
-    ])
-}
-
-fn sub3(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
-    [left[0] - right[0], left[1] - right[1], left[2] - right[2]]
-}
-
-fn cross3(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
-    [
-        left[1] * right[2] - left[2] * right[1],
-        left[2] * right[0] - left[0] * right[2],
-        left[0] * right[1] - left[1] * right[0],
-    ]
-}
-
-fn normalize3(vector: [f32; 3]) -> Option<[f32; 3]> {
-    let length_squared = vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2];
-    if !length_squared.is_finite() || length_squared <= EPSILON {
-        return None;
-    }
-    let inverse = length_squared.sqrt().recip();
-    Some([
-        vector[0] * inverse,
-        vector[1] * inverse,
-        vector[2] * inverse,
-    ])
 }
 
 #[cfg(test)]
@@ -371,13 +170,38 @@ mod tests {
     }
 
     #[test]
+    fn logical_picking_matches_the_draw_region_at_fractional_scale() {
+        let camera = orbit_camera();
+        let size = [801, 511];
+        let vp = yuyib_render::RenderViewport::new(415, 197, size[0], size[1]).unwrap();
+        let [w, h] = [640.5, 408.25];
+        let local = viewport_ray_from_pointer(camera, size, w * 0.25, h * 0.75, w, h).unwrap();
+        let physical = camera
+            .viewport_ray(vp, [415.0 + 801.0 * 0.25, 197.0 + 511.0 * 0.75])
+            .unwrap()
+            .unwrap();
+        assert_eq!(local, physical);
+        assert!(viewport_ray_from_pointer(camera, size, 1.0, 1.0, f64::INFINITY, h).is_err());
+        assert!(viewport_ray_from_pointer(camera, size, 1.0, f64::NAN, w, h).is_err());
+        let invalid = ViewportRay {
+            origin: [f32::INFINITY, 1.0, 0.0],
+            direction: [0.0, -1.0, 0.0],
+        };
+        assert_eq!(intersect_horizontal_plane(invalid, 0.0), None);
+    }
+
+    #[test]
     fn viewport_center_ray_hits_origin_proxy_cube() {
         let camera = orbit_camera();
         let viewport = [800, 600];
         let ray =
             viewport_ray_from_pointer(camera, viewport, 400.0, 300.0, 800.0, 600.0).expect("ray");
         let matrix = Transform3d::default();
-        let hit = ray_hit_proxy_aabb(ray, transform_matrix(matrix), PROXY_CUBE_HALF_EXTENT);
+        let hit = ray_hit_proxy_aabb(
+            ray,
+            Transform3d::column_major(matrix),
+            PROXY_CUBE_HALF_EXTENT,
+        );
         assert!(hit.is_some(), "center click should hit the origin cube");
     }
 
@@ -388,8 +212,80 @@ mod tests {
         let ray = viewport_ray_from_pointer(camera, viewport, 4.0, 4.0, 800.0, 600.0).expect("ray");
         let matrix = Transform3d::default();
         assert!(
-            ray_hit_proxy_aabb(ray, transform_matrix(matrix), PROXY_CUBE_HALF_EXTENT).is_none()
+            ray_hit_proxy_aabb(
+                ray,
+                Transform3d::column_major(matrix),
+                PROXY_CUBE_HALF_EXTENT
+            )
+            .is_none()
         );
+    }
+
+    #[test]
+    fn scaled_targets_are_compared_in_world_units() {
+        let ray = ViewportRay {
+            origin: [0.0, 0.0, 10.0],
+            direction: [0.0, 0.0, -1.0],
+        };
+        let near = Transform3d::column_major(
+            Transform3d::from_translation([0.0, 0.0, 8.0]).with_scale([0.125; 3]),
+        );
+        let far = Transform3d::column_major(
+            Transform3d::from_translation([0.0, 0.0, 1.0]).with_scale([2.0, 1.0, 4.0]),
+        );
+        for targets in [
+            [("near", near), ("far", far)],
+            [("far", far), ("near", near)],
+        ] {
+            assert_eq!(pick_closest_proxy(ray, &targets, 0.5), Some("near"));
+        }
+        assert_eq!(ray_hit_proxy_aabb(ray, near, 0.5), Some(1.9375));
+        assert_eq!(ray_hit_proxy_aabb(ray, far, 0.5), Some(7.0));
+    }
+
+    #[test]
+    fn rotated_non_uniform_proxy_uses_the_rendered_long_axis() {
+        // A 90 degree rotation around Z turns the long local X axis into Y.
+        let model = [
+            0.0, 6.0, 0.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, -1.0, 0.0, 1.0,
+        ];
+        let hit = ViewportRay {
+            origin: [2.0, 1.0, 5.0],
+            direction: [0.0, 0.0, -1.0],
+        };
+        assert_eq!(ray_hit_proxy_aabb(hit, model, 0.5), Some(4.5));
+        let miss = ViewportRay {
+            origin: [3.0, -1.0, 5.0],
+            ..hit
+        };
+        assert_eq!(ray_hit_proxy_aabb(miss, model, 0.5), None);
+    }
+
+    #[test]
+    fn thin_but_well_conditioned_proxy_remains_selectable() {
+        let ray = ViewportRay {
+            origin: [0.0, 0.0, 1.0],
+            direction: [0.0, 0.0, -1.0],
+        };
+        let model = Transform3d::column_major(Transform3d::default().with_scale([0.002; 3]));
+        let hit = ray_hit_proxy_aabb(ray, model, 0.5).expect("small cube");
+        assert!((hit - 0.999).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_proxy_rays_and_transforms_have_no_hit() {
+        let ray = ViewportRay {
+            origin: [0.0, 0.0, 1.0],
+            direction: [0.0, 0.0, -1.0],
+        };
+        let mut model = Transform3d::column_major(Transform3d::default());
+        let invalid = ViewportRay {
+            origin: [f32::NAN, 0.0, 1.0],
+            ..ray
+        };
+        assert_eq!(ray_hit_proxy_aabb(invalid, model, 0.5), None);
+        model[12] = f32::NAN;
+        assert_eq!(ray_hit_proxy_aabb(ray, model, 0.5), None);
     }
 
     #[test]
@@ -398,8 +294,8 @@ mod tests {
         let viewport = [800, 600];
         let ray =
             viewport_ray_from_pointer(camera, viewport, 400.0, 300.0, 800.0, 600.0).expect("ray");
-        let near = transform_matrix(Transform3d::from_translation([0.0, 0.0, 0.0]));
-        let far = transform_matrix(Transform3d::from_translation([0.0, 0.0, -12.0]));
+        let near = Transform3d::column_major(Transform3d::from_translation([0.0, 0.0, 0.0]));
+        let far = Transform3d::column_major(Transform3d::from_translation([0.0, 0.0, -12.0]));
         let targets = [("near", near), ("far", far)];
         let picked = pick_closest_proxy(ray, &targets, PROXY_CUBE_HALF_EXTENT);
         assert_eq!(picked, Some("near"));

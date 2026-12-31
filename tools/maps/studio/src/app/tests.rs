@@ -2,14 +2,14 @@ use super::*;
 use mapkit::{Cell, Layer};
 use std::fs;
 
-struct Harness {
-    ctx: Context,
-    studio: Studio,
-    size: Vec2,
+pub(super) struct Harness {
+    pub(super) ctx: Context,
+    pub(super) studio: Studio,
+    pub(super) size: Vec2,
     time: f64,
 }
 impl Harness {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let ctx = Context::default();
         let studio = Studio::new(&ctx, None);
         let mut h = Self {
@@ -22,7 +22,7 @@ impl Harness {
         h.frame(vec![]);
         h
     }
-    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+    pub(super) fn frame(&mut self, events: Vec<Event>) -> FullOutput {
         self.time += 0.018;
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -35,7 +35,7 @@ impl Harness {
         frame.textures_delta.clear();
         frame
     }
-    fn key(&mut self, key: Key, mods: Modifiers) {
+    pub(super) fn key(&mut self, key: Key, mods: Modifiers) {
         for pressed in [true, false] {
             self.frame(vec![Event::Key {
                 key,
@@ -57,14 +57,14 @@ impl Harness {
             },
         ]);
     }
-    fn click(&mut self, pos: Pos2) {
+    pub(super) fn click(&mut self, pos: Pos2) {
         self.frame(vec![Event::PointerMoved(pos)]);
         self.pointer(pos, PointerButton::Primary, true);
         self.pointer(pos, PointerButton::Primary, false);
         self.frame(vec![]);
     }
 
-    fn text_center(&mut self, label: &str) -> Pos2 {
+    pub(super) fn text_center(&mut self, label: &str) -> Pos2 {
         self.frame(vec![])
             .shapes
             .iter()
@@ -74,6 +74,36 @@ impl Harness {
             })
             .unwrap_or_else(|| panic!("Missing label {label}"))
     }
+}
+
+#[test]
+fn route_clicks_draw_two_pins_and_clear_without_erasing() {
+    use crate::features::edits::RoutePreview;
+    let mut h = Harness::new();
+    let original = h.studio.ed.map().clone();
+    let button = h.text_center("Маршрут");
+    h.click(button);
+    assert_eq!(h.studio.ed.tool, Tool::Route);
+    let a = pos2(350., 280.);
+    let b = a + vec2(30., 0.);
+    h.click(a);
+    h.click(b);
+    assert!(matches!(&h.studio.ed.route,RoutePreview::Complete(r) if r.steps == Some(1)));
+    for label in ["A", "B"] {
+        h.text_center(label);
+    }
+    h.pointer(b, PointerButton::Secondary, true);
+    h.pointer(b, PointerButton::Secondary, false);
+    assert!(matches!(h.studio.ed.route, RoutePreview::Empty));
+    h.key(Key::B, Modifiers::NONE);
+    h.key(Key::P, Modifiers::NONE);
+    assert_eq!(h.studio.ed.tool, Tool::Route);
+    h.click(a);
+    assert!(matches!(h.studio.ed.route, RoutePreview::Start(_)));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(matches!(h.studio.ed.route, RoutePreview::Empty));
+    assert_eq!(h.studio.ed.map(), &original);
+    assert!(!h.studio.ed.can_undo() && !h.studio.ed.doc.changed());
 }
 
 #[test]
@@ -578,4 +608,129 @@ fn dismiss_or_decline_recovery_and_remove_only_current_cleaned_slot() {
     let records = crate::features::drafts::Drafts::new(path).list().unwrap();
     assert_eq!(records.len(), 2);
     assert_eq!(records.iter().filter(|e| e.problem.is_some()).count(), 1);
+}
+
+#[test]
+fn minimized_map_close_restores_dirty_work_and_allows_clean_exit() {
+    let mut h = Harness::new();
+    let mut input = RawInput::default();
+    let root = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+    root.minimized = Some(true);
+    root.events.push(ViewportEvent::Close);
+    let output = h.ctx.run_logic(&input, |ctx| h.studio.guard_close(ctx));
+    assert!(
+        !output
+            .viewport_commands
+            .values()
+            .flatten()
+            .any(|cmd| *cmd == ViewportCommand::CancelClose)
+    );
+    h.click(pos2(350., 280.));
+    assert!(h.studio.ed.doc.changed());
+    let output = h.ctx.run_logic(&input, |ctx| h.studio.guard_close(ctx));
+    let commands = &output.viewport_commands[&ViewportId::ROOT];
+    assert!(commands.contains(&ViewportCommand::CancelClose));
+    assert!(commands.contains(&ViewportCommand::Minimized(false)));
+    assert!(matches!(h.studio.popup, Some(Popup::Confirm(Action::Quit))));
+    assert!(h.studio.ed.doc.changed());
+}
+
+#[test]
+fn keyboard_export_announces_each_file_format_in_focus_order() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.key(Key::E, Modifiers::COMMAND);
+    for extension in ["PNG", "JSON", "GLB", "YPACK", "ZIP"] {
+        h.key(Key::Tab, Modifiers::NONE);
+        let frame = h.frame(vec![]);
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let name = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == tree.focus)
+            .and_then(|(_, node)| node.label())
+            .expect("focus must identify an export button");
+        assert!(
+            name.starts_with(extension),
+            "expected {extension}, got {name}"
+        );
+    }
+}
+
+#[test]
+fn export_panel_shows_all_formats_on_the_smallest_window() {
+    let mut h = Harness::new();
+    h.size = vec2(1000., 650.);
+    h.frame(vec![]);
+    h.key(Key::E, Modifiers::COMMAND);
+    h.frame(vec![]);
+    let mut last = 0.;
+    for text in ["PNG", "JSON", "GLB", "YPACK", "ZIP", "Отмена"] {
+        let center = h.text_center(text);
+        assert!(center.x >= 10. && center.x <= h.size.x - 10.);
+        assert!(center.y > last && center.y <= h.size.y - 16.);
+        last = center.y;
+    }
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.studio.popup.is_none());
+}
+
+#[test]
+fn glb_export_uses_the_unsaved_stroke_and_preserves_undo() {
+    use std::time::Duration;
+    use yuyib_physics::{Ray3d, Vec3};
+    use yuyib_profile_3d::{Game3dProfile, Game3dProfileConfig};
+
+    let mut h = Harness::new();
+    let original = h.studio.ed.map().clone();
+    let pos = pos2(350., 280.);
+    h.frame(vec![Event::PointerMoved(pos)]);
+    let cell = h.studio.view.hover.unwrap();
+    assert_eq!(original.tile(Layer::Walls, cell), Some(0));
+    h.click(pos);
+    assert_eq!(h.studio.ed.map().tile(Layer::Walls, cell), Some(2));
+    h.key(Key::E, Modifiers::COMMAND);
+    assert!(matches!(h.studio.popup, Some(Popup::Export)));
+    assert!(h.text_center("GLB").is_finite());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stroke.glb");
+    h.studio.ed.map().export(Output::Glb, &path).unwrap();
+    let mut profile = Game3dProfile::new(Game3dProfileConfig::new(dir.path())).unwrap();
+    profile.start_gltf(&path).unwrap();
+    let map = profile.wait_ready(Duration::from_secs(30)).unwrap();
+    let origin = Vec3::new(cell.x as f32 + 0.5, 3., cell.y as f32 + 0.5);
+    let ray = Ray3d::new(origin, Vec3::new(0., -1., 0.)).unwrap();
+    let hit = map
+        .collider()
+        .unwrap()
+        .mesh()
+        .raycast(ray, 4.)
+        .unwrap()
+        .unwrap();
+    assert!((hit.position.y - 1.44).abs() < 0.001);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.studio.ed.map(), &original);
+}
+
+#[test]
+fn preview_keyboard_cannot_activate_a_file_or_navigation_button() {
+    let mut h = Harness::new();
+    h.key(Key::D, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.frame(vec![]);
+    let check = h.text_center("Проверить");
+    h.click(check);
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(
+        h.studio.designer.is_some(),
+        "Enter activated the Maps button"
+    );
+    assert!(h.text_center("grid   Выкл").is_finite());
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::Tab, Modifiers::SHIFT);
+    h.key(Key::Space, Modifiers::NONE);
+    assert!(h.text_center("grid   Вкл").is_finite());
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.text_center("Проверить").is_finite());
 }

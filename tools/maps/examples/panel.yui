@@ -1,0 +1,208 @@
+{
+  "format": "yuyib.ui_layout",
+  "version": 1,
+  "width": 528,
+  "height": 344,
+  "background": [
+    26,
+    34,
+    41
+  ],
+  "items": [
+    {
+      "key": "line",
+      "kind": "panel",
+      "text": "",
+      "x": 0,
+      "y": 0,
+      "width": 528,
+      "height": 4,
+      "horizontal": "stretch",
+      "vertical": "start",
+      "enabled": true,
+      "checked": false,
+      "ink": [
+        231,
+        236,
+        241
+      ],
+      "fill": [
+        110,
+        220,
+        192
+      ]
+    },
+    {
+      "key": "heading",
+      "kind": "label",
+      "text": "ПАРАМЕТРЫ КАРТЫ",
+      "x": 28,
+      "y": 28,
+      "width": 246,
+      "height": 28,
+      "horizontal": "start",
+      "vertical": "start",
+      "enabled": true,
+      "checked": false,
+      "ink": [
+        110,
+        220,
+        192
+      ],
+      "fill": null
+    },
+    {
+      "key": "level",
+      "kind": "label",
+      "text": "Уровень 01",
+      "x": 393,
+      "y": 28,
+      "width": 112,
+      "height": 28,
+      "horizontal": "end",
+      "vertical": "start",
+      "enabled": true,
+      "checked": false,
+      "ink": [
+        154,
+        176,
+        187
+      ],
+      "fill": null
+    },
+    {
+      "key": "caption",
+      "kind": "label",
+      "text": "Управление слоями",
+      "x": 28,
+      "y": 77,
+      "width": 460,
+      "height": 28,
+      "horizontal": "stretch",
+      "vertical": "start",
+      "enabled": true,
+      "checked": false,
+      "ink": [
+        231,
+        236,
+        241
+      ],
+      "fill": null
+    },
+    {
+      "key": "grid",
+      "kind": "toggle",
+      "text": "Сетка",
+      "x": 28,
+      "y": 116,
+      "width": 472,
+      "height": 40,
+      "horizontal": "stretch",
+      "vertical": "start",
+      "enabled": true,
+      "checked": true,
+      "ink": [
+        231,
+        236,
+        241
+      ],
+      "fill": [
+        36,
+        48,
+        57
+      ]
+    },
+    {
+      "key": "labels",
+      "kind": "checkbox",
+      "text": "Имена объектов",
+      "x": 28,
+      "y": 168,
+      "width": 472,
+      "height": 40,
+      "horizontal": "stretch",
+      "vertical": "start",
+      "enabled": true,
+      "checked": false,
+      "ink": [
+        231,
+        236,
+        241
+      ],
+      "fill": [
+        36,
+        48,
+        57
+      ]
+    },
+    {
+      "key": "divider",
+      "kind": "panel",
+      "text": "",
+      "x": 28,
+      "y": 246,
+      "width": 472,
+      "height": 1,
+      "horizontal": "stretch",
+      "vertical": "end",
+      "enabled": true,
+      "checked": false,
+      "ink": [
+        231,
+        236,
+        241
+      ],
+      "fill": [
+        66,
+        82,
+        92
+      ]
+    },
+    {
+      "key": "cancel",
+      "kind": "button",
+      "text": "Отменить",
+      "x": 28,
+      "y": 274,
+      "width": 134,
+      "height": 40,
+      "horizontal": "start",
+      "vertical": "end",
+      "enabled": true,
+      "checked": false,
+      "ink": [
+        231,
+        236,
+        241
+      ],
+      "fill": [
+        36,
+        48,
+        57
+      ]
+    },
+    {
+      "key": "apply",
+      "kind": "button",
+      "text": "Применить",
+      "x": 350,
+      "y": 274,
+      "width": 150,
+      "height": 40,
+      "horizontal": "end",
+      "vertical": "end",
+      "enabled": true,
+      "checked": false,
+      "ink": [
+        11,
+        35,
+        34
+      ],
+      "fill": [
+        110,
+        220,
+        192
+      ]
+    }
+  ]
+}

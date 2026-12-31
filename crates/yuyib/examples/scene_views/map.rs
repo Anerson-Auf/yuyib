@@ -1,26 +1,36 @@
-//! One TMX source for the native tile renderer and a volumetric blockout.
+//! One map for the native tile renderer and a volumetric blockout.
 
-use super::Result;
+use super::{
+    Result, floor, pack,
+    route::{self, Query, Strip},
+};
 use std::{
     fs::{self, File},
     io::Read,
     path::Path,
 };
 use yuyib::{
-    assets::{Assets, ImportSource},
+    assets::Assets,
     ecs::prelude::{ViewMask, World},
     game_2d::{DrawBudget2d, Game2dScene, Game2dSceneConfig, Sprite2d, TextureCacheConfig2d},
     game_3d::{DirectionalLight3d, Model3d, Transform3d},
-    image::{DecodePolicy, decode_bytes, encode_png_rgba8},
+    image::{DecodePolicy, DecodedImage, decode_bytes, encode_png_rgba8},
     model::{Material, Model, ModelHandle},
-    tiled::{ImportedTiledMap, TiledImportLimits, TiledMapImporter},
+    tiled::{
+        ImportedTiledMap,
+        cook::atlas::{MAX_PACK_BYTES, MAX_PNG_BYTES},
+    },
     two_d::{PixelPoint, Texture, TextureRegion},
 };
 
-const MAX_PNG: usize = 16 * 1024 * 1024;
-const MAX_RGBA: usize = 4096 * 4096 * 4;
-pub(super) const MAX_MODELS: usize = 8192;
-const MAX_MARKERS: usize = 512;
+use yuyib::profile_2d::world_maps::{MAX_MARKERS, MAX_RGBA, decode_atlas, source_map};
+pub(super) use yuyib::profile_2d::world_maps::{Terrain, limits};
+// At 128² a wall consumes two boxes. A path visits only non-wall cells
+// and needs at most one more strip than visited cells, including both pins.
+// The base, slab and grid use width + height boxes, each marker another three.
+const EDITOR_SIDE: usize = 128;
+pub(super) const MAX_MODELS: usize =
+    2 * EDITOR_SIDE * EDITOR_SIDE + 1 + 2 * EDITOR_SIDE + 3 * MAX_MARKERS;
 const MARKERS: ViewMask = ViewMask::from_bits(2);
 
 pub(super) struct Map {
@@ -28,9 +38,10 @@ pub(super) struct Map {
     pub scene: Game2dScene,
     pub models: Assets<Model>,
     pub size: [f32; 2],
+    pub white: TextureRegion,
 }
 
-fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
@@ -52,69 +63,58 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn atlas_name(name: &str) -> Result<&str> {
-    let (stem, ext) = name.rsplit_once('.').ok_or("missing PNG extension")?;
-    let first = stem
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    let device = matches!(
-        first.as_str(),
-        "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        first.strip_prefix(prefix).is_some_and(|tail| {
-            matches!(
-                tail,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    });
-    if !ext.eq_ignore_ascii_case("png")
-        || first.is_empty()
-        || device
-        || !stem
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
-    {
-        return Err("use a local PNG filename next to the map".into());
+pub(super) struct Source {
+    pub tmx: Vec<u8>,
+    pub map: ImportedTiledMap,
+    pub png: Vec<u8>,
+}
+
+pub(super) fn source(path: &Path) -> Result<Source> {
+    let tmx = read_file(path, limits().max_manifest_bytes)?;
+    let map = source_map(&tmx)?;
+    let png = read_file(&path.with_file_name(map.image_uri()), MAX_PNG_BYTES)?;
+    Ok(Source { tmx, map, png })
+}
+
+pub(super) fn read_parts(path: &Path) -> Result<(ImportedTiledMap, Vec<u8>)> {
+    if pack::is_pack(path) {
+        pack::read(&read_file(path, MAX_PACK_BYTES)?)
+    } else {
+        let Source { map, png, .. } = source(path)?;
+        Ok((map, png))
     }
-    Ok(name)
 }
 
 impl Map {
-    pub fn load(path: &Path) -> Result<Self> {
-        let limits = TiledImportLimits {
-            max_width: 256,
-            max_height: 256,
-            max_tilesets: 1,
-            max_objects_per_layer: MAX_MARKERS,
-            max_object_layers: 8,
-            ..Default::default()
+    pub fn load(path: &Path, route: Option<Query>) -> Result<Self> {
+        let (map, png) = read_parts(path)?;
+        Self::from_parts(map, &png, route)
+    }
+
+    pub(super) fn from_parts(
+        map: ImportedTiledMap,
+        png: &[u8],
+        query: Option<Query>,
+    ) -> Result<Self> {
+        let terrain = Terrain::new(&map, query.is_some())?;
+        let strips = match query {
+            Some(query) => query.plan(&terrain.nav()?, MAX_MODELS)?,
+            None => Vec::new(),
         };
-        let bytes = read_file(path, limits.max_manifest_bytes)?;
-        let map = TiledMapImporter::new(limits)?
-            .import_map(ImportSource::new("preview.tmx", &bytes))?
-            .asset;
+        let image = decode_atlas(&map, png)?;
+        Self::assemble(map, image, terrain, strips)
+    }
+
+    pub(super) fn assemble(
+        map: ImportedTiledMap,
+        image: DecodedImage,
+        terrain: Terrain,
+        route: Vec<Strip>,
+    ) -> Result<Self> {
         let size = map.grid().map(|n| n as f32);
-        let png = read_file(&path.with_file_name(atlas_name(map.image_uri())?), MAX_PNG)?;
-        let image = decode_bytes(
-            &png,
-            DecodePolicy::default()
-                .with_max_width(4096)
-                .with_max_height(4096)
-                .with_max_encoded_bytes(MAX_PNG)
-                .with_max_pixels(4096 * 4096)
-                .with_max_rgba_bytes(MAX_RGBA),
-        )?;
-        let actual = image.texture().size();
-        if [actual.width(), actual.height()] != map.image_pixel_size() {
-            return Err("atlas dimensions differ from TMX".into());
-        }
         let mut scene = Game2dScene::new(Game2dSceneConfig {
             texture_cache: TextureCacheConfig2d::new(2, MAX_RGBA + 4, MAX_RGBA + 4)?,
-            draw_budget: DrawBudget2d::new(MAX_MARKERS * 2, 256 * 256 * 8, 4096)?,
+            draw_budget: DrawBudget2d::new(MAX_MODELS + 4, 256 * 256 * 8, 4096)?,
             ..Default::default()
         });
         scene.set_view_mask(ViewMask::from_bits(ViewMask::BASE.bits() | MARKERS.bits()));
@@ -123,7 +123,15 @@ impl Map {
         scene.queue_texture(texture, image)?;
         let mut world = World::new();
         let mut models = Assets::<Model>::new();
-        blockout(&map, &mut world, &mut models, &mut textures, &mut scene)?;
+        let white = blockout(
+            &map,
+            terrain,
+            route,
+            &mut world,
+            &mut models,
+            &mut textures,
+            &mut scene,
+        )?;
         let (tiles, _, _) = map
             .bind_texture_with_world_tile_size(texture, [1.0; 2])?
             .into_parts();
@@ -135,12 +143,13 @@ impl Map {
             scene,
             models,
             size,
+            white,
         })
     }
 }
 
-/// Partition solid cells into disjoint rectangles so a long wall costs one box.
-pub(super) fn walls(mut cells: Vec<bool>, width: usize) -> Vec<[usize; 4]> {
+/// Partition occupied cells into disjoint rectangles for walls and floor slabs.
+pub(super) fn rectangles(mut cells: Vec<bool>, width: usize) -> Vec<[usize; 4]> {
     let mut rectangles = Vec::new();
     for start in 0..cells.len() {
         if !cells[start] {
@@ -165,7 +174,7 @@ pub(super) fn walls(mut cells: Vec<bool>, width: usize) -> Vec<[usize; 4]> {
     rectangles
 }
 
-fn material(models: &mut Assets<Model>, rgb: [f32; 3]) -> Result<ModelHandle> {
+pub(super) fn material(models: &mut Assets<Model>, rgb: [f32; 3]) -> Result<ModelHandle> {
     let mut model = Model::cube(0.5)?;
     let [r, g, b] = rgb;
     let index = model.add_material(
@@ -184,30 +193,14 @@ fn block(world: &mut World, model: ModelHandle, center: [f32; 3], size: [f32; 3]
     ));
 }
 
-fn blockout(
-    map: &ImportedTiledMap,
-    world: &mut World,
-    models: &mut Assets<Model>,
-    textures: &mut Assets<Texture>,
-    scene: &mut Game2dScene,
-) -> Result<()> {
-    let [width, depth] = map.grid();
+fn visible_markers(map: &ImportedTiledMap, route: &[Strip]) -> Result<Vec<[f32; 2]>> {
     let [w, d] = map.grid().map(|n| n as f32);
-    let mut solid = map.solid().to_vec();
-    for layer in map
-        .visual_layers()
-        .iter()
-        .filter(|l| l.name().eq_ignore_ascii_case("walls"))
-    {
-        if layer.offset_px() != [0.0; 2] || layer.parallax() != [1.0; 2] {
-            return Err("walls must be aligned with the map grid".into());
-        }
-        for (wall, tile) in solid.iter_mut().zip(layer.cells()) {
-            *wall |= tile.is_some();
-        }
-    }
-    let rectangles = walls(solid, width as usize);
     let [tw, th] = map.tile_pixel_size().map(|n| n as f32);
+    let closed = route
+        .iter()
+        .filter(|s| s.mark == route::Mark::Closed)
+        .map(|s| s.center.map(f32::to_bits))
+        .collect::<std::collections::BTreeSet<_>>();
     let mut markers = Vec::new();
     for layer in map.object_layers().iter().filter(|l| l.visible()) {
         if layer.parallax() != [1.0; 2] {
@@ -217,35 +210,45 @@ fn blockout(
             let [x, y] = object.position_px();
             let [dx, dy] = object.size_px();
             let (x, z) = ((x + dx / 2.0) / tw, (y + dy / 2.0) / th);
-            if (0.0..=w).contains(&x) && (0.0..=d).contains(&z) {
+            if (0.0..=w).contains(&x)
+                && (0.0..=d).contains(&z)
+                && !closed.contains(&[x.floor() + 0.5, z.floor() + 0.5].map(f32::to_bits))
+            {
                 markers.push([x, z]);
             }
         }
     }
-    if markers.len() > MAX_MARKERS
-        || (width + depth) as usize + 2 * rectangles.len() + 3 * markers.len() > MAX_MODELS
-    {
+    Ok(markers)
+}
+
+fn blockout(
+    map: &ImportedTiledMap,
+    terrain: Terrain,
+    route: Vec<Strip>,
+    world: &mut World,
+    models: &mut Assets<Model>,
+    textures: &mut Assets<Texture>,
+    scene: &mut Game2dScene,
+) -> Result<TextureRegion> {
+    let [width, _] = map.grid();
+    let (walls, coverage) = terrain.into_parts();
+    let walls = rectangles(walls, width as usize);
+    let markers = visible_markers(map, &route)?;
+    let used = 2 * walls.len() + 3 * markers.len() + route.len();
+    if markers.len() > MAX_MARKERS || used > MAX_MODELS {
         return Err("the map exceeds the 3D preview budget".into());
     }
+    let parts = floor::geometry(map.grid(), coverage, MAX_MODELS - used)?;
     let base = material(models, [0.055, 0.105, 0.15])?;
     let floor = material(models, [0.135, 0.25, 0.295])?;
     let body = material(models, [0.42, 0.58, 0.60])?;
     let cap = material(models, [0.85, 0.93, 0.91])?;
     let beacon = material(models, [1.0, 0.42, 0.045])?;
-    block(
-        world,
-        base,
-        [w / 2.0, -0.37, d / 2.0],
-        [w + 0.26, 0.5, d + 0.26],
-    );
-    block(world, floor, [w / 2.0, -0.06, d / 2.0], [w, 0.12, d]);
-    for x in 1..width {
-        block(world, base, [x as f32, 0.002, d / 2.0], [0.027, 0.004, d]);
+    for part in parts {
+        let model = if part.surface { floor } else { base };
+        block(world, model, part.center, part.size);
     }
-    for z in 1..depth {
-        block(world, base, [w / 2.0, 0.003, z as f32], [w, 0.004, 0.027]);
-    }
-    for rect in rectangles {
+    for rect in walls {
         let [x, z, sx, sz] = rect.map(|n| n as f32);
         let (x, z) = (x + sx / 2.0, z + sz / 2.0);
         block(world, body, [x, 0.64, z], [sx, 1.28, sz]);
@@ -261,6 +264,43 @@ fn blockout(
     let handle = textures.insert(white.texture().clone());
     let region = TextureRegion::new(handle, size, PixelPoint::default(), size)?;
     scene.queue_texture(handle, white)?;
+    if !route.is_empty() {
+        let mut materials = [None; 5];
+        for strip in route {
+            let [x, z] = strip.center;
+            let [w, d] = strip.size;
+            let (index, elevation, layer, rgb) = match strip.mark {
+                route::Mark::Path => (0, 0.035, 90, [0.015, 0.99, 0.39]),
+                route::Mark::Exit => (1, 0.085, 91, [0.015, 0.5, 1.0]),
+                route::Mark::Arrival => (2, 0.085, 91, [0.58, 0.14, 1.0]),
+                route::Mark::Closed => (3, 0.19, 102, [0.96, 0.025, 0.012]),
+                route::Mark::Stripe => (4, 0.39, 103, [1.0, 0.98, 0.94]),
+            };
+            let model = match materials[index] {
+                Some(model) => model,
+                None => {
+                    let model = material(models, rgb)?;
+                    materials[index] = Some(model);
+                    model
+                }
+            };
+            let tint = [rgb[0], rgb[1], rgb[2], 1.0];
+            let height = if strip.mark == route::Mark::Closed {
+                0.36
+            } else {
+                0.04
+            };
+            block(world, model, [x, elevation, z], [w, height, d]);
+            world.spawn((
+                Sprite2d::new(region)
+                    .with_position(strip.center)
+                    .with_size(strip.size)
+                    .with_layer(layer)
+                    .with_tint(tint),
+                MARKERS,
+            ));
+        }
+    }
     for [x, z] in markers {
         block(world, base, [x, 0.10, z], [0.74, 0.2, 0.74]);
         block(world, beacon, [x, 0.71, z], [0.52, 1.02, 0.52]);
@@ -279,17 +319,43 @@ fn blockout(
             ));
         }
     }
-    Ok(())
+    Ok(region)
+}
+
+#[cfg(test)]
+pub(super) fn full_size_plan(walls: bool) -> Result<Map> {
+    let data = (0..128 * 128)
+        .map(|i| {
+            if walls && (i + i / 128) % 2 == 0 {
+                "2"
+            } else {
+                "0"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let tmx = format!(
+        r#"<map orientation="orthogonal" width="128" height="128" tilewidth="32" tileheight="32">
+      <tileset firstgid="1" name="tiles" tilewidth="32" tileheight="32" tilecount="2" columns="2">
+      <image source="tiles.png" width="64" height="32"/></tileset>
+      <layer name="floor" width="128" height="128"><data encoding="csv">{}</data></layer>
+      <layer name="walls" width="128" height="128"><data encoding="csv">{data}</data></layer>
+      </map>"#,
+        vec!["1"; 128 * 128].join(",")
+    );
+    let png = include_bytes!("../../../../tools/maps/examples/post07.png");
+    let map = source_map(tmx.as_bytes())?;
+    Map::from_parts(map, png, None)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use yuyib::profile_2d::world_file::sibling_name;
 
     #[test]
     fn only_a_sibling_png_can_be_loaded_from_tmx() {
         for name in ["tiles.png", "tiles.v1.PNG", "Палуба 2.png"] {
-            assert_eq!(atlas_name(name).unwrap(), name);
+            assert_eq!(sibling_name(name, &["png"]).unwrap(), name);
         }
         for name in [
             "a.jpg",
@@ -303,7 +369,7 @@ mod tests {
             "COM¹.png",
             "https://example.com/a.png",
         ] {
-            assert!(atlas_name(name).is_err(), "{name}");
+            assert!(sibling_name(name, &["png"]).is_err(), "{name}");
         }
     }
 }

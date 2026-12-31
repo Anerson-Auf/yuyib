@@ -8,12 +8,17 @@ const HELP: &str = r#"Yuyib Maps / mapcheck
   mapcheck new <план.tmx> <ширина> <высота>     Создать чистый план
   mapcheck check [--json] [--strict] [--schema <правила.json>] <файлы.tmx...>
   mapcheck scan <папка> [--json] [--strict] [--schema <правила.json>]
+  mapcheck route [--json] <план.tmx> <начало> <конец>   Имя точки или x,y
+  mapcheck world [--json] <этажи.yworld|.zip>   Проверить переходы и маршрут
+  mapcheck reach [--json] <этажи.yworld|.zip> <этаж> <x,y> [--block <этаж> <x,y>]...
+                                                 Откуда можно дойти до цели
+  mapcheck bundle <этажи.yworld|.zip> <набор.zip> Упаковать проект с картами
   mapcheck assets <каталог.json> [--json]       Проверить описания ресурсов
   mapcheck atlas <плитки.png>                   Проверить набор плиток
   mapcheck tiles <пол.png> <стены.png> <набор.png>
   mapcheck diff [--json] <до.tmx> <после.tmx>   Сравнить две карты
   mapcheck diff --html <отчёт.html> <до.tmx> <после.tmx>
-  mapcheck export <план.tmx> <вид.png|данные.json>
+  mapcheck export <план.tmx> <вид.png|данные.json|сцена.glb|карта.ypack>
   mapcheck pack <план.tmx> <набор.zip>          Собрать карту, атлас, JSON и вид
   mapcheck inspect <набор.zip> [--json]         Сверить пакет перед передачей
 
@@ -175,6 +180,23 @@ fn command(args: &[OsString]) -> Result<u8> {
         ("--version", []) => println!("mapcheck {}", env!("CARGO_PKG_VERSION")),
         ("check", _) => return report::run(params, report::Mode::Check),
         ("scan", _) => return report::run(params, report::Mode::Scan),
+        ("route", [path, from, to]) => return report::route::run(path, from, to, false),
+        ("route", [flag, path, from, to]) if flag == "--json" => {
+            return report::route::run(path, from, to, true);
+        }
+        ("world", [path]) if path != "--json" => return report::world::run(path.as_ref(), false),
+        ("world", [flag, path]) if flag == "--json" => {
+            return report::world::run(path.as_ref(), true);
+        }
+        ("reach", [path, level, cell, extra @ ..]) if path != "--json" => {
+            return report::reach::run(path.as_ref(), level, cell, extra, false);
+        }
+        ("reach", [flag, path, level, cell, extra @ ..]) if flag == "--json" => {
+            return report::reach::run(path.as_ref(), level, cell, extra, true);
+        }
+        ("bundle", [path, out]) => {
+            mapkit::world::WorldDocument::open(path.as_ref())?.export_zip(out.as_ref())?
+        }
         ("assets", [path]) if path != "--json" => return assets(path, false),
         ("assets", [flag, path]) | ("assets", [path, flag]) if flag == "--json" => {
             return assets(path, true);
@@ -211,7 +233,9 @@ fn command(args: &[OsString]) -> Result<u8> {
             {
                 "png" => Output::Png,
                 "json" => Output::Json,
-                _ => return Err("Ожидается расширение .png или .json".into()),
+                "glb" => Output::Glb,
+                "ypack" => Output::YPack,
+                _ => return Err("Ожидается расширение .png, .json, .glb или .ypack".into()),
             };
             read_map(path.as_ref())?.export(mode, out)?
         }

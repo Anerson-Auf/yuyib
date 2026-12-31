@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "levels": [
+    { "id": "Тоннель", "map": "survey.tmx" },
+    { "id": "Верх", "map": "upper.tmx" }
+  ],
+  "portals": [
+    {
+      "from": { "level": "Верх", "cell": [6, 5] },
+      "to": { "level": "Тоннель", "cell": [4, 14] },
+      "two_way": true
+    },
+    {
+      "from": { "level": "Тоннель", "cell": [21, 14] },
+      "to": { "level": "Верх", "cell": [10, 5] }
+    }
+  ],
+  "route": {
+    "start": { "level": "Верх", "cell": [3, 5] },
+    "goal": { "level": "Верх", "cell": [13, 5] }
+  }
+}

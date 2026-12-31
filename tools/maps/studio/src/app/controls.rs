@@ -7,7 +7,19 @@ impl Studio {
             ui.spacing_mut().item_spacing = vec2(4., 0.);
             let (r, _) =
                 ui.allocate_exact_size(vec2(if narrow { 135. } else { 175. }, 36.), Sense::hover());
+            let switch = ui.interact(r, ui.scope_id().with("open-design"), Sense::click());
+            describe(ui, &switch, "Интерфейс и анимация", None);
+            if switch.hovered() {
+                ui.painter().rect_filled(r, 5, HOVER);
+            }
+            if switch
+                .on_hover_text("Интерфейс и анимация   Ctrl+Shift+D")
+                .clicked()
+            {
+                self.open_design(&ctx, None);
+            }
             let p = ui.painter();
+            glyph(p, r.right_center() - vec2(12., 0.), Icon::Chevron, MUTED);
             mark(p, r.left_center() + vec2(16., 0.));
             p.text(
                 r.left_center() + vec2(44., -1.),
@@ -33,7 +45,7 @@ impl Studio {
                 self.request(&ctx, Action::New)
             }
             if button(ui, Icon::Open, "Открыть", 101., false, true)
-                .on_hover_text("Открыть TMX   Ctrl+O")
+                .on_hover_text("Открыть TMX или просмотреть YPACK и YWORLD   Ctrl+O")
                 .clicked()
             {
                 self.choose(&ctx)
@@ -44,10 +56,13 @@ impl Studio {
             {
                 self.save(&ctx, false);
             }
-            if button(ui, Icon::Copy, "Сохранить как", 139., false, true)
-                .on_hover_text("Сохранить в новый TMX   Ctrl+Shift+S")
-                .clicked()
-            {
+            let copy = if narrow {
+                icon_button(ui, Icon::Copy, "Сохранить в новый TMX   Ctrl+Shift+S", true)
+            } else {
+                button(ui, Icon::Copy, "Сохранить как", 139., false, true)
+                    .on_hover_text("Сохранить в новый TMX   Ctrl+Shift+S")
+            };
+            if copy.clicked() {
                 self.save(&ctx, true);
             }
             bar_divider(ui);
@@ -61,7 +76,7 @@ impl Studio {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, Icon::Export, "Экспорт", 110., true, true)
-                    .on_hover_text("PNG, JSON или ZIP   Ctrl+E")
+                    .on_hover_text("PNG, JSON, GLB или ZIP   Ctrl+E")
                     .clicked()
                     && self.valid()
                 {
@@ -79,6 +94,24 @@ impl Studio {
                 };
                 if drafts.clicked() {
                     self.open_drafts(false);
+                }
+                let hint = "Показать текущую карту в 2D и 3D без сохранения   F5";
+                let preview = if ui.available_width() >= 103. {
+                    button(ui, Icon::Play, "2D / 3D", 98., false, true).on_hover_text(hint)
+                } else {
+                    icon_button(ui, Icon::Play, hint, true)
+                };
+                if preview.clicked() {
+                    self.preview_scene(&ctx);
+                }
+                let hint = "Редактировать этажи и переходы   Ctrl+Shift+L";
+                let levels = if ui.available_width() >= 95. {
+                    button(ui, Icon::Stairs, "Этажи", 92., false, true).on_hover_text(hint)
+                } else {
+                    icon_button(ui, Icon::Stairs, hint, true)
+                };
+                if levels.clicked() {
+                    self.open_levels(&ctx, None);
                 }
             });
         });
@@ -223,6 +256,18 @@ impl Studio {
                 );
             } else if let Some((msg, _)) = &self.message {
                 ui.label(RichText::new(short(msg, 56)).font(body(13.)).color(GREEN));
+            } else if self.ed.tool == Tool::Route {
+                let (msg, blocked) = self.ed.route_hint();
+                ui.label(RichText::new(msg).font(body(13.)).color(if blocked {
+                    BAD
+                } else {
+                    GREEN
+                }));
+                ui.label(
+                    RichText::new("Esc сбрасывает путь")
+                        .font(body(13.))
+                        .color(MUTED),
+                );
             } else if self.ed.tool == Tool::Region && self.ed.visible[self.ed.plane.index()] {
                 let tip = if self.ed.region().is_some() {
                     "Ctrl+C копирует, Ctrl+V показывает вставку"
@@ -389,6 +434,23 @@ impl Studio {
             self.popup = Some(Popup::Help);
             return;
         }
+        if ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::F5,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        }) && key(none, Key::F5)
+        {
+            self.preview_scene(ctx);
+            return;
+        }
         if ctx.text_edit_focused() {
             return;
         }
@@ -442,6 +504,7 @@ impl Studio {
             (Key::E, Tool::Erase),
             (Key::H, Tool::Pan),
             (Key::M, Tool::Region),
+            (Key::P, Tool::Route),
         ] {
             if key(none, k) {
                 self.ed.set_tool(t)

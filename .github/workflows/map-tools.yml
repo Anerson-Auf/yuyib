@@ -1,0 +1,198 @@
+name: Map tools
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/maps/**"
+      - "crates/yuyib-tiled/**"
+      - "crates/yuyib-assets/src/**"
+      - "crates/yuyib-profile-2d/src/camera_*.rs"
+      - "crates/yuyib-profile-2d/src/map_camera.rs"
+      - "crates/yuyib-profile-2d/src/level_nav*"
+      - "crates/yuyib-profile-2d/src/level_nav/**"
+      - "crates/yuyib-profile-2d/examples/level_flow.rs"
+      - "crates/yuyib-profile-2d/src/world_*"
+      - "crates/yuyib-profile-2d/src/world_*/**"
+      - "crates/yuyib-profile-2d/Cargo.toml"
+      - "crates/yuyib/Cargo.toml"
+      - "crates/yuyib-authoring-yuyib/**"
+      - "crates/yuyib-gameplay/**"
+      - "crates/yuyib/examples/dialogue_asset.rs"
+      - "crates/yuyib/examples/cooked_world.rs"
+      - "crates/yuyib/src/lib.rs"
+      - "crates/yuyib/src/views.rs"
+      - "crates/yuyib-profile-2d/src/lib.rs"
+      - "crates/yuyib-app/src/lib.rs"
+      - "crates/yuyib-render-3d/src/lib.rs"
+      - "crates/yuyib-render-3d/src/picking.rs"
+      - "crates/yuyib/examples/scene_views.rs"
+      - "crates/yuyib/examples/scene_views/**"
+      - ".github/workflows/map-tools.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "tools/maps/**"
+      - "crates/yuyib-tiled/**"
+      - "crates/yuyib-assets/src/**"
+      - "crates/yuyib-profile-2d/src/camera_*.rs"
+      - "crates/yuyib-profile-2d/src/map_camera.rs"
+      - "crates/yuyib-profile-2d/src/level_nav*"
+      - "crates/yuyib-profile-2d/src/level_nav/**"
+      - "crates/yuyib-profile-2d/examples/level_flow.rs"
+      - "crates/yuyib-profile-2d/src/world_*"
+      - "crates/yuyib-profile-2d/src/world_*/**"
+      - "crates/yuyib-profile-2d/Cargo.toml"
+      - "crates/yuyib/Cargo.toml"
+      - "crates/yuyib-authoring-yuyib/**"
+      - "crates/yuyib-gameplay/**"
+      - "crates/yuyib/examples/dialogue_asset.rs"
+      - "crates/yuyib/examples/cooked_world.rs"
+      - "crates/yuyib/src/lib.rs"
+      - "crates/yuyib/src/views.rs"
+      - "crates/yuyib-profile-2d/src/lib.rs"
+      - "crates/yuyib-app/src/lib.rs"
+      - "crates/yuyib-render-3d/src/lib.rs"
+      - "crates/yuyib-render-3d/src/picking.rs"
+      - "crates/yuyib/examples/scene_views.rs"
+      - "crates/yuyib/examples/scene_views/**"
+      - ".github/workflows/map-tools.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  maps:
+    name: Maps, layouts and GLB on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_TEST_THREADS: "2"
+    defaults:
+      run:
+        working-directory: tools/maps
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.101.0"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "tools/maps -> target"
+          shared-key: map-tools-windows
+      - name: Check formatting
+        run: cargo fmt -p yuyib-map-studio -p yuyib-ui-layout -p yuyib-map-tools --check
+      - name: Run map, layout, sprite and profile tests
+        run: cargo test --workspace --locked
+      - name: Lint the tools and examples
+        run: cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
+      - name: Validate both floors
+        shell: pwsh
+        run: |
+          foreach ($map in 'survey.tmx', 'upper.tmx') {
+            cargo run --locked -p yuyib-map-tools --bin mapcheck -- check --strict --schema examples/survey.schema.json (Join-Path examples $map)
+            if ($LASTEXITCODE) { throw "Invalid floor $map" }
+          }
+      - name: Validate an isolated world bundle
+        shell: pwsh
+        run: |
+          $check = @('run', '--quiet', '--locked', '-p', 'yuyib-map-tools', '--bin', 'mapcheck', '--')
+          $world = 'examples/levels.yworld'
+          $before = cargo @check world --json $world | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$before.ready -or $before.steps -ne 35 -or $before.visits.Count -ne 3 -or $before.portals -ne 2) {
+            throw 'Unexpected route in the source world'
+          }
+          $bundle = Join-Path $env:RUNNER_TEMP 'two-floors.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'two-floors'
+          cargo @check bundle $world $bundle
+          if ($LASTEXITCODE) { throw 'World export failed' }
+          $direct = cargo @check world --json $bundle | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$direct.ready -or $direct.steps -ne $before.steps -or
+              ($before.visits | ConvertTo-Json -Compress -Depth 6) -cne ($direct.visits | ConvertTo-Json -Compress -Depth 6)) {
+            throw 'Route changed inside ZIP'
+          }
+          $reach = cargo @check reach --json $bundle 'Верх' '13,5' | ConvertFrom-Json
+          if ($LASTEXITCODE -or $reach.status -cne 'complete' -or $reach.walkable -ne 430 -or
+              $reach.reachable -ne 430 -or $reach.levels[1].max_steps -ne 41) {
+            throw 'Unexpected reverse distance field in ZIP'
+          }
+          $detour = cargo @check reach --json $bundle 'Верх' '13,5' --block 'Верх' '4,5' | ConvertFrom-Json
+          if ($LASTEXITCODE -or $detour.status -cne 'complete' -or $detour.walkable -ne 429 -or
+              $detour.reachable -ne 429 -or $detour.blocked.Count -ne 1 -or
+              $detour.blocked[0].level -cne 'Верх' -or ($detour.blocked[0].cell -join ',') -ne '4,5') {
+            throw 'Temporary closure did not preserve the detour'
+          }
+          if (Test-Path -LiteralPath $dest) { throw 'Unexpected extracted directory' }
+          Expand-Archive -LiteralPath $bundle -DestinationPath $dest
+          $files = (Get-ChildItem -LiteralPath $dest -Recurse -File | Sort-Object Name).Name
+          if (($files -join ',') -ne 'level-1.ypack,level-2.ypack,world.yworld') {
+            throw 'Unexpected bundle contents'
+          }
+          $after = cargo @check world --json (Join-Path $dest 'world.yworld') | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$after.ready -or $after.steps -ne $before.steps -or
+              ($before.visits | ConvertTo-Json -Compress -Depth 6) -cne ($after.visits | ConvertTo-Json -Compress -Depth 6)) {
+            throw 'Route changed after extracting the archive'
+          }
+      - name: Load the ZIP without source map importers
+        working-directory: .
+        env:
+          CARGO_TARGET_DIR: tools/maps/target
+        shell: pwsh
+        run: |
+          $base = @('--locked', '-p', 'yuyib', '--no-default-features')
+          foreach ($mode in 'two-d-runtime', 'cooked-world', 'two-d', 'world-bundle') {
+            $graph = cargo tree @base --features $mode -e normal,build,features -i yuyib-tiled --prefix none
+            if ($LASTEXITCODE -or !($graph -match '^yuyib-tiled v')) { throw "Missing map reader in $mode" }
+            $source = @($graph -match 'yuyib-tiled feature "source-import"').Count -ne 0
+            if ($source -ne ($mode -in 'two-d', 'world-bundle')) { throw "Unexpected source importers in $mode" }
+          }
+          $bundle = Join-Path $env:RUNNER_TEMP 'two-floors.zip'
+          $summary = cargo run @base --quiet --features cooked-world --example cooked_world -- $bundle
+          if ($LASTEXITCODE -or $summary -cne 'levels=2 steps=Some(35) transfers=2') {
+            throw 'Unexpected trip in the cooked 2D scene'
+          }
+          cargo check @base --features game,cooked-world,character-2d --lib
+          if ($LASTEXITCODE) { throw 'The cooked game profile did not build' }
+      - name: Load the layout and advance the sprite animation
+        run: cargo run --locked -p yuyib-map-studio --example load_design -- examples/panel.yui examples/rotor.ysprite
+      - name: Check the paired 2D and 3D views without a GPU
+        working-directory: .
+        run: cargo test --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views --target-dir tools/maps/target
+      - name: Check dialogue imports and Native UI actions
+        working-directory: .
+        env:
+          CARGO_TARGET_DIR: tools/maps/target
+        shell: pwsh
+        run: |
+          cargo test --locked -p yuyib-gameplay -p yuyib-authoring-yuyib --features yuyib-gameplay/dialogue-json
+          if ($LASTEXITCODE) { throw 'Dialogue or registry tests failed' }
+          $example = @('--locked', '-p', 'yuyib', '--no-default-features', '--features', 'dialogue-json,ui', '--example', 'dialogue_asset')
+          cargo test @example
+          if ($LASTEXITCODE) { throw 'Dialogue overlay tests failed' }
+          cargo run @example -- crates/yuyib-gameplay/examples/panel.ydialogue test result '@'
+          if ($LASTEXITCODE) { throw 'Dialogue interaction failed' }
+      - name: Check cameras and inter-floor paths
+        working-directory: .
+        run: cargo test --locked -p yuyib-profile-2d --features world-bundle --lib --example level_flow --target-dir tools/maps/target
+      - name: Check transformed normals and 3D picking
+        working-directory: .
+        run: 'cargo test --locked -p yuyib-render-3d --lib --target-dir tools/maps/target -- normal_matrix_ picking::'
+      - name: Compare standalone atlas packs
+        working-directory: .
+        shell: pwsh
+        run: |
+          $plan = 'tools/maps/examples/survey.tmx'
+          $cli = Join-Path $env:RUNNER_TEMP 'mapcheck.ypack'
+          $view = Join-Path $env:RUNNER_TEMP 'scene.ypack'
+          cargo run --manifest-path tools/maps/Cargo.toml --locked -p yuyib-map-tools --bin mapcheck -- export $plan $cli
+          if ($LASTEXITCODE) { throw 'mapcheck export failed' }
+          cargo run --locked -p yuyib --no-default-features --features game,two-d,three-d --example scene_views --target-dir tools/maps/target -- $plan --pack $view
+          if ($LASTEXITCODE) { throw 'scene export failed' }
+          if ((Get-FileHash $cli).Hash -ne (Get-FileHash $view).Hash) {
+            throw 'The map tools and the scene viewer produced different atlas packs'
+          }

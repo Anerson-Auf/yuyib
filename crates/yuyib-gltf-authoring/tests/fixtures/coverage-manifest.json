@@ -65,6 +65,22 @@
       "target_milestone": "typed-adapter-and-coverage-gate"
     },
     {
+      "id": "yuyib.dialogue-json",
+      "title": "Dialogue JSON",
+      "surfaces": [
+        "code_only"
+      ],
+      "owner": "yuyib.gameplay",
+      "documentation": "docs/site/src/guides/dialogue-assets.md",
+      "source": {
+        "file": "crates/yuyib-gameplay/src/dialogue/json.rs",
+        "line": null,
+        "column": null
+      },
+      "unavailable_reason": null,
+      "target_milestone": null
+    },
+    {
       "id": "yuyib.directional-light3d",
       "title": "DirectionalLight3d",
       "surfaces": [

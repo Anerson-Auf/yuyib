@@ -540,7 +540,7 @@ mod tests {
             book.progress(&id).expect("state").status(),
             QuestStatus::Completed
         );
-        assert!(book.apply_signal(&generator).is_empty());
+        assert_eq!(book.apply_signal(&generator), Vec::<QuestTransition>::new());
     }
 
     #[test]

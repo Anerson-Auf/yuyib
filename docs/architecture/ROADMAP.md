@@ -1,6 +1,7 @@
 # Roadmap Yuyib до Engine MVP
 
-Актуально на 2026-08-02. Этот файл измеряет готовность продукта. ADR рядом
+Проверки 2D, 3D и инструментов обновлены 2026-12-30. Остальные разделы
+сохраняют оценку от 2026-08-02. Этот файл измеряет готовность продукта. ADR рядом
 описывают принятые решения, но наличие ADR или отдельного типа Rust не означает,
 что пользовательский milestone завершён.
 
@@ -19,21 +20,25 @@
 
 ## Текущее состояние
 
+Для изменений из отдельных PR указаны ссылки и примеры проверок.
+Пока PR открыт, соответствующий пример доступен в его ветке. Общий
+сценарий ниже проверяется после объединения этих веток в локальной сборке.
+
 | Область | Состояние | Главный остаток |
 |---|---|---|
 | Windows application | partial | multi-window, device-loss recovery, production diagnostics |
-| Game/ECS lifecycle | foundation + M5.1 profiles | Deep 2D HL started (`PlayableLoop2d`); save/load |
-| Tasks/assets/importers | strong foundation | hot reload UI, eviction, shipping without importers |
-| 2D | partial + Deep 2D A–G + M7 Tiled/LDtk | Loop/platformer/HUD/animator + Tiled JSON/TMX + bounded LDtk + `LocationStack2d` + `TileMapComposer2d` |
-| 3D/glTF/animation | strong partial | compatibility tail, material overrides, animation authoring |
-| 3D rendering | usable MVP | validated CSM, TAA/GTAO, GPU instancing, timestamps |
+| Game/ECS lifecycle | `PlayableLoop2d`, `ViewLayers<World>`, выборочные снимки уровней [2D](https://github.com/Anerson-Auf/yuyib/pull/16) и объектов [3D](https://github.com/Anerson-Auf/yuyib/pull/19) | Сохранение всего сеанса с состоянием симуляции |
+| Tasks/assets/importers | [Пакеты карт и атласов](https://github.com/Anerson-Auf/yuyib/pull/15), [загрузка моделей по камерам и зонам](https://github.com/Anerson-Auf/yuyib/pull/19) | Горячая перезагрузка в редакторе и поставка всех форматов без исходных импортёров |
+| 2D | Редактирование уровней, свет и тени, потоковая загрузка Tiled и LDtk, повторное использование индексов этажей и пересчёт маршрутов | Проверка времени кадра на целевых картах с массовыми правками |
+| 3D/glTF/animation | Загрузка готовых частей статической сцены без GLB, отчёт импорта из кэша, тени от текущей позы | Совместимость материалов и редактирование анимации |
+| 3D rendering | [Сравнение с эталоном и метки времени GPU](https://github.com/Anerson-Auf/yuyib/pull/18), [инстансинг и два каскада](https://github.com/Anerson-Auf/yuyib/pull/19) | Исходная уличная сцена, бюджет 1080p, TAA и GTAO |
 | Shader API | not as planned | high-level effects/material templates |
-| Physics | usable MVP (Rapier 3D/2D + platformer controller) | editor physics UI, tile broadphase cache |
-| Navigation | early partial | agent navmesh, smoothing, dynamic obstacles |
-| Gameplay | partial | persistence, UI composition, authority/replication |
-| Native UI | early partial | ScrollView thumb drag + image extract; IME/a11y/inertia open |
+| Physics | [Кэш тайлов и запросы фигур 2D](https://github.com/Anerson-Auf/yuyib/pull/16), [наклонные опоры и обмен импульсами в Rapier 3D](https://github.com/Anerson-Auf/yuyib/pull/19) | Настройка параметров физики в редакторе |
+| Navigation | [Общая цель для нескольких этажей](../site/src/guides/levels-2d.md#один-выход-для-многих-объектов), [проверка зазора для круга](https://github.com/Anerson-Auf/yuyib/pull/16) | Навигация по произвольным поверхностям |
+| Gameplay | Интерактивные объекты, задания, [ветвление из JSON](../site/src/guides/dialogue-assets.md) | Сохранение активного сеанса, проверка действий на сервере |
+| Native UI | Компоненты, [виртуализация по ключу](https://github.com/Anerson-Auf/yuyib/pull/18), [текст, UI Automation и буфер обмена](https://github.com/Anerson-Auf/yuyib/pull/17) | Полный проход с диктором и системной IME |
 | WebView | partial | facade decision, focus/accessibility/composition |
-| Audio | partial | spatial audio, buses, streaming and device policy |
+| Audio | [Источники, слушатель и шины в памяти](https://github.com/Anerson-Auf/yuyib/pull/18) | Потоковое воспроизведение и смена физического устройства |
 | Networking | early partial | TLS/auth, replication, prediction and observability |
 | Source 1 | early partial | BSP/VPK/lightmaps/displacements/props/material integration |
 | Source 2 | missing/research | format/version/legal matrix and importer plugin |
@@ -41,6 +46,58 @@
 | Documentation/release | partial | book freshness, golden tests, stable policy; Actions foundation CI landed |
 
 ## Критический путь
+
+### Проверяемый путь между 2D и 3D
+
+1. [Создать карту](../site/src/guides/map-studio.md), нарисовать стену и
+   оставить проём. F5 передаёт несохранённый снимок отдельному процессу.
+   [Два вида](../site/src/guides/scene-views.md) показывают один план через
+   `Application::view_layers` или `Game::view_layers`.
+2. Экспортировать GLB через Ctrl+E или `mapcheck`. Пример
+   [load_blockout](../../tools/maps/studio/examples/load_blockout.rs)
+   проверяет импорт через `Game3dProfile`, высоту статических коллайдеров
+   по клеткам и освещение прохода двумя каскадами теней в 1920 × 1080.
+   Набор сцен и таймеры для M2 проверяются в [PR №18](https://github.com/Anerson-Auf/yuyib/pull/18).
+   Бюджет времени кадра на целевой видеокарте требует согласования.
+3. [Собрать панель и клип](../../tools/maps/studio/docs/DESIGN.md).
+   Пример `load_design` меняет ширину панели, проверяет фокус и выбирает
+   кадр анимации через API движка. Привязка событий к действиям остаётся
+   в приложении. Границы форматов собраны в [матрице](../site/src/reference/subsystems.md).
+
+4. Для передачи без исходников собрать `mapcheck export plan.tmx plan.ypack`.
+   [Просмотрщик](../site/src/guides/scene-views.md#передать-карту-одним-файлом)
+   открывает пакет без соседних файлов. F5 использует тот же формат.
+   Путь задаётся заново по двум клеткам и виден в обеих камерах.
+5. [Открыть два этажа](../site/src/guides/scene-views.md#маршрут-между-этажами)
+   из `tools/maps/examples/levels.yworld`. Короткий путь между комнатами
+   проходит через тоннель за 35 шагов. В обеих камерах маршрут обрывается
+   у стены. Нажатие Enter следует выбранной связи. Поиск по сеткам без
+   окна показан в [level_route](../../crates/yuyib-profile-2d/examples/level_route.rs).
+6. [Изменить связи](../site/src/guides/map-studio.md#связать-этажи) через
+   Ctrl+Shift+L. После удаления второго выхода обход пропадает. Отменить
+   удаление и собрать ZIP. Проверить исходный проект, сам архив и проект
+   после распаковки. Во всех трёх случаях `mapcheck world --json` должен
+   вернуть 35 шагов и те же три участка пути. С возможностью `world-bundle`
+   [обе камеры](../site/src/guides/scene-views.md#открыть-zip-без-распаковки)
+   принимают ZIP напрямую.
+7. Проверить направление перехода через [mapcheck reach](../site/src/guides/map-studio.md#проверить-доступность-цели).
+   При цели слева на верхнем этаже правая комната изолирована.
+   Пример `level_flow` запрашивает следующий шаг для 1 024 объектов
+   на четырёх этажах и сверяет выбранные пути с `find_path`.
+   В режиме R выбрать цель `13,5` на этаже «Верх». С Shift закрыть клетку
+   `4,5` и нажать F5. [В обеих камерах](../site/src/guides/scene-views.md#временные-препятствия)
+   обход занимает 37 шагов вместо 35. Открыть клетку и закрыть выход
+   `21,14` на этаже «Тоннель». Из 429 открытых клеток
+   до цели можно дойти только из 53. Esc снимает временные препятствия. При повторном
+   открытии проекта исходные связи и путь должны сохраниться.
+8. Открыть тот же ZIP через [cooked_world](../site/src/guides/levels-2d.md#запуск-2d-сцены-из-zip)
+   с `--no-default-features --features cooked-world`. Флаг `--gpu` после имени
+   архива проверяет смену этажей без повторной загрузки текстур.
+
+В [Windows CI](../../.github/workflows/map-tools.yml) отдельно проверяется
+workspace `tools/maps`. Проверки окна просмотра, рендера интерфейса и теней
+требуют локального GPU. Этот путь покрывает только работу с картой, панелью
+и клипами. Критерии готовности основного Editor остаются ниже.
 
 ### E1 — Первый полезный Editor vertical slice
 
@@ -124,8 +181,9 @@ Known material gap (deferred, не блокирует закрытие M1): `sci
 
 ### M2 — Standard rendering baseline
 
-**Status: usable MVP** по пунктам ниже. Полный DoD (visual regression, 1080p
-budget) ещё открыт.
+Базовая отрисовка работает. В отдельных ветках есть эталонные сцены,
+попиксельные сравнения и измерение времени на GPU. Для закрытия M2
+осталось согласовать конфигурацию Windows и бюджет кадра в 1080p.
 
 Порядок реализации:
 
@@ -142,35 +200,46 @@ budget) ещё открыт.
    outdoor probe + skybox (`Game3dScene::with_environment`, `skybox_smoke`);
    `for_tests/outdoor_probe.hdr` via `street_city::load_outdoor_equirect`.
    Открыто: authored high-res probe capture;
-3. directional shadow maps — **usable MVP** (street = 1 cascade): depth-only
-   pass, ortho map, factor/textured PBR 3×3 PCF, texel-stable focus, MASK
-   cutouts (`directional_shadow_smoke`, `pbr_alpha_mask_smoke`). 2-cascade API
-   есть, для playable parked после nested-ortho regressions. Открыто:
-   validated CSM, skinned casters;
-4. alpha mask и transparency policy — **usable MVP:** PBR MASK (factor +
-   textured) + shadow cutout (`pbr_alpha_mask_smoke`). Открыто: factor-only
-   Blend, unlit MASK, A2C;
-5. bloom для emissive — **usable MVP:** HDR bright-pass + 4-level
-   downsample/upsample before ACES (`BloomConfig`,
-   `ColorPostProcess::with_bloom`; street / `yuyib-play` —
-   `BloomConfig::street_city()`). Открыто: dirty-lens, dirt mask, adaptive
-   threshold, Offscreen HDR smoke;
-6. FXAA/TAA — **usable MVP (FXAA):** LDR FXAA after ACES (`FxaaConfig` /
-   `ColorPostProcess::with_fxaa`; playable / `yuyib-play` —
-   `FxaaConfig::street_city()`). Открыто: TAA, SMAA;
-7. SSAO/GTAO и color grading LUT — **usable MVP (SSAO + parametric grade):**
-   half-res depth-only SSAO (`Game3dScene::with_ssao`); `ColorGradeConfig`
-   after ACES (`ColorPostProcess::with_color_grade`). Открыто: GTAO, bilateral
-   blur, cooked 3D LUT;
-8. instancing, GPU timings и allocation/draw diagnostics — **usable MVP
-   (diagnostics + textured PBR UBO ring):** `SceneDrawStats` /
-   `Game3dSceneStats::summary_line`; 8-slot UBO ring for textured PBR;
-   `YUYIB_RENDER_GRAPH_TIMINGS`. Открыто: true GPU mesh instancing, timestamp
-   queries, broader UBO rings.
+3. Направленные тени. В основной уличной сцене включён один каскад.
+   В [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19) примеры
+   `shadow_cascades` и `skinned_shadows` проверяют два каскада, движение
+   камеры через границу каскадов, тени за пределами кадра и скелетные
+   меши в текущей позе. Проверка исходной улицы на целевом GPU остаётся.
+4. Материалы. В том же PR тесты `unlit_mask` и `pbr_blend` проверяют
+   отсечение по альфа-каналу и порядок полупрозрачных поверхностей.
+   Для PBR с тенями есть `pbr_alpha_mask_smoke`. Открыт A2C.
+5. Свечение. `BloomConfig` управляет четырьмя уровнями размытия до ACES.
+   В [PR №18](https://github.com/Anerson-Auf/yuyib/pull/18) пример
+   `hdr_bloom` проверяет границу соседних камер. Остаются маска объектива
+   и адаптивный порог.
+6. Сглаживание. `ColorPostProcess::with_fxaa` применяется после ACES.
+   Пример `fxaa_views` проверяет соседние виды 2D и 3D. Открыты TAA и SMAA.
+7. Затенение и цвет. Для `Game3dScene::with_ssao` в PR №18 проверены
+   двусторонняя фильтрация и повторное использование области кадра при
+   переходе к 2D. `color_lut` проверяет выборку из трёхмерной текстуры.
+   Остаются GTAO и подготовка таблицы при сборке ресурсов.
+8. Пакетная отрисовка и измерения. В PR №19 совместимые экземпляры
+   Lambert и PBR используют общие команды, включая проход теней.
+   В `mesh_instancing` для 513 видимых кубов нужны две команды.
+   При исчерпании страниц остаётся одиночная отрисовка. Для сравнения
+   используются `SceneDrawStats` и `Game3dSceneStats::summary_line`.
+   В PR №18 `gpu_timings` измеряет время на адаптере с поддержкой запросов
+   временных меток. Расширение кольцевых буферов остаётся открытым.
 
 Definition of Done: outdoor, indoor PBR и transparent/emissive reference scenes,
 visual regression, resize/resource lifecycle tests и согласованный 1080p budget
 на reference Windows GPU.
+
+#### Проверки рендера в отдельных ветках
+
+| Направление | Проверка | Граница |
+| --- | --- | --- |
+| [2D и текстуры](https://github.com/Anerson-Auf/yuyib/pull/16) | `visual_regression_2d`, `tile_array_2d`, `sprite_array_2d` | Свет после изменения размера, выбор слоя и уровня детализации, объединение тайлов и спрайтов |
+| [Сцены и таймеры](https://github.com/Anerson-Auf/yuyib/pull/18) | `render_reference_3d`, `gpu_timings`, `ssao_bilateral`, `color_lut`, `hdr_bloom`, `fxaa_views` | Улица, интерьер, стекло, изоляция камер, переход из 3D в 2D с SSAO, свечение и сглаживание на DX12 и Vulkan |
+| [Геометрия и тени](https://github.com/Anerson-Auf/yuyib/pull/19) | `mesh_instancing`, `pbr_instancing`, `skinned_shadows`, `shadow_cascades` | Сравнение с одиночными вызовами, анимированные меши, движение камеры между каскадами на тестовой улице |
+
+Эти проверки дополняют M2. Для приёмки нужны повторяемые замеры на выбранной
+конфигурации и согласованные пороги.
 
 ### M3 — Cooked asset pipeline
 
@@ -187,15 +256,42 @@ Evidence:
 - `GltfSceneLoadConfig::with_cook_cache`; street-city / playable —
   `for_tests/.yuyib_cook`;
 - `asset_cook_cache_smoke`, `yuyib-gltf` cook tests (incl. external buffer miss).
+- [Подготовленные карты](../../crates/yuyib-tiled/src/cook/README.md).
+  `cooked_map` и `ldtk_world` разделяют сборку и загрузку на два процесса.
+  Для карты Tiled с одним атласом `cook_atlas_pack` и `decode_atlas_pack`
+  связывают YMAP и PNG в одном YPACK. Для нескольких атласов в
+  [PR №15](https://github.com/Anerson-Auf/yuyib/pull/15) есть
+  `pack_maps --atlases` и `load_maps --atlases`. Читатель возвращает
+  отдельные изображения и соответствие тайлсетов дескрипторам.
+- `WorldScene2d::from_bundle` загружает отдельный набор одноатласных карт
+  в один `Game2dProfile`. Для одинаковых размеров и пикселей достаточно одной
+  текстуры. Первая загрузка обслуживает этаж начала маршрута.
 
 **Deferred to v2.0 / post-core (не блокирует M4–M5):**
 
 - full reverse dependency graph + editor hot-reload UI / file watchers;
-- shipping build without source importers (cooked-only feature);
-- persist `ImportReport` in cook blob (`gltf::mesh::Mode` serde);
-- cook-time oversized primitive split + camera/zone residency budgets;
-- validated CSM, TAA/SMAA, GTAO, cooked 3D LUT, true GPU mesh instancing,
-  GPU timestamp queries, broader UBO rings;
+- Сборка без импортёров исходников для всех форматов. Для карт 2D уже есть
+  `two-d-runtime` и `cooked-world`. В графе зависимостей этого варианта
+  отсутствует `yuyib-tiled/source-import`. Отдельная проверка в Windows CI
+  сверяет путь через два перехода с результатом `mapcheck`.
+- В [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19) примеры
+  `cook_report write` и `cook_report read` восстанавливают отчёт импорта
+  в другом процессе. При загрузке GLB через `with_static_mesh_split`
+  разбиение выполняется и при попадании в кэш. Чтобы выполнить его заранее,
+  запустите пример `streamed_split` из `yuyib-profile-3d` с аргументами
+  `--write scenes`. В новой папке появятся два файла Y3SP. Перенесите их
+  в пустую папку `staged` и запустите тот же пример с `--read staged`.
+  Для Lambert и PBR он проверит шесть частей, границы сцены и 512 пар
+  лучевых запросов. Запуск без аргументов сравнивает кадры с исходным GLB.
+- В том же PR `snapshot_residency --pressure` распределяет
+  загрузку между двумя камерами при трёх местах в кэше и одном примитиве
+  за кадр. За 32 перехода выполнены 24 отмены и 8 выгрузок. Для каждого режима
+  33 контрольных изображения совпали с прямой отрисовкой для Lambert
+  и PBR на Vulkan и DX12. Отдельно запустите `--zones` для смены зон
+  и `--bench` для замеров. Выбор бюджета и включение вытеснения
+  остаются за приложением.
+- TAA/SMAA, GTAO, сборка 3D LUT для поставки и расширение кольцевых буферов.
+  Инстансинг и запросы временных меток GPU проверяются в PR №18 и №19.
 - Editor post-process knob persistence / HUD diagnostics polish.
 
 Definition of Done (core): неизменённый GLB повторно не парсится (**done**);
@@ -204,13 +300,12 @@ Definition of Done (core): неизменённый GLB повторно не п
 
 ### M4 — Physics facade над mature backend
 
-**M4.1–M4.13 usable MVP slice:** Rapier 3D facade + playable side-by-side overlay
-(`DynamicsOverlay3d` in `yuyib-profile-3d`, feature `rapier` / `physics-rapier`):
-local solid **map trimesh**, props, kinematic character sphere, soft two-way
-reaction, **configurable walkable slope**, and **kinematic moving platforms** on
-the mesh character path
-(`CharacterController3d::step_on_triangle_mesh_with_platform` + carry). Character
-locomotion still uses `TriangleMesh3d` queries — no motor rewrite onto Rapier.
+В базовом варианте M4.1–M4.13 `DynamicsOverlay3d` объединяет статическую
+сетку, динамические тела и кинематического персонажа.
+`CharacterController3d::step_on_triangle_mesh_with_platform` учитывает
+уклон и перенос движущейся опорой. Запросы к `TriangleMesh3d` остаются
+доступны независимо от контроллера Rapier.
+
 **M4.13:** Rapier 2D facade (`RapierDynamicsWorld2d`, feature `physics-rapier2d`)
 mirrors early 3D surface — fixed/dynamic box/ball/capsule, kinematic platforms,
 triggers, collision groups, CCD, contacts, joints, `DynamicsFixedStepper2d`,
@@ -221,8 +316,7 @@ platformer + top-down configs; smoke `physics_rapier2d_smoke`.
 joints и determinism должны прийти через заменяемый mature backend adapter
 (**Rapier #1**; Avian #2 later).
 
-**Still open (M4 DoD remainder / v2.0):** editor physics UI; replacing 3D character
-mesh queries with backend mesh queries.
+Для настройки физики в основном Editor ещё нужен интерфейс.
 
 **3D examples (done):** `physics_3d_showcase` (high-level mesh character + Rapier
 facade tour) and `physics_3d_lowlevel` (custom `step_with_collision`, direct mesh
@@ -233,8 +327,47 @@ queries, collision groups / contacts).
 (`PlatformerController2d`: gravity/jump/coyote/buffer, walls, one-way platforms via
 Rapier KCC — separate from top-down `KinematicSpriteController2d`).
 
-**v2.0 polish (do not block):** editor physics UI, replacing character mesh
-queries with backend mesh queries.
+В [PR №16](https://github.com/Anerson-Auf/yuyib/pull/16) пример `convex_tiles_2d`
+проверяет выпуклые препятствия, датчик и точный луч на наклонной поверхности.
+Для этого примера включите `rapier2d` в пакете `yuyib-physics`.
+В том же PR `shape_cast_2d` проверяет прохождение круга и капсулы через
+проём, его расширение, отмену и повтор. В `circle_nav_2d` малый круг идёт
+прямо, большой обходит стену. Проверка радиуса оперирует клетками сетки,
+для сопоставления с физическим кругом нужны квадратные клетки.
+
+Для повторных переходов между этажами задайте размер кэша в чанках через
+`TileQueryCache2d::retaining`. Обновите индекс методом `sync_active`, затем
+вызовите `TileRapier2d::sync_indexed`. Если сетки совпадают и оба индекса
+доступны, Rapier заменит только чанки с изменившейся маской. Устаревший
+индекс и превышение лимита изменений оставляют прежние стены на месте.
+Проверка из корня проекта
+
+```sh
+cargo test -p yuyib-game-2d --features rapier2d --lib rapier_tiles
+```
+
+В [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19) включите `rapier`
+в `yuyib-profile-3d` для управления через `RapierCharacter3d`. Контроллер
+выполняет запросы к активному миру в `FixedUpdate`. Проверены уклоны,
+ступени, потолок и перенос при одновременном смещении и вращении платформы
+вокруг Y. За один тик поворачивайте опору меньше чем на пол-оборота.
+Чтобы задать наклон, передайте центр и единичный кватернион в
+`set_next_kinematic_transform` до шага мира. Капсула остаётся вертикальной.
+Если уклон превысил допустимый, персонаж теряет опору. При блокировке
+дуги или исчерпании лимита запросов позиция и опора сохраняются.
+
+Для обмена импульсами с динамическими телами вызовите
+`RapierCharacter3d::step_with_impulses` с изменяемым миром и настройками
+`RapierImpulseConfig3d`. Обычный `step` пропускает динамические тела.
+Пример ниже измеряет перемещение 256 капсул на вращающейся опоре
+без наклона и с наклоном до 0,55 рад. Отдельная серия проверяет передачу
+импульса в 256 парах из капсулы и куба. Каждая серия длится 60 тиков.
+
+```sh
+cargo run --release -p yuyib --no-default-features --features three-d,physics-rapier --example physics_3d_lowlevel -- --query-bench
+```
+
+На рёбрах и ступенях траектории контроллеров могут различаться.
 
 Definition of Done: static/kinematic/dynamic bodies, box/sphere/capsule/convex,
 triggers/contacts, filters, CCD, joints, moving platforms и slope-aware character
@@ -269,13 +402,31 @@ policy is stable (`cyberpunk_city_playable` uses `Game3dProfile` +
 Deep 2D A/B/C/D (`PlayableLoop2d` / `PlatformerPlayable2d` / pause HUD /
 `SpriteAnimator2d`) + M7 Tiled objects / locations / composer (`yuyib-tiled`
 object layers, `LocationStack2d`, `TileMapComposer2d`).
-Audio/interaction remain opt-in adapters.
+[TopDownPlayable2d](https://github.com/Anerson-Auf/yuyib/pull/16) связывает
+Rapier, управление сверху, камеру и ECS в фиксированном такте 60 Гц.
+Пример `top_down_profile_2d` при `character-2d` сравнивает движение круга
+и капсулы при разной частоте отрисовки. `TopDownPlayable2d::relocate`
+проверяет место прибытия с учётом подвижных тел. При занятом выходе
+персонаж остаётся на исходном этаже. Аудио и взаимодействия остаются
+отдельными адаптерами.
+
+Для восстановления мира после перезапуска есть две независимые проверки.
+
+- В [PR №16](https://github.com/Anerson-Auf/yuyib/pull/16)
+  `TileLevels2d::with_saves` хранит активный этаж, видимость и отличия
+  от исходных карт. Запустите `save_levels_2d write` и `save_levels_2d read`
+  с одним путём к новому файлу YTLV. Порядок регистрации этажей можно менять.
+- В [PR №19](https://github.com/Anerson-Auf/yuyib/pull/19) пример
+  `scene_state` восстанавливает в новом мире иерархию, трансформации, маски,
+  флаги и видимость выбранных объектов по GUID. Лимит `SceneState3d`
+  составляет 65 536 объектов и 16 МиБ на снимок. Файлами, ресурсами
+  и состоянием симуляции управляет приложение.
 
 ## Ближайший порядок работ
 
-1. **Current (узкий M6)** — ScrollView glyph clip + vertical thumb (**done**);
-   images/icons extract (**done**); scrollbar thumb drag + track jump
-   (**done**, no inertia). Open: GPU textured UI pass, IME, a11y.
+1. M6. Проверить ввод и перемещение фокуса в окне Windows, в том числе
+   с системной IME и экранным диктором. Для длинного списка проверить
+   сохранение фокуса и позиции после изменения размеров.
 2. **High-Level composition (M5.2)** — engine-owned playable loop, не helpers в
    `examples/support`:
    - `AnimatedCharacter3d` / `AnimatedCharacterLoad3d` (**done**, smoke
@@ -303,42 +454,60 @@ Audio/interaction remain opt-in adapters.
    - E. Tiled JSON/TMX + LDtk → `TileMap2d` (**done**: objects point/rect/
      ellipse/polygon, `.tsj`/`.tsx`, flips, multi visual layers, multi-tileset,
      TMX/TSX, bounded LDtk, parallax, world layout).
-   - F. Location stack + map composer (**done slice**).
+   - F. [Уровни и компоновка карт](../site/src/guides/levels-2d.md).
+     В `edit_levels_2d` кисть, прямоугольник, заливка и штамп меняют плитки
+     и маску столкновений одной транзакцией с отменой и повтором для каждого
+     этажа. Пример `dynamic_nav_2d` из PR №16 проверяет изменяемые препятствия.
    - G. Camera world bounds + zoom/pan/shake + cinematic + cuts (**done**:
      `CameraFollowRuntime2d`, `CameraDirector2d` / `CameraCut2d`).
    - H. InteractionPrompt2d (**done**: cursor/label/highlight from
      `WorldInteractionState`).
    - I. Tile region animation + TileNavGrid2d + gilrs adapter (**done**:
      Tiled `animation` → `TileRegionAnimation2d`; A* nav; feature `gamepad`).
-   - дальше: M6 IME → a11y; audio buses; dialogue JSON asset (1B) later.
+   - Следующие проверки охватывают доступность и звуковые шины.
   Rapier2D facade / `PlatformerController2d` / `Game2dProfile` smokes уже есть.
 
-**Deep 2D queue closed;** M6 UI LL: visuals + image extract + scroll drag.
-**Dialogue HL (1A/2A):** `DialogueGraph` / `DialogueSession` / `StoryFlags` +
-effects (`SetFlag`, `EmitQuestSignal`); UI `dialogue_overlay_tree` /
-`ApplicationUi::replace_tree`. JSON dialogue asset — later.
+Базовые сценарии Deep 2D охватывают пункты A–I.
+`LevelFlow2d::update_obstacles` обновляет расстояния до общей цели на всех
+этажах. Локальные изменения затрагивают часть сетки. Если область велика,
+возможен полный пересчёт в пределах заданного бюджета. При отказе прежние
+препятствия и расстояния сохраняются. В `level_flow` можно отдельно измерить
+стоимость локальных правок, закрытия прохода между этажами и его открытия.
+
+[Диалоги из JSON](../site/src/guides/dialogue-assets.md) подключаются
+через `dialogue-json`. Импортёр проверяет версию, условия и связи до
+создания `DialogueGraph`. Пример `dialogue_asset` передаёт состояние
+`DialogueSession` и `StoryFlags` в `dialogue_overlay_tree`, обновляет
+`ApplicationUi::replace_tree` и проверяет действия. Сигналы `QuestBook`
+проверяются отдельно. Визуальный редактор графа остаётся открытой задачей.
 
 End-game / later (не в текущем HL-базисе): particles/FX, weapon attach sockets,
 dash/attack timelines beyond simple once→idle, blend trees / crossfades.
 
 ### M6 — Application capability completion
 
-Native UI: scroll, nested clipping, images/icons, common widgets, text input,
-Windows IME, DPI и accessibility. **Done bites:**
-`ApplicationUi::with_visual_style` + `extract_draw_list`;
-`Widget::image` / `UiImageId` + `extract_image_draw_list` /
-`ApplicationUi::extract_image_draw_list`; ScrollView thumb drag + track jump
-via `handle_input` (wheel still `handle_scroll_input`). Open: GPU textured UI
-pass, IME, a11y, scroll inertia. Input: keyboard/mouse/gamepad profiles и
-persistent rebinding. Audio: listener/source, buses и master mixer. WebView:
-focus/input/accessibility lifecycle и окончательное facade decision.
+| Возможность | Воспроизводимая проверка | Что ещё проверить |
+| --- | --- | --- |
+| [Компоненты](../site/src/guides/native-components.md) | `native_components_window`, вкладки, меню, 100 000 образцов в виртуальном списке | Навигация при изменении данных в приложении |
+| [Ввод текста](../site/src/guides/native-text-layout.md) | `native_text_input --headless`, выделение, графемы, композиция IME и пиксели | Системная IME, [доступность поля](https://github.com/Anerson-Auf/yuyib/pull/17) и экранный диктор |
+| Прокрутка и изображения | Вложенные области `ScrollView`, отсечение текста и прямоугольников, перенос ползунка, `ApplicationUi::extract_image_draw_list` | [Текстуры на GPU и инерция](https://github.com/Anerson-Auf/yuyib/pull/18) на разных DPI |
 
-**Started:** bounded vertical `ScrollView` — retained wheel offset, viewport
-pointer clipping, WGPU scissor для rectangles **и** `ApplicationUi::with_text`
-glyph path (`UiLayout::clip` → `TextClipRect`), plus vertical thumb indicator
-на input-aware extract (`UiVisualStyle::scroll_thumb`) **и** pointer drag /
-track jump. Nested scroll clips intersect на layout path. Открыто: inertia,
-virtualization, IME, accessibility; GPU image sampling for UI.
+В [PR №17](https://github.com/Anerson-Auf/yuyib/pull/17) примеры
+`input_profile` и `keyboard_routing` проверяют сохранение раскладки и приоритеты
+ввода. В `atlas_updates` сравниваются попиксельно кадры после полной
+и частичной загрузки глифов. В `font_fallback` приложение передаёт два файла
+шрифтов. Пример проверяет каретку, выделение и отрисовку текста с кириллицей
+и ивритом. Для проверки каждого графического API используйте
+`atlas_updates` с параметром `--fallback`. Остаются проверка физического
+геймпада и работа системной IME. Флаг `windows-clipboard` у `yuyib-app`
+включает поддержку системного буфера обмена. В интерактивном примере
+`native_text_input` она включается аргументом `--windows-clipboard`.
+
+В [PR №18](https://github.com/Anerson-Auf/yuyib/pull/18) пример `keyed_list`
+сверяет порядок, координаты и фокус на 120 001 записи при прокрутке
+и замене данных. Пример `spatial_mixer` проверяет слушателя, источники
+и шины в памяти. Для приёмки остаётся вывод на устройство. У WebView
+открыты передача фокуса, ввод, доступность и выбор API.
 
 ### M7 — Content formats
 
@@ -347,8 +516,30 @@ virtualization, IME, accessibility; GPU image sampling for UI.
 1. Tiled JSON/TMX или LDtk — **JSON/TMX + base64/zlib/gzip/zstd + LDtk**
    (`.ldtkl`, multi-tileset, layer offsets, world layout, **parallax**,
    **ellipse/polygon**, **tile animation**, **TileNavGrid2d**, virtual sticks,
-   `InteractionPrompt2d`, **gilrs** via feature `gamepad`); open: polyline/
-   tile-gid objects; LDtk non-square N/A;
+   `InteractionPrompt2d`, **gilrs** via feature `gamepad`).
+   [Проверка ломаных и объектов с GID](https://github.com/Anerson-Auf/yuyib/pull/15)
+   охватывает JSON и TMX. В том же PR примеры `pack_chunks` и `load_chunks`
+   проверяют чтение видимых областей из YPACK с ограничением памяти кэша.
+   Вместе с `pack_chunks --atlas` пример `stream_chunks` загружает окна
+   в фоне без исходных карт и соседнего PNG. Вариант `pack_chunks --atlases`
+   сохраняет несколько PNG с разными сетками. Читатель возвращает изображения
+   через `take_atlases` и сопоставляет текстуры с наборами плиток через
+   `texture_bindings`. Оба читателя собираются без
+   импортёров исходных карт. Пример `tiled_contours` проверяет координаты
+   контуров и разбиение вогнутого препятствия на треугольники.
+   В LDtk используется квадратная сетка. Пример `ldtk_atlases` собирает
+   `atlas-floors.ypack` и открывает его во втором процессе без исходных
+   файлов с `--no-default-features`. У `LdtkAtlasWorldPack` пределы
+   составляют 64 карты, 64 уникальных PNG и 32 МиБ на пакет.
+   Пример `stream_ldtk` читает этажи в фоне. Переход на заранее загруженный
+   этаж не читает файл повторно. После выгрузки последнего этажа счётчик
+   занятых байтов возвращается к нулю. Из корня проекта выполните
+
+   ```sh
+   cargo run -p yuyib-tiled --example ldtk_atlases -- build
+   cargo run -p yuyib-tiled --no-default-features --example stream_ldtk
+   ```
+
 2. Source 1 VMF material/UV/entity completion;
 3. BSP/VPK/lightmaps/displacements/props;
 4. TrenchBroom MAP;

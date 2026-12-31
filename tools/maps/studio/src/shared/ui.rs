@@ -148,7 +148,15 @@ pub enum Icon {
     Hand,
     Eye,
     Region,
+    Route,
+    Link,
+    Forward,
+    Up,
+    Down,
+    Refresh,
+    Stairs,
     History,
+    Play,
     EyeOff,
     Target,
     Grid,
@@ -201,8 +209,62 @@ pub fn glyph(p: &Painter, at: Pos2, i: Icon, c: Color32) {
             line(&[(-5., -5.), (5., 5.)]);
             line(&[(5., -5.), (-5., 5.)]);
         }
+        Icon::Play => {
+            p.add(Shape::convex_polygon(
+                vec![coord(-5., -7.), coord(7., 0.), coord(-5., 7.)],
+                c,
+                Stroke::NONE,
+            ));
+        }
         Icon::Check => line(&[(-6., 0.), (-2., 4.), (6., -5.)]),
+        Icon::Route => {
+            line(&[(-5., 4.), (-5., -1.), (5., -1.), (5., -4.)]);
+            p.circle_stroke(coord(-5., 6.), 2., st);
+            p.circle_filled(coord(5., -6.), 2.4, c);
+        }
         Icon::Chevron => line(&[(-5., -2.), (0., 3.), (5., -2.)]),
+        Icon::Stairs => {
+            line(&[
+                (-7., 6.),
+                (-3., 6.),
+                (-3., 2.),
+                (1., 2.),
+                (1., -2.),
+                (5., -2.),
+                (5., -6.),
+                (8., -6.),
+            ]);
+            line(&[(-7., 0.), (-7., -6.), (-1., -6.)]);
+            line(&[(-7., -6.), (-3., -2.)]);
+        }
+        Icon::Link => {
+            line(&[(-6., -3.), (6., -3.), (2., -7.)]);
+            line(&[(6., 3.), (-6., 3.), (-2., 7.)]);
+        }
+        Icon::Forward => {
+            line(&[(-7., 0.), (7., 0.)]);
+            line(&[(2., -5.), (7., 0.), (2., 5.)]);
+        }
+        Icon::Up | Icon::Down => {
+            let sign = if i == Icon::Up { 1. } else { -1. };
+            line(&[(0., 6. * sign), (0., -6. * sign)]);
+            line(&[(-5., -sign), (0., -6. * sign), (5., -sign)]);
+        }
+        Icon::Refresh => {
+            line(&[
+                (6., -1.),
+                (4., -5.),
+                (0., -6.),
+                (-4., -5.),
+                (-6., -2.),
+                (-6., 2.),
+                (-4., 5.),
+                (0., 6.),
+                (4., 5.),
+                (6., 3.),
+            ]);
+            line(&[(1., -1.), (6., -1.), (6., -6.)]);
+        }
         Icon::Copy => {
             p.rect_stroke(
                 Rect::from_min_max(coord(-3., -3.), coord(7., 7.)),

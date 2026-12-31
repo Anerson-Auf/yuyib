@@ -1,5 +1,5 @@
 [workspace]
-members = ["studio"]
+members = ["studio", "layout"]
 resolver = "3"
 
 [package]
@@ -27,10 +27,14 @@ png = "0.18"
 tempfile = "3"
 getrandom = "0.4"
 zip = { version = "9", default-features = false }
+yuyib-assets = { path = "../../crates/yuyib-assets" }
+yuyib-game-2d = { path = "../../crates/yuyib-game-2d" }
+yuyib-profile-2d = { path = "../../crates/yuyib-profile-2d", features = ["world-bundle"] }
+yuyib-tiled = { path = "../../crates/yuyib-tiled" }
 
 [dev-dependencies]
-yuyib-assets = { path = "../../crates/yuyib-assets" }
-yuyib-tiled = { path = "../../crates/yuyib-tiled" }
+yuyib-gltf = { path = "../../crates/yuyib-gltf" }
+yuyib-model = { path = "../../crates/yuyib-model" }
 tiled = { version = "=0.16.1", default-features = false }
 
 [profile.release]

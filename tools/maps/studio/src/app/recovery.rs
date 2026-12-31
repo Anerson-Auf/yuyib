@@ -24,7 +24,35 @@ impl Autosave {
 }
 
 impl Studio {
+    pub fn desktop_world(ctx: &Context, source: Option<PathBuf>) -> Self {
+        let mut studio = Self::new(ctx, None);
+        studio.configure_data(app_data(), false);
+        studio.open_levels(ctx, source);
+        studio
+    }
     pub fn desktop(ctx: &Context, source: Option<PathBuf>) -> Self {
+        if let Some(path) = source.as_deref()
+            && (path == std::path::Path::new("--design")
+                || path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("ysprite")
+                        || ext.eq_ignore_ascii_case("yui")
+                        || ext.eq_ignore_ascii_case("png")
+                }))
+        {
+            let mut studio = Self::new(ctx, None);
+            studio.configure_data(app_data(), false);
+            studio.open_design(
+                ctx,
+                (path != std::path::Path::new("--design")).then(|| path.to_owned()),
+            );
+            return studio;
+        }
+        if let Some(path) = source.as_deref().filter(|p| Self::preview_only(p)) {
+            let mut studio = Self::new(ctx, None);
+            studio.configure_data(app_data(), false);
+            studio.open_preview(ctx, path);
+            return studio;
+        }
         let prompt = source.is_none();
         let mut studio = Self::new(ctx, source);
         studio.configure_data(app_data(), prompt);

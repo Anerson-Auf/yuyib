@@ -7,7 +7,12 @@ use eframe::egui;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
-    let source = std::env::args_os().nth(1).map(PathBuf::from);
+    let mut args = std::env::args_os().skip(1);
+    let mut source = args.next().map(PathBuf::from);
+    let world = source.as_deref() == Some(std::path::Path::new("--world"));
+    if world {
+        source = args.next().map(PathBuf::from);
+    }
     let native = eframe::NativeOptions {
         // Route Ctrl+C/V to the internal tile buffer even with an empty system clipboard.
         clipboard_shortcuts: false,
@@ -20,7 +25,14 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Yuyib Maps",
         native,
-        Box::new(move |cc| Ok(Box::new(app::Studio::desktop(&cc.egui_ctx, source)))),
+        Box::new(move |cc| {
+            let studio = if world {
+                app::Studio::desktop_world(&cc.egui_ctx, source)
+            } else {
+                app::Studio::desktop(&cc.egui_ctx, source)
+            };
+            Ok(Box::new(studio))
+        }),
     )
 }
 
