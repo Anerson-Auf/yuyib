@@ -4,6 +4,9 @@
 mod figures;
 #[path = "art/ground.rs"]
 mod ground;
+#[path = "art/waypoints.rs"]
+mod waypoints;
+pub use waypoints::waypoint_digit;
 
 pub const TILE: u32 = 24;
 pub const SIDE: u32 = 8;
@@ -27,7 +30,8 @@ pub const RAISED: u32 = 55;
 pub const CHEVRON: u32 = 56;
 pub const COURSE: u32 = 57;
 pub const COURSE_HOVER: u32 = 58;
-pub const LAST: u32 = COURSE_HOVER;
+pub const WAYPOINT: u32 = 59;
+pub const LAST: u32 = WAYPOINT + 3;
 pub const SKY: [u32; 2] = [144, 48];
 
 struct Canvas {
@@ -82,6 +86,9 @@ pub fn atlas() -> Vec<u8> {
         let mut tile = Canvas::new([TILE; 2]);
         match key {
             0..PINE | BRIDGE => ground::paint(&mut tile, key),
+            WAYPOINT..=LAST => {
+                waypoints::paint(&mut tile, waypoint_digit((key - WAYPOINT + 1) as usize));
+            }
             _ => figures::paint(&mut tile, key),
         }
         let start = (key / SIDE * TILE * EDGE + key % SIDE * TILE) as usize * 4;
