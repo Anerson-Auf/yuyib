@@ -1,4 +1,4 @@
-//! Paint a borrowed tooltip with an optional detail line in the final UI layer.
+//! Paint a borrowed caption or a short list above the final UI layer.
 
 use super::{
     ApplicationUi, ApplicationUiError, ApplicationUiText, ApplicationUiTextBatch,
@@ -73,13 +73,48 @@ impl ApplicationUi {
         frame: &mut RenderFrame<'_>,
         tooltip: NativeUiTooltip<'_>,
     ) -> Result<UiPaintStats, ApplicationUiError> {
-        self.render_inner(frame, Some(tooltip))
+        self.render_inner(frame, Some(tooltip.into()))
+    }
+
+    /// Like [`Self::render_with_tooltip`], but gives each non-empty line
+    /// of the caption its own ellipsized row. At most eight rows are shown,
+    /// subject to the available height and the configured text limits.
+    /// Use for a short ordered list, e.g. arrival times at waypoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::render_with_tooltip`].
+    pub fn render_with_tooltip_lines(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        tooltip: NativeUiTooltip<'_>,
+    ) -> Result<UiPaintStats, ApplicationUiError> {
+        self.render_inner(
+            frame,
+            Some(Overlay {
+                tip: tooltip,
+                list: true,
+            }),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Overlay<'a> {
+    tip: NativeUiTooltip<'a>,
+    list: bool,
+}
+
+impl<'a> From<NativeUiTooltip<'a>> for Overlay<'a> {
+    fn from(tip: NativeUiTooltip<'a>) -> Self {
+        Self { tip, list: false }
     }
 }
 
 // One entry and one atlas-backed draw list for both rows. A moving anchor,
 // new background or resize within the same height range needs no shaping.
 pub(super) struct CachedLine {
+    list: bool,
     content: String,
     color: Color,
     width: u32,
@@ -92,7 +127,7 @@ pub(super) struct CachedLine {
 impl ApplicationUiText {
     fn shape_tooltip(
         &mut self,
-        tip: NativeUiTooltip<'_>,
+        Overlay { tip, list }: Overlay<'_>,
         available: Size,
         scale: UiScale,
     ) -> Result<CachedLine, NativeUiTextError> {
@@ -114,16 +149,21 @@ impl ApplicationUiText {
         let mut glyphs = TextDrawList::default();
         let mut glyph_count = 0_usize;
         let mut top = 0.0_f32;
-        for row in [title, detail] {
-            if row.trim().is_empty() {
-                continue;
-            }
-            // Both rows use the same physical metrics. Do not shape detail
-            // that cannot fit, even when it would exhaust the glyph budget.
+        // The default title/detail split retains the historical behaviour:
+        // line breaks after the first one are collapsed by the shaper.
+        let rows = [title, detail]
+            .into_iter()
+            .filter(|_| !list)
+            .chain(list.then_some(tip.text).into_iter().flat_map(str::lines))
+            .filter(|row| !row.trim().is_empty())
+            .take(limits.max_lines.min(8));
+        for row in rows {
+            // Never shape a hidden row. Keep the lower cache threshold for
+            // the rows already present when the next one does not fit.
             if !glyphs.quads().is_empty() {
                 let both = metric_to_ui((top + options.line_height) / factor)?;
                 if both > available.height {
-                    heights = 0..=both - 1;
+                    heights = size.height..=both - 1;
                     break;
                 }
             }
@@ -136,7 +176,7 @@ impl ApplicationUiText {
             // Round the combined bottom edge once at fractional DPI.
             let bottom = metric_to_ui((top + metrics.height) / factor)?;
             if bottom > available.height {
-                heights = 0..=bottom - 1;
+                heights = size.height..=bottom - 1;
                 break;
             }
             glyph_count = glyph_count.saturating_add(metrics.glyph_count);
@@ -174,11 +214,9 @@ impl ApplicationUiText {
                 .width
                 .max(metric_to_ui(metrics.width / factor)?.min(available.width));
             size.height = bottom;
-            if limits.max_lines == 1 {
-                break;
-            }
         }
         Ok(CachedLine {
+            list,
             content: tip.text.to_owned(),
             color: tip.foreground,
             width: available.width,
@@ -189,12 +227,14 @@ impl ApplicationUiText {
         })
     }
 
-    pub(super) fn place_tooltip(
+    pub(super) fn place_tooltip<'a>(
         &mut self,
-        tip: NativeUiTooltip<'_>,
+        overlay: impl Into<Overlay<'a>>,
         viewport: Size,
         scale: UiScale,
     ) -> Result<Option<(UiRectangle, ApplicationUiTextBatch)>, NativeUiTextError> {
+        let overlay = overlay.into();
+        let Overlay { tip, list } = overlay;
         let space = tip.placement.max_size(viewport);
         let pad = tip.padding;
         let px = pad.left.saturating_add(pad.right);
@@ -208,7 +248,8 @@ impl ApplicationUiText {
         let available = Size::new(space.width - px, space.height - py);
         let cached = tip.text.len() <= limit
             && self.tooltip_cache.as_ref().is_some_and(|line| {
-                line.width == available.width
+                line.list == list
+                    && line.width == available.width
                     && line.heights.contains(&available.height)
                     && line.scale == scale
                     && line.color == tip.foreground
@@ -229,7 +270,7 @@ impl ApplicationUiText {
                     limit,
                 }));
             }
-            self.tooltip_cache = Some(self.shape_tooltip(tip, available, scale)?);
+            self.tooltip_cache = Some(self.shape_tooltip(overlay, available, scale)?);
         }
         let Some(line) = &self.tooltip_cache else {
             return Ok(None);

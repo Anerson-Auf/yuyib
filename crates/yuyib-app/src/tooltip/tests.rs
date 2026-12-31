@@ -415,3 +415,46 @@ fn tooltip_uses_one_atlas_and_shared_quad_limit_above_an_existing_caption() {
     })
     .unwrap();
 }
+
+#[test]
+fn list_reuses_only_heights_with_the_same_number_of_rows() {
+    let mut text = ApplicationUiText::new(small_atlas()).unwrap();
+    let tip = top_tip("One\r\n \nTwo\nThree\nFour\nFive");
+    let list = Overlay { tip, list: true };
+    let mut height = |overlay, h| {
+        text.place_tooltip(overlay, Size::new(280, h), UiScale::default())
+            .unwrap()
+            .map(|(panel, _)| panel.bounds.size.height)
+    };
+    for (available, pixels) in [
+        (105, 70),
+        (86, 70),
+        (85, 50),
+        (46, 30),
+        (126, 110),
+        (100, 70),
+    ] {
+        assert_eq!(height(list, available), Some(pixels));
+    }
+    assert_eq!(height(tip.into(), 126), Some(50));
+    assert_eq!(height(list, 126), Some(110));
+}
+
+#[test]
+fn list_caps_nonempty_rows_and_respects_the_text_limits() {
+    let tip = top_tip("\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+    for (max_lines, rows) in [(16, 8), (3, 3), (1, 1)] {
+        let mut cfg = small_atlas();
+        cfg.text_limits.max_lines = max_lines;
+        let mut text = ApplicationUiText::new(cfg).unwrap();
+        let (panel, _) = text
+            .place_tooltip(
+                Overlay { tip, list: true },
+                Size::new(260, 440),
+                UiScale::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(panel.bounds.size.height, rows * 20 + 10);
+    }
+}

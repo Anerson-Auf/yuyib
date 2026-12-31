@@ -2077,7 +2077,7 @@ impl ApplicationUi {
     fn render_inner(
         &mut self,
         frame: &mut RenderFrame<'_>,
-        #[cfg(feature = "ui-text")] tooltip: Option<NativeUiTooltip<'_>>,
+        #[cfg(feature = "ui-text")] tooltip: Option<tooltip::Overlay<'_>>,
     ) -> Result<UiPaintStats, ApplicationUiError> {
         if !self.is_active() {
             self.suspend_input();
