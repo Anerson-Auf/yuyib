@@ -2,8 +2,7 @@
 use super::Result;
 use std::{ffi::OsString, path::PathBuf};
 
-const USAGE: &str =
-    "beacons_2d [--slot <файл>] [--time HH:MM] [--cycle] [--gamepad] [--sound] | --check | --probe";
+const USAGE: &str = "Неверные параметры запуска. Для справки укажите только --help";
 const TIME_FORMAT: &str =
     "Для --time укажите ЧЧ:ММ от 00:00 до 24:00 с шагом 15 минут, например 18:45";
 
@@ -20,9 +19,46 @@ pub struct Play {
 
 pub enum Launch {
     Play(Play),
+    Help,
     Check,
     #[cfg(all(windows, feature = "windows-accessibility"))]
     Probe,
+}
+
+pub fn help() -> String {
+    let support = |enabled| if enabled { "есть" } else { "нет" };
+    format!(
+        "Дальний свет — зажгите три маяка
+
+Первый запуск из корня Yuyib
+  cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d -- --check
+  cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d
+
+По умолчанию игра работает с мышью и клавиатурой, звук выключен.
+Выберите маяк клавишей 1, 2 или 3. Пауза — P.
+В Windows игра использует системные шрифты. На других ОС задайте YUYIB_DEMO_FONT
+с путём к файлу шрифта, в котором есть кириллица, стрелка и галочка.
+
+Отдельные режимы (укажите только один флаг)
+  -h, --help      Показать справку и выйти.
+  --check         Пройти три маяка без окна, GPU и файлов сохранения.
+  --probe         Проверить UI Automation в скрытом окне Windows
+                  (windows-accessibility, {probe} в сборке).
+
+Параметры игры можно сочетать
+  --slot <файл>   Загрузить сохранение при наличии. F5 сохраняет, F9 загружает.
+                  Без --slot сохранение остаётся в памяти до выхода.
+  --time HH:MM    От 00:00 до 24:00 с шагом 15 минут. По умолчанию 12:00.
+  --cycle         За секунду движения проходит один игровой час.
+  --gamepad       Включить геймпад (gamepad-2d, {pad} в сборке).
+  --sound         Включить звуковые эффекты (audio, {sound} в сборке).
+
+В Cargo добавьте имя из скобок к --features через запятую, а флаг игры после --.
+Например, для звука используйте --features two-d-runtime,ui,audio и -- --sound.",
+        probe = support(cfg!(all(windows, feature = "windows-accessibility"))),
+        pad = support(cfg!(feature = "gamepad-2d")),
+        sound = support(cfg!(feature = "audio")),
+    )
 }
 
 fn parse_time(value: &str) -> Option<u32> {
@@ -47,18 +83,21 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Launch> {
     let mut empty = true;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--help" | "-h") if empty && args.next().is_none() => return Ok(Launch::Help),
             Some("--check") if empty && args.next().is_none() => return Ok(Launch::Check),
             Some("--probe") if empty && args.next().is_none() => {
                 #[cfg(all(windows, feature = "windows-accessibility"))]
                 return Ok(Launch::Probe);
                 #[cfg(not(all(windows, feature = "windows-accessibility")))]
-                return Err("--probe requires Windows and windows-accessibility".into());
+                return Err("Для --probe нужны Windows и feature windows-accessibility".into());
             }
             Some("--slot") if options.slot.is_none() => {
                 let file = args
                     .next()
-                    .filter(|s| !s.is_empty() && !s.to_string_lossy().starts_with("--"))
-                    .ok_or(USAGE)?;
+                    .filter(|s| {
+                        !s.is_empty() && s != "-h" && !s.to_string_lossy().starts_with("--")
+                    })
+                    .ok_or("После --slot укажите путь к файлу сохранения, например island.ybcn")?;
                 options.slot = Some(file.into());
             }
             Some("--time") if options.time_step.is_none() => {
@@ -93,6 +132,37 @@ mod tests {
     use super::*;
     fn mode(args: &[&str]) -> Result<Launch> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn help_is_standalone_and_never_opens_a_slot() {
+        for flag in ["--help", "-h"] {
+            assert!(matches!(mode(&[flag]), Ok(Launch::Help)));
+            for other in ["--help", "-h", "--check", "--probe", "--cycle", "--unknown"] {
+                assert!(mode(&[flag, other]).is_err());
+                assert!(mode(&[other, flag]).is_err());
+            }
+            assert!(mode(&["--time", flag]).is_err());
+            assert!(mode(&["--slot", flag]).is_err());
+            assert!(mode(&["--slot", "island.ybcn", flag]).is_err());
+            assert!(mode(&[flag, "--slot", "island.ybcn"]).is_err());
+        }
+    }
+
+    #[test]
+    fn help_reports_support_in_this_build() {
+        let text = help();
+        for (feature, enabled) in [
+            ("gamepad-2d", cfg!(feature = "gamepad-2d")),
+            ("audio", cfg!(feature = "audio")),
+            (
+                "windows-accessibility",
+                cfg!(all(windows, feature = "windows-accessibility")),
+            ),
+        ] {
+            let status = if enabled { "есть" } else { "нет" };
+            assert!(text.contains(&format!("{feature}, {status} в сборке")));
+        }
     }
 
     #[test]
