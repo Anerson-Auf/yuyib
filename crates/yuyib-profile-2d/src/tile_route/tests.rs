@@ -227,3 +227,92 @@ fn zero_cost_and_invalid_spawn_are_rejected() {
         ));
     }
 }
+
+#[test]
+fn resume_round_trip_preserves_fractional_motion_reversal_and_future_triggers() {
+    let nav = grid([7, 3]);
+    let mut before = TileRoute2d::new(&nav, [1, 1], config()).unwrap();
+    before.move_to(&nav, [5, 1]).unwrap();
+    before.advance(&nav, ms(135)).unwrap();
+    before.move_to(&nav, [0, 1]).unwrap();
+    let mut after = TileRoute2d::new(&nav, before.cell(), config()).unwrap();
+    let steps = before.remaining().collect::<Vec<_>>();
+    assert_eq!(steps, [[3, 1], [2, 1], [1, 1], [0, 1]]);
+    assert_eq!(before.segment_elapsed(), ms(35));
+    after
+        .resume_where(&nav, &steps, before.segment_elapsed(), |_| true)
+        .unwrap();
+    for dt in [0, 64, 1, 120, 180] {
+        assert_eq!(
+            before.advance(&nav, ms(dt)).unwrap(),
+            after.advance(&nav, ms(dt)).unwrap()
+        );
+        assert_eq!(before.position(), after.position());
+        assert_eq!(before.segment_elapsed(), after.segment_elapsed());
+        assert_eq!(before.destination(), after.destination());
+    }
+    assert_eq!(after.cell(), [0, 1]);
+    assert!(after.destination().is_none());
+    after.move_to(&nav, [6, 1]).unwrap();
+    after
+        .resume_where(&nav, &[], Duration::ZERO, |_| true)
+        .unwrap();
+    assert!(after.destination().is_none());
+}
+
+#[test]
+fn resume_validates_every_step_and_rejects_bad_data_atomically() {
+    use TileRouteResumeError2d::*;
+    let mut nav = grid([4, 3]);
+    let mut route = TileRoute2d::new(
+        &nav,
+        [0, 0],
+        TileRouteConfig2d {
+            max_nodes: 4,
+            ..config()
+        },
+    )
+    .unwrap();
+    route.move_to(&nav, [3, 0]).unwrap();
+    route.advance(&nav, ms(27)).unwrap();
+    let remaining = route.remaining().collect::<Vec<_>>();
+    assert_eq!(remaining.len(), 3);
+    let unchanged = |r: &TileRoute2d| {
+        assert_eq!(r.remaining().collect::<Vec<_>>(), remaining);
+        assert_eq!(r.segment_elapsed(), ms(27));
+    };
+    for (steps, dt, error) in [
+        (vec![], ms(1), InvalidTime),
+        (vec![[1, 0]], ms(100), InvalidTime),
+        (vec![[1, 0]], Duration::MAX, InvalidTime),
+        (vec![[1, 0]; 5], ms(0), TooManySteps),
+        (vec![[u32::MAX; 2]], ms(0), Blocked([u32::MAX; 2])),
+        (vec![[1, 1]], ms(0), NonAdjacent([1, 1])),
+        (vec![[0, 0]], ms(0), NonAdjacent([0, 0])),
+        (vec![[1, 0], [3, 0]], ms(0), NonAdjacent([3, 0])),
+        (vec![[1, 0], [1, 1], [1, 2]], ms(35), Blocked([1, 2])),
+    ] {
+        assert_eq!(
+            route.resume_where(&nav, &steps, dt, |cell| {
+                assert!(cell[0] < 4 && cell[1] < 3);
+                cell != [1, 2]
+            }),
+            Err(error)
+        );
+        unchanged(&route);
+    }
+    assert_eq!(
+        route.resume_where(&grid([4, 4]), &[], ms(0), |_| true),
+        Err(WrongGrid)
+    );
+    assert_eq!(
+        route.resume_where(&nav, &[], ms(0), |_| false),
+        Err(Blocked([0, 0]))
+    );
+    nav.set_obstacle(17, [2, 0]).unwrap();
+    assert_eq!(
+        route.resume_where(&nav, &remaining, ms(0), |_| true),
+        Err(Blocked([2, 0]))
+    );
+    unchanged(&route);
+}

@@ -4,6 +4,9 @@ use std::{collections::VecDeque, error::Error, fmt, time::Duration};
 
 use yuyib_game_2d::{TileNavGrid2d, TileNavOutcome2d, TileNavStats2d};
 
+mod resume;
+pub use resume::TileRouteResumeError2d;
+
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +16,7 @@ pub struct TileRouteConfig2d {
     /// Time between adjacent cell centres. Must be positive.
     pub step: Duration,
     /// Maximum A* queue pops per request or automatic replan.
+    /// Also bounds the number of queued steps accepted on resume.
     pub max_nodes: usize,
     /// Maximum completed steps per advance. Excess frame time is dropped.
     pub max_steps: u16,
