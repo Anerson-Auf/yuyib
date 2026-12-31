@@ -2875,6 +2875,7 @@ impl Error for ApplicationError {
 struct ApplicationHost {
     application: Application,
     runtime: Runtime,
+    redraw: redraw::RedrawSchedule,
     scale_factor: Option<f64>,
     // Declared before `window` so unexpected host drop tears down WebView2 first.
     #[cfg(feature = "webview")]
@@ -2887,6 +2888,7 @@ struct ApplicationHost {
 impl ApplicationHost {
     fn new(application: Application) -> Self {
         Self {
+            redraw: redraw::RedrawSchedule::new(application.render_loop),
             application,
             runtime: Runtime::new(),
             scale_factor: None,
@@ -2994,12 +2996,54 @@ fn cursor_control_to_restore_on_focus_gain(
 }
 
 impl ApplicationHost {
+    fn can_schedule(&self, exiting: bool) -> bool {
+        !exiting && self.failure.is_none()
+    }
+
+    fn next_wake(&mut self, now: std::time::Instant, exiting: bool) -> Option<(ControlFlow, bool)> {
+        if !self.can_schedule(exiting) {
+            return None;
+        }
+        let wake = self
+            .application
+            .redraw_timer
+            .as_ref()
+            .map_or((ControlFlow::Wait, false), |timer| timer.prepare_wait(now));
+        #[cfg(feature = "ui")]
+        let wake = match &mut self.application.ui {
+            Some(layer) if self.window.is_some() => layer.poll_input(now).schedule(now, wake),
+            _ => wake,
+        };
+        Some(self.redraw.schedule(now, wake))
+    }
+
+    // A retry only needs a new surface texture. Advance the lifecycle once
+    // per logical frame, including when a fresh input supersedes a retry.
+    fn prepare_frame(
+        &mut self,
+        prepared: Option<std::time::Duration>,
+    ) -> (std::time::Duration, Option<CursorControl>) {
+        if let Some(delta) = prepared {
+            return (delta, None);
+        }
+        let frame = self.runtime.begin_frame();
+        let mut cursor_control = None;
+        if let Some(callback) = &mut self.application.on_frame {
+            callback(&mut FrameContext {
+                frame,
+                runtime: &mut self.runtime,
+                cursor_control: &mut cursor_control,
+            });
+        }
+        (frame.delta, cursor_control)
+    }
+
     fn resume_with(
         &mut self,
         event_loop: &ActiveEventLoop,
         create: fn(&ActiveEventLoop, &WindowConfig) -> Result<Window, OsError>,
     ) {
-        if self.failure.is_some() {
+        if !self.can_schedule(event_loop.exiting()) {
             return;
         }
         if let Some(window) = &self.window {
@@ -3011,7 +3055,10 @@ impl ApplicationHost {
                 let size = window.physical_size();
                 if size.width != 0 && size.height != 0 {
                     renderer.resize(size.width, size.height);
-                    window.request_redraw();
+                    self.redraw.set_minimized(false);
+                    if self.redraw.drawable() {
+                        window.request_redraw();
+                    }
                 }
             }
             return;
@@ -3058,7 +3105,11 @@ impl ApplicationHost {
             return;
         }
 
-        window.request_redraw();
+        self.redraw
+            .set_minimized(renderer.state() == yuyib_render::RendererState::Minimized);
+        if self.redraw.drawable() {
+            window.request_redraw();
+        }
         #[cfg(feature = "webview")]
         {
             self.webview = webview;
@@ -3081,12 +3132,18 @@ impl ApplicationHandler for ApplicationHost {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        if matches!(event, WindowEvent::RedrawRequested)
-            && let Some(timer) = &self.application.redraw_timer
-        {
-            // A native paint can satisfy a due timer before about_to_wait.
-            timer.take_due(std::time::Instant::now());
+        if !self.can_schedule(event_loop.exiting()) {
+            return;
         }
+        let paint = matches!(event, WindowEvent::RedrawRequested) && self.redraw.drawable();
+        let prepared = if paint {
+            self.redraw.begin(
+                std::time::Instant::now(),
+                self.application.redraw_timer.as_ref(),
+            )
+        } else {
+            None
+        };
         let mut context = self.dispatch_window_event_hook(&event);
         if !self.apply_window_requests(event_loop, &mut context) {
             return;
@@ -3118,6 +3175,7 @@ impl ApplicationHandler for ApplicationHost {
             event_loop.exit();
             return;
         }
+        let mut restored = false;
         match event {
             WindowEvent::Resized(size) => {
                 #[cfg(feature = "webview")]
@@ -3138,6 +3196,9 @@ impl ApplicationHandler for ApplicationHost {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width, size.height);
                 }
+                restored = self
+                    .redraw
+                    .set_minimized(size.width == 0 || size.height == 0);
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 #[cfg(not(feature = "webview"))]
@@ -3158,8 +3219,7 @@ impl ApplicationHandler for ApplicationHost {
                 }
             }
             WindowEvent::Occluded(occluded) => {
-                #[cfg(not(feature = "webview"))]
-                let _ = occluded;
+                restored = self.redraw.set_occluded(occluded);
                 #[cfg(feature = "webview")]
                 {
                     let webview_result = self
@@ -3172,18 +3232,8 @@ impl ApplicationHandler for ApplicationHost {
                     }
                 }
             }
-            WindowEvent::RedrawRequested => {
-                let frame = self.runtime.begin_frame();
-                #[cfg(feature = "ui")]
-                let ui_elapsed = frame.delta;
-                let mut frame_cursor_control = None;
-                if let Some(callback) = &mut self.application.on_frame {
-                    callback(&mut FrameContext {
-                        frame,
-                        runtime: &mut self.runtime,
-                        cursor_control: &mut frame_cursor_control,
-                    });
-                }
+            WindowEvent::RedrawRequested if paint => {
+                let (ui_elapsed, frame_cursor_control) = self.prepare_frame(prepared);
                 if !self.apply_cursor_control(event_loop, frame_cursor_control) {
                     return;
                 }
@@ -3292,18 +3342,24 @@ impl ApplicationHandler for ApplicationHost {
                     Ok(RenderStatus::SurfaceLost) => {
                         self.fail(event_loop, ApplicationError::SurfaceLost);
                     }
-                    Ok(RenderStatus::Reconfigured | RenderStatus::SurfaceRecreated) => {
-                        if let Some(window) = &self.window {
+                    Ok(status) => {
+                        if self.redraw.finish(
+                            status,
+                            std::time::Instant::now(),
+                            ui_elapsed,
+                            context.redraw_requested(),
+                        ) && let Some(window) = &self.window
+                        {
                             window.request_redraw();
                         }
                     }
-                    Ok(_) => {}
                     Err(error) => self.fail(event_loop, ApplicationError::SurfaceValidation(error)),
                 }
+                return;
             }
             _ => {}
         }
-        if context.redraw_requested()
+        if ((context.redraw_requested() && self.redraw.request()) || restored)
             && let Some(window) = &self.window
         {
             window.request_redraw();
@@ -3316,6 +3372,9 @@ impl ApplicationHandler for ApplicationHost {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
+        if !self.can_schedule(event_loop.exiting()) {
+            return;
+        }
         let mut context = self.dispatch_device_event_hook(&event);
         if !self.apply_window_requests(event_loop, &mut context) {
             return;
@@ -3327,6 +3386,7 @@ impl ApplicationHandler for ApplicationHost {
             return;
         }
         if context.redraw_requested()
+            && self.redraw.request()
             && let Some(window) = &self.window
         {
             window.request_redraw();
@@ -3334,30 +3394,19 @@ impl ApplicationHandler for ApplicationHost {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let now = std::time::Instant::now();
-        let wake = self
-            .application
-            .redraw_timer
-            .as_ref()
-            .map_or((ControlFlow::Wait, false), |timer| timer.prepare_wait(now));
-        #[cfg(feature = "ui")]
-        let wake = match &mut self.application.ui {
-            Some(layer) if self.window.is_some() && self.failure.is_none() => {
-                layer.poll_input(now).schedule(now, wake)
-            }
-            _ => wake,
+        let Some((mode, due)) = self.next_wake(std::time::Instant::now(), event_loop.exiting())
+        else {
+            return;
         };
-        let (mode, due) = wake;
         event_loop.set_control_flow(mode);
-        if (due || self.application.render_loop == RenderLoop::Continuous)
-            && let Some(window) = &self.window
-        {
+        if due && let Some(window) = &self.window {
             window.request_redraw();
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
-        if self.failure.is_none()
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
+        if self.can_schedule(event_loop.exiting())
+            && self.redraw.request()
             && let Some(window) = &self.window
         {
             window.request_redraw();
