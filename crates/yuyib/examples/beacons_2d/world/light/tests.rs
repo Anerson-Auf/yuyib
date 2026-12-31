@@ -1,6 +1,14 @@
 use super::*;
-use crate::{hud, terrain::START};
-use yuyib::{prelude::LightingBudget2d, render::RenderViewport, ui_render::UiImages};
+use crate::{
+    hud,
+    model::Command,
+    terrain::{GRID, START},
+};
+use yuyib::{
+    prelude::{LightingBudget2d, TileFog2d, TileFogLimits2d, TileVision2d},
+    render::RenderViewport,
+    ui_render::UiImages,
+};
 
 #[test]
 fn the_clock_gates_the_pass_and_hidden_obstacles_never_cast() {
@@ -31,6 +39,87 @@ fn the_clock_gates_the_pass_and_hidden_obstacles_never_cast() {
     game.daylight.set_value(48);
     assert!(!light.update(&game));
     assert!(light.walls.is_empty() && light.cones.is_empty());
+}
+
+const BRIDGE_EYE: TileVision2d = TileVision2d {
+    cell: DRAWBRIDGE,
+    radius: 0,
+};
+
+fn raised_bridge_at_night() -> Game {
+    let mut game = Game::new(hud::viewport(hud::SIZE), UiImages::default()).unwrap();
+    game.fog = TileFog2d::new(GRID, TileFogLimits2d::default()).unwrap();
+    game.daylight.set_value(0);
+    game.command(Command::Bridge);
+    assert!(game.status.raised);
+    game
+}
+
+#[test]
+fn bridge_casts_only_while_visible_and_raised() {
+    let mut game = raised_bridge_at_night();
+    let mut light = IslandLight::default();
+    let tree = TileVision2d {
+        cell: cells()
+            .find(|&p| game.tiles[index(p)] == Tile::Pine)
+            .unwrap(),
+        radius: 0,
+    };
+    game.fog.update_with(&[tree], |_| false).unwrap();
+    assert_eq!(
+        game.fog.visibility(DRAWBRIDGE),
+        Some(TileVisibility2d::Unknown)
+    );
+    assert!(light.update(&game));
+    let baseline = light.walls.clone();
+    assert_eq!(baseline.len(), 1);
+
+    game.fog
+        .update_with(&[tree, BRIDGE_EYE], |_| false)
+        .unwrap();
+    assert!(light.update(&game));
+    assert_eq!(light.walls.len(), baseline.len() + 2);
+    game.command(Command::Bridge);
+    assert!(!game.status.raised);
+    assert!(light.update(&game));
+    assert_eq!(light.walls, baseline);
+
+    game.command(Command::Bridge);
+    assert!(game.status.raised);
+    game.fog.update_with(&[tree], |_| false).unwrap();
+    assert_eq!(
+        game.fog.visibility(DRAWBRIDGE),
+        Some(TileVisibility2d::Explored)
+    );
+    assert!(light.update(&game));
+    assert_eq!(light.walls, baseline);
+}
+
+#[test]
+fn raised_bridge_shadows_match_the_two_beams_and_leave_open_water() {
+    let mut game = raised_bridge_at_night();
+    game.fog.update_with(&[BRIDGE_EYE], |_| false).unwrap();
+    let mut light = IslandLight::default();
+    assert!(light.update(&game));
+    assert_eq!(light.walls.len(), 2);
+    let [origin_x, origin_y] = DRAWBRIDGE.map(|n| n as f32);
+    let scale = art::TILE as f32;
+    for (wall, left) in light.walls.iter().zip([0.0, 19.0]) {
+        let [x, y] = wall.origin;
+        let [width, height] = wall.size;
+        let edges = [
+            x - origin_x,
+            y - origin_y,
+            x + width - origin_x,
+            y + height - origin_y,
+        ];
+        for (edge, pixel) in edges.into_iter().zip([left, 1.0, left + 5.0, 22.0]) {
+            assert!(
+                (edge * scale - pixel).abs() < 0.0001,
+                "{wall:?} at pixel {pixel}"
+            );
+        }
+    }
 }
 
 #[test]

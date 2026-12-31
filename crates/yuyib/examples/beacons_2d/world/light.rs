@@ -1,6 +1,6 @@
 //! Light the terrain before drawing the route, lamps and keeper. The same
 //! expedition time drives the sweep at every frame rate, including pauses.
-use super::{Game, LIGHTS, Tile, TileVisibility2d, cells, center, index};
+use super::{DRAWBRIDGE, Game, LIGHTS, Tile, TileVisibility2d, art, cells, center, index};
 use yuyib::{
     prelude::{
         DaylightCycle2d, LightCone2d, LightRenderer2d, Lighting2d, LightingError2d,
@@ -63,6 +63,18 @@ impl IslandLight {
                 let [x, y] = center(cell);
                 self.walls
                     .push(ShadowRect2d::new([x - width / 2., y - 0.16], [width, 0.35]));
+            }
+        }
+        if game.status.raised && game.fog.visibility(DRAWBRIDGE) == Some(TileVisibility2d::Visible)
+        {
+            // Match the two striped beams of art::RAISED. The water between them stays open.
+            let [x, y] = DRAWBRIDGE.map(|n| n as f32);
+            let texel = 1.0 / art::TILE as f32;
+            for left in [0.0, 19.0] {
+                self.walls.push(ShadowRect2d::new(
+                    [x + left * texel, y + texel],
+                    [5.0 * texel, 21.0 * texel],
+                ));
             }
         }
         true
