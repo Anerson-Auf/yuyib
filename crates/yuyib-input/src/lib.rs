@@ -469,6 +469,18 @@ impl WinitUiAdapter {
         self.buffered.len()
     }
 
+    /// Cancel hit tests queued for an obsolete viewport or model. Retains
+    /// keyboard commands and focus loss in order, and the last client cursor
+    /// position for new clicks. Clear the retained pointer state as well.
+    pub fn discard_pointer_input(&mut self) {
+        self.buffered.retain(|input| {
+            matches!(
+                input,
+                BufferedUiInput::Keyboard(_) | BufferedUiInput::ClearAll
+            )
+        });
+    }
+
     /// Buffers supported Winit events without mutating retained [`UiInputState`].
     ///
     /// The adapter retains the latest cursor point so a subsequent primary
@@ -649,25 +661,48 @@ impl WinitUiAdapter {
         state: &mut UiInputState,
     ) -> Result<Vec<UiResponse>, WinitUiError> {
         let mut responses = Vec::new();
+        while let Some(response) = self.emit_next(tree, layout, state)? {
+            responses.push(response);
+        }
+        Ok(responses)
+    }
+
+    /// Applies queued commands up to and including the next response.
+    /// Rebuild a virtual list after a scroll before asking for the next hit
+    /// test. Focus loss and pointer clears apply in order without a response.
+    /// Returns `None` once the queue is empty.
+    ///
+    /// # Errors
+    ///
+    /// A layout error consumes the failing command and leaves later input queued.
+    pub fn emit_next(
+        &mut self,
+        tree: &UiTree,
+        layout: &UiLayout,
+        state: &mut UiInputState,
+    ) -> Result<Option<UiResponse>, WinitUiError> {
         while let Some(input) = self.buffered.pop_front() {
-            match input {
-                BufferedUiInput::Pointer(input) => responses
-                    .push(handle_input(tree, layout, state, input).map_err(WinitUiError::Ui)?),
-                BufferedUiInput::Keyboard(input) => responses.push(
-                    handle_keyboard_input(tree, layout, state, input).map_err(WinitUiError::Ui)?,
-                ),
+            let response = match input {
+                BufferedUiInput::Pointer(input) => handle_input(tree, layout, state, input),
+                BufferedUiInput::Keyboard(input) => {
+                    handle_keyboard_input(tree, layout, state, input)
+                }
                 BufferedUiInput::Scroll {
                     point,
                     vertical_delta,
-                } => responses.push(
-                    handle_scroll_input(tree, layout, state, point, vertical_delta)
-                        .map_err(WinitUiError::Ui)?,
-                ),
-                BufferedUiInput::ClearPointer => state.clear_pointer(),
-                BufferedUiInput::ClearAll => state.clear(),
-            }
+                } => handle_scroll_input(tree, layout, state, point, vertical_delta),
+                BufferedUiInput::ClearPointer => {
+                    state.clear_pointer();
+                    continue;
+                }
+                BufferedUiInput::ClearAll => {
+                    state.clear();
+                    continue;
+                }
+            };
+            return response.map(Some).map_err(WinitUiError::Ui);
         }
-        Ok(responses)
+        Ok(None)
     }
 
     fn convert_cursor(&self, position: PhysicalPosition<f64>) -> Result<Point, WinitUiError> {
@@ -2202,6 +2237,30 @@ mod tests {
         assert_eq!(responses[0].actions(), &[UiAction::Hovered(ui_id("first"))]);
         assert_eq!(responses[1].actions(), &[UiAction::Pressed(ui_id("first"))]);
         assert_eq!(responses[2].actions(), &[UiAction::Clicked(ui_id("first"))]);
+        assert_eq!(adapter.pending_len(), 0);
+    }
+
+    #[test]
+    fn ui_adapter_can_relayout_between_responses_and_drains_silent_clears() {
+        let tree = button_tree();
+        let computed = layout(&tree, Size::new(160, 100)).unwrap();
+        let mut adapter = WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels).unwrap();
+        let mut state = UiInputState::default();
+        let _ = adapter.handle_key_code(PhysicalKey::Code(KeyCode::Tab), ElementState::Pressed);
+        let _ = adapter.handle_focus_lost();
+        let _ = adapter.handle_key_code(PhysicalKey::Code(KeyCode::Enter), ElementState::Pressed);
+        let _ = adapter.handle_cursor_left();
+        let next = |adapter: &mut WinitUiAdapter, state: &mut UiInputState| {
+            adapter.emit_next(&tree, &computed, state).unwrap()
+        };
+        assert_eq!(
+            next(&mut adapter, &mut state).unwrap().target(),
+            Some(ui_id("first"))
+        );
+        assert_eq!(adapter.pending_len(), 3);
+        assert!(next(&mut adapter, &mut state).unwrap().actions().is_empty());
+        assert_eq!(state.focused(), None);
+        assert!(next(&mut adapter, &mut state).is_none());
         assert_eq!(adapter.pending_len(), 0);
     }
 

@@ -9,6 +9,11 @@ mod views;
 pub use views::{MAX_VIEWS, ViewError, ViewHandle, ViewLayer, ViewLayers, ViewLayout, ViewRect};
 
 #[cfg(feature = "ui")]
+mod components;
+#[cfg(feature = "ui")]
+pub use components::ComponentRefresh;
+
+#[cfg(feature = "ui")]
 use std::cell::Cell;
 #[cfg(all(feature = "ui", not(feature = "webview")))]
 use std::rc::Rc;
@@ -907,6 +912,7 @@ type UiRebuildCallback =
 enum UiResponseCallback {
     Observe(Box<dyn FnMut(&UiResponse)>),
     Rebuild(UiRebuildCallback),
+    Components(components::Components),
 }
 
 #[cfg(feature = "ui")]
@@ -935,6 +941,7 @@ impl ApplicationUiInput {
         scale: UiScale,
     ) -> Result<WinitUiUpdate, WinitUiError> {
         use yuyib_platform::winit::event::{MouseScrollDelta, TouchPhase};
+        self.cancel_stale_pointer(matches!(event, WindowEvent::Resized(_)));
         match event {
             WindowEvent::MouseWheel {
                 phase: TouchPhase::Cancelled,
@@ -1395,6 +1402,21 @@ fn to_f32_i32(value: i32) -> f32 {
 }
 
 #[cfg(feature = "ui")]
+fn measure_ui(
+    tree: &UiTree,
+    size: UiSize,
+    state: &UiInputState,
+    #[cfg(feature = "ui-text")] text: Option<&mut ApplicationUiText>,
+) -> Result<UiLayout, ApplicationUiError> {
+    #[cfg(feature = "ui-text")]
+    if let Some(text) = text {
+        return layout_with_measurer_and_input_state(tree, size, text, state)
+            .map_err(ApplicationUiError::TextLayout);
+    }
+    layout_with_input_state(tree, size, state).map_err(ApplicationUiError::Layout)
+}
+
+#[cfg(feature = "ui")]
 impl ApplicationUi {
     /// Creates optional UI lifecycle state from a validated retained tree.
     #[must_use]
@@ -1543,12 +1565,19 @@ impl ApplicationUi {
     ///
     /// Clears pointer/drag input state so hover/press cannot leak across trees
     /// (used by dialogue overlays that rebuild per node). Keyboard focus is
-    /// also cleared.
+    /// also cleared. A layer created by [`Self::from_components`] detaches
+    /// its bindings so that a reused ID cannot invoke an old command.
     pub fn replace_tree(&mut self, tree: UiTree) {
         self.install_tree(tree);
         self.suspend_input();
         if let Some(input) = &mut self.input {
-            input.state.clear();
+            if matches!(input.on_response, UiResponseCallback::Components(_)) {
+                input.on_response = UiResponseCallback::Observe(Box::new(|_| {}));
+                input.state = UiInputState::default();
+                input.state.set_scroll_inertia(self.scroll_inertia);
+            } else {
+                input.state.clear();
+            }
         }
     }
 
@@ -1726,6 +1755,7 @@ impl ApplicationUi {
     /// Returns [`ApplicationUiError`] when the retained layout constraints are
     /// invalid.
     pub fn layout_for(&mut self, size: UiSize) -> Result<&UiLayout, ApplicationUiError> {
+        self.refresh_components(size)?;
         let scroll_key = self
             .input
             .as_ref()
@@ -1745,19 +1775,13 @@ impl ApplicationUi {
                 .input
                 .as_ref()
                 .map_or(&default_input, |input| &input.state);
-            let layout = {
+            let layout = measure_ui(
+                &self.tree,
+                size,
+                input_state,
                 #[cfg(feature = "ui-text")]
-                if let Some(text) = &mut self.text {
-                    layout_with_measurer_and_input_state(&self.tree, size, text, input_state)
-                        .map_err(ApplicationUiError::TextLayout)?
-                } else {
-                    layout_with_input_state(&self.tree, size, input_state)
-                        .map_err(ApplicationUiError::Layout)?
-                }
-                #[cfg(not(feature = "ui-text"))]
-                layout_with_input_state(&self.tree, size, input_state)
-                    .map_err(ApplicationUiError::Layout)?
-            };
+                self.text.as_mut(),
+            )?;
             self.layout = Some((size, scroll_key, layout));
             #[cfg(feature = "ui-text")]
             if let Some(text) = &mut self.text {
@@ -1867,6 +1891,14 @@ impl ApplicationUi {
         }
         let size = self.scale().logical_size(size)?;
         self.layout_for(size)?;
+        if self.components().is_some() {
+            self.flush_component_input(size, elapsed)?;
+            self.layout_for(size)?;
+            return Ok(self.is_active()
+                && self
+                    .input_state()
+                    .is_some_and(|state| state.scroll_inertia_target().is_some()));
+        }
         let Self {
             tree,
             layout,
@@ -1922,6 +1954,12 @@ impl ApplicationUi {
             if let UiResponseCallback::Observe(callback) = &mut input.on_response {
                 callback(response);
             }
+        }
+        if matches!(input.on_response, UiResponseCallback::Components(_)) {
+            for response in responses {
+                self.apply_component_response(response, size)?;
+            }
+            return Ok(());
         }
         if !responses.is_empty()
             && let UiResponseCallback::Rebuild(callback) = &mut input.on_response
