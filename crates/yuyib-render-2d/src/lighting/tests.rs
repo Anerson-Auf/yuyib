@@ -1,6 +1,8 @@
 use super::*;
 use yuyib_render::{CapturedFrameRgba8, ClearColor, OffscreenRenderer};
 
+mod cones;
+
 fn pixel(frame: &CapturedFrameRgba8, x: u32, y: u32) -> [u8; 4] {
     let i = (y * frame.width() + x) as usize * 4;
     frame.pixels()[i..i + 4].try_into().unwrap()
@@ -131,7 +133,7 @@ fn invalid_inputs_are_reported_before_clipping_or_culling() {
     let camera = Camera2d::default();
     let empty = Lighting2d::new([0.0; 3], &[], &[]);
     assert!(matches!(
-        prepared.prepare(Camera2d::new([0.0; 2], 0.0), viewport, empty),
+        prepared.prepare(Camera2d::new([0.0; 2], 0.0), viewport, empty, None),
         Err(LightingError2d::Camera(_))
     ));
     for value in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
@@ -140,7 +142,7 @@ fn invalid_inputs_are_reported_before_clipping_or_culling() {
             ..empty
         };
         assert_eq!(
-            prepared.prepare(camera, viewport, scene),
+            prepared.prepare(camera, viewport, scene, None),
             Err(LightingError2d::InvalidAmbient)
         );
     }
@@ -171,7 +173,7 @@ fn invalid_inputs_are_reported_before_clipping_or_culling() {
         let mut scene = Lighting2d::new([1.0; 3], &lights, &[]);
         scene.clip = Some(SpriteClipRect2d::new(10, 10, 0, 0));
         assert_eq!(
-            prepared.prepare(camera, viewport, scene),
+            prepared.prepare(camera, viewport, scene, None),
             Err(LightingError2d::InvalidLight(1))
         );
     }
@@ -184,7 +186,7 @@ fn invalid_inputs_are_reported_before_clipping_or_culling() {
         let walls = [wall];
         let scene = Lighting2d::new([0.0; 3], &[], &walls);
         assert_eq!(
-            prepared.prepare(camera, viewport, scene),
+            prepared.prepare(camera, viewport, scene, None),
             Err(LightingError2d::InvalidOccluder(0))
         );
     }
@@ -196,7 +198,8 @@ fn invalid_inputs_are_reported_before_clipping_or_culling() {
         prepared.prepare(
             Camera2d::new([0.0; 2], 2.0),
             viewport,
-            Lighting2d::new([0.0; 3], &lights, &[])
+            Lighting2d::new([0.0; 3], &lights, &[]),
+            None
         ),
         Err(LightingError2d::InvalidLight(0))
     );
@@ -247,20 +250,20 @@ fn budgets_reject_whole_pass_and_next_call_starts_clean() {
         ),
     ] {
         scene.budget = budget;
-        assert!(matches!(data.prepare(camera, view, scene),
+        assert!(matches!(data.prepare(camera, view, scene, None),
             Err(LightingError2d::BudgetExceeded {resource, ..}) if resource == name));
     }
     scene.budget = exact;
-    let (_, stats) = data.prepare(camera, view, scene).unwrap().unwrap();
+    let (_, stats) = data.prepare(camera, view, scene, None).unwrap().unwrap();
     assert_eq!((stats.shadow_pairs, stats.pixel_tests), (4, 7168));
     assert_eq!(data.cells, [[3, 0, 0, 0]]);
     scene.clip = Some(SpriteClipRect2d::new(32, 0, 24, 32));
-    assert!(data.prepare(camera, view, scene).unwrap().is_none());
+    assert!(data.prepare(camera, view, scene, None).unwrap().is_none());
     let excess = [lights[0]; MAX_LIGHTS + 1];
     let mut excess_scene = Lighting2d::new([0.0; 3], &excess, &[]);
     excess_scene.budget.max_lights = usize::MAX;
     assert!(matches!(
-        data.prepare(camera, view, excess_scene),
+        data.prepare(camera, view, excess_scene, None),
         Err(LightingError2d::BudgetExceeded {
             resource: "lights",
             limit: 128,
@@ -276,10 +279,10 @@ fn moving_clip_preserves_the_projected_light_at_fractional_zoom() {
     let camera = Camera2d::new([-2.1234, 3.456], 1.3348);
     let lights = [PointLight2d::new([14.25, -14.5], 61.3, [0.07, 0.42, 0.8])];
     let mut scene = Lighting2d::new([0.11, 0.05, 0.09], &lights, &[]);
-    let _ = data.prepare(camera, view, scene).unwrap().unwrap();
+    let _ = data.prepare(camera, view, scene, None).unwrap().unwrap();
     let full = data.scene.lights[0].center.map(f32::to_bits);
     scene.clip = Some(SpriteClipRect2d::new(16, 13, 119, 94));
-    let (_, stats) = data.prepare(camera, view, scene).unwrap().unwrap();
+    let (_, stats) = data.prepare(camera, view, scene, None).unwrap().unwrap();
     assert_eq!(stats.visible_lights, 1);
     assert_eq!(data.scene.lights[0].center.map(f32::to_bits), full);
     assert_eq!(data.scene.origin, [16, 13]);
@@ -304,7 +307,12 @@ fn only_reachable_lights_and_walls_enter_the_grid() {
         ShadowRect2d::new([512.0; 2], [8.0; 2]),
     ];
     let (_, stats) = data
-        .prepare(camera, view, Lighting2d::new([0.1; 3], &lights, &walls))
+        .prepare(
+            camera,
+            view,
+            Lighting2d::new([0.1; 3], &lights, &walls),
+            None,
+        )
         .unwrap()
         .unwrap();
     assert_eq!((stats.visible_lights, stats.shadow_pairs), (3, 1));

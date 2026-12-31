@@ -70,8 +70,8 @@ pub use array::{MAX_SPRITE_ARRAY_LAYERS, SpriteArrayError2d};
 
 mod lighting;
 pub use lighting::{
-    LightRenderer2d, Lighting2d, LightingBudget2d, LightingError2d, LightingSnapshot2d,
-    LightingStats2d, PointLight2d, ShadowQuery2d, ShadowRect2d,
+    LightCone2d, LightRenderer2d, Lighting2d, LightingBudget2d, LightingError2d,
+    LightingSnapshot2d, LightingStats2d, PointLight2d, ShadowQuery2d, ShadowRect2d,
 };
 
 mod target;
