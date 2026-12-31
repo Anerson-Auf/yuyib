@@ -4,9 +4,12 @@ use std::{error::Error, fmt};
 
 use crate::{TileMapComposer2d, TileNavGrid2d};
 
+mod save;
 mod sweep;
 #[cfg(test)]
 mod tests;
+
+pub use save::TileFogSaveError2d;
 
 /// One observer. The circular range is measured between tile centres.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,18 +54,18 @@ impl Default for TileFogLimits2d {
     }
 }
 
-/// Work and unique tile counts after one successful update.
+/// Work and unique tile counts after a successful update or restore.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TileFogStats2d {
     /// Charged work, independent of overlap between observers.
     pub visits: usize,
     /// In sight now.
     pub visible: usize,
-    /// All cells seen since construction, including those currently visible.
+    /// Currently remembered cells, including those in sight.
     pub explored: usize,
-    /// Previously unknown cells seen for the first time.
+    /// Previously unknown cells revealed by observers. Zero on restore.
     pub discovered: usize,
-    /// Cells whose visibility state changed since the previous update.
+    /// Cells whose state changed in this update or restore.
     pub changed: usize,
 }
 
@@ -134,8 +137,9 @@ impl Mask {
 /// windows, smoke or any opacity rule independent of movement.
 ///
 /// Three packed bits per map cell plus sparse word indices, deltas and
-/// reusable sweep buffers. A rejected update leaves both memory and the
-/// previous change set intact.
+/// reusable sweep buffers. Save a floor with [`Self::save_exploration`]
+/// and use [`Self::restore_exploration`] before updating its observers on
+/// return. A rejected update or restore leaves memory and deltas intact.
 pub struct TileFog2d {
     grid: [u32; 2],
     limits: TileFogLimits2d,
@@ -177,7 +181,7 @@ impl TileFog2d {
         self.grid
     }
 
-    /// Counters for the last accepted update.
+    /// Counters for the last accepted update or restore.
     #[must_use]
     pub const fn stats(&self) -> TileFogStats2d {
         self.stats
@@ -216,6 +220,7 @@ impl TileFog2d {
 
     /// Each changed cell and its new state once, in unspecified order.
     /// Use this to refresh a minimap without walking the entire level.
+    /// Read these deltas before the next successful update or restore.
     pub fn changes(&self) -> impl Iterator<Item = ([u32; 2], TileVisibility2d)> + '_ {
         let width = self.grid[0] as usize;
         self.changes.iter().flat_map(move |&(word, mut bits)| {
