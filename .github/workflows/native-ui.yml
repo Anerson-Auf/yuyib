@@ -106,24 +106,27 @@ jobs:
         run: >
           cargo test --locked -p yuyib-input -p yuyib-ui -p yuyib-app -p yuyib-ui-text
           --lib --features yuyib-app/windows-accessibility,yuyib-app/windows-clipboard
-          -- ui_adapter components::list:: components::view_tests:: components::tests::
+          -- ui_adapter components::list:: components::view_tests:: components::tests:: slider
           accessible_label ui_layer:: control_navigation::
           text_input::host::access:: text_input::clipboard::windows:: interaction::accessibility::
           tests::third_person_camera tests::free_camera follow_camera:: player_character::
-      - name: Visibility, routes, animation and 2D sprite clipping
+      - name: Visibility, routes, lighting, animation and 2D sprite clipping
         run: >
           cargo test --locked -p yuyib-game-2d -p yuyib-profile-2d -p yuyib-render-2d
           --lib --features yuyib-profile-2d/packed-maps
-          -- fog:: nav:: levels:: tile_route:: region_tile_animation profile_advances_tile_timelines
+          -- fog:: fog_fade:: map_camera:: nav:: levels:: tile_route:: daylight:: lighting:: region_tile_animation profile_advances_tile_timelines
           imported_flips_and_animation scene_filters_masks clip_uses_rotated_bounds
           clip_keeps_a_rotated_edge large_layered_map
+      - name: Check light preparation at multiple shadow densities and apertures
+        run: >
+          cargo test --locked -p yuyib-render-2d --example light_cones_2d
       - name: Verify incremental edits, undo and navigation against full rebuilds
         run: cargo test --locked -p yuyib-game-2d --example map_edits_2d
-      - name: Minimap, tooltips, redraw deadlines, captions and image patches
+      - name: Minimap, sliders, tooltips, redraw deadlines, captions and image patches
         run: >
           cargo test --locked -p yuyib-ui -p yuyib-ui-render -p yuyib-app -p yuyib-render
           --lib --features yuyib-app/ui-text
-          -- components::minimap:: tooltip:: redraw:: image_tests:: images::updates:: scroll_motion::
+          -- components::minimap:: slider:: tooltip:: redraw:: image_tests:: images::updates:: scroll_motion::
           textured_ui_tests::winit_ control_tints caption:: surface_format::
           application_retains_the_requested_presentation_format dpi_changes_relayout
       - name: Island, save slots and HUD without a GPU or display
