@@ -4,6 +4,7 @@ use yuyib_input::{UiDpiPolicy, WinitUiError};
 use yuyib_platform::winit::{
     dpi::PhysicalPosition,
     event::{ElementState, MouseButton},
+    keyboard::{KeyCode, ModifiersState},
 };
 use yuyib_ui::{
     Dimension,
@@ -246,6 +247,172 @@ fn tab_reveals_overscan_and_failed_remount_restores_focus_and_offset() {
     assert_eq!(seen.get(), None);
     assert!(ui.control_input(VIEW, Space).unwrap());
     assert_eq!(seen.get(), Some(THIRD));
+}
+
+#[test]
+fn rejected_tab_in_either_direction_preserves_focus_window_and_bindings() {
+    let keys = ListKeys::new(vec![FIRST, SECOND, THIRD]).unwrap();
+    let reject_at = Rc::new(Cell::new(Some(24)));
+    let reject = reject_at.clone();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = seen.clone();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEW, move |command, state, _| {
+        if let Some(id) = command {
+            record.borrow_mut().push(id);
+        }
+        if reject.get() == Some(state.scroll_offset(LIST)) {
+            // THIRD disappeared, FIRST is disabled, and SECOND has a different command.
+            return Ok(column(ROOT)
+                .child(button(FIRST, "Unavailable", FIRST).with_enabled(false))
+                .child(button(SECOND, "Replacement", THIRD)));
+        }
+        rows(state, &keys)
+    })
+    .unwrap();
+    assert!(ui.focus_control(VIEW, SECOND).unwrap());
+    for (key, offset) in [(Tab, 0), (ShiftTab, 24)] {
+        let before = ui.input_state().unwrap().clone();
+        assert_eq!(before.focused(), Some(SECOND));
+        assert_eq!(before.scroll_offset(LIST), offset);
+        assert!(!ui.control_input(VIEW, key).unwrap());
+        assert_eq!(ui.input_state().unwrap(), &before);
+        let layout = ui.cached_layout().unwrap();
+        assert!(layout.bounds(LIST).is_some());
+        assert!(layout.visible_bounds(SECOND).is_some());
+        assert!(seen.borrow().is_empty());
+        assert!(ui.control_input(VIEW, Enter).unwrap());
+        assert_eq!(*seen.borrow(), [SECOND]);
+        if key == Tab {
+            seen.borrow_mut().clear();
+            reject_at.set(None);
+            assert!(ui.control_input(VIEW, Tab).unwrap());
+            assert!(ui.control_input(VIEW, ShiftTab).unwrap());
+            reject_at.set(Some(0));
+        }
+    }
+}
+
+fn queue(ui: &mut ApplicationUi, key: KeyCode) {
+    let _ = ui
+        .input
+        .as_mut()
+        .unwrap()
+        .adapter
+        .handle_key_code(key.into(), ElementState::Pressed);
+}
+
+#[test]
+fn buffered_tab_does_not_activate_a_substitute_row_after_rejection_or_error() {
+    let keys = ListKeys::new(vec![FIRST, SECOND, THIRD, WidgetId::new(6)]).unwrap();
+    let filtered = ListKeys::new(vec![FIRST, SECOND, WidgetId::new(6)]).unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = seen.clone();
+    let mut attempts = 0;
+    let mut ui = ApplicationUi::from_components(adapter(), VIEW, move |command, state, _| {
+        if let Some(id) = command {
+            record.borrow_mut().push(id);
+        }
+        if state.scroll_offset(LIST) > 0 {
+            attempts += 1;
+            match attempts {
+                // Key restoration would otherwise substitute the fourth row.
+                1 => return rows(state, &filtered),
+                // A reflow can keep THIRD mounted but push it back into overscan.
+                2 => {
+                    let list = UniformList::new(
+                        LIST,
+                        keys.len(),
+                        NonZeroU32::new(24).unwrap(),
+                        VIEW.height,
+                    )?;
+                    assert!(list.reveal(state, 0));
+                }
+                3 => return Err(UiError::CoordinateOverflow),
+                _ => {}
+            }
+        }
+        rows(state, &keys)
+    })
+    .unwrap();
+    for key in [
+        KeyCode::Tab,
+        KeyCode::Tab,
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Space,
+        KeyCode::Tab,
+        KeyCode::Enter,
+    ] {
+        queue(&mut ui, key);
+    }
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    let state = ui.input_state().unwrap();
+    assert_eq!(state.focused(), Some(SECOND));
+    assert_eq!(state.scroll_offset(LIST), 0);
+    assert_eq!(state.list_for_row(THIRD), Some(LIST));
+    assert!(ui.cached_layout().unwrap().visible_bounds(SECOND).is_some());
+    assert!(seen.borrow().is_empty());
+    queue(&mut ui, KeyCode::Tab);
+    queue(&mut ui, KeyCode::Enter);
+    assert!(matches!(
+        ui.update_input(VIEW, Duration::ZERO),
+        Err(ApplicationUiError::Layout(UiError::CoordinateOverflow))
+    ));
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert_eq!(ui.input_state().unwrap().focused(), Some(SECOND));
+    assert_eq!(ui.input_state().unwrap().scroll_offset(LIST), 0);
+    assert!(seen.borrow().is_empty());
+    // A later successful move and activation in one batch must still work.
+    queue(&mut ui, KeyCode::Tab);
+    queue(&mut ui, KeyCode::Enter);
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert_eq!(ui.input_state().unwrap().focused(), Some(THIRD));
+    assert_eq!(*seen.borrow(), [THIRD]);
+}
+
+#[test]
+fn buffered_tab_and_shift_tab_only_remount_the_visible_window_and_overscan() {
+    let keys = ListKeys::new((100..100_100).map(WidgetId::new).collect()).unwrap();
+    let builds = Rc::new(Cell::new(0));
+    let count = builds.clone();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEW, move |command, state, size| {
+        assert!(command.is_none());
+        count.set(count.get() + 1);
+        let list = UniformList::new(LIST, keys.len(), NonZeroU32::new(24).unwrap(), size.height)?;
+        let mut mounted = 0;
+        let window = list.keyed_rows(state, &keys, |_, id| {
+            mounted += 1;
+            button(id, "Row", id)
+        })?;
+        assert!(mounted <= 4);
+        Ok(column(ROOT).child(window))
+    })
+    .unwrap();
+    for (backwards, row, offset, renders) in [
+        (false, 100, 0, 1),
+        (false, 101, 0, 1),
+        (false, 102, 24, 2),
+        (false, 103, 48, 3),
+        (true, 102, 48, 3),
+        (true, 101, 24, 4),
+        (true, 100, 0, 5),
+    ] {
+        if backwards {
+            let _ = ui
+                .input
+                .as_mut()
+                .unwrap()
+                .adapter
+                .handle_modifiers(ModifiersState::SHIFT);
+        }
+        queue(&mut ui, KeyCode::Tab);
+        ui.update_input(VIEW, Duration::ZERO).unwrap();
+        let id = WidgetId::new(row);
+        assert_eq!(ui.input_state().unwrap().focused(), Some(id));
+        assert_eq!(ui.input_state().unwrap().scroll_offset(LIST), offset);
+        assert!(ui.cached_layout().unwrap().visible_bounds(id).is_some());
+        assert_eq!(builds.get(), renders);
+    }
 }
 
 #[test]

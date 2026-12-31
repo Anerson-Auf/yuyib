@@ -165,6 +165,9 @@ impl ApplicationUi {
     /// Changes to captured application data are the caller's responsibility.
     ///
     /// Buffered interactions use the tree produced by the previous command.
+    /// If Tab cannot reveal its target, queued Enter and Space are ignored
+    /// until a new focus choice or the next batch. A layout error during that
+    /// move drops the remaining batch.
     /// Hover and focus alone do not rebuild. For layered menus and custom
     /// navigation use [ViewState](yuyib_ui::components::ViewState) directly.
     /// Replacing the tree or installing another input handler detaches the
@@ -239,7 +242,9 @@ impl ApplicationUi {
     ///
     /// Returns true when a focus or activation response was dispatched. Returns
     /// false under the same conditions as [`Self::focus_control`] or if a refresh
-    /// replaced the focus before activation. Tab may reveal a virtual list row.
+    /// replaced the focus before activation. If Tab or Shift+Tab cannot reveal
+    /// the requested row after remounting a typed list, returns false and keeps
+    /// the previous focus and scroll position.
     ///
     /// # Errors
     ///
@@ -316,18 +321,38 @@ impl ApplicationUi {
             return Ok(false);
         };
         let previous = std::mem::replace(&mut input.state, next);
-        if let Err(error) = self.dispatch_responses(&[response], size) {
+        let result = self.dispatch_transition(size, response);
+        if !matches!(result, Ok(true)) {
             // A rejected virtual list remount must retain the old focus and offset.
             if let Some(input) = &mut self.input {
                 input.state = previous;
             }
-            return Err(error);
+            return result;
         }
         if self.is_active() {
             self.layout_for(size)?;
         } else {
             self.suspend_input();
         }
+        Ok(true)
+    }
+
+    // Tab can scroll several ancestors. Validate the original target in the
+    // measured candidate before publishing any rows or command bindings.
+    // A plain wheel/drag scroll may legitimately unmount the focused row.
+    fn dispatch_transition(
+        &mut self,
+        size: UiSize,
+        response: UiResponse,
+    ) -> Result<bool, ApplicationUiError> {
+        if let [UiAction::Focused(id), UiAction::Scrolled(_), ..] = response.actions()
+            && let Some(input) = &self.input
+            && matches!(input.on_response, UiResponseCallback::Components(_))
+        {
+            let next = input.state.clone();
+            return self.compose(size, Some(&response), Some((*id, next)));
+        }
+        self.dispatch_responses(&[response], size)?;
         Ok(true)
     }
 
@@ -467,6 +492,9 @@ impl ApplicationUi {
             && !next.focus(&layout, id)
         {
             layer.source.finish(false);
+            if dirty != Refresh::Clean {
+                layer.refresh.request();
+            }
             return Ok(false);
         }
         if !scrolling {
@@ -509,6 +537,7 @@ impl ApplicationUi {
         // offset. ListKeys shares its immutable index across checkpoints.
         let mut checkpoint = input.state.clone();
         let mut scrolled = false;
+        let mut rejected_focus = false;
         while let Some(input) = &mut self.input {
             let (_, _, layout) = self
                 .layout
@@ -533,13 +562,36 @@ impl ApplicationUi {
             };
             let change = change(&response);
             scrolled |= change == Change::Scroll;
-            if let Err(error) = self.dispatch_responses(std::slice::from_ref(&response), size) {
-                if let Some(input) = &mut self.input {
-                    checkpoint.clear_pointer();
-                    input.state = checkpoint;
-                    input.adapter.discard_pointer_input();
+            // An activation queued for a rejected Tab must not fall through
+            // to the previous row. A new focus choice ends that guard.
+            if rejected_focus && matches!(response.actions(), [UiAction::Activated(_), ..]) {
+                continue;
+            }
+            let chose_focus = response
+                .actions()
+                .iter()
+                .any(|action| matches!(action, UiAction::Focused(_) | UiAction::Pressed(_)));
+            let accepted = match self.dispatch_transition(size, response) {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    if let Some(input) = &mut self.input {
+                        checkpoint.clear_pointer();
+                        input.state = checkpoint;
+                        input.adapter.discard_pointer_input();
+                        // A failed Tab aborts this batch. Never replay its queued
+                        // activation against a different row on retry.
+                        if chose_focus && input.adapter.pending_len() != 0 {
+                            self.suspend_input();
+                        }
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            };
+            if !accepted && let Some(input) = &mut self.input {
+                input.state.clone_from(&checkpoint);
+            }
+            if chose_focus {
+                rejected_focus = !accepted;
             }
             if !self.is_active() {
                 // A command may have closed this panel. Drop buffered input
@@ -550,11 +602,15 @@ impl ApplicationUi {
             if tick {
                 break;
             }
-            if change != Change::Overlay
+            if accepted
                 && let Some(input) = &self.input
                 && input.adapter.pending_len() != 0
+                && (change != Change::Overlay
+                    || checkpoint.focused() != input.state.focused()
+                    || checkpoint.pressed() != input.state.pressed()
+                    || checkpoint.scroll_dragging() != input.state.scroll_dragging())
             {
-                checkpoint = input.state.clone();
+                checkpoint.clone_from(&input.state);
             }
         }
         Ok(())
