@@ -158,6 +158,8 @@ fn main() -> Result<(), yuyib::app::ApplicationError> {
 
 Чтобы увидеть [закат и свет маяков](docs/site/src/guides/beacons-2d.md#время-суток), добавьте `-- --time 18:45 --cycle`. В пути нажмите `V` для обзора маршрута, `F` для возврата к герою или `M` для обзора острова. На паузе `P` время можно менять ползунком.
 
+Чтобы [посетить все маяки за один рейс](docs/site/src/guides/beacons-2d.md#маршрут-через-несколько-точек), нажмите `1`, `Q`, `2`, `Q`, `3`. Клавиша `Q` останавливает героя на время выбора. Для быстрого добавления точек используйте `Shift` с кликом, для удаления последней точки — `Backspace`.
+
 ```powershell
 cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d
 ```
