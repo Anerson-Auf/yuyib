@@ -49,6 +49,7 @@
 mod follow_camera;
 #[cfg(feature = "gamepad")]
 mod gamepad;
+mod gamepad_navigation;
 mod player_character;
 mod profile;
 mod virtual_stick;
@@ -58,6 +59,7 @@ pub use follow_camera::{
 };
 #[cfg(feature = "gamepad")]
 pub use gamepad::{GilrsGamepadAdapter2d, GilrsGamepadError2d};
+pub use gamepad_navigation::GamepadNavigation2d;
 pub use player_character::{
     PlayerCharacterBindings3d, PlayerCharacterControlConfig3d, PlayerCharacterControlError3d,
     PlayerCharacterControls3d, actions as player_actions,
