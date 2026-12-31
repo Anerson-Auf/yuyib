@@ -219,11 +219,11 @@ impl<'a> Lighting2d<'a> {
 pub struct LightingStats2d {
     /// Lights with non-zero colour and a visible footprint outside solid walls.
     pub visible_lights: u32,
-    /// Light and occluder pairs uploaded after filtering.
+    /// Light and occluder pairs retained after filtering.
     pub shadow_pairs: u32,
     /// Conservative pixel test count charged to the budget.
     pub pixel_tests: u64,
-    /// Bytes written to the GPU queue.
+    /// Bytes written to the GPU queue. Always zero in [`LightingSnapshot2d::stats`].
     pub uploaded_bytes: u64,
     /// One draw for the combined lighting, zero for an empty clip or identity ambient.
     pub draw_calls: u32,
@@ -324,16 +324,39 @@ pub struct LightingSnapshot2d {
 }
 
 impl LightingSnapshot2d {
-    /// Число источников, пар и тестов. До отрисовки число вызовов и байтов равно нулю.
+    /// Число источников, пар и тестов. В самом снимке счётчики вызовов и байтов всегда нулевые.
     #[must_use]
     pub const fn stats(&self) -> LightingStats2d {
         self.stats
+    }
+
+    /// Сколько байтов запишет в очередь один успешный [`LightRenderer2d::draw_snapshot`].
+    /// Учитывает только передаваемые части буферов. Фактический объём возвращает
+    /// сам вызов отрисовки в [`LightingStats2d::uploaded_bytes`].
+    #[must_use]
+    pub fn upload_bytes(&self) -> u64 {
+        self.data
+            .upload_slices(self.stats.visible_lights)
+            .byte_len()
+    }
+}
+
+struct UploadSlices<'a> {
+    scene: &'a [u8],
+    cones: &'a [u8],
+    cells: &'a [u8],
+    walls: &'a [u8],
+}
+
+impl UploadSlices<'_> {
+    fn byte_len(&self) -> u64 {
+        (self.scene.len() + self.cones.len() + self.cells.len() + self.walls.len()) as u64
     }
 }
 
 struct PreparedLights {
     scene: Scene,
-    cells: Vec<[u32; 4]>,
+    cells: Vec<u32>,
     walls: Vec<[f32; 4]>,
 }
 
@@ -343,6 +366,17 @@ impl PreparedLights {
             scene: Scene::zeroed(),
             cells: Vec::new(),
             walls: Vec::new(),
+        }
+    }
+
+    fn upload_slices(&self, visible_lights: u32) -> UploadSlices<'_> {
+        let prefix =
+            std::mem::offset_of!(Scene, lights) + visible_lights as usize * size_of::<GpuLight>();
+        UploadSlices {
+            scene: &bytemuck::bytes_of(&self.scene)[..prefix],
+            cones: bytemuck::cast_slice(&self.scene.cones[..self.scene.cone_slots as usize]),
+            cells: bytemuck::cast_slice(&self.cells),
+            walls: bytemuck::cast_slice(&self.walls),
         }
     }
 
@@ -363,7 +397,6 @@ impl PreparedLights {
             return Ok(None);
         };
         let clip = view.clip;
-        let columns = view.columns;
         let mut stats = LightingStats2d {
             pixel_tests: view.pixels,
             ..Default::default()
@@ -377,8 +410,11 @@ impl PreparedLights {
         self.scene.ambient = input.ambient;
         self.scene.cone_slots = 0;
         self.scene.origin = [clip.x(), clip.y()];
-        self.scene.columns = columns;
+        self.scene.columns = view.columns;
 
+        // The stride is known only after culling. Keep the projected bounds
+        // on the stack so we never have to repack a partially filled grid.
+        let mut footprints = [[0; 4]; MAX_LIGHTS];
         for (index, &light) in input.lights.iter().enumerate() {
             let Some(projected) = view.project(index, light, input.occluders)? else {
                 continue;
@@ -428,19 +464,38 @@ impl PreparedLights {
                 color: light.color,
                 radius,
             };
-            if slot == 0 {
-                self.cells.resize(view.cells, [0; 4]);
-            }
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    self.cells[(y * columns + x) as usize][slot / 32] |= 1 << (slot % 32);
-                }
-            }
+            footprints[slot] = [x0, y0, x1, y1];
             stats.visible_lights += 1;
         }
         self.scene.words = stats.visible_lights.div_ceil(32);
+        let visible = &footprints[..stats.visible_lights as usize];
+        match self.scene.words {
+            0 => {}
+            1 => self.fill_masks::<1>(view.cells, visible),
+            2 => self.fill_masks::<2>(view.cells, visible),
+            3 => self.fill_masks::<3>(view.cells, visible),
+            4 => self.fill_masks::<4>(view.cells, visible),
+            _ => unreachable!("at most 128 visible lights"),
+        }
         stats.shadow_pairs = self.walls.len() as u32;
         Ok(Some((clip, stats)))
+    }
+
+    // Specialize the inner row loop for each stride. The common single-word
+    // case writes contiguous u32s, with no stride calculation per cell.
+    fn fill_masks<const WORDS: usize>(&mut self, count: usize, footprints: &[[u32; 4]]) {
+        self.cells.resize(count * WORDS, 0);
+        let (cells, _) = self.cells.as_chunks_mut::<WORDS>();
+        for (slot, &[x0, y0, x1, y1]) in footprints.iter().enumerate() {
+            let word = slot / 32;
+            let bit = 1_u32 << (slot % 32);
+            for y in y0..y1 {
+                let row = y * self.scene.columns;
+                for mask in &mut cells[(row + x0) as usize..(row + x1) as usize] {
+                    mask[word] |= bit;
+                }
+            }
+        }
     }
 }
 
@@ -536,7 +591,8 @@ impl Buffers {
         );
         let cells = buffer(
             "2D light masks",
-            cell_bytes.max(16).next_power_of_two(),
+            // Ambient-only passes still bind a valid array<u32> without writing it.
+            cell_bytes.max(size_of::<u32>() as u64).next_power_of_two(),
             wgpu::BufferUsages::STORAGE,
         );
         let walls = buffer(
@@ -570,27 +626,22 @@ impl Buffers {
         }
     }
 
-    fn upload(&self, queue: &wgpu::Queue, data: &PreparedLights, lights: u32) -> u64 {
-        let bytes = std::mem::offset_of!(Scene, lights) + lights as usize * size_of::<GpuLight>();
-        queue.write_buffer(&self.scene, 0, &bytemuck::bytes_of(&data.scene)[..bytes]);
-        let cones = &data.scene.cones[..data.scene.cone_slots as usize];
-        if !cones.is_empty() {
+    fn upload(&self, queue: &wgpu::Queue, slices: &UploadSlices<'_>) -> u64 {
+        queue.write_buffer(&self.scene, 0, slices.scene);
+        if !slices.cones.is_empty() {
             queue.write_buffer(
                 &self.scene,
                 std::mem::offset_of!(Scene, cones) as u64,
-                bytemuck::cast_slice(cones),
+                slices.cones,
             );
         }
-        if !data.cells.is_empty() {
-            queue.write_buffer(&self.cells, 0, bytemuck::cast_slice(&data.cells));
+        if !slices.cells.is_empty() {
+            queue.write_buffer(&self.cells, 0, slices.cells);
         }
-        if !data.walls.is_empty() {
-            queue.write_buffer(&self.walls, 0, bytemuck::cast_slice(&data.walls));
+        if !slices.walls.is_empty() {
+            queue.write_buffer(&self.walls, 0, slices.walls);
         }
-        (bytes
-            + size_of_val(cones)
-            + size_of_val(data.cells.as_slice())
-            + size_of_val(data.walls.as_slice())) as u64
+        slices.byte_len()
     }
 }
 
@@ -781,8 +832,9 @@ impl Passes {
             self.serial = Some(frame.frame_serial());
             self.next = 0;
         }
-        let cells = size_of_val(data.cells.as_slice()) as u64;
-        let walls = size_of_val(data.walls.as_slice()) as u64;
+        let slices = data.upload_slices(stats.visible_lights);
+        let cells = slices.cells.len() as u64;
+        let walls = slices.walls.len() as u64;
         if self.next == self.buffers.len() {
             self.buffers
                 .push(Buffers::new(frame.device(), &self.layout, cells, walls));
@@ -797,7 +849,7 @@ impl Passes {
             );
         }
         self.next += 1;
-        stats.uploaded_bytes = buffers.upload(frame.queue(), data, stats.visible_lights);
+        stats.uploaded_bytes = buffers.upload(frame.queue(), &slices);
         frame.with_surface_pass(wgpu::LoadOp::Load, |pass| {
             pass.set_scissor_rect(clip.x(), clip.y(), clip.width(), clip.height());
             pass.set_pipeline(&self.pipeline);

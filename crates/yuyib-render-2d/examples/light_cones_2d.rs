@@ -15,7 +15,7 @@
 //! создание снимка и его буферов. Подготовка входов, прогрев, проверка, удаление снимка и вывод
 //! выполняются вне замера. GPU не используется, поэтому `uploaded_bytes`
 //! равен нулю. `pixel_tests` — оценка бюджета, `upload_if_drawn_bytes` —
-//! расчёт для текущей раскладки буферов. Время кадра здесь не измеряется.
+//! объём передачи снимка при одной успешной отрисовке. Время кадра здесь не измеряется.
 
 use std::{
     error::Error,
@@ -91,6 +91,7 @@ struct Trial {
     label: &'static str,
     cones: Option<Cones>,
     stats: LightingStats2d,
+    upload_if_drawn_bytes: u64,
     samples: Vec<Duration>,
 }
 
@@ -124,14 +125,6 @@ fn percentiles(samples: &mut [Duration]) -> [u128; 2] {
     [50_usize, 95].map(|p| samples[(p * samples.len()).div_ceil(100) - 1].as_nanos())
 }
 
-// Mirrors Buffers::upload for a full clip, four visible lights and either
-// all or no cone slots. Queue payload only, excluding allocation padding.
-fn upload_if_drawn(stats: LightingStats2d, directional: bool) -> u64 {
-    let cells = u64::from(SIDE.div_ceil(32)).pow(2);
-    let per_light = if directional { 32 + 16 } else { 32 };
-    32 + u64::from(stats.visible_lights) * per_light + 16 * (cells + u64::from(stats.shadow_pairs))
-}
-
 fn run(rings: u16, count: usize) -> Result<()> {
     let view = RenderViewport::new(0, 0, SIDE, SIDE)?;
     let lights = [[-64.0, -64.0], [64.0, -64.0], [64.0, 64.0], [-64.0, 64.0]]
@@ -153,7 +146,8 @@ fn run(rings: u16, count: usize) -> Result<()> {
             let outer = angle.to_radians();
             DIRECTIONS.map(|axis| Some(LightCone2d::new(axis, outer * 0.5, outer)))
         });
-        let stats = prepare(input, view, cones.as_ref())?.stats();
+        let snapshot = prepare(input, view, cones.as_ref())?;
+        let stats = snapshot.stats();
         let pairs = 4 * u32::from(rings) * per_ring;
         assert_eq!(stats.visible_lights, 4, "{label}");
         assert_eq!(stats.shadow_pairs, pairs, "{label}, rings={rings}");
@@ -167,6 +161,7 @@ fn run(rings: u16, count: usize) -> Result<()> {
             label,
             cones,
             stats,
+            upload_if_drawn_bytes: snapshot.upload_bytes(),
             samples: Vec::with_capacity(count),
         });
     }
@@ -176,14 +171,14 @@ fn run(rings: u16, count: usize) -> Result<()> {
     for mut trial in trials {
         let stats = trial.stats;
         print!(
-            "walls={} mode={} | prepared visible_lights={} shadow_pairs={} uploaded_bytes={} | estimates pixel_tests={} upload_if_drawn_bytes={}",
+            "walls={} mode={} | prepared visible_lights={} shadow_pairs={} uploaded_bytes={} | budget pixel_tests={} | upload_if_drawn_bytes={}",
             walls.len(),
             trial.label,
             stats.visible_lights,
             stats.shadow_pairs,
             stats.uploaded_bytes,
             stats.pixel_tests,
-            upload_if_drawn(stats, trial.cones.is_some())
+            trial.upload_if_drawn_bytes
         );
         if !trial.samples.is_empty() {
             let [p50, p95] = percentiles(&mut trial.samples);
@@ -220,15 +215,19 @@ mod tests {
     }
 
     #[test]
-    fn projected_payload_includes_masks_and_optional_cone_slots() {
-        let mut stats = LightingStats2d {
-            visible_lights: 4,
-            shadow_pairs: 64,
-            ..Default::default()
-        };
-        assert_eq!(upload_if_drawn(stats, false), 2208);
-        stats.shadow_pairs = 4;
-        assert_eq!(upload_if_drawn(stats, true), 1312);
+    fn projected_payload_includes_masks_and_optional_cone_slots() -> Result<()> {
+        let lights = [PointLight2d::new([0.0; 2], 8.0, [1.0; 3]); 4];
+        let input = Lighting2d::new([0.1; 3], &lights, &[]);
+        let view = RenderViewport::new(0, 0, SIDE, SIDE)?;
+        let smaller = RenderViewport::new(0, 0, SIDE / 2, SIDE / 2)?;
+        let cones = DIRECTIONS.map(|axis| Some(LightCone2d::new(axis, 0.1, 0.2)));
+        let radial = prepare(input, view, None)?;
+        let beams = prepare(input, view, Some(&cones))?;
+        assert_eq!(radial.stats(), beams.stats());
+        assert_eq!(beams.stats().uploaded_bytes, 0);
+        assert!(beams.upload_bytes() > radial.upload_bytes());
+        assert!(radial.upload_bytes() > prepare(input, smaller, None)?.upload_bytes());
+        Ok(())
     }
 
     #[test]
