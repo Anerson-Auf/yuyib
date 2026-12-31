@@ -3,6 +3,7 @@
 //! Escape toggles pause. While paused the world freezes (`step` skipped) but
 //! still renders under a dim overlay with title + resume hint. The overlay uses
 //! [`pause_overlay_tree`] + [`ApplicationUi::with_active_flag`].
+//! Pausing or losing focus releases movement until the next physical press.
 //!
 //! ```text
 //! cargo run -p yuyib --example two_d_playable_hud --features "app,two-d,ui"
@@ -16,6 +17,10 @@ use std::{
     time::Duration,
 };
 
+use yuyib::platform::winit::{
+    event::{ElementState, WindowEvent},
+    keyboard::{KeyCode, PhysicalKey},
+};
 use yuyib::{
     app::{Application, ApplicationUi, NativeUiTextConfig, RenderLoop, pause_overlay_tree},
     assets::Assets,
@@ -24,7 +29,7 @@ use yuyib::{
         TileCollision2d, TileMap2d,
     },
     image::{DecodePolicy, DecodedImage, decode_bytes},
-    platform::{WindowConfig, winit},
+    platform::WindowConfig,
     profile_2d::{Game2dProfile, PlayableLoop2d, PlayableLoopDesc2d},
     render::ClearColor,
     two_d::{PlaybackMode, SpriteSheet, Texture, TextureHandle, TextureSize},
@@ -52,6 +57,7 @@ struct Playground {
     profile: Game2dProfile,
     playable: PlayableLoop2d,
     paused: Rc<Cell<bool>>,
+    focused: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -84,15 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .clear_color(ClearColor::linear(0.015, 0.025, 0.045, 1.0))
         .render_loop(RenderLoop::Continuous)
         .on_window_event(move |event, _context| {
-            let mut playground = event_playground.borrow_mut();
-            if is_escape_press(event) {
-                let next = !playground.paused.get();
-                playground.paused.set(next);
-                return;
-            }
-            if !playground.paused.get() {
-                playground.playable.handle_window_event(event);
-            }
+            event_playground.borrow_mut().window_event(event);
         })
         .on_frame(move |context| {
             let mut playground = update_playground.borrow_mut();
@@ -120,18 +118,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn is_escape_press(event: &winit::event::WindowEvent) -> bool {
-    use winit::{
-        event::{ElementState, WindowEvent},
-        keyboard::{KeyCode, PhysicalKey},
-    };
-    let WindowEvent::KeyboardInput { event, .. } = event else {
-        return false;
-    };
-    matches!(
-        (&event.physical_key, event.state, event.repeat),
-        (PhysicalKey::Code(KeyCode::Escape), ElementState::Pressed, false)
-    )
+impl Playground {
+    fn window_event(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::Focused(focused) => {
+                self.focused = *focused;
+                self.playable.handle_window_event(event);
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    self.key(key, event.state, event.repeat, *is_synthetic);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, key: KeyCode, state: ElementState, repeat: bool, synthetic: bool) {
+        if !self.focused || (state.is_pressed() && (repeat || synthetic)) {
+            return;
+        }
+        if key == KeyCode::Escape && state.is_pressed() {
+            let paused = !self.paused.get();
+            if paused {
+                // Releases can arrive while the overlay owns the keyboard.
+                self.playable.clear_keyboard_move_input();
+            }
+            self.paused.set(paused);
+        } else if !self.paused.get() {
+            self.playable.handle_key_code(key, state);
+        }
+    }
 }
 
 fn create_playground() -> (Playground, DecodedImage) {
@@ -187,7 +208,82 @@ fn create_playground() -> (Playground, DecodedImage) {
             profile,
             playable,
             paused: Rc::new(Cell::new(false)),
+            focused: true,
         },
         image,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ElementState::{Pressed, Released};
+    use KeyCode::{ArrowLeft, Escape, KeyD, KeyW};
+    use yuyib::game_2d::SpriteMoveInput2d;
+
+    #[test]
+    fn pause_input_release_in_overlay_requires_a_fresh_press() {
+        let (mut game, _) = create_playground();
+        let up = SpriteMoveInput2d::new([0., -1.]).unwrap();
+        game.key(KeyW, Pressed, false, false);
+        assert_eq!(game.playable.movement(), up);
+        game.key(Escape, Pressed, false, false);
+        assert!(game.paused.get());
+        assert_eq!(game.playable.movement(), SpriteMoveInput2d::idle());
+
+        game.key(KeyW, Released, false, false);
+        game.key(KeyD, Pressed, false, false);
+        game.key(Escape, Pressed, true, false);
+        assert!(game.paused.get());
+        game.key(Escape, Pressed, false, false);
+        assert!(!game.paused.get());
+        game.key(KeyD, Pressed, true, false);
+        game.key(KeyW, Pressed, true, false);
+        assert_eq!(game.playable.movement(), SpriteMoveInput2d::idle());
+        let delta = Duration::from_millis(16);
+        let resumed = game.playable.step(&mut game.profile, delta).unwrap();
+        assert_eq!(
+            resumed.movement.applied_delta,
+            SpriteMoveInput2d::idle().axis()
+        );
+
+        game.key(KeyW, Pressed, false, false);
+        assert_eq!(game.playable.movement(), up);
+        let walking = game.playable.step(&mut game.profile, delta).unwrap();
+        assert!(walking.movement.applied_delta.y < 0.);
+    }
+
+    #[test]
+    fn pause_input_focus_and_pause_only_clear_keyboard_movement() {
+        let (mut game, _) = create_playground();
+        let stick = [0.25, 0.5];
+        let external = SpriteMoveInput2d::new(stick).unwrap();
+        game.playable.set_external_move_axis(stick);
+        game.key(KeyW, Pressed, false, false);
+        game.key(Escape, Pressed, false, false);
+        assert_eq!(game.playable.movement(), external);
+        game.window_event(&WindowEvent::Focused(false));
+        game.key(Escape, Pressed, false, false);
+        assert!(game.paused.get());
+        game.window_event(&WindowEvent::Focused(true));
+        game.key(Escape, Pressed, false, false);
+        game.key(ArrowLeft, Pressed, false, false);
+        assert_ne!(game.playable.movement(), external);
+
+        game.window_event(&WindowEvent::Focused(false));
+        assert_eq!(game.playable.movement(), external);
+        game.key(KeyW, Pressed, false, false);
+        game.key(Escape, Pressed, false, false);
+        game.window_event(&WindowEvent::Focused(true));
+        game.key(Escape, Pressed, false, true);
+        game.key(ArrowLeft, Pressed, false, true);
+        game.key(ArrowLeft, Pressed, true, false);
+        assert!(!game.paused.get());
+        assert_eq!(game.playable.movement(), external);
+        game.key(ArrowLeft, Pressed, false, false);
+        assert_eq!(
+            game.playable.movement(),
+            SpriteMoveInput2d::new([-1., 0.5]).unwrap()
+        );
+    }
 }
