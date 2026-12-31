@@ -1,0 +1,324 @@
+//! A discrete horizontal slider with shared logical-pixel geometry.
+
+use super::Navigation;
+use crate::{
+    LayoutKind, Point, Rect, Size, UiCustomEvent, UiCustomPointerEventKind, Widget, WidgetId,
+    to_i32,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// One snapshot of the geometry used by the slider and its painter.
+/// Use the full layout bounds and apply any scroll clip when painting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SliderProjection {
+    bounds: Rect,
+    steps: u32,
+    value: u32,
+    radius: u32,
+}
+
+// Round to nearest, breaking ties upwards. The numerator fits in u64 even
+// when both the input and output ranges reach u32::MAX.
+fn scale(value: u32, from: u32, to: u32) -> u32 {
+    let numerator = u64::from(value) * u64::from(to) + u64::from(from / 2);
+    u32::try_from(numerator / u64::from(from)).expect("value within source range")
+}
+
+impl SliderProjection {
+    /// Full hit area of the widget in logical coordinates.
+    #[must_use]
+    pub const fn bounds(self) -> Rect {
+        self.bounds
+    }
+
+    /// One-pixel centre line. The first and last pixels are the handle
+    /// centres at zero and the maximum. Thicken it around this axis to paint.
+    #[must_use]
+    pub fn track(self) -> Rect {
+        Rect {
+            origin: Point::new(
+                self.bounds.origin.x + to_i32(self.radius),
+                self.bounds.origin.y + to_i32(self.bounds.size.height / 2),
+            ),
+            size: Size::new(self.bounds.size.width - 2 * self.radius, 1),
+        }
+    }
+
+    /// Centre of the handle at the current value.
+    #[must_use]
+    pub fn handle(self) -> Point {
+        let track = self.track();
+        let offset = scale(self.value, self.steps, track.size.width - 1);
+        Point::new(track.origin.x + to_i32(offset), track.origin.y)
+    }
+
+    /// Square enclosing the handle, up to 13 logical pixels across.
+    /// Its horizontal grab area extends through the full widget height.
+    #[must_use]
+    pub fn handle_bounds(self) -> Rect {
+        let centre = self.handle();
+        let radius = to_i32(self.radius);
+        let side = 2 * self.radius + 1;
+        Rect {
+            origin: Point::new(centre.x - radius, centre.y - radius),
+            size: Size::new(side, side),
+        }
+    }
+
+    /// Nearest step for an absolute track position, clamped horizontally.
+    /// Y is ignored. Several values can share a pixel on a short track.
+    /// Use [`Slider::handle`] for dragging so the original precision survives.
+    #[must_use]
+    pub fn value_at(self, point: Point) -> u32 {
+        let track = self.track();
+        let left = track.origin.x;
+        let span = track.size.width - 1;
+        let offset = point.x.max(left).abs_diff(left).min(span);
+        scale(offset, span, self.steps)
+    }
+}
+
+/// A slider event for the host's preview and persistence callbacks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SliderAction {
+    /// A track press or captured move changed the live value.
+    Changed(u32),
+    /// Final value on release, or the current value on Enter or Space.
+    /// Release can supply a new position even without a preceding move.
+    Committed(u32),
+    /// A layout change invalidated a gesture and restored this value.
+    Cancelled(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    start: SliderProjection,
+    grab_x: Option<i32>,
+}
+
+impl Press {
+    fn value_at(self, point: Point) -> u32 {
+        let Some(grab) = self.grab_x else {
+            return self.start.value_at(point);
+        };
+        // Scale the total displacement from the exact initial value. Mapping
+        // a rounded handle pixel back to a step would drift on dense ranges.
+        if point.x == grab {
+            return self.start.value;
+        }
+        let track = self.start.track();
+        let span = track.size.width - 1;
+        let offset = self.start.handle().x.abs_diff(track.origin.x);
+        let distance = point.x.abs_diff(grab);
+        let right = point.x > grab;
+        let remaining = if right { span - offset } else { offset };
+        if distance >= remaining {
+            return if right { self.start.steps } else { 0 };
+        }
+        let delta = scale(distance, span, self.start.steps);
+        if right {
+            self.start.value.saturating_add(delta).min(self.start.steps)
+        } else {
+            self.start.value.saturating_sub(delta)
+        }
+    }
+}
+
+/// A focusable horizontal control with integer positions `0..=steps`.
+/// Mount [`Self::widget`] with layout constraints and an accessible name.
+/// Forward [`UiCustomEvent`]s through [`crate::UiBehaviorRegistry::on_event`]
+/// and send navigation keys while focused. Draw from a fresh projection
+/// after each change. Call [`Self::cancel_pointer`] on capture loss or hiding.
+///
+/// ```
+/// use yuyib_ui::{Point, Rect, Size, UiCustomEvent, WidgetId};
+/// use yuyib_ui::components::{Navigation, Slider, SliderAction};
+///
+/// let id = WidgetId::from_key("audio.volume");
+/// let mut volume = Slider::new(id, 100).unwrap();
+/// let widget = volume.widget().with_accessible_label("Volume");
+/// assert!(widget.enabled());
+/// volume.set_value(49);
+/// assert!(volume.navigate(Navigation::Right));
+/// let area = Rect { origin: Point::new(0, 0), size: Size::new(113, 24) };
+/// let paint = volume.projection(area).unwrap();
+/// assert_eq!(paint.handle(), Point::new(56, 12));
+/// assert_eq!(paint.value_at(paint.handle()), 50);
+/// assert_eq!(volume.handle(UiCustomEvent::Activated(id)),
+///            Some(SliderAction::Committed(50)));
+/// ```
+#[derive(Clone, Debug)]
+pub struct Slider {
+    id: WidgetId,
+    steps: u32,
+    value: u32,
+    enabled: bool,
+    press: Option<Press>,
+}
+
+impl Slider {
+    /// Starts enabled at zero. Returns `None` for zero intervals. Storage
+    /// is constant even for `u32::MAX` intervals.
+    #[must_use]
+    pub fn new(id: WidgetId, steps: u32) -> Option<Self> {
+        (steps != 0).then_some(Self {
+            id,
+            steps,
+            value: 0,
+            enabled: true,
+            press: None,
+        })
+    }
+
+    /// The retained custom widget. Rebuild it after changing [`Self::enabled`].
+    #[must_use]
+    pub fn widget(&self) -> Widget {
+        Widget::custom(self.id, LayoutKind::Absolute).with_enabled(self.enabled)
+    }
+
+    /// Returns `None` for a width below two pixels, zero height or bounds
+    /// whose signed dimensions or exclusive ends cannot be represented.
+    #[must_use]
+    pub fn projection(&self, bounds: Rect) -> Option<SliderProjection> {
+        let Size { width, height } = bounds.size;
+        if width < 2 || height == 0 {
+            return None;
+        }
+        bounds.origin.x.checked_add(i32::try_from(width).ok()?)?;
+        bounds.origin.y.checked_add(i32::try_from(height).ok()?)?;
+        // Reserve at least half the width for travel, even on tiny tracks.
+        let radius = 6.min((height - 1) / 2).min((width - 1) / 4);
+        Some(SliderProjection {
+            bounds,
+            steps: self.steps,
+            value: self.value,
+            radius,
+        })
+    }
+
+    /// Number of intervals, also the maximum value.
+    #[must_use]
+    pub const fn steps(&self) -> u32 {
+        self.steps
+    }
+
+    /// Current value, including any uncommitted pointer preview.
+    #[must_use]
+    pub const fn value(&self) -> u32 {
+        self.value
+    }
+
+    /// Sets the model value, clamped to the maximum, even while disabled.
+    /// A different value supersedes a pending drag. Echoing the preview
+    /// leaves capture intact. Returns whether the value changed.
+    pub fn set_value(&mut self, value: u32) -> bool {
+        let value = value.min(self.steps);
+        if value == self.value {
+            return false;
+        }
+        self.press = None;
+        self.value = value;
+        true
+    }
+
+    /// Whether this control accepts input.
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Returns whether the enabled state changed. Disabling restores the
+    /// pre-press value. Read [`Self::value`] to refresh an external preview.
+    pub fn set_enabled(&mut self, enabled: bool) -> bool {
+        if enabled == self.enabled {
+            return false;
+        }
+        if !enabled {
+            self.cancel_pointer();
+        }
+        self.enabled = enabled;
+        true
+    }
+
+    /// True between primary press and release, including a track press.
+    #[must_use]
+    pub const fn dragging(&self) -> bool {
+        self.press.is_some()
+    }
+
+    /// Restores the pre-press value and ignores any later release.
+    /// Returns whether a gesture was cancelled, even if it had not moved.
+    pub fn cancel_pointer(&mut self) -> bool {
+        let Some(press) = self.press.take() else {
+            return false;
+        };
+        self.value = press.start.value;
+        true
+    }
+
+    /// Right and Up increase by one. Left and Down decrease by one.
+    /// Page Up and Page Down use a tenth of the range rounded up. Home
+    /// and End jump to the limits. Returns whether the value changed.
+    /// During capture only Escape acts. It returns the result of
+    /// [`Self::cancel_pointer`].
+    pub fn navigate(&mut self, direction: Navigation) -> bool {
+        if !self.enabled || (self.dragging() && direction != Navigation::Escape) {
+            return false;
+        }
+        let page = self.steps.div_ceil(10);
+        self.set_value(match direction {
+            Navigation::Left | Navigation::Down => self.value.saturating_sub(1),
+            Navigation::Right | Navigation::Up => self.value.saturating_add(1),
+            Navigation::PageDown => self.value.saturating_sub(page),
+            Navigation::PageUp => self.value.saturating_add(page),
+            Navigation::Home => 0,
+            Navigation::End => self.steps,
+            Navigation::Escape => return self.cancel_pointer(),
+        })
+    }
+
+    /// Pressing the track previews the nearest step immediately. Grabbing
+    /// the handle preserves the offset. Captured motion and release clamp
+    /// outside the widget. Only release commits, so a following click is
+    /// harmless. Keyboard activation commits only when no drag is active.
+    pub fn handle(&mut self, event: UiCustomEvent) -> Option<SliderAction> {
+        use UiCustomPointerEventKind::{Click, Enter, Leave, Move, Press as Down, Release};
+        if !self.enabled || event.widget() != self.id {
+            return None;
+        }
+        let UiCustomEvent::Pointer(event) = event else {
+            return (!self.dragging()).then_some(SliderAction::Committed(self.value));
+        };
+        if self.press.is_some_and(|p| p.start.bounds != event.bounds()) {
+            self.cancel_pointer();
+            return Some(SliderAction::Cancelled(self.value));
+        }
+        let point = event.position();
+        match event.kind() {
+            Enter | Leave | Click => return None,
+            Down => {
+                let start = self.projection(event.bounds())?;
+                if self.dragging() || !start.bounds.contains(point) {
+                    return None;
+                }
+                let on_handle = point.x.abs_diff(start.handle().x) <= start.radius;
+                self.press = Some(Press {
+                    start,
+                    grab_x: on_handle.then_some(point.x),
+                });
+            }
+            Move | Release => {}
+        }
+        let value = self.press?.value_at(point);
+        let changed = value != self.value;
+        self.value = value;
+        if event.kind() == Release {
+            self.press = None;
+            Some(SliderAction::Committed(value))
+        } else {
+            changed.then_some(SliderAction::Changed(value))
+        }
+    }
+}
