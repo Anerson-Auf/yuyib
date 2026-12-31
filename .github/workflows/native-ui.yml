@@ -59,6 +59,19 @@ jobs:
           shared-key: native-ui-windows
 
       # A GPU, a live screen reader and OS clipboard access are not required.
+      - name: Keep the 3D renderer and scene importers out of UI-only builds
+        shell: pwsh
+        run: |
+          foreach ($features in 'ui', 'windows-accessibility,windows-clipboard') {
+            $tree = cargo tree --locked -p yuyib --no-default-features --features $features --edges normal,build --prefix none
+            if ($LASTEXITCODE) { throw "Cannot inspect yuyib with $features" }
+            $extra = $tree | Where-Object { $_ -match '^yuyib-(render-3d|profile-3d|game-3d|gltf|scene) ' }
+            if ($extra) { throw "$features pulled in 3D dependencies ($extra)" }
+          }
+      - name: Navigation and camera math without the 3D renderer
+        run: >
+          cargo test --locked -p yuyib-input --no-default-features --lib
+          -- camera player_character:: ui_adapter
       - name: Components without the text renderer
         run: >
           cargo test --locked -p yuyib-app --lib --features ui -- components::tests::
@@ -74,6 +87,7 @@ jobs:
           --lib --features yuyib-app/windows-accessibility,yuyib-app/windows-clipboard
           -- ui_adapter components::list:: components::view_tests:: components::tests::
           text_input::host::access:: text_input::clipboard::windows:: interaction::accessibility::
+          tests::third_person_camera tests::free_camera follow_camera:: player_character::
       - name: Native window models and input routing
         run: >
           cargo test --locked -p yuyib-app --features windows-accessibility
