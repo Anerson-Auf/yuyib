@@ -12,10 +12,11 @@ Yuyib exposes high-level facades (`Application`, `Game`, `Game2dScene`, `Game3dS
 |---|---|
 | Application / Game | Window, WGPU surface, frame callbacks, ECS world |
 | Assets | Typed handles, importer registry, cook cache (glTF) |
-| 2D | Sprites, atlas, tilemap foundation, animation |
+| 2D | Sprite atlases, animated tilemaps, lighting, visibility and dynamic routes |
+| Native UI | Components, virtual lists, text input and interactive minimaps |
 | 3D | glTF/GLB import, PBR (IBL, shadows, bloom, FXAA, SSAO), character motor |
 | Editor | Project/scene, hierarchy, Inspector, gizmo, process-isolated Play |
-| Optional | Native UI, WebView2, audio, networking, Source 1 VMF slice |
+| Optional | WebView2, audio, networking, Source 1 VMF slice |
 
 ## Quick start
 
@@ -114,10 +115,11 @@ Yuyib даёт high-level facades (`Application`, `Game`, `Game2dScene`, `Game3d
 |---|---|
 | Application / Game | Window, WGPU surface, frame callbacks, ECS world |
 | Assets | Typed handles, importer registry, cook cache (glTF) |
-| 2D | Sprites, atlas, tilemap foundation, animation |
+| 2D | Атласы спрайтов, анимированные карты, свет, видимость и перестроение маршрутов |
+| Native UI | Компоненты, виртуальные списки, ввод текста и интерактивная мини-карта |
 | 3D | glTF/GLB import, PBR (IBL, shadows, bloom, FXAA, SSAO), character motor |
 | Editor | Project/scene, hierarchy, Inspector, gizmo, process-isolated Play |
-| Optional | Native UI, WebView2, audio, networking, Source 1 VMF slice |
+| Optional | WebView2, audio, networking, Source 1 VMF slice |
 
 ## Быстрый старт
 
