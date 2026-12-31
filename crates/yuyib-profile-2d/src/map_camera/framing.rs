@@ -95,15 +95,7 @@ impl Frame {
         padding: [f32; 4],
     ) -> Result<Self, SpriteRenderError> {
         let pixels = [view.width(), view.height()].map(f64::from);
-        let [left, top, right, bottom] = padding.map(f64::from);
-        let start = [left, top];
-        let end = [pixels[0] - right, pixels[1] - bottom];
-        if padding.iter().any(|v| !v.is_finite() || *v < 0.0)
-            || start[0] >= end[0]
-            || start[1] >= end[1]
-        {
-            return Err(SpriteRenderError::InvalidCamera("invalid frame padding"));
-        }
+        let [start, end] = super::padded_area(pixels, padding)?;
         let mut min = map.bounds.max();
         let mut max = map.bounds.min();
         for point in points {
