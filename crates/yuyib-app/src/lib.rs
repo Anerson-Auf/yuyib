@@ -171,6 +171,7 @@ type DeviceEventCallback = Box<dyn FnMut(&DeviceEvent, &mut WindowEventContext)>
 pub struct WindowEventContext {
     scale_factor: Option<f64>,
     exit_requested: bool,
+    close_prevented: bool,
     redraw_requested: bool,
     cursor_control: Option<CursorControl>,
     title: Option<String>,
@@ -188,6 +189,25 @@ impl WindowEventContext {
     /// Requests orderly event-loop exit after the event callback returns.
     pub fn request_exit(&mut self) {
         self.exit_requested = true;
+    }
+
+    /// Keep the window open for this [`WindowEvent::CloseRequested`] and
+    /// schedule a redraw, for example to show a confirmation prompt.
+    /// Other events and later close attempts are unaffected.
+    /// [`Self::request_exit`] takes precedence in either call order.
+    pub fn prevent_close(&mut self) {
+        self.close_prevented = true;
+    }
+
+    fn resolve_close(&mut self, event: &WindowEvent) {
+        if self.exit_requested() || !matches!(event, WindowEvent::CloseRequested) {
+            return;
+        }
+        if self.close_prevented {
+            self.request_redraw();
+        } else {
+            self.request_exit();
+        }
     }
 
     /// Requests a later native redraw without exposing the window object.
@@ -2647,8 +2667,9 @@ impl Application {
     /// or request exit, but cannot access a mutable window, renderer, surface,
     /// or Winit event loop. If it requests exit, built-in processing for that
     /// event is skipped and the application exits after the callback returns.
-    /// Otherwise close, resize, redraw, `on_frame`, and `on_render` behavior is
-    /// unchanged. A redraw request received with `CloseRequested` is ignored.
+    /// [`WindowEvent::CloseRequested`] exits by default, even if a redraw was
+    /// requested. Call [`WindowEventContext::prevent_close`] to defer that
+    /// close and redraw the window instead.
     #[must_use]
     pub fn on_window_event(
         mut self,
@@ -3077,25 +3098,21 @@ impl ApplicationHandler for ApplicationHost {
         {
             return;
         }
+        #[cfg(feature = "ui")]
+        if !context.exit_requested()
+            && let Some(ui) = &mut self.application.ui
+            && ui.window_event(&event)
+        {
+            context.request_redraw();
+        }
+        context.resolve_close(&event);
         if context.exit_requested() {
             #[cfg(feature = "webview")]
             self.close_webview();
             event_loop.exit();
             return;
         }
-        #[cfg(feature = "ui")]
-        if let Some(ui) = &mut self.application.ui
-            && ui.window_event(&event)
-        {
-            context.request_redraw();
-        }
-        let close_requested = matches!(event, WindowEvent::CloseRequested);
         match event {
-            WindowEvent::CloseRequested => {
-                #[cfg(feature = "webview")]
-                self.close_webview();
-                event_loop.exit();
-            }
             WindowEvent::Resized(size) => {
                 #[cfg(feature = "webview")]
                 {
@@ -3281,7 +3298,6 @@ impl ApplicationHandler for ApplicationHost {
             _ => {}
         }
         if context.redraw_requested()
-            && !close_requested
             && let Some(window) = &self.window
         {
             window.request_redraw();
@@ -3462,6 +3478,73 @@ mod tests {
         assert!(device.set_title(""));
         host.apply_title(&mut device);
         assert_eq!(host.application.window.title, "");
+    }
+
+    #[test]
+    fn prevent_close_requests_one_frame_and_expires_before_the_next_close() {
+        let mut dirty = true;
+        let app = Application::new().on_window_event(move |_, context| {
+            if dirty {
+                dirty = false;
+                context.prevent_close();
+            }
+        });
+        let mut host = ApplicationHost::new(app);
+        let close = WindowEvent::CloseRequested;
+        let mut first = host.dispatch_window_event_hook(&close);
+        first.resolve_close(&close);
+        assert!(!first.exit_requested());
+        assert!(first.redraw_requested());
+
+        let mut second = host.dispatch_window_event_hook(&close);
+        second.resolve_close(&close);
+        assert!(second.exit_requested());
+        assert!(!second.redraw_requested());
+    }
+
+    #[test]
+    fn prevent_close_ignores_other_events_and_redraw_alone_does_not_veto_close() {
+        let app = Application::new()
+            .on_window_event(|event, context| match event {
+                WindowEvent::CloseRequested => context.request_redraw(),
+                _ => context.prevent_close(),
+            })
+            .on_device_event(|_, context| context.prevent_close());
+        let mut host = ApplicationHost::new(app);
+        let paint = WindowEvent::RedrawRequested;
+        let mut context = host.dispatch_window_event_hook(&paint);
+        context.resolve_close(&paint);
+        assert!(!context.exit_requested());
+        assert!(!context.redraw_requested());
+        let device = host.dispatch_device_event_hook(&DeviceEvent::Added);
+        assert!(!device.exit_requested());
+        assert!(!device.redraw_requested());
+
+        let close = WindowEvent::CloseRequested;
+        let mut context = host.dispatch_window_event_hook(&close);
+        context.resolve_close(&close);
+        assert!(context.exit_requested());
+    }
+
+    #[test]
+    fn prevent_close_never_overrides_an_explicit_exit() {
+        for exit_first in [false, true] {
+            let app = Application::new().on_window_event(move |_, context| {
+                if exit_first {
+                    context.request_exit();
+                    context.prevent_close();
+                } else {
+                    context.prevent_close();
+                    context.request_exit();
+                }
+            });
+            let mut host = ApplicationHost::new(app);
+            let close = WindowEvent::CloseRequested;
+            let mut context = host.dispatch_window_event_hook(&close);
+            context.resolve_close(&close);
+            assert!(context.exit_requested());
+            assert!(!context.redraw_requested());
+        }
     }
 
     #[test]
