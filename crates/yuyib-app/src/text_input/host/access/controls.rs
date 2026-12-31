@@ -219,7 +219,10 @@ impl Controls {
                     .behaviors
                     .as_ref()
                     .is_some_and(|registry| registry.has_slider_handler(id));
-            let enabled = widget.enabled() && !composing && bound;
+            // ScrollView.enabled governs scrolling alone. Rows keep their own
+            // focus and pointer eligibility. Disabling the non-interactive UIA
+            // group here would also disable every row in the snapshot.
+            let enabled = !composing && bound && (role == Role::List || widget.enabled());
             let bounds = layout
                 .bounds(id)
                 .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
@@ -325,15 +328,16 @@ impl Controls {
         hidden: bool,
         has_focus: bool,
     ) -> Result<bool, ApplicationUiError> {
-        self.dispatch(ui, size, request, hidden, has_focus)?;
+        let publish = self.dispatch(ui, size, request, hidden, has_focus)?;
         // Release the editor only after validating the exact target. A stale
         // or disabled node must never cancel an editing session.
         if request.action == Action::Focus {
             surface.blur_for_control();
         }
-        Ok(true)
+        Ok(publish)
     }
 
+    // The result tells the host whether to redraw and replace the publication.
     fn dispatch(
         &self,
         ui: &mut ApplicationUi,
@@ -341,7 +345,7 @@ impl Controls {
         request: &ActionRequest,
         hidden: bool,
         has_focus: bool,
-    ) -> Result<(), ApplicationUiError> {
+    ) -> Result<bool, ApplicationUiError> {
         let active = !hidden && has_focus;
         let isolated_edit = hidden
             && !has_focus
@@ -398,18 +402,21 @@ impl Controls {
             return Err(WindowsTextError::Action(AccessError::WrongTarget).into());
         }
         if request.action == Action::Focus {
-            return Ok(());
+            return Ok(true);
         }
         if let Some((range, value)) = edit {
             if !ui.change_slider_value(id, |mounted| (mounted == range).then_some(value)) {
                 return Err(WindowsTextError::Action(AccessError::WrongTarget).into());
             }
-            if value != range.value()
-                && let Some(input) = &mut ui.input
-            {
+            // Republishing an unchanged value would invalidate the next
+            // queued request even though its exact snapshot is still current.
+            if value == range.value() {
+                return Ok(false);
+            }
+            if let Some(input) = &mut ui.input {
                 input.state.stop_scroll();
             }
-            return Ok(());
+            return Ok(true);
         }
         let response = handle_keyboard_input(&ui.tree, layout, state, KeyboardInput::Enter)
             .map_err(ApplicationUiError::Layout)?;
@@ -417,6 +424,7 @@ impl Controls {
             return Err(WindowsTextError::Action(AccessError::WrongTarget).into());
         }
         input.state.stop_scroll();
-        ui.dispatch_responses(&[response], logical_size)
+        ui.dispatch_responses(&[response], logical_size)?;
+        Ok(true)
     }
 }

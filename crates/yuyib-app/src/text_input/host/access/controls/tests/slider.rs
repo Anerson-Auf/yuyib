@@ -87,17 +87,20 @@ fn range_edits_refresh_the_published_model_without_moving_focus() {
     assert_eq!(node.label(), Some("Время, 84"));
     let inc = request(&bridge, CHECK, Action::Increment);
     let dec = request(&bridge, CHECK, Action::Decrement);
-    for action in [
-        edit,
-        inc.clone(),
-        set(&bridge, 96.),
-        inc,
-        set(&bridge, 0.),
-        dec,
+    for (action, publish) in [
+        (edit, false),
+        (inc.clone(), true),
+        (set(&bridge, 96.), true),
+        (inc, false),
+        (set(&bridge, 0.), true),
+        (dec, false),
     ] {
-        bridge
-            .dispatch(&mut ui, VIEWPORT.size, &action, false, true)
-            .unwrap();
+        assert_eq!(
+            bridge
+                .dispatch(&mut ui, VIEWPORT.size, &action, false, true)
+                .unwrap(),
+            publish
+        );
         assert_eq!(
             snapshot(&mut bridge, &mut ui, VIEWPORT).tree().focus,
             focus.target_node
@@ -164,12 +167,14 @@ fn invalid_slider_edits_never_turn_into_clicks_or_interrupt_a_drag() {
     flush_primary(&mut ui, ElementState::Pressed);
     snapshot(&mut bridge, &mut ui, VIEWPORT);
     assert_eq!(ui.input_state().unwrap().pressed(), Some(CHECK));
-    assert!(matches!(
-        bridge.dispatch(&mut ui, VIEWPORT.size, &edit, false, true),
-        Err(ApplicationUiError::TextAccess(WindowsTextError::Control(
-            UiAccessError::InputPending
-        )))
-    ));
+    for request in [edit, set(&bridge, 48.)] {
+        assert!(matches!(
+            bridge.dispatch(&mut ui, VIEWPORT.size, &request, false, true),
+            Err(ApplicationUiError::TextAccess(WindowsTextError::Control(
+                UiAccessError::InputPending
+            )))
+        ));
+    }
     assert_eq!(ui.input_state().unwrap().pressed(), Some(CHECK));
     assert!(log.borrow().is_empty());
 }
@@ -194,13 +199,13 @@ fn disabled_and_unbound_sliders_are_readable_but_never_actionable() {
     }
 }
 
-#[test]
-fn absolute_and_relative_commands_share_the_latest_retained_range() {
+fn retained(initial: u32) -> (ApplicationUi, Rc<RefCell<Vec<u32>>>) {
     let calls = Rc::new(RefCell::new(Vec::new()));
     let log = calls.clone();
     let mut registry = UiBehaviorRegistry::default();
     registry.on_slider_value(CHECK, move |n| log.borrow_mut().push(n));
-    let slider = Slider::new(CHECK, 96).unwrap();
+    let mut slider = Slider::new(CHECK, 96).unwrap();
+    slider.set_value(initial);
     let (tree, _) = column::<()>(WidgetId::new(0))
         .child(
             slider
@@ -210,7 +215,166 @@ fn absolute_and_relative_commands_share_the_latest_retained_range() {
         )
         .build()
         .unwrap();
-    let mut ui = app(tree).with_behaviors(registry);
+    (app(tree).with_behaviors(registry), calls)
+}
+
+#[test]
+fn unchanged_value_preserves_the_next_queued_request_and_editor_focus() {
+    use crate::text_input::{
+        host::{Field, Single, TextSurface},
+        tests::bounds,
+    };
+    use yuyib_ui_text::TextEditor;
+
+    for (mut ui, calls) in [retained(48), setup(true, true)] {
+        let responses = Cell::new(0);
+        let mut surface = Single {
+            field: Rc::new(RefCell::new(Field {
+                input: input("Имя", Default::default(), Default::default()),
+                failure: None,
+            })),
+            bounds: |_: Size| bounds(),
+            on_response: |_: &TextEditor, _| responses.set(responses.get() + 1),
+        };
+        let mut bridge = Controls::default();
+        let mut first = surface.snapshot("Имя", VIEWPORT).unwrap();
+        bridge.append(&mut ui, VIEWPORT, &mut first).unwrap();
+        assert!(first.has_text_focus());
+        // Both requests refer to one publication. The host replaces it only
+        // when apply returns true, invalidating all its other queued requests.
+        let same = set(&bridge, 48.);
+        let next = set(&bridge, 49.);
+        assert!(
+            !bridge
+                .apply(&mut ui, &mut surface, VIEWPORT.size, &same, false, true)
+                .unwrap()
+        );
+        assert!(!bridge.changed(&ui, VIEWPORT.size));
+        assert!(calls.borrow().is_empty());
+        assert!(
+            bridge
+                .apply(&mut ui, &mut surface, VIEWPORT.size, &next, false, true)
+                .unwrap()
+        );
+        assert_eq!(*calls.borrow(), [49]);
+        assert!(bridge.changed(&ui, VIEWPORT.size));
+        assert!(matches!(
+            bridge.apply(&mut ui, &mut surface, VIEWPORT.size, &same, false, true),
+            Err(ApplicationUiError::TextAccess(WindowsTextError::Action(
+                AccessError::StaleSnapshot
+            )))
+        ));
+        let mut current = surface.snapshot("Имя", VIEWPORT).unwrap();
+        bridge.append(&mut ui, VIEWPORT, &mut current).unwrap();
+        assert_eq!(responses.get(), 0);
+        assert_eq!(current.tree().focus, first.tree().focus);
+        assert_eq!(
+            current.control(next.target_node).unwrap().numeric_value(),
+            Some(49.)
+        );
+    }
+}
+
+#[test]
+fn disabled_scroll_view_keeps_row_focus_and_respects_child_availability() {
+    const LIST: WidgetId = WidgetId::new(7);
+    const UNBOUND: WidgetId = WidgetId::new(8);
+    let keys = ListKeys::new(vec![CHECK, BUTTON, UNBOUND, WidgetId::new(9)]).unwrap();
+    let mut behaviors = UiBehaviorRegistry::default();
+    let value = Rc::new(Cell::new(0));
+    let received = value.clone();
+    behaviors
+        .on_slider_value(CHECK, move |v| received.set(v))
+        .on_slider_value(LOCKED, |_| panic!("disabled slider"));
+    let model = value.clone();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEWPORT.size, move |_, state, _| {
+        let list = UniformList::new(LIST, keys.len(), NonZeroU32::new(24).unwrap(), 72)?;
+        let rows = list.keyed_rows(state, &keys, |_, id| {
+            // Keyed row roots must be focusable. A nested control can be disabled.
+            if id == BUTTON {
+                let locked = Slider::new(LOCKED, 96)
+                    .unwrap()
+                    .widget()
+                    .with_accessible_label("Заблокировано")
+                    .with_constraints(row())
+                    .with_enabled(false);
+                return Widget::custom(id, LayoutKind::Column).with_children(vec![locked]);
+            }
+            let mut slider = Slider::new(id, 96).unwrap();
+            if id == CHECK {
+                slider.set_value(model.get());
+            }
+            slider.widget().with_accessible_label("Уровень")
+        })?;
+        Ok(column::<()>(WidgetId::new(0)).child(rows.with_enabled(false)))
+    })
+    .unwrap()
+    .with_behaviors(behaviors);
+    let mut bridge = Controls::new(BTreeMap::from([(LIST, "Уровни".into())]));
+    assert!(ui.control_input(VIEWPORT.size, KeyboardInput::Tab).unwrap());
+    assert_eq!(ui.input_state().unwrap().focused(), Some(CHECK));
+    let window = snapshot(&mut bridge, &mut ui, VIEWPORT);
+    let group = window.control(bridge.visible[&LIST].node).unwrap();
+    assert_eq!(group.role(), Role::List);
+    assert!(!group.supports_action(Action::Focus) && !group.supports_action(Action::Click));
+    let active = bridge.visible[&CHECK].node;
+    assert!(group.children().contains(&active));
+    assert_eq!(window.tree().focus, active);
+    assert!(
+        window
+            .control(active)
+            .unwrap()
+            .supports_action(Action::SetValue)
+    );
+    assert!(!ui.focus_control(VIEWPORT.size, LOCKED).unwrap());
+    assert!(
+        !ui.cached_layout()
+            .unwrap()
+            .focus_order()
+            .any(|id| id == LOCKED)
+    );
+    for id in [LOCKED, UNBOUND] {
+        let node = window.control(bridge.visible[&id].node).unwrap();
+        assert!(node.is_disabled());
+        for action in [Action::Focus, Action::Increment] {
+            assert!(!node.supports_action(action));
+            let event = request(&bridge, id, action);
+            assert!(matches!(
+                bridge.dispatch(&mut ui, VIEWPORT.size, &event, false, true),
+                Err(ApplicationUiError::TextAccess(WindowsTextError::Action(
+                    AccessError::WrongTarget
+                )))
+            ));
+        }
+    }
+
+    // At the right edge an enabled scrollbar would capture this press.
+    assert!(ui.handle_window_event(&WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(318., 8.),
+    }));
+    flush_primary(&mut ui, ElementState::Pressed);
+    assert_eq!(ui.input_state().unwrap().scroll_dragging(), None);
+    assert_eq!(ui.input_state().unwrap().pressed(), Some(CHECK));
+    flush_primary(&mut ui, ElementState::Released);
+    let current = snapshot(&mut bridge, &mut ui, VIEWPORT);
+    assert_eq!(current.tree().focus, active);
+    let edit = set(&bridge, 49.);
+    assert!(
+        bridge
+            .dispatch(&mut ui, VIEWPORT.size, &edit, false, true)
+            .unwrap()
+    );
+    assert_eq!(value.get(), 49);
+    assert_eq!(
+        snapshot(&mut bridge, &mut ui, VIEWPORT).tree().focus,
+        active
+    );
+}
+
+#[test]
+fn absolute_and_relative_commands_share_the_latest_retained_range() {
+    let (mut ui, calls) = retained(0);
     let mut bridge = Controls::default();
     snapshot(&mut bridge, &mut ui, VIEWPORT);
     let edit = set(&bridge, 47.);
