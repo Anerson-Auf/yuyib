@@ -3,6 +3,11 @@
 use std::iter::once;
 use yuyib::ui::{Point, Rect, Size};
 
+// Match Rect::contains even when the exclusive end saturates.
+fn axis_end(start: i32, span: u32) -> i32 {
+    start.saturating_add(i32::try_from(span).unwrap_or(i32::MAX))
+}
+
 /// One view's numbered pins, placed in route order for a single frame.
 pub struct MarkerLayout {
     bounds: Rect,
@@ -23,6 +28,30 @@ impl MarkerLayout {
         }
     }
 
+    /// Clip the projected cell centre before lifting the pin in physical pixels.
+    /// Keep a visible tower's pin at the top edge when its roof leaves the view.
+    pub fn place_world(&mut self, [x, y]: [f32; 2], lift: f32) -> Option<Rect> {
+        if !lift.is_finite() {
+            return None;
+        }
+        let pixel = |start, span, center: f32, offset: f32| {
+            // Widen before comparing with integer bounds or applying the lift.
+            // The half-open range also excludes NaN and both infinities.
+            let end = axis_end(start, span);
+            let c = f64::from(center);
+            if !(f64::from(start)..f64::from(end)).contains(&c) {
+                return None;
+            }
+            let rounded = (c - f64::from(offset)).round();
+            Some(rounded.clamp(f64::from(start), f64::from(end - 1)) as i32)
+        };
+        let Rect { origin, size } = self.bounds;
+        self.place(Point::new(
+            pixel(origin.x, size.width, x, 0.)?,
+            pixel(origin.y, size.height, y, lift)?,
+        ))
+    }
+
     /// Align the bottom centre with the anchor. After fitting to the view,
     /// allow at most one pin width of displacement per axis to avoid overlap.
     /// Hidden or crowded anchors consume no space.
@@ -32,9 +61,7 @@ impl MarkerLayout {
         }
         let edge = i32::try_from(self.edge).ok()?;
         let fit = |start: i32, span: u32, preferred: i32| {
-            // Match Rect::contains even when the exclusive end saturates.
-            let end = start.saturating_add(i32::try_from(span).unwrap_or(i32::MAX));
-            let last = end.checked_sub(edge)?;
+            let last = axis_end(start, span).checked_sub(edge)?;
             if last < start {
                 return None;
             }
@@ -53,8 +80,8 @@ impl MarkerLayout {
         };
         let mut origin = Point::new(x, y);
         if !free(&origin) {
-            // The nearest free square stays aligned or touches an existing
-            // edge on each axis. At most seven candidates per axis.
+            // Stay aligned or touch an existing edge on each axis.
+            // At most seven candidates per axis.
             let sides = |v: i32| [v.saturating_sub(edge), v.saturating_add(edge)];
             let columns = once(x).chain(used.iter().flat_map(|p| sides(p.x)));
             let rows = once(y).chain(used.iter().flat_map(|p| sides(p.y)));
@@ -66,8 +93,15 @@ impl MarkerLayout {
                 .min_by_key(|p| {
                     let dx = u64::from(p.x.abs_diff(x));
                     let dy = u64::from(p.y.abs_diff(y));
-                    // For equal distances, keep the tips on the same row.
-                    (dx * dx + dy * dy, dy)
+                    // Rounding two anchors can change their separation by one
+                    // pixel. Favour the same row within that margin, then up
+                    // over down and left over right for symmetric choices.
+                    let cost = if dy == 0 {
+                        dx.saturating_sub(1).pow(2)
+                    } else {
+                        dx * dx + dy * dy
+                    };
+                    (cost, dy, p.y > y, p.x > x)
                 })?;
         }
         self.origins[self.count] = origin;
@@ -88,6 +122,53 @@ mod tests {
             origin: Point::new(x, y),
             size: Size::new(w, h),
         }
+    }
+
+    #[test]
+    fn world_tower_stays_at_the_top_until_its_centre_leaves_the_view() {
+        let project = |y| MarkerLayout::new(rect(0, 0, 500, 400), 21).place_world([100., y], 56.);
+        assert_eq!(project(55.9), Some(rect(90, 0, 21, 21)));
+        assert_eq!(project(56.1), project(55.9));
+        assert_eq!(project(78.), Some(rect(90, 1, 21, 21)));
+        assert_eq!(project(-0.1), None);
+        assert_eq!(project(400.), None);
+        assert_eq!(project(450.), None);
+    }
+
+    #[test]
+    fn world_clips_before_rounding_and_rejects_nonfinite_inputs() {
+        let mut layout = MarkerLayout::new(rect(-20, 10, 120, 90), 9);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(layout.place_world([bad, 20.], 0.), None);
+            assert_eq!(layout.place_world([20., bad], 0.), None);
+            assert_eq!(layout.place_world([20., 20.], bad), None);
+        }
+        assert_eq!(layout.place_world([-20.1, 20.], 0.), None);
+        assert_eq!(layout.place_world([100., 20.], 0.), None);
+        assert_eq!(
+            layout.place_world([-20., 10.], f32::MAX),
+            Some(rect(-20, 10, 9, 9))
+        );
+        assert_eq!(
+            layout.place_world([99.9, 99.9], 0.),
+            Some(rect(91, 90, 9, 9))
+        );
+    }
+
+    #[test]
+    fn rounding_a_diagonal_by_one_pixel_does_not_swap_sides() {
+        let second = |x, y| {
+            let mut layout = MarkerLayout::new(rect(0, 0, 200, 200), 21);
+            layout.place_world([100., 100.], 0.).unwrap();
+            layout.place_world([x, y], 0.).unwrap().origin
+        };
+        // The rounded separation changes from (11, 11) to (10, 11).
+        assert_eq!(second(110.6, 110.6), Point::new(111, 90));
+        assert_eq!(second(110.4, 110.6), second(110.6, 110.6));
+        assert_eq!(second(89.4, 89.4), Point::new(69, 68));
+        assert_eq!(second(89.6, 89.4), second(89.4, 89.4));
+        // A clearly shorter vertical displacement must still win.
+        assert_eq!(second(109., 111.), Point::new(99, 100));
     }
 
     #[test]
