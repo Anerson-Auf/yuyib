@@ -1,5 +1,6 @@
 use super::*;
 
+mod append;
 mod arrivals;
 mod frames;
 mod pop;
