@@ -48,6 +48,7 @@ mod animator;
 mod batch;
 mod cache;
 mod composer;
+mod fog;
 mod levels;
 mod nav;
 #[cfg(feature = "rapier2d")]
@@ -71,6 +72,9 @@ pub use cache::{
     extract_tile_collisions_in_2d,
 };
 pub use composer::{TileMapComposer2d, TileMapComposerError2d, TileStamp2d};
+pub use fog::{
+    TileFog2d, TileFogError2d, TileFogLimits2d, TileFogStats2d, TileVisibility2d, TileVision2d,
+};
 pub use levels::{
     TileCellChange2d, TileChanges2d, TileEdit2d, TileEditError2d, TileEditLimits2d, TileLevel2d,
     TileLevelError2d, TileLevelHit2d, TileLevels2d, TileSaveError2d, TileSaveLimits2d,
