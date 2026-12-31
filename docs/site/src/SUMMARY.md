@@ -31,6 +31,7 @@
 
 - [Native Application](guides/application.md)
 - [Один мир и несколько камер 2D и 3D](guides/scene-views.md)
+- [Как выбрать API для Native UI](guides/native-ui-decisions.md)
 - [Native UI foundation](guides/native-ui.md)
 - [Компоненты и виртуальные списки](guides/native-components.md)
 - [Подсказки поверх Native UI и мира](guides/native-tooltips.md)
