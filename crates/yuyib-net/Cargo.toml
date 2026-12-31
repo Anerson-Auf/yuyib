@@ -15,7 +15,7 @@ bevy_ecs = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
-tokio = { version = "1.53.1", default-features = false, features = ["macros", "rt"] }
+tokio = { version = "1.53.1", default-features = false, features = ["macros", "rt", "test-util"] }
 
 [features]
 default = []
