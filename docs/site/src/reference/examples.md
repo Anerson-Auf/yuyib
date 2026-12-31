@@ -40,7 +40,8 @@ cargo run --locked -p yuyib-app --features windows-accessibility --example nativ
 | `sprite_atlas_ecs` | atlas, ECS sprite and animation | `two-d` |
 | `offline_sprite_atlas` | typed bounded offline atlas import and runtime binding (headless) | `two-d` |
 | `two_d_tile_playground` | tilemap + `PlayableLoop2d` (WASD, camera follow, walls) | `two-d` |
-| [`beacons_2d`](../guides/beacons-2d.md) | Исследование острова, обход препятствий и интерактивная мини-карта. `-- --check` проходит игру без окна | `--no-default-features --features two-d-runtime,ui` |
+| [`beacons_2d`](../guides/beacons-2d.md) | Мини-карта, подсказки, разведка и загрузка на ходу. `-- --check` проходит игру без окна. `-- --slot <файл>` хранит прогресс между запусками | `--no-default-features --features two-d-runtime,ui` |
+| [`map_edits_2d`](../guides/map-edits-2d.md) | Заливка, обход, Undo и Redo со сверкой по полной сетке. `-- --bench` измеряет p50 и p95 времени на CPU | `cargo run --locked -p yuyib-game-2d --example map_edits_2d`, без окна |
 | `two_d_platformer_playable` | HL Rapier platformer (`PlatformerPlayable2d`, A/D + Space) | `--features "app,two-d,character-2d"` |
 | `two_d_playable_hud` | Deep 2D C: `PlayableLoop2d` + Esc pause overlay | `--features "app,two-d,ui"` |
 | `two_d_animator_playable` | Deep 2D D: AnimationSet + SM + `play` + velocity/facing (Space=attack) | `--features "app,two-d"` |

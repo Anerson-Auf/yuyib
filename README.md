@@ -49,7 +49,7 @@ Details: [Getting started](docs/site/src/getting-started.md) (Russian wiki).
 
 For 2D map authoring, build the standalone [TMX editor and mapcheck CLI](tools/maps/README.md) from `tools/maps`.
 
-Explore an island and light three beacons with a [native minimap and dynamic routes](docs/site/src/guides/beacons-2d.md). Append `-- --check` to complete the route without a window or GPU.
+Explore an island and light three beacons with a [native minimap and dynamic routes](docs/site/src/guides/beacons-2d.md). Use F5/F9 for a quick save or restore. Pass `-- --slot <file>` to keep progress between sessions. Append `-- --check` to complete the route without a window or GPU.
 
 ```powershell
 cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d
@@ -152,7 +152,7 @@ fn main() -> Result<(), yuyib::app::ApplicationError> {
 
 Для подготовки 2D-карт доступны [редактор и mapcheck](tools/maps/README.md). Они работают с ограниченным профилем TMX и собираются отдельно в `tools/maps`.
 
-Исследуйте остров и зажгите три маяка в [«Дальнем свете»](docs/site/src/guides/beacons-2d.md). Добавьте `-- --check`, чтобы пройти маршрут без окна и GPU.
+Исследуйте остров и зажгите три маяка в [«Дальнем свете»](docs/site/src/guides/beacons-2d.md). Сохраняйтесь и загружайтесь через F5 и F9. Для сохранения между запусками добавьте `-- --slot <файл>`. Пройти маршрут без окна и GPU можно с `-- --check`.
 
 ```powershell
 cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d

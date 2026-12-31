@@ -33,6 +33,7 @@
 - [Один мир и несколько камер 2D и 3D](guides/scene-views.md)
 - [Native UI foundation](guides/native-ui.md)
 - [Компоненты и виртуальные списки](guides/native-components.md)
+- [Подсказки поверх Native UI и мира](guides/native-tooltips.md)
 - [Ввод и выделение текста](guides/native-text-layout.md)
 - [WebView: Windows Phase 1](guides/webview-windows.md)
 
@@ -48,6 +49,7 @@
 - [От рисунка карты до 3D-сцены](guides/map-studio.md)
 - [High-level Game2dScene](guides/game-2d-scene.md)
 - [Исследование острова и мини-карта](guides/beacons-2d.md)
+- [Стоимость правок карты и поиска пути](guides/map-edits-2d.md)
 - [Sprites и animation](guides/sprites-and-animation.md)
 - [Offline atlas manifest](guides/offline-sprite-atlas.md)
 - [ECS atlas](guides/ecs-sprite-atlas.md)
