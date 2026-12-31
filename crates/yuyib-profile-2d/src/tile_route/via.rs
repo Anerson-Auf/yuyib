@@ -36,18 +36,40 @@ impl TileRoute2d {
     pub fn waypoint_arrivals(
         &self,
     ) -> impl ExactSizeIterator<Item = ([u32; 2], Option<Duration>)> + '_ {
+        self.waypoint_steps().map(move |(goal, steps)| {
+            (goal, motion_duration(steps, self.config.step, self.elapsed))
+        })
+    }
+
+    /// Removes and returns the final goal if at least two are pending.
+    /// Otherwise returns `None` and leaves the trip unchanged. Use
+    /// [`Self::cancel`] to stop a trip with just one goal.
+    ///
+    /// Keeps the exact queued cells through the first in-order visit to the
+    /// preceding goal, including any saved detour and partial step. Scans
+    /// the retained path once without allocating or replanning.
+    pub fn pop_waypoint(&mut self) -> Option<[u32; 2]> {
+        let penultimate = self.via.len().checked_sub(2)?;
+        let (_, keep) = self.waypoint_steps().nth(penultimate)?;
+        let removed = self.via.pop();
+        self.remaining.truncate(keep);
+        self.use_implicit_destination();
+        removed
+    }
+
+    // Each goal's inclusive prefix length, measured from the current centre.
+    fn waypoint_steps(&self) -> impl ExactSizeIterator<Item = ([u32; 2], usize)> + '_ {
         let goals = self.waypoints();
         let count = goals.len();
         let mut cells = self.remaining();
         goals.enumerate().map(move |(index, goal)| {
             // A legacy resume_where queue may pass the destination early.
             if index + 1 == count {
-                return (goal, self.remaining_duration());
+                return (goal, self.remaining.len());
             }
             let found = cells.any(|cell| cell == goal);
             debug_assert!(found, "intermediate goals occur in queue order");
-            let steps = self.remaining.len() - cells.len();
-            (goal, motion_duration(steps, self.config.step, self.elapsed))
+            (goal, self.remaining.len() - cells.len())
         })
     }
 
@@ -176,6 +198,10 @@ impl TileRoute2d {
         if self.via.first() == Some(&self.cell) {
             self.via.remove(0);
         }
+        self.use_implicit_destination();
+    }
+
+    fn use_implicit_destination(&mut self) {
         if self.via.len() == 1 {
             // The final destination is already stored at the queue tail.
             self.via.clear();

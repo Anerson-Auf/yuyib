@@ -2,6 +2,7 @@ use super::*;
 
 mod arrivals;
 mod frames;
+mod pop;
 mod resume;
 
 const HOME: [u32; 2] = [0, 0];
