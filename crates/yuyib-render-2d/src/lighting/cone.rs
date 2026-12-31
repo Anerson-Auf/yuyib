@@ -2,7 +2,8 @@ use super::LightingError2d;
 
 /// Angular falloff for a [`PointLight2d`](crate::PointLight2d). Both half-angles
 /// are measured from the axis in radians with `0 <= inner <= outer <= π`.
-/// The centre retains its radial intensity. Equal half-angles give a hard edge.
+/// The centre retains its radial intensity. Equal half-angles give an inclusive
+/// hard edge with a small angular allowance for floating-point rounding.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightCone2d {
     /// Clockwise world-space angle in radians from +X, with +Y pointing down.
@@ -42,14 +43,30 @@ impl LightCone2d {
 
     pub(super) fn packed(self) -> [f32; 4] {
         // The orthographic camera translates and scales both axes equally.
-        // Store cosine bounds in ascending order for the shader's smoothstep.
         let (y, x) = self.direction_radians.sin_cos();
-        [
-            x,
-            y,
-            self.outer_half_angle.cos(),
-            self.inner_half_angle.cos(),
-        ]
+        if self.inner_half_angle < self.outer_half_angle {
+            // Keep the original soft falloff even if both cosines round alike.
+            return [
+                x,
+                y,
+                self.outer_half_angle.cos(),
+                self.inner_half_angle.cos(),
+            ];
+        }
+
+        // A fixed cosine tolerance widens a zero-width beam by O(sqrt(epsilon)).
+        // Instead rotate the closed edge by atan(t) <= 4 * EPSILON radians
+        // to cover rounding the axis, ray and two dot products. Keep at least
+        // half of a narrow rear gap. f32::consts::PI rounds above π.
+        let (sin, cos) = self.outer_half_angle.sin_cos();
+        let sin = sin.max(0.0);
+        let mut t = 4.0 * f32::EPSILON;
+        if cos < 0.0 {
+            t = t.min(0.5 * sin);
+        }
+        // Twice the rotated (cos, sin) pair always has a component outside
+        // [-1, 1], tagging hard edges without an extra uniform or a lost bit.
+        [x, y, 2.0 * (cos - t * sin), 2.0 * (sin + t * cos)]
     }
 }
 
@@ -60,12 +77,19 @@ pub(super) struct ShadowSector {
 }
 
 impl ShadowSector {
-    // Both WGSL dot products, length and division round in f32. Widen the
-    // cosine itself: near 1 a few ulps can cover a much larger angle.
+    // Both WGSL dot products, length and division round in f32. Only the
+    // conservative wall query gets this larger cosine-space tolerance.
     const GUARD: f32 = 32.0 * f32::EPSILON;
 
     pub(super) fn new(packed: [f32; 4]) -> Option<Self> {
-        let [x, y, outer, _] = packed.map(f64::from);
+        let [x, y, edge_z, edge_w] = packed.map(f64::from);
+        // Decode the guarded edge used by angular_weight. GUARD also covers
+        // rounding of the two unit vectors and the tiny scale from rotation.
+        let outer = if edge_z.abs().max(edge_w.abs()) > 1.0 {
+            edge_z * 0.5
+        } else {
+            edge_z
+        };
         let c = outer - f64::from(Self::GUARD);
         // A sector wider than a half-plane is not convex. Keep the circular
         // query for it and for any degenerate boundary calculation.
