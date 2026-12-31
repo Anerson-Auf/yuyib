@@ -305,7 +305,30 @@ fn pan_zoom_and_captured_chart_drag_never_issue_unintended_orders() {
     assert!(demo.game.borrow().status.paused);
 }
 
-fn capture(demo: &mut Demo, target: &mut OffscreenRenderer, name: &str) -> UiPaintStats {
+#[test]
+fn a_zero_sized_surface_suspends_a_route_until_explicit_resume() {
+    use yuyib::platform::winit::dpi::PhysicalSize;
+    let size = hud::SIZE;
+    let mut demo = Demo::new(size).unwrap();
+    demo.update(size, Duration::ZERO).unwrap();
+    button(&mut demo, size, hud::VISIT);
+    assert!(demo.game.borrow().moving());
+    demo.event(&WindowEvent::Resized(PhysicalSize::new(860, 540)));
+    assert!(demo.game.borrow().moving());
+    let before = demo.game.borrow().route.position();
+    demo.event(&WindowEvent::Resized(PhysicalSize::new(0, 540)));
+    demo.event(&WindowEvent::Resized(PhysicalSize::new(
+        size.width,
+        size.height,
+    )));
+    demo.update(size, Duration::from_secs(30)).unwrap();
+    assert!(demo.game.borrow().status.paused);
+    assert_eq!(demo.game.borrow().route.position(), before);
+    button(&mut demo, size, hud::PAUSE);
+    assert!(demo.game.borrow().moving());
+}
+
+pub(crate) fn capture(demo: &mut Demo, target: &mut OffscreenRenderer, name: &str) -> UiPaintStats {
     let mut stats = UiPaintStats::default();
     let image = target
         .render_and_capture_rgba8(BACKGROUND, |frame| {

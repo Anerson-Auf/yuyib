@@ -36,6 +36,14 @@ pub struct Tips {
 }
 
 impl Tips {
+    #[cfg(feature = "gamepad-2d")]
+    pub fn controller(&mut self, show: bool) {
+        self.clear();
+        if show {
+            self.source = Source::Keyboard;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.source = Source::None;
         self.state.clear();
@@ -239,6 +247,23 @@ fn steps(count: usize) -> &'static str {
 }
 
 fn control(id: WidgetId, game: &Game) -> &'static str {
+    if game.pad_hints {
+        return match id.get() {
+            8 => "Следовать за героем  ·  L3",
+            9 => "Весь остров  ·  Select",
+            SAVE => "Сохранить  ·  A",
+            LOAD => "Загрузить  ·  A",
+            PAUSE if game.status.paused => "Продолжить  ·  Start",
+            PAUSE => "Пауза и управление  ·  Start",
+            REPLAY => "Начать заново  ·  Start",
+            32 => "Отменить путь  ·  B",
+            EXPLORE => "Разведка  ·  Y",
+            BRIDGE if game.status.raised => "Опустить мост  ·  X",
+            BRIDGE => "Поднять мост  ·  X",
+            n if (VISIT..VISIT + 3).contains(&n) => "Идти к маяку  ·  A",
+            _ => "",
+        };
+    }
     match id.get() {
         8 => "Следовать за героем  ·  F",
         9 => "Весь остров  ·  M",
@@ -305,7 +330,11 @@ fn describe(out: &mut String, game: &Game, cell: Cell, chart: bool, keyboard: bo
             && !game.tiles[terrain::index(cell)].solid()
             && !(game.status.raised && cell == DRAWBRIDGE)
         {
-            out.push_str("  ·  Enter");
+            out.push_str(if game.pad_hints {
+                "  ·  A"
+            } else {
+                "  ·  Enter"
+            });
         }
     }
 }

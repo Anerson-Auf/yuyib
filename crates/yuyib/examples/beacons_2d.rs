@@ -3,6 +3,8 @@
 //! Run with `cargo run -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d`.
 //! Add `-- --check` to complete a deterministic expedition without a window or GPU.
 //! F5/F9 use memory by default. Pass `-- --slot <file>` for a persistent local save.
+//! Opt into controller input with feature `gamepad-2d` and `--gamepad`, or
+//! sound effects with feature `audio` and `--sound`. Both are off by default.
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use yuyib::{
@@ -15,17 +17,28 @@ use yuyib::{
 
 #[path = "beacons_2d/art.rs"]
 mod art;
+#[cfg(feature = "audio")]
+#[path = "beacons_2d/effects.rs"]
+mod effects;
 #[path = "beacons_2d/hud.rs"]
 mod hud;
 #[path = "beacons_2d/input.rs"]
 mod input;
 #[path = "beacons_2d/model.rs"]
 mod model;
+#[path = "beacons_2d/options.rs"]
+mod options;
+#[cfg(feature = "gamepad-2d")]
+#[path = "beacons_2d/pad.rs"]
+mod pad;
 #[cfg(all(windows, feature = "windows-accessibility"))]
 #[path = "beacons_2d/probe.rs"]
 mod probe;
 #[path = "beacons_2d/slot.rs"]
 mod slot;
+#[cfg(feature = "audio")]
+#[path = "beacons_2d/sound.rs"]
+mod sound;
 #[path = "beacons_2d/terrain.rs"]
 mod terrain;
 #[cfg(test)]
@@ -61,6 +74,12 @@ struct Demo {
     focused: bool,
     occluded: bool,
     input_error: Option<ApplicationUiError>,
+    #[cfg(feature = "gamepad-2d")]
+    pad: Option<pad::Pad>,
+    #[cfg(feature = "gamepad-2d")]
+    pad_route: Option<terrain::Cell>,
+    #[cfg(feature = "audio")]
+    sound: Option<sound::Sound>,
     #[cfg(test)]
     delta: Duration,
 }
@@ -82,6 +101,12 @@ impl Demo {
             focused: true,
             occluded: false,
             input_error: None,
+            #[cfg(feature = "gamepad-2d")]
+            pad: None,
+            #[cfg(feature = "gamepad-2d")]
+            pad_route: None,
+            #[cfg(feature = "audio")]
+            sound: None,
             input: input::Input::default(),
             tips: tips::Tips::default(),
             slot: Rc::default(),
@@ -102,6 +127,8 @@ impl Demo {
             WindowEvent::ScaleFactorChanged { .. } => self.viewport_ready = false,
             _ => {}
         }
+        #[cfg(feature = "gamepad-2d")]
+        self.pad_event(event);
         if self.tips.event(event, self.input.held()) {
             return true;
         }
@@ -155,9 +182,18 @@ impl Demo {
         self.surface = size;
         self.viewport_ready = true;
         self.ui.update_input(size, delta)?;
+        #[cfg(feature = "gamepad-2d")]
+        self.gamepad_input(size)?;
         let now = std::time::Instant::now();
         let mut game = self.game.borrow_mut();
-        if self.slot.borrow_mut().update(&mut game, now) {
+        let hints = game.pad_hints;
+        let loaded = self.slot.borrow_mut().update(&mut game, now);
+        if loaded {
+            game.pad_hints = hints;
+            #[cfg(feature = "gamepad-2d")]
+            {
+                self.pad_route = if hints { game.status.target } else { None };
+            }
             self.input = input::Input::default();
             self.ui.discard_pointer_input();
             self.tips.clear();
@@ -167,6 +203,18 @@ impl Demo {
             game.command(Command::Pause);
         }
         game.tick(delta)?;
+        #[cfg(feature = "gamepad-2d")]
+        if self.pad_route != game.status.target {
+            self.pad_route = None;
+        }
+        #[cfg(feature = "audio")]
+        if let Some(sound) = &mut self.sound
+            && let Err(error) = sound.update(&game, loaded)
+        {
+            eprintln!("Не удалось воспроизвести звук. {error}");
+            self.sound = None;
+            self.slot.borrow_mut().notify(&mut game, "Звук недоступен");
+        }
         self.input.update_hover(&mut game);
         let message = hud::Announcements::from_game(&game);
         let displayed = self.displayed.get();
@@ -215,6 +263,16 @@ impl ApplicationUiLayer for Demo {
 
     fn window_event(&mut self, event: &WindowEvent) -> bool {
         self.event(event)
+    }
+
+    #[cfg(feature = "gamepad-2d")]
+    fn poll_input(&mut self, now: std::time::Instant) -> yuyib::app::UiPoll {
+        if !self.pad_active() {
+            return Default::default();
+        }
+        self.pad.as_mut().map_or_else(Default::default, |pad| {
+            pad.poll(now, &self.ui, &self.game.borrow())
+        })
     }
 
     fn update_ui(
@@ -268,30 +326,52 @@ fn check() -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let file = match args.as_slice() {
-        [] => None,
-        [arg] if arg == "--check" => return check(),
-        #[cfg(all(windows, feature = "windows-accessibility"))]
-        [arg] if arg == "--probe" => None,
-        #[cfg(not(all(windows, feature = "windows-accessibility")))]
-        [arg] if arg == "--probe" => {
-            return Err("--probe requires Windows and windows-accessibility".into());
-        }
-        [arg, path] if arg == "--slot" && !path.is_empty() => Some(std::path::PathBuf::from(path)),
-        _ => return Err("beacons_2d [--check | --probe | --slot <файл>]".into()),
-    };
-    let demo = Demo::new(hud::SIZE)?;
-    let slot = demo.slot.clone();
-    if let Some(path) = file {
-        let mut game = demo.game.borrow_mut();
-        let mut slot = slot.borrow_mut();
-        if let Err(error) = slot.open(path, &mut game) {
+impl Demo {
+    fn open(&mut self, play: options::Play) {
+        let mut game = self.game.borrow_mut();
+        let mut slot = self.slot.borrow_mut();
+        if let Some(path) = play.slot
+            && let Err(error) = slot.open(path, &mut game)
+        {
             eprintln!("Не удалось открыть сохранение. {error}");
             slot.notify(&mut game, "Файл недоступен · только память");
         }
+        #[cfg(feature = "gamepad-2d")]
+        if play.gamepad {
+            match pad::Pad::open() {
+                Ok(pad) => self.pad = Some(pad),
+                Err(error) => {
+                    eprintln!("Не удалось подключить геймпад. {error}");
+                    slot.notify(&mut game, "Геймпад недоступен");
+                }
+            }
+        }
+        #[cfg(feature = "audio")]
+        if play.sound {
+            match sound::Sound::open(&game) {
+                Ok(sound) => self.sound = Some(sound),
+                Err(error) => {
+                    eprintln!("Не удалось включить звук. {error}");
+                    slot.notify(&mut game, "Звук недоступен");
+                }
+            }
+        }
     }
+}
+
+fn main() -> Result<()> {
+    use options::Launch;
+    let mode = options::parse(std::env::args_os().skip(1))?;
+    if matches!(mode, Launch::Check) {
+        return check();
+    }
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    let probe = matches!(mode, Launch::Probe);
+    let mut demo = Demo::new(hud::SIZE)?;
+    if let Launch::Play(play) = mode {
+        demo.open(play);
+    }
+    let slot = demo.slot.clone();
     let app = Application::new()
         .redraw_timer(demo.tips.timer.clone())
         .renderer_options(renderer_options())
@@ -304,7 +384,7 @@ fn main() -> Result<()> {
         .clear_color(BACKGROUND)
         .ui_layer(demo);
     #[cfg(all(windows, feature = "windows-accessibility"))]
-    if matches!(args.as_slice(), [arg] if arg == "--probe") {
+    if probe {
         return probe::run(app);
     }
     #[cfg(all(windows, feature = "windows-accessibility"))]

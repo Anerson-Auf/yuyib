@@ -178,7 +178,8 @@ fn notice(game: &Game) -> String {
     }
 }
 
-fn controls(mut root: Element<Command>, status: Status, rect: Rect) -> Element<Command> {
+fn controls(mut root: Element<Command>, game: &Game, rect: Rect) -> Element<Command> {
+    let status = game.status;
     if status.won() {
         return root.child(action(REPLAY, "Заново", Command::Replay, rect, GOLD, INK));
     }
@@ -200,8 +201,13 @@ fn controls(mut root: Element<Command>, status: Status, rect: Rect) -> Element<C
             } else {
                 "К краю"
             };
-            action(EXPLORE, text, Command::Explore, left, BUTTON, MINT)
-                .with_accessible_label("Разведка. Идти к ближайшей границе тумана, клавиша E")
+            action(EXPLORE, text, Command::Explore, left, BUTTON, MINT).with_accessible_label(
+                if game.pad_hints {
+                    "Разведка. Идти к ближайшей границе тумана, кнопка Y"
+                } else {
+                    "Разведка. Идти к ближайшей границе тумана, клавиша E"
+                },
+            )
         });
         pause.origin.x += (width + 6) as i32;
         pause.size.width -= width + 6;

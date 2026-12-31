@@ -86,6 +86,8 @@ pub struct Game {
     pub view: RenderViewport,
     pub hover: Option<Cell>,
     pub following: bool,
+    /// Reflect the active device without storing it in a checkpoint.
+    pub pad_hints: bool,
     pub status: Status,
     pub steps: usize,
     pub time: Duration,
@@ -144,6 +146,7 @@ impl Game {
             camera,
             view,
             following: true,
+            pad_hints: false,
             hover: None,
             status: Status {
                 feedback: None,
@@ -290,7 +293,9 @@ impl Game {
             Command::Explore => self.explore(),
             Command::Bridge if !self.status.paused && !self.status.won() => self.toggle_bridge(),
             Command::Replay if self.status.won() => {
+                let hints = self.pad_hints;
                 *self = Self::new(self.view, self.images.clone()).expect("same island and chart");
+                self.pad_hints = hints;
             }
             Command::Pause if !self.status.won() => {
                 self.status.paused = !self.status.paused;

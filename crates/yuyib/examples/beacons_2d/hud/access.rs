@@ -12,6 +12,7 @@ pub struct Announcements {
     status: Status,
     cursor: Cell,
     known: bool,
+    pad: bool,
 }
 
 impl Announcements {
@@ -32,6 +33,7 @@ impl Announcements {
             status: game.status,
             cursor,
             known: game.fog.is_explored(cursor),
+            pad: game.pad_hints,
         }
     }
 }
@@ -48,6 +50,8 @@ pub(super) fn chart_widget(game: &Game, area: Rect) -> Widget {
     } else if game.tiles[terrain::index(cell)].solid() || (cell == DRAWBRIDGE && game.status.raised)
     {
         "Сюда не пройти"
+    } else if game.pad_hints {
+        "Стик для выбора, A для пути"
     } else {
         "Стрелки для выбора, Enter для пути"
     };
@@ -68,6 +72,8 @@ pub(super) fn target_name(game: &Game, i: usize) -> String {
         format!("{name}. Маяк горит")
     } else if game.status.target == Some(LIGHTS[i]) {
         format!("{name}. Текущая цель")
+    } else if game.pad_hints {
+        format!("{name}. Идти к маяку, кнопка A")
     } else {
         format!("{name}. Идти к маяку, клавиша {}", i + 1)
     }

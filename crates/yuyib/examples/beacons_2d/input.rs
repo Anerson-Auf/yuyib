@@ -28,7 +28,7 @@ impl Input {
     }
 
     pub fn update_hover(&self, game: &mut Game) {
-        game.hover = if self.dragging || game.status.paused {
+        game.hover = if self.dragging || game.status.paused || game.pad_hints {
             None
         } else {
             self.cursor.and_then(|p| game.pick(p))
@@ -69,7 +69,9 @@ impl Input {
             | Resized(_)
             | ScaleFactorChanged { .. } => {
                 self.clear(game);
-                if matches!(event, Focused(false) | Occluded(true)) && game.moving() {
+                let suspended = matches!(event, Focused(false) | Occluded(true))
+                    || matches!(event, Resized(size) if size.width == 0 || size.height == 0);
+                if suspended && game.moving() {
                     game.command(Command::Pause);
                 }
             }

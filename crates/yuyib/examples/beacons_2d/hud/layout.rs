@@ -55,7 +55,19 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
         let row = y + chart_height + 8;
         let targets = row + 77;
         let buttons = h - 55;
-        let legend = if view.width() >= 730 {
+        let legend = if status.won() && game.pad_hints {
+            "LB/RB — кнопки     Start — заново"
+        } else if status.won() {
+            "M — весь остров     R — заново"
+        } else if status.paused && game.pad_hints {
+            "A — выбор     Start — продолжить"
+        } else if status.paused {
+            "Esc — продолжить     F5 / F9 — слот"
+        } else if game.pad_hints && view.width() >= 620 {
+            "Стик — карта     A — выбрать     LB/RB — кнопки     Start — пауза"
+        } else if game.pad_hints {
+            "A — выбор     Start — пауза"
+        } else if view.width() >= 730 {
             "Клик — идти      Перетащить — обзор      Колесо — масштаб      Esc — стоп / пауза"
         } else if view.width() >= 555 {
             "Клик — идти      Колесо — масштаб      Esc — стоп / пауза"
@@ -137,7 +149,7 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
             );
         let block = (buttons - targets - 10).min(144);
         root = destinations(root, game, box_at(left, targets, width, block));
-        root = controls(root, status, box_at(left, buttons, width, 37));
+        root = controls(root, game, box_at(left, buttons, width, 37));
     } else {
         let dock = dashboard(size);
         let y = h - dock;
@@ -190,7 +202,7 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                 ))
                 .child(bridge(status, box_at(left, h - 42, col, 32)));
             root = destinations(root, game, box_at(right, top, col, chart_height + 4));
-            root = controls(root, status, box_at(right, h - 42, col, 32));
+            root = controls(root, game, box_at(right, h - 42, col, 32));
         } else if dock > 0 {
             let button = (w / 2).clamp(96, 160);
             if w > button + 60 {
@@ -201,7 +213,7 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                     color,
                 ));
             }
-            root = controls(root, status, box_at(w - button - 6, y + 5, button, 32));
+            root = controls(root, game, box_at(w - button - 6, y + 5, button, 32));
         }
     }
     if status.paused {
@@ -223,14 +235,20 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                 label(51, "Пауза", box_at(0, top, vw, 40), 27, TEXT)
                     .with_caption(caption(27, CaptionAlign::Center)),
             );
-            for (i, text) in [
-                "WASD — шаг     1, 2, 3 — к маяку",
-                "F — к герою     M — весь остров",
-                "B — мост     Esc — продолжить",
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            let help = if game.pad_hints {
+                [
+                    "Стик — карта     A — выбрать",
+                    "X — мост     Y — разведка",
+                    "LB/RB — меню     B — назад",
+                ]
+            } else {
+                [
+                    "WASD — шаг     1, 2, 3 — к маяку",
+                    "F — к герою     M — весь остров",
+                    "B — мост     Esc — продолжить",
+                ]
+            };
+            for (i, text) in help.into_iter().enumerate() {
                 root = root.child(
                     label(
                         52 + i as u64,
@@ -248,7 +266,11 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                 root = root
                     .child(action(
                         SAVE,
-                        "Сохранить  ·  F5",
+                        if game.pad_hints {
+                            "Сохранить"
+                        } else {
+                            "Сохранить  ·  F5"
+                        },
                         Command::Checkpoint(SlotAction::Save),
                         box_at(left + 12, row, col, 32),
                         BUTTON,
@@ -256,7 +278,11 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                     ))
                     .child(action(
                         LOAD,
-                        "Загрузить  ·  F9",
+                        if game.pad_hints {
+                            "Загрузить"
+                        } else {
+                            "Загрузить  ·  F9"
+                        },
                         Command::Checkpoint(SlotAction::Load),
                         box_at(left + 20 + col, row, col, 32),
                         BUTTON,
