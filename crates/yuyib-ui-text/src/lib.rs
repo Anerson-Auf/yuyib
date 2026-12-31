@@ -399,6 +399,38 @@ impl TextEngine {
         text: &str,
         options: TextLayoutOptions,
     ) -> Result<ShapedText, TextError> {
+        self.shape_inner(text, options, false)
+    }
+
+    /// Shapes a single display line with trailing ellipsis at `max_width`.
+    /// CR and LF each become one space to retain UTF-8 byte offsets. The
+    /// full string is still subject to the input budget. For editing, use
+    /// [`Self::shape`] so hidden characters remain individually addressable.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation, font and budget errors as [`Self::shape`].
+    pub fn shape_ellipsized(
+        &mut self,
+        text: &str,
+        options: TextLayoutOptions,
+    ) -> Result<ShapedText, TextError> {
+        self.shape_inner(
+            text,
+            TextLayoutOptions {
+                wrap: TextWrap::None,
+                ..options
+            },
+            true,
+        )
+    }
+
+    fn shape_inner(
+        &mut self,
+        text: &str,
+        options: TextLayoutOptions,
+        single_line: bool,
+    ) -> Result<ShapedText, TextError> {
         options.validate()?;
         if text.len() > self.limits.max_text_bytes {
             return Err(TextError::TextTooLarge {
@@ -406,11 +438,22 @@ impl TextEngine {
                 limit: self.limits.max_text_bytes,
             });
         }
+        let flat;
+        let text = if single_line && text.contains(['\n', '\r']) {
+            flat = text.replace(['\n', '\r'], " ");
+            flat.as_str()
+        } else {
+            text
+        };
         let line_offsets = source_line_offsets(text);
         let metrics = Metrics::new(options.font_size, options.line_height);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(options.max_width, None);
         buffer.set_wrap(options.wrap.into());
+        if single_line && options.max_width.is_some() {
+            use cosmic_text::{Ellipsize, EllipsizeHeightLimit};
+            buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        }
         let attrs = match &self.font_set {
             Some(set) => set.primary_attrs(),
             None => Attrs::new().family(Family::Name(&self.primary_family)),

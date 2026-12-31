@@ -85,6 +85,8 @@ pub use yuyib_ui_render::{
 };
 
 #[cfg(feature = "ui-text")]
+mod caption;
+#[cfg(feature = "ui-text")]
 mod text_input;
 #[cfg(all(windows, feature = "windows-accessibility"))]
 pub use text_input::{NativeTextGroup, TextFieldState, TextGroupError};
@@ -1040,12 +1042,11 @@ impl ApplicationUiText {
             .left
             .saturating_add(widget.style().padding.right);
         let width = widget_box.width.saturating_sub(horizontal_padding);
-        TextLayoutOptions {
-            font_size: self.config.font_size,
-            line_height: self.config.line_height,
-            max_width: (width != 0).then(|| to_f32(width)),
-            ..TextLayoutOptions::default()
-        }
+        caption::options(
+            widget.caption(),
+            &self.config,
+            (width != 0).then(|| to_f32(width)),
+        )
     }
 
     fn reset_gpu(&mut self) {
@@ -1229,10 +1230,7 @@ impl ApplicationUiText {
         options.font_size *= factor;
         options.line_height *= factor;
         options.max_width = options.max_width.map(|_| to_f32(physical.size.width));
-        let shaped = self
-            .engine
-            .shape(content, options)
-            .map_err(NativeUiTextError::Shape)?;
+        let shaped = caption::shape(&mut self.engine, widget.caption(), content, options)?;
         let color = text_color(
             cache
                 .tokens
@@ -1254,8 +1252,16 @@ impl ApplicationUiText {
                 limit,
             }));
         }
-        let clip =
-            text_clip_rect(layout, widget.id(), cache.scale).map_err(NativeUiTextError::Ui)?;
+        let clip = if widget.caption().is_ellipsized() {
+            let Some(rect) = caption::clip(layout.clip(widget.id()), inner, cache.scale)
+                .map_err(NativeUiTextError::Ui)?
+            else {
+                return Ok(());
+            };
+            Some(rect)
+        } else {
+            text_clip_rect(layout, widget.id(), cache.scale).map_err(NativeUiTextError::Ui)?
+        };
         cache
             .widgets
             .insert(widget.id(), ApplicationUiTextBatch { clip, draw_list });
@@ -1323,10 +1329,8 @@ impl UiMeasurer for ApplicationUiText {
         let Some(content) = widget.text() else {
             return Ok(UiSize::default());
         };
-        let shaped = self
-            .engine
-            .shape(content, self.layout_options(widget, available))
-            .map_err(NativeUiTextError::Shape)?;
+        let options = self.layout_options(widget, available);
+        let shaped = caption::shape(&mut self.engine, widget.caption(), content, options)?;
         Ok(UiSize::new(
             metric_to_ui(shaped.metrics().width)?,
             metric_to_ui(shaped.metrics().height)?,

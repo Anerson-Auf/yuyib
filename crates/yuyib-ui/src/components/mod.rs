@@ -151,6 +151,12 @@ impl<A> Element<A> {
         self
     }
 
+    /// Sets the root widget's caption options, retaining all bindings.
+    pub fn with_caption(mut self, caption: super::CaptionStyle) -> Self {
+        self.widget.caption = caption;
+        self
+    }
+
     /// Enables or disables this control, leaving descendants independent.
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.widget.enabled = enabled;

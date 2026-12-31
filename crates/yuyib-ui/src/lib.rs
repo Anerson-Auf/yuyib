@@ -8,8 +8,11 @@
 
 #![forbid(unsafe_code)]
 
+mod caption;
 pub mod components;
 mod scroll_motion;
+
+pub use caption::{CaptionAlign, CaptionStyle};
 
 pub use scroll_motion::{UiScrollInertia, UiScrollInertiaError, advance_scroll};
 
@@ -484,6 +487,7 @@ pub struct Widget {
     enabled: bool,
     constraints: LayoutConstraints,
     style: WidgetStyle,
+    caption: CaptionStyle,
     children: Vec<Widget>,
 }
 
@@ -497,6 +501,7 @@ impl Widget {
             enabled: true,
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default(),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -515,6 +520,7 @@ impl Widget {
             enabled: true,
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default(),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -530,6 +536,7 @@ impl Widget {
             style: WidgetStyle::default()
                 .with_foreground(ColorToken::Text)
                 .with_min_size(Size::new(0, 20)),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -547,6 +554,7 @@ impl Widget {
                 .with_foreground(ColorToken::Text)
                 .with_padding(Insets::all(8))
                 .with_min_size(Size::new(80, 32)),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -562,6 +570,7 @@ impl Widget {
             style: WidgetStyle::default()
                 .with_background(ColorToken::SurfaceMuted)
                 .with_min_size(Size::new(0, 2)),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -575,6 +584,7 @@ impl Widget {
             enabled: true,
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default().with_min_size(Size::new(8, 8)),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -590,6 +600,7 @@ impl Widget {
             style: WidgetStyle::default()
                 .with_foreground(ColorToken::Text)
                 .with_min_size(Size::new(0, 26)),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -605,6 +616,7 @@ impl Widget {
             style: WidgetStyle::default()
                 .with_foreground(ColorToken::Text)
                 .with_min_size(Size::new(0, 26)),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -622,6 +634,7 @@ impl Widget {
             enabled: true,
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default().with_min_size(Size::new(24, 24)),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -635,6 +648,7 @@ impl Widget {
             enabled: true,
             constraints: LayoutConstraints::default(),
             style: WidgetStyle::default(),
+            caption: CaptionStyle::default(),
             children: Vec::new(),
         }
     }
@@ -663,6 +677,19 @@ impl Widget {
     pub const fn with_style(mut self, style: WidgetStyle) -> Self {
         self.style = style;
         self
+    }
+
+    /// Overrides the rendering of this widget's own text.
+    #[must_use]
+    pub const fn with_caption(mut self, caption: CaptionStyle) -> Self {
+        self.caption = caption;
+        self
+    }
+
+    /// Returns local typography, without affecting descendant labels.
+    #[must_use]
+    pub const fn caption(&self) -> CaptionStyle {
+        self.caption
     }
 
     /// Appends children.
