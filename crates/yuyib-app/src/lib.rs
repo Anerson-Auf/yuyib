@@ -40,7 +40,7 @@ use yuyib_platform::{
 };
 use yuyib_render::{
     ClearColor, ColorPostProcess, RenderFrame, RenderGraph, RenderGraphExecutionError,
-    RenderStatus, Renderer, RendererInitError, SurfaceValidationError,
+    RenderStatus, Renderer, RendererInitError, RendererOptions, SurfaceValidationError,
 };
 #[cfg(feature = "ui")]
 use yuyib_ui::UiResponse;
@@ -2452,6 +2452,7 @@ impl Error for ApplicationUiError {
 /// High-level configuration and entry point for a native Windows application.
 pub struct Application {
     window: WindowConfig,
+    renderer_options: RendererOptions,
     clear_color: ClearColor,
     color_post_process: Option<ColorPostProcess>,
     render_loop: RenderLoop,
@@ -2474,6 +2475,7 @@ impl Application {
     pub fn new() -> Self {
         Self {
             window: WindowConfig::default(),
+            renderer_options: RendererOptions::default(),
             clear_color: ClearColor::default(),
             color_post_process: None,
             render_loop: RenderLoop::default(),
@@ -2495,6 +2497,14 @@ impl Application {
     #[must_use]
     pub fn window(mut self, config: WindowConfig) -> Self {
         self.window = config;
+        self
+    }
+
+    /// Configures the native renderer before any pipelines are created.
+    /// By default the surface uses the adapter's preferred format.
+    #[must_use]
+    pub fn renderer_options(mut self, options: RendererOptions) -> Self {
+        self.renderer_options = options;
         self
     }
 
@@ -2891,13 +2901,14 @@ impl ApplicationHost {
                 return;
             }
         };
-        let mut renderer = match Renderer::new(&window) {
-            Ok(renderer) => renderer,
-            Err(error) => {
-                self.fail(event_loop, ApplicationError::Renderer(error));
-                return;
-            }
-        };
+        let mut renderer =
+            match Renderer::new_with_options(&window, self.application.renderer_options) {
+                Ok(renderer) => renderer,
+                Err(error) => {
+                    self.fail(event_loop, ApplicationError::Renderer(error));
+                    return;
+                }
+            };
         renderer.set_color_post_process(self.application.color_post_process);
 
         if let Err(error) = window.set_cursor_control(self.application.cursor_control) {
@@ -3261,8 +3272,26 @@ mod tests {
     #[test]
     fn application_defaults_to_an_on_demand_render_loop() {
         let application = Application::new();
+        assert_eq!(
+            application.renderer_options,
+            yuyib_render::RendererOptions::default()
+        );
         assert_eq!(application.render_loop, RenderLoop::OnDemand);
         assert_eq!(application.color_post_process, None);
+    }
+
+    #[test]
+    fn application_retains_the_requested_presentation_format() {
+        let options = yuyib_render::RendererOptions {
+            surface_format: yuyib_render::SurfaceColorFormat::Unorm8,
+            ..Default::default()
+        };
+        assert_eq!(
+            Application::new()
+                .renderer_options(options)
+                .renderer_options,
+            options
+        );
     }
 
     #[test]

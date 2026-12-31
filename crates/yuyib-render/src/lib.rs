@@ -14,6 +14,7 @@ mod graph;
 mod offscreen;
 mod post_process;
 mod readback;
+mod surface_format;
 mod timing;
 
 pub use color_lut::{
@@ -45,6 +46,7 @@ pub use readback::{
     TEXTURE_READBACK_BYTES_PER_ROW_ALIGNMENT, TextureReadbackError, TextureReadbackFormat,
     non_zero_extent, padded_bytes_per_row, read_texture_rgba8,
 };
+pub use surface_format::{RendererOptions, SurfaceColorFormat};
 
 use std::{collections::HashMap, error::Error, fmt, sync::Arc};
 
@@ -159,6 +161,8 @@ pub enum RendererInitError {
     RequestDevice(wgpu::RequestDeviceError),
     /// The adapter exposes no usable default configuration for this surface.
     SurfaceUnsupported,
+    /// No advertised surface format satisfies the explicit colour policy.
+    UnsupportedColorFormat(SurfaceColorFormat),
 }
 
 impl fmt::Display for RendererInitError {
@@ -174,6 +178,12 @@ impl fmt::Display for RendererInitError {
             Self::SurfaceUnsupported => {
                 formatter.write_str("GPU adapter does not support this surface")
             }
+            Self::UnsupportedColorFormat(format) => {
+                write!(
+                    formatter,
+                    "surface does not support the requested {format:?} encoding"
+                )
+            }
         }
     }
 }
@@ -184,7 +194,7 @@ impl Error for RendererInitError {
             Self::CreateSurface(error) => Some(error),
             Self::RequestAdapter(error) => Some(error),
             Self::RequestDevice(error) => Some(error),
-            Self::SurfaceUnsupported => None,
+            Self::SurfaceUnsupported | Self::UnsupportedColorFormat(_) => None,
         }
     }
 }
@@ -1063,6 +1073,38 @@ impl Renderer {
         window: &Window,
         mode: GpuTimingMode,
     ) -> Result<Self, RendererInitError> {
+        Self::new_async_with_options(
+            window,
+            RendererOptions {
+                gpu_timings: mode,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Opens a surface with explicit presentation and timing options.
+    ///
+    /// # Errors
+    ///
+    /// Same failures as [`Self::new`]. An unsupported explicit encoding
+    /// returns [`RendererInitError::UnsupportedColorFormat`].
+    pub fn new_with_options(
+        window: &Window,
+        options: RendererOptions,
+    ) -> Result<Self, RendererInitError> {
+        pollster::block_on(Self::new_async_with_options(window, options))
+    }
+
+    /// Async counterpart of [`Self::new_with_options`].
+    ///
+    /// # Errors
+    ///
+    /// Same failures as [`Self::new_with_options`].
+    pub async fn new_async_with_options(
+        window: &Window,
+        options: RendererOptions,
+    ) -> Result<Self, RendererInitError> {
         let mut instance_descriptor = InstanceDescriptor::new_without_display_handle();
         instance_descriptor.backends = Backends::DX12 | Backends::VULKAN;
         let instance = Instance::new(instance_descriptor);
@@ -1074,7 +1116,7 @@ impl Renderer {
             &instance,
             Some(&surface),
             "yuyib primary device",
-            mode,
+            options.gpu_timings,
             RendererInitError::RequestAdapter,
             RendererInitError::RequestDevice,
         )
@@ -1086,9 +1128,15 @@ impl Renderer {
 
         let size = window.physical_size();
         let minimized = size.width == 0 || size.height == 0;
-        let configuration = surface
+        let mut configuration = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or(RendererInitError::SurfaceUnsupported)?;
+        if options.surface_format != SurfaceColorFormat::Preferred {
+            let supported = surface.get_capabilities(&adapter);
+            configuration.format = options
+                .surface_format
+                .select(configuration.format, &supported.formats)?;
+        }
         Ok(Self {
             instance,
             window: native_window,
