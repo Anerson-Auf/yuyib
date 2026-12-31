@@ -263,6 +263,22 @@
       "target_milestone": null
     },
     {
+      "id": "yuyib.minimap",
+      "title": "Interactive minimap and camera projection",
+      "surfaces": [
+        "code_only"
+      ],
+      "owner": "yuyib.ui",
+      "documentation": "docs/site/src/guides/beacons-2d.md",
+      "source": {
+        "file": "crates/yuyib-ui/src/components/minimap.rs",
+        "line": null,
+        "column": null
+      },
+      "unavailable_reason": null,
+      "target_milestone": null
+    },
+    {
       "id": "yuyib.model3d",
       "title": "Model3d",
       "surfaces": [
@@ -280,7 +296,7 @@
     },
     {
       "id": "yuyib.native-components",
-      "title": "Native UI components and virtual lists",
+      "title": "Native UI components, captions and virtual lists",
       "surfaces": [
         "code_only"
       ],
@@ -327,6 +343,22 @@
       "target_milestone": null
     },
     {
+      "id": "yuyib.sprite-atlas2d",
+      "title": "Generated RGBA8 sprite atlases",
+      "surfaces": [
+        "code_only"
+      ],
+      "owner": "yuyib.render-2d",
+      "documentation": "docs/site/src/guides/beacons-2d.md",
+      "source": {
+        "file": "crates/yuyib-render-2d/src/lib.rs",
+        "line": null,
+        "column": null
+      },
+      "unavailable_reason": null,
+      "target_milestone": null
+    },
+    {
       "id": "yuyib.sprite2d",
       "title": "Sprite2d",
       "surfaces": [
@@ -359,6 +391,38 @@
       "target_milestone": "typed-adapter-and-coverage-gate"
     },
     {
+      "id": "yuyib.tile-route2d",
+      "title": "Tile routes and dynamic obstacles",
+      "surfaces": [
+        "code_only"
+      ],
+      "owner": "yuyib.profile-2d",
+      "documentation": "docs/site/src/guides/beacons-2d.md",
+      "source": {
+        "file": "crates/yuyib-profile-2d/src/tile_route.rs",
+        "line": null,
+        "column": null
+      },
+      "unavailable_reason": null,
+      "target_milestone": null
+    },
+    {
+      "id": "yuyib.tile-vision2d",
+      "title": "Tile visibility and explored terrain",
+      "surfaces": [
+        "code_only"
+      ],
+      "owner": "yuyib.game-2d",
+      "documentation": "docs/site/src/guides/beacons-2d.md",
+      "source": {
+        "file": "crates/yuyib-game-2d/src/fog.rs",
+        "line": null,
+        "column": null
+      },
+      "unavailable_reason": null,
+      "target_milestone": null
+    },
+    {
       "id": "yuyib.transform3d",
       "title": "Transform3d",
       "surfaces": [
@@ -368,6 +432,22 @@
       "documentation": "crates/yuyib-game-3d/src/lib.rs",
       "source": {
         "file": "crates/yuyib-game-3d/src/lib.rs",
+        "line": null,
+        "column": null
+      },
+      "unavailable_reason": null,
+      "target_milestone": null
+    },
+    {
+      "id": "yuyib.ui-images",
+      "title": "Native UI images and partial updates",
+      "surfaces": [
+        "code_only"
+      ],
+      "owner": "yuyib.ui-render",
+      "documentation": "docs/site/src/guides/native-components.md",
+      "source": {
+        "file": "crates/yuyib-ui-render/src/images/updates.rs",
         "line": null,
         "column": null
       },

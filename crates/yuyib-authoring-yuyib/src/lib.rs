@@ -24,6 +24,11 @@ use yuyib_authoring::{
 mod ids {
     pub const APPLICATION: &str = "yuyib.application";
     pub const NATIVE_COMPONENTS: &str = "yuyib.native-components";
+    pub const TILE_VISION_2D: &str = "yuyib.tile-vision2d";
+    pub const TILE_ROUTE_2D: &str = "yuyib.tile-route2d";
+    pub const MINIMAP: &str = "yuyib.minimap";
+    pub const UI_IMAGES: &str = "yuyib.ui-images";
+    pub const SPRITE_ATLAS: &str = "yuyib.sprite-atlas2d";
     pub const WINDOWS_ACCESSIBILITY: &str = "yuyib.windows-accessibility";
     pub const WINDOWS_CLIPBOARD: &str = "yuyib.windows-clipboard";
     pub const GAME_LIFECYCLE: &str = "yuyib.game-lifecycle";
@@ -89,12 +94,52 @@ fn register_capabilities(registry: &mut AuthoringRegistry) -> Result<(), Registr
         ),
         capability(
             ids::NATIVE_COMPONENTS,
-            "Native UI components and virtual lists",
+            "Native UI components, captions and virtual lists",
             CoverageStatus::CodeOnly,
             "yuyib.app",
             "crates/yuyib-app/src/components.rs",
         )
         .with_documentation("docs/site/src/guides/native-components.md"),
+        capability(
+            ids::TILE_VISION_2D,
+            "Tile visibility and explored terrain",
+            CoverageStatus::CodeOnly,
+            "yuyib.game-2d",
+            "crates/yuyib-game-2d/src/fog.rs",
+        )
+        .with_documentation("docs/site/src/guides/beacons-2d.md"),
+        capability(
+            ids::TILE_ROUTE_2D,
+            "Tile routes and dynamic obstacles",
+            CoverageStatus::CodeOnly,
+            "yuyib.profile-2d",
+            "crates/yuyib-profile-2d/src/tile_route.rs",
+        )
+        .with_documentation("docs/site/src/guides/beacons-2d.md"),
+        capability(
+            ids::MINIMAP,
+            "Interactive minimap and camera projection",
+            CoverageStatus::CodeOnly,
+            "yuyib.ui",
+            "crates/yuyib-ui/src/components/minimap.rs",
+        )
+        .with_documentation("docs/site/src/guides/beacons-2d.md"),
+        capability(
+            ids::UI_IMAGES,
+            "Native UI images and partial updates",
+            CoverageStatus::CodeOnly,
+            "yuyib.ui-render",
+            "crates/yuyib-ui-render/src/images/updates.rs",
+        )
+        .with_documentation("docs/site/src/guides/native-components.md"),
+        capability(
+            ids::SPRITE_ATLAS,
+            "Generated RGBA8 sprite atlases",
+            CoverageStatus::CodeOnly,
+            "yuyib.render-2d",
+            "crates/yuyib-render-2d/src/lib.rs",
+        )
+        .with_documentation("docs/site/src/guides/beacons-2d.md"),
         capability(
             ids::WINDOWS_ACCESSIBILITY,
             "Windows UI Automation",
@@ -742,6 +787,44 @@ mod tests {
             registry.validate_coverage_gate(),
             Err(yuyib_authoring::CoverageGateError::MissingPreviewAdapter { .. })
         ));
+    }
+
+    #[test]
+    fn exploration_and_minimap_are_runtime_tools_with_owning_sources() {
+        let mut registry = AuthoringRegistry::new();
+        register_foundation(&mut registry).unwrap();
+        for (id, owner, source, guide) in [
+            (ids::TILE_VISION_2D, "game-2d", "fog.rs", "beacons-2d"),
+            (
+                ids::TILE_ROUTE_2D,
+                "profile-2d",
+                "tile_route.rs",
+                "beacons-2d",
+            ),
+            (ids::MINIMAP, "ui", "components/minimap.rs", "beacons-2d"),
+            (
+                ids::UI_IMAGES,
+                "ui-render",
+                "images/updates.rs",
+                "native-components",
+            ),
+            (ids::SPRITE_ATLAS, "render-2d", "lib.rs", "beacons-2d"),
+        ] {
+            let entry = registry.capability(&capability_id(id)).expect(id);
+            assert_eq!(entry.owner(), &plugin_id(&format!("yuyib.{owner}")));
+            assert_eq!(
+                entry.surfaces(),
+                &std::collections::BTreeSet::from([CoverageStatus::CodeOnly])
+            );
+            assert_eq!(
+                entry.source().expect(id).file,
+                format!("crates/yuyib-{owner}/src/{source}")
+            );
+            assert_eq!(
+                entry.documentation().expect(id),
+                format!("docs/site/src/guides/{guide}.md")
+            );
+        }
     }
 
     #[test]

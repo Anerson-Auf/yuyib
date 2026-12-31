@@ -157,6 +157,25 @@ status остаётся `Unavailable` в machine report.
 скрытое окно. Ошибки ввода возвращаются через `TextInputResponse`,
 отклонённые действия провайдера доступны в `WindowsTextAccess::on_rejected`.
 
+### Исследование карты и интерфейс 2D
+
+В [«Дальнем свете»](../site/src/guides/beacons-2d.md) состояние принадлежит
+игровой сессии. Пять записей `CodeOnly` ведут к коду и проверяемым примерам.
+Они не меняют схему сохранённой сцены и список разрешений Apply Play.
+
+| Запись | Владелец и код | Что проверить |
+|---|---|---|
+| `yuyib.tile-vision2d` | [yuyib.game-2d](../../crates/yuyib-game-2d/src/fog.rs) | Видимость за преградами и откат при превышении бюджета |
+| `yuyib.tile-route2d` | [yuyib.profile-2d](../../crates/yuyib-profile-2d/src/tile_route.rs) | Обход поднятого моста без смены цели |
+| `yuyib.minimap` | [yuyib.ui](../../crates/yuyib-ui/src/components/minimap.rs) | Выбор клетки, клавиатура и перетаскивание камеры |
+| `yuyib.ui-images` | [yuyib.ui-render](../../crates/yuyib-ui-render/src/images/updates.rs) | Повторное использование текстуры и обновление изменённой области |
+| `yuyib.sprite-atlas2d` | [yuyib.render-2d](../../crates/yuyib-render-2d/src/lib.rs) | Проверка размера RGBA8 и границ регионов на дробном масштабе |
+
+Ошибки и счётчики доступны в `TileFogStats2d`, `TileRoutePlan2d`,
+`UiPaintStats`, `UiImageError` и `TextureUploadError`. Размер, выравнивание
+и сокращение текста входят в `yuyib.native-components`. Метки маяков и
+положение камеры собирает [пример](../../crates/yuyib/examples/beacons_2d.rs).
+
 ### Диалоги из JSON
 
 В реестре `yuyib.dialogue-json` имеет статус `CodeOnly`.
