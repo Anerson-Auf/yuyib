@@ -55,6 +55,32 @@ function Invoke-IslandControl([int]$Number) {
     $null = $automation.GetType('UIAutomationClient.IUIAutomationInvokePattern').GetMethod('Invoke').Invoke($provider, @())
 }
 
+function Start-IslandWaypoint {
+    Assert-IslandName 41 'Добавить точку маршрута'
+    Invoke-IslandControl 41
+    Assert-IslandName 41 'Отменить выбор точки маршрута'
+}
+
+function Assert-IslandItinerary([switch]$Paused) {
+    if ($Paused) {
+        Wait-TextCondition {
+            $null -eq (Get-IslandControl 41) -and $null -eq (Get-IslandControl 42)
+        } 'Route editing controls still present on pause'
+    } else {
+        Assert-IslandName 41 'Добавить точку маршрута'
+    }
+    Assert-IslandName 6 'В пути 2 из 4'
+    Assert-IslandName 21 'Точка 1'
+    Assert-IslandName 22 'Текущая цель'
+}
+
+function Undo-IslandWaypoint {
+    Assert-IslandName 42 'Убрать последнюю точку маршрута'
+    Invoke-IslandControl 42
+    Assert-IslandName 21 'Текущая цель'
+    Assert-IslandName 6 'Цель — Лисья бухта'
+}
+
 function Get-IslandTimeRange {
     $range = Get-IslandPattern 37 ([Windows.Automation.RangeValuePattern]::Pattern.Id)
     if ($islandRangeType.GetProperty('CurrentIsReadOnly').GetValue($range) -or
@@ -114,10 +140,22 @@ Assert-IslandName 10 'Столбец 34, строка 8'
 if (!$chart.Current.Name.Contains('Лисья бухта') -or !$status.Current.Name.Contains('Лисья бухта')) {
     throw 'The chart or status lost its original registration'
 }
+Start-IslandWaypoint
+Invoke-IslandControl 22
+Assert-IslandItinerary
+# Wait for both changes of the same button before checking the untouched trip.
+Start-IslandWaypoint
+Invoke-IslandControl 41
+Assert-IslandItinerary
+Undo-IslandWaypoint
+Start-IslandWaypoint
+Invoke-IslandControl 22
+Assert-IslandItinerary
 Invoke-IslandControl 33
 Assert-IslandName 33 'Опустить мост'
 Invoke-IslandControl 30
 Assert-IslandName 30 'Продолжить'
+Assert-IslandItinerary -Paused
 Assert-IslandName 34 'Сохранить'
 Assert-IslandTime 48 '12:00'
 Assert-IslandTimeMode Off
@@ -138,6 +176,8 @@ Invoke-IslandControl 30
 Assert-IslandName 30 'Пауза'
 Wait-TextCondition { $null -eq (Get-IslandControl 37) } 'Time slider still present after resume'
 Wait-TextCondition { $null -eq (Get-IslandControl 38) } 'Time toggle still present after resume'
+# Change the live route so only restoring the checkpoint can bring back point two.
+Undo-IslandWaypoint
 Invoke-IslandControl 33
 Assert-IslandName 33 'Поднять мост'
 Invoke-IslandControl 30
@@ -154,6 +194,7 @@ Invoke-IslandControl 35
 Assert-IslandName 6 'Игра загружена'
 Assert-IslandName 33 'Опустить мост'
 Assert-IslandName 30 'Продолжить'
+Assert-IslandItinerary -Paused
 Assert-IslandTimeMode On
 Assert-IslandTime 84 '21:00'
 Invoke-IslandTimeToggle
@@ -161,3 +202,4 @@ Assert-IslandTimeMode Off
 Assert-IslandTime 84 '21:00'
 Write-Output 'Verified chart activation, persistent UIA nodes, status, route, bridge, pause and checkpoint'
 Write-Output 'Verified RangeValue 48 -> 48 -> 49, focus, 12:15 after resume and pause, Toggle Off -> On -> Off'
+Write-Output 'Verified UIA waypoint selection, cancellation, undo and two-point route restoration on load'
