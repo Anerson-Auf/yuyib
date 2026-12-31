@@ -59,6 +59,74 @@ fn patch_rejects_bad_ranges_before_mutation_and_skips_identical_bytes() {
 
 #[test]
 #[ignore = "requires a Vulkan or DX12 adapter"]
+fn gpu_sparse_corners_keep_uploads_proportional_to_damage() {
+    let images = UiImages::default();
+    let size = Size::new(1024, 1024);
+    images
+        .insert_rgba8(ICON, size, &vec![0; 1024 * 1024 * 4])
+        .unwrap();
+    let tree = UiBuilder::new(id("root"), LayoutKind::Absolute)
+        .child(Widget::image(id("map"), ICON).with_constraints(at(0, 0, 1024, 1024)))
+        .build()
+        .unwrap();
+    let list = ordered(&tree, size);
+    let mut gpu = OffscreenRenderer::new(1024, 1024).unwrap();
+    let mut renderer = None;
+    gpu.render_frame(BLACK, |frame| {
+        let painter = renderer.get_or_insert_with(|| UiRenderer::new_for_frame(frame));
+        let stats = painter
+            .draw_paint_list(frame, &list, &images, UiScale::default())
+            .unwrap();
+        assert_eq!(stats.uploaded_bytes, 4_194_304);
+    });
+    let mut painter = renderer.unwrap();
+    let first = [72, 152, 165, 255];
+    let last = [232, 188, 18, 255];
+    images.patch_rgba8(ICON, rect(0, 0, 1, 1), &first).unwrap();
+    images
+        .patch_rgba8(ICON, rect(1023, 1023, 1, 1), &last)
+        .unwrap();
+    let mut stats = UiPaintStats::default();
+    let captured = gpu
+        .render_and_capture_rgba8(BLACK, |frame| {
+            stats = painter
+                .draw_paint_list(frame, &list, &images, UiScale::default())
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(pixel(&captured, 0, 0), first);
+    assert_eq!(pixel(&captured, 1023, 1023), last);
+    assert_eq!(pixel(&captured, 512, 512), [0, 0, 0, 255]);
+    // Both writes belong to a single image publication.
+    assert_eq!((stats.uploads, stats.uploaded_bytes), (1, 8));
+
+    // Two distant patches from the same observation frame. A pixel batch
+    // must not exhaust the history before the renderer gets to see it.
+    let mut edits = Vec::new();
+    for i in 0..256 {
+        let x = i % 16;
+        let y = i / 16;
+        edits.push((Point::new(x, y), last));
+        edits.push((Point::new(1008 + x, 1008 + y), first));
+    }
+    assert_eq!(images.patch_pixels_rgba8(ICON, &edits), Ok(512));
+    let captured = gpu
+        .render_and_capture_rgba8(BLACK, |frame| {
+            stats = painter
+                .draw_paint_list(frame, &list, &images, UiScale::default())
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!((stats.uploads, stats.uploaded_bytes), (1, 2048));
+    for (point, color) in edits {
+        assert_eq!(pixel(&captured, point.x as u32, point.y as u32), color);
+    }
+    assert_eq!(pixel(&captured, 16, 15), [0, 0, 0, 255]);
+    assert_eq!(pixel(&captured, 1007, 1008), [0, 0, 0, 255]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
 fn gpu_patches_coalesce_across_rows_for_each_renderer_and_expire_safely() {
     let images = UiImages::default();
     let size = Size::new(6, 4);

@@ -25,7 +25,8 @@ pub struct UiImageLimits {
     pub max_textures: usize,
     /// Combined pixel storage of all registered images.
     pub max_bytes: usize,
-    /// Maximum distinct uploads by this renderer in one frame.
+    /// Maximum image publications by this renderer in one frame. A partial
+    /// publication uses at most eight queue writes, all charged to the byte limit.
     pub max_uploads_per_frame: usize,
     /// Maximum bytes transferred by this renderer in one frame.
     pub max_upload_bytes_per_frame: usize,
@@ -367,11 +368,13 @@ impl TextureCache {
             }
             // Queue writes precede submission. Never rewrite a texture
             // referenced by a draw already encoded in this frame.
-            let region = resident
+            let damage = resident
                 .filter(|r| r.used_frame != serial)
                 .and_then(|r| source.history.since(r.revision));
-            bytes += region.map_or(source.pixels.len(), Region::len);
-            pending.push((id, Arc::clone(source), region));
+            bytes += damage
+                .as_ref()
+                .map_or(source.pixels.len(), updates::Damage::bytes);
+            pending.push((id, Arc::clone(source), damage));
         }
         drop(catalog);
         let uploads = self.uploads.saturating_add(pending.len());
@@ -399,13 +402,15 @@ impl TextureCache {
             .pipeline
             .get_or_insert_with(|| ImagePipeline::new(frame));
         let count = pending.len();
-        for (id, source, region) in pending {
-            if let Some(region) = region {
+        for (id, source, damage) in pending {
+            if let Some(damage) = damage {
                 let resident = self
                     .residents
                     .get_mut(&id)
                     .expect("planned resident upload");
-                write_region(frame, &resident.texture, &source, region);
+                for &region in damage.regions() {
+                    write_region(frame, &resident.texture, &source, region);
+                }
                 resident.revision = source.history.revision;
                 continue;
             }
