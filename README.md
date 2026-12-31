@@ -1,10 +1,8 @@
 # Yuyib
 
-Native-first Rust runtime for Windows: desktop applications, 2D/3D games, and optional WebView.
+Yuyib is an experimental Rust runtime for Windows applications and 2D and 3D games. `Application` owns the window and GPU surface. `Game` adds an ECS world and update schedules.
 
-Yuyib exposes high-level facades (`Application`, `Game`, `Game2dScene`, `Game3dScene`) on top of explicit low-level boundaries: ECS (`bevy_ecs`), a WGPU render graph, typed assets/importers, and bounded background work. The Editor is a separate consumer of public contracts, not a second runtime.
-
-> **Status:** Experimental / foundation. The public API and capabilities are still changing. Check [Limits & Compatibility](docs/site/src/reference/limits-and-compatibility.md) and [KNOWN_ISSUES.md](KNOWN_ISSUES.md) before relying on a surface.
+[Quick start](#quick-start) · [Examples](docs/site/src/reference/examples.md) · [API limits](docs/site/src/reference/limits-and-compatibility.md) · [Русский](#yuyib-ru)
 
 ## What's included
 
@@ -20,34 +18,15 @@ Yuyib exposes high-level facades (`Application`, `Game`, `Game2dScene`, `Game3dS
 
 ## Quick start
 
-Requirements: Windows, Rust toolchain (edition 2024), a GPU supported by WGPU.
+Install stable Rust with MSVC, the C++ build tools and Windows SDK. Update your GPU driver, then run this command from the repository root.
 
 ```powershell
-cargo run -p yuyib --example clear_window
+cargo run --locked -p yuyib --no-default-features --features app --example clear_window
 ```
 
-More runnable examples: [examples catalog](docs/site/src/reference/examples.md). Minimal code:
+The window closes automatically at frame index 600. See the [source](crates/yuyib/examples/clear_window.rs) or the [Windows setup guide](docs/site/src/getting-started.md).
 
-```rust
-use yuyib::{
-    app::{Application, RenderLoop},
-    platform::WindowConfig,
-};
-
-fn main() -> Result<(), yuyib::app::ApplicationError> {
-    Application::new()
-        .window(WindowConfig {
-            title: "My application".to_owned(),
-            ..Default::default()
-        })
-        .render_loop(RenderLoop::Continuous)
-        .run()
-}
-```
-
-Details: [Getting started](docs/site/src/getting-started.md) (Russian wiki).
-
-For 2D map authoring, build the standalone [TMX editor and mapcheck CLI](tools/maps/README.md) from `tools/maps`.
+The standalone [TMX editor and mapcheck CLI](tools/maps/README.md) require Rust 1.101 or later.
 
 Explore an island and light three beacons with a [native minimap and dynamic routes](docs/site/src/guides/beacons-2d.md). Use F5/F9 for a quick save or restore. Pass `-- --slot <file>` to keep progress between sessions. Append `-- --check` to complete the route without a window or GPU.
 
@@ -74,6 +53,8 @@ cargo run --locked -p yuyib --no-default-features --features dialogue-json,ui --
 | Document | Purpose |
 |---|---|
 | [Wiki (mdBook)](docs/site/src/index.md) | User guides and reference (primarily Russian) |
+| [Native UI](docs/site/src/guides/native-ui-decisions.md) | Widget state, keyboard focus and input handling |
+| [TCP networking](docs/site/src/guides/networking.md) | Connection lifecycle, queue limits and ECS polling |
 | [Architecture / ADR](docs/architecture/README.md) | Decisions and invariants for maintainers |
 | [Roadmap](docs/architecture/ROADMAP.md) | Milestones toward Engine MVP |
 | [Editor integration](docs/editor/ENGINE_INTEGRATION.md) | Authoring contract and workflow |
@@ -111,11 +92,9 @@ MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-A
 
 # Yuyib (RU)
 
-Native-first Rust runtime для Windows: desktop applications, 2D/3D games и optional WebView.
+Yuyib — экспериментальный движок на Rust для приложений и игр под Windows. `Application` управляет окном и выводом на GPU. `Game` добавляет мир ECS и расписание систем.
 
-Yuyib даёт high-level facades (`Application`, `Game`, `Game2dScene`, `Game3dScene`) поверх явных low-level границ: ECS (`bevy_ecs`), WGPU render graph, typed assets/importers и bounded background work. Editor — отдельный consumer публичных contracts, не второй runtime.
-
-> **Статус:** Experimental / foundation. Public API и capabilities ещё меняются. Перед использованием сверяйте [Limits & Compatibility](docs/site/src/reference/limits-and-compatibility.md) и [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+[Быстрый старт](#быстрый-старт) · [Примеры](docs/site/src/reference/examples.md) · [Ограничения API](docs/site/src/reference/limits-and-compatibility.md)
 
 ## Что уже есть
 
@@ -131,34 +110,15 @@ Yuyib даёт high-level facades (`Application`, `Game`, `Game2dScene`, `Game3d
 
 ## Быстрый старт
 
-Требования: Windows, Rust toolchain (edition 2024), GPU с поддержкой WGPU.
+Понадобятся стабильный Rust для MSVC, инструменты сборки C++, Windows SDK и драйвер видеокарты с поддержкой WGPU. Из корня репозитория запустите первое окно.
 
 ```powershell
-cargo run -p yuyib --example clear_window
+cargo run --locked -p yuyib --no-default-features --features app --example clear_window
 ```
 
-Другие runnable examples — в [каталоге примеров](docs/site/src/reference/examples.md). Минимальный код:
+Окно автоматически закроется на кадре с индексом 600. [Код примера](crates/yuyib/examples/clear_window.rs) · [Установка и запуск](docs/site/src/getting-started.md).
 
-```rust
-use yuyib::{
-    app::{Application, RenderLoop},
-    platform::WindowConfig,
-};
-
-fn main() -> Result<(), yuyib::app::ApplicationError> {
-    Application::new()
-        .window(WindowConfig {
-            title: "Моё приложение".to_owned(),
-            ..Default::default()
-        })
-        .render_loop(RenderLoop::Continuous)
-        .run()
-}
-```
-
-Больше деталей: [Начало работы](docs/site/src/getting-started.md).
-
-Для подготовки 2D-карт доступны [редактор и mapcheck](tools/maps/README.md). Они работают с ограниченным профилем TMX и собираются отдельно в `tools/maps`.
+Для [редактора карт TMX и утилиты mapcheck](tools/maps/README.md) нужен Rust 1.101 или новее.
 
 Исследуйте остров и зажгите три маяка в [«Дальнем свете»](docs/site/src/guides/beacons-2d.md). Сохраняйтесь и загружайтесь через F5 и F9. Для сохранения между запусками добавьте `-- --slot <файл>`. Пройти маршрут без окна и GPU можно с `-- --check`.
 
@@ -188,7 +148,9 @@ cargo run --locked -p yuyib --no-default-features --features dialogue-json,ui --
 
 | Документ | Назначение |
 |---|---|
-| [Wiki (mdBook)](docs/site/src/index.md) | Пользовательские guides и reference |
+| [Wiki (mdBook)](docs/site/src/index.md) | Руководства и справочник API |
+| [Native UI](docs/site/src/guides/native-ui-decisions.md) | Состояние виджетов, фокус и обработка ввода |
+| [Сеть TCP](docs/site/src/guides/networking.md) | Подключение, лимиты очередей и события ECS |
 | [Architecture / ADR](docs/architecture/README.md) | Решения и invariants для maintainers |
 | [Roadmap](docs/architecture/ROADMAP.md) | Milestones до Engine MVP |
 | [Editor integration](docs/editor/ENGINE_INTEGRATION.md) | Authoring contract и workflow |

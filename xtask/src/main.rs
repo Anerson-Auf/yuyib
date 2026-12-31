@@ -5,7 +5,7 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::{Command, ExitCode, ExitStatus},
 };
 
 use yuyib_gltf::{ImportOptions, import_scene_path, import_scene_path_with_options};
@@ -52,14 +52,27 @@ const PUBLIC_CRATES: &[&str] = &[
     "yuyib-2d",
 ];
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> ExitCode {
+    run().unwrap_or_else(|error| {
+        eprintln!("xtask: {error}");
+        ExitCode::FAILURE
+    })
+}
+
+fn run() -> Result<ExitCode, Box<dyn Error>> {
     let mut arguments = env::args().skip(1);
     match arguments.next().as_deref() {
-        Some("docs") => build_docs(),
-        Some("gltf-fixtures") => audit_gltf_fixtures(arguments.next()),
+        Some("docs") => build_docs().map(|()| ExitCode::SUCCESS),
+        Some("gltf-fixtures") => {
+            let path = arguments.next();
+            if arguments.next().is_some() {
+                return Err("usage: xtask gltf-fixtures [file-or-directory]".into());
+            }
+            audit_gltf_fixtures(path.as_deref())
+        }
         Some("help" | "--help" | "-h") | None => {
             print_help();
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Some(command) => Err(format!(
             "unknown xtask command `{command}`; run `cargo run -p xtask -- help`"
@@ -70,54 +83,78 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn print_help() {
     println!(
-        "Yuyib workspace commands:\n  cargo run -p xtask -- docs                     Build wiki and embedded Rust API reference.\n  cargo run -p xtask -- gltf-fixtures [path]    Audit known GLB fixtures or one exact path."
+        "Yuyib workspace commands:\n  cargo run -p xtask -- docs                     Build wiki and embedded Rust API reference.\n  cargo run -p xtask -- gltf-fixtures [path]    Audit one file or *.glb in a directory (default: for_tests).\n    Exit: 0 strict/preview OK, 1 error, 2 no GLB files."
     );
 }
 
-fn audit_gltf_fixtures(path: Option<String>) -> Result<(), Box<dyn Error>> {
-    let workspace = workspace_root()?;
-    let paths = match path {
-        Some(path) => vec![resolve_fixture_path(&workspace, Path::new(&path))],
-        None => known_gltf_fixture_paths(&workspace)?,
+fn audit_gltf_fixtures(path: Option<&str>) -> Result<ExitCode, Box<dyn Error>> {
+    let root = workspace_root()?.join(path.unwrap_or("for_tests"));
+    let paths = if path.is_none() || root.is_dir() {
+        let paths = glb_files(&root).map_err(|error| {
+            format!("cannot read fixture directory {}: {error}", root.display())
+        })?;
+        if paths.is_empty() {
+            eprintln!(
+                "No .glb fixtures in {}. Supply a file or a directory containing .glb files.",
+                root.display()
+            );
+            return Ok(ExitCode::from(2));
+        }
+        paths
+    } else {
+        vec![root]
     };
-    for path in paths {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("<non-utf8-path>");
-        match import_scene_path(&path) {
-            Ok(asset) => print_strict_gltf_audit(name, &asset),
+    let mut failed = 0;
+    let mut previews = 0;
+    for path in &paths {
+        let name = path.display();
+        match import_scene_path(path) {
+            Ok(asset) => print_strict_gltf_audit(path, &asset),
             Err(error) => {
-                match import_scene_path_with_options(&path, ImportOptions::skeletal_preview()) {
-                    Ok(asset) => println!(
-                        "PREVIEW OK {name} strict_error={error:?} skipped_primitives={} morph_primitives={} morph_tracks={} meshes={} skins={} animations={}",
-                        asset.report().skipped_primitive_count(),
-                        asset.scene.morph_primitives().len(),
-                        asset
-                            .scene
-                            .animations()
-                            .iter()
-                            .map(|clip| clip.morph_tracks().len())
-                            .sum::<usize>(),
-                        asset.model.meshes().len(),
-                        asset.scene.skins().len(),
-                        asset.scene.animations().len(),
-                    ),
+                match import_scene_path_with_options(path, ImportOptions::skeletal_preview()) {
+                    Ok(asset) => {
+                        previews += 1;
+                        println!(
+                            "PREVIEW OK {name} strict_error={error:?} skipped_primitives={} morph_primitives={} morph_tracks={} meshes={} skins={} animations={}",
+                            asset.report().skipped_primitive_count(),
+                            asset.scene.morph_primitives().len(),
+                            asset
+                                .scene
+                                .animations()
+                                .iter()
+                                .map(|clip| clip.morph_tracks().len())
+                                .sum::<usize>(),
+                            asset.model.meshes().len(),
+                            asset.scene.skins().len(),
+                            asset.scene.animations().len(),
+                        );
+                    }
                     Err(preview_error) => {
-                        println!("ERR {name} strict={error}; skeletal_preview={preview_error}");
+                        failed += 1;
+                        eprintln!("ERR {name} strict={error}; skeletal_preview={preview_error}");
                     }
                 }
             }
         }
     }
-    Ok(())
+    println!(
+        "Fixtures: total={} strict={} preview={previews} failed={failed}",
+        paths.len(),
+        paths.len() - failed - previews,
+    );
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 #[allow(
     clippy::too_many_lines,
     reason = "A flat audit row keeps every material capability visible in CI output."
 )]
-fn print_strict_gltf_audit(name: &str, asset: &yuyib_gltf::ImportedAsset) {
+fn print_strict_gltf_audit(path: &Path, asset: &yuyib_gltf::ImportedAsset) {
+    let name = path.display();
     let primitives = asset
         .model
         .meshes()
@@ -189,27 +226,21 @@ fn print_strict_gltf_audit(name: &str, asset: &yuyib_gltf::ImportedAsset) {
     );
 }
 
-fn known_gltf_fixture_paths(workspace: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-    let fixture_root = workspace.join("for_tests");
-    let mut paths = fs::read_dir(fixture_root)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("glb"))
-        })
-        .collect::<Vec<_>>();
+fn glb_files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
+            && entry.file_type()?.is_file()
+        {
+            paths.push(path);
+        }
+    }
     paths.sort();
     Ok(paths)
-}
-
-fn resolve_fixture_path(workspace: &Path, supplied: &Path) -> PathBuf {
-    if supplied.is_absolute() {
-        supplied.to_path_buf()
-    } else {
-        workspace.join(supplied)
-    }
 }
 
 fn build_docs() -> Result<(), Box<dyn Error>> {

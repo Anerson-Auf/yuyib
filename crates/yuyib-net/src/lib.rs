@@ -8,27 +8,28 @@
 //!
 //! Networking is deliberately opt-in. Callers provide and own the Tokio
 //! runtime, choose every bind/connect [`SocketAddr`], and drive the async
-//! operations themselves. This phase has no UDP, reliability protocol, ECS
-//! replication, authentication, TLS, discovery, reconnect policy, or global
-//! runtime.
+//! low-level operations themselves. The high-level [`NetClient`] and
+//! [`NetServer`] own bounded background workers and heartbeat handling.
+//! The client also retries failed connections. There is no global runtime,
+//! UDP, application-level reliability, ECS replication, authentication or TLS.
 
 #![forbid(unsafe_code)]
 
-/// High-level client, server, configuration, and JSON routing layers.
-pub mod high_level;
 /// Bevy ECS resources and message polling systems.
 #[cfg(feature = "ecs")]
 pub mod ecs;
+/// High-level client, server, configuration, and JSON routing layers.
+pub mod high_level;
 
 pub use high_level::{
-    ClientConfig, ClientEvent, ClientId, ClientState, DisconnectReason, MessageRouter, NetClient, NetServer,
-    ServerConfig, ServerEvent,
+    ClientConfig, ClientEvent, ClientId, ClientState, ConfigError, DisconnectReason, MessageRouter,
+    NetClient, NetServer, NetworkLimits, SendError, ServerConfig, ServerEvent, ServerStats,
 };
 
 #[cfg(feature = "ecs")]
 pub use ecs::{
-    EcsClientEvent, EcsServerEvent, NetworkClient, NetworkServer, poll_client_events_system,
-    poll_server_events_system,
+    EcsClientEvent, EcsServerEvent, NetworkClient, NetworkEventBudget, NetworkServer,
+    poll_client_events_system, poll_server_events_system,
 };
 
 use std::{
@@ -527,6 +528,11 @@ impl FrameCodec {
     /// A clean EOF before the next prefix is [`FrameReadError::EndOfStream`];
     /// EOF after any prefix/body byte is [`FrameReadError::Truncated`]. The
     /// declared length is checked before allocating the body vector.
+    ///
+    /// # Cancellation safety
+    ///
+    /// This future owns any partially read bytes. When selecting over other
+    /// operations, pin and reuse it until completion or discard the stream.
     ///
     /// # Errors
     ///

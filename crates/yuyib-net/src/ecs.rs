@@ -1,9 +1,26 @@
-#![cfg(feature = "ecs")]
-
+use crate::WireFrame;
+use crate::high_level::{ClientEvent, DisconnectReason, NetClient, NetServer, ServerEvent};
 use bevy_ecs::message::Messages;
 use bevy_ecs::prelude::*;
-use crate::high_level::{ClientEvent, DisconnectReason, NetClient, NetServer, ServerEvent};
-use crate::WireFrame;
+
+/// Maximum network events per system invocation. Each side has its own budget.
+/// A zero value pauses polling without removing the network resource.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct NetworkEventBudget {
+    /// Maximum client events to forward.
+    pub client: usize,
+    /// Maximum server events to forward.
+    pub server: usize,
+}
+
+impl Default for NetworkEventBudget {
+    fn default() -> Self {
+        Self {
+            client: 64,
+            server: 64,
+        }
+    }
+}
 
 /// ECS resource wrapping the thread-safe `NetClient`.
 #[derive(Resource)]
@@ -65,11 +82,16 @@ pub enum EcsServerEvent {
 
 /// System that polls events from the background client task and publishes them to the ECS message queue.
 pub fn poll_client_events_system(
+    budget: Option<Res<NetworkEventBudget>>,
     client: Option<ResMut<NetworkClient>>,
     messages: Option<ResMut<Messages<EcsClientEvent>>>,
 ) {
     if let (Some(mut client), Some(mut messages)) = (client, messages) {
-        while let Some(event) = client.client.poll_event() {
+        let limit = budget.as_deref().copied().unwrap_or_default().client;
+        for _ in 0..limit {
+            let Some(event) = client.client.poll_event() else {
+                break;
+            };
             let ecs_event = match event {
                 ClientEvent::Connected => EcsClientEvent::Connected,
                 ClientEvent::Disconnected => EcsClientEvent::Disconnected,
@@ -86,18 +108,29 @@ pub fn poll_client_events_system(
 
 /// System that polls events from the background server task and publishes them to the ECS message queue.
 pub fn poll_server_events_system(
+    budget: Option<Res<NetworkEventBudget>>,
     server: Option<ResMut<NetworkServer>>,
     messages: Option<ResMut<Messages<EcsServerEvent>>>,
 ) {
     if let (Some(mut server), Some(mut messages)) = (server, messages) {
-        while let Some(event) = server.server.poll_event() {
+        let limit = budget.as_deref().copied().unwrap_or_default().server;
+        for _ in 0..limit {
+            let Some(event) = server.server.poll_event() else {
+                break;
+            };
             let ecs_event = match event {
-                ServerEvent::ClientConnected(client_id) => EcsServerEvent::ClientConnected(client_id),
-                ServerEvent::ClientDisconnected(client_id) => EcsServerEvent::ClientDisconnected(client_id),
+                ServerEvent::ClientConnected(client_id) => {
+                    EcsServerEvent::ClientConnected(client_id)
+                }
+                ServerEvent::ClientDisconnected(client_id) => {
+                    EcsServerEvent::ClientDisconnected(client_id)
+                }
                 ServerEvent::ClientDisconnectedWithReason(client_id, reason) => {
                     EcsServerEvent::ClientDisconnectedWithReason(client_id, reason)
                 }
-                ServerEvent::ClientMessage(client_id, frame) => EcsServerEvent::ClientMessage(client_id, frame),
+                ServerEvent::ClientMessage(client_id, frame) => {
+                    EcsServerEvent::ClientMessage(client_id, frame)
+                }
             };
             messages.write(ecs_event);
         }

@@ -1,17 +1,21 @@
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, error::Error, fmt, sync::Arc, time::Duration};
 
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
-use crate::{FrameCodec, MessageType, ProtocolVersion, WireFrame};
+use crate::{
+    FRAME_FIXED_BYTES, FrameCodec, FrameEncodeError, JsonLimits, JsonSendError, MessageType,
+    MessageTypeError, ProtocolVersion, WireFrame, encode_json_bounded,
+};
+
+mod client;
+mod server;
+mod session;
+#[cfg(test)]
+mod tests;
+
+pub use client::NetClient;
+pub use server::{NetServer, ServerStats};
 
 /// Unique identifier for a connected client session.
 pub type ClientId = u64;
@@ -70,6 +74,12 @@ pub enum DisconnectReason {
     HeartbeatTimeout,
     /// Retry budget exhausted while reconnecting (client-side only).
     ReconnectExhausted,
+    /// The peer failed to consume its bounded outbound queue.
+    PeerQueueFull,
+    /// The application did not drain its bounded event queue in time.
+    EventQueueFull,
+    /// A frame could not be fully written before its deadline.
+    WriteTimeout,
     /// Underlying transport error.
     TransportError(String),
     /// Unexpected protocol parsing or decoding error.
@@ -118,512 +128,173 @@ impl Default for ServerConfig {
     }
 }
 
-fn heartbeat_miss_limit(heartbeat_timeout: Duration, heartbeat_interval: Duration) -> u64 {
-    if heartbeat_timeout.is_zero() {
-        return u64::MAX;
-    }
-
-    let interval = if heartbeat_interval.is_zero() {
-        Duration::from_millis(1)
-    } else {
-        heartbeat_interval
-    };
-
-    let limit = heartbeat_timeout
-        .as_nanos()
-        .div_ceil(interval.as_nanos())
-        .max(1);
-    u64::try_from(limit).unwrap_or(u64::MAX)
+/// Limits for the high-level TCP workers. Queue capacities count items, not bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkLimits {
+    /// Maximum queued commands per facade.
+    pub command_capacity: usize,
+    /// Maximum queued events per facade.
+    pub event_capacity: usize,
+    /// Maximum simultaneous sessions, including sessions reporting termination (server only).
+    pub max_clients: usize,
+    /// Maximum queued outbound frames per client on the server.
+    pub peer_capacity: usize,
+    /// Deadline for writing one complete frame, including heartbeat traffic.
+    pub write_timeout: Duration,
+    /// Additional bound for outgoing JSON, clamped to the available frame payload.
+    pub json: JsonLimits,
 }
 
-/// Thread-safe client facade communicating with a background connection task.
-pub struct NetClient {
-    outbound_tx: mpsc::Sender<WireFrame>,
-    events_rx: mpsc::Receiver<ClientEvent>,
-    state: Arc<AtomicU8>,
-}
-
-impl NetClient {
-    /// Connects to a remote server asynchronously in a spawned background task.
-    #[must_use]
-    pub fn connect(address: SocketAddr, codec: FrameCodec, config: ClientConfig) -> Self {
-        let (outbound_tx, outbound_rx) = mpsc::channel(1024);
-        let (events_tx, events_rx) = mpsc::channel(1024);
-        let state = Arc::new(AtomicU8::new(ClientState::Connecting as u8));
-
-        let state_clone = Arc::clone(&state);
-        tokio::spawn(async move {
-            client_worker_loop(address, codec, config, outbound_rx, events_tx, state_clone).await;
-        });
-
+impl Default for NetworkLimits {
+    fn default() -> Self {
         Self {
-            outbound_tx,
-            events_rx,
-            state,
+            command_capacity: 128,
+            event_capacity: 256,
+            max_clients: 64,
+            peer_capacity: 16,
+            write_timeout: Duration::from_secs(5),
+            json: JsonLimits::default(),
         }
-    }
-
-    /// Returns the current connection state of the client.
-    #[must_use]
-    pub fn state(&self) -> ClientState {
-        match self.state.load(Ordering::Relaxed) {
-            0 => ClientState::Disconnected,
-            1 => ClientState::Connecting,
-            2 => ClientState::Connected,
-            3 => ClientState::Reconnecting,
-            _ => ClientState::Disconnected,
-        }
-    }
-
-    /// Polls for the next client event in a non-blocking manner.
-    pub fn poll_event(&mut self) -> Option<ClientEvent> {
-        self.events_rx.try_recv().ok()
-    }
-
-    /// Sends a JSON-serialized payload to the server.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the message type name is invalid, serialization fails,
-    /// or the background connection loop is shut down.
-    pub fn send<T: Serialize>(&self, message_type: &str, payload: &T) -> Result<(), String> {
-        let msg_type = MessageType::new(message_type).map_err(|error| error.to_string())?;
-        let payload_bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
-        let frame = WireFrame::new(ProtocolVersion::new(1), msg_type, payload_bytes);
-        self.outbound_tx
-            .try_send(frame)
-            .map_err(|error| error.to_string())
     }
 }
 
-async fn client_worker_loop(
-    address: SocketAddr,
+/// Invalid high-level configuration or missing Tokio context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigError {
+    /// A named setting is outside its supported range.
+    InvalidSetting(&'static str),
+    /// The codec cannot carry the built-in ping and pong frames.
+    HeartbeatTypeTooLong,
+    /// There is no current Tokio runtime.
+    NoRuntime,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSetting(name) => write!(f, "invalid network setting: {name}"),
+            Self::HeartbeatTypeTooLong => f.write_str("message type limit cannot hold sys.ping"),
+            Self::NoRuntime => f.write_str("enter a Tokio runtime with I/O and time enabled"),
+        }
+    }
+}
+
+impl Error for ConfigError {}
+
+impl NetworkLimits {
+    fn validate(self, codec: FrameCodec, interval: Duration) -> Result<(), ConfigError> {
+        for (name, value) in [
+            ("command_capacity", self.command_capacity),
+            ("event_capacity", self.event_capacity),
+            ("peer_capacity", self.peer_capacity),
+            ("max_clients", self.max_clients),
+        ] {
+            if !(1..=Semaphore::MAX_PERMITS).contains(&value) {
+                return Err(ConfigError::InvalidSetting(name));
+            }
+        }
+        for (name, duration) in [
+            ("heartbeat_interval", interval),
+            ("write_timeout", self.write_timeout),
+        ] {
+            if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+                return Err(ConfigError::InvalidSetting(name));
+            }
+        }
+        self.json
+            .validate()
+            .map_err(|_| ConfigError::InvalidSetting("max_json_bytes"))?;
+        if codec.limits().max_type_name_bytes < "sys.ping".len() {
+            return Err(ConfigError::HeartbeatTypeTooLong);
+        }
+        tokio::runtime::Handle::try_current().map_err(|_| ConfigError::NoRuntime)?;
+        Ok(())
+    }
+}
+
+/// Synchronous failure to prepare or enqueue a high-level command.
+#[derive(Debug)]
+pub enum SendError {
+    /// The message type violates the wire grammar.
+    InvalidType(MessageTypeError),
+    /// The message exceeds the JSON budget or could not be serialized.
+    Json(JsonSendError),
+    /// The message type or frame exceeds the codec limits.
+    Encode(FrameEncodeError),
+    /// The local command queue is full. No message was enqueued.
+    QueueFull,
+    /// The background worker has stopped.
+    Closed,
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidType(error) => error.fmt(f),
+            Self::Json(error) => error.fmt(f),
+            Self::Encode(error) => error.fmt(f),
+            Self::QueueFull => f.write_str("network command queue full"),
+            Self::Closed => f.write_str("network worker stopped"),
+        }
+    }
+}
+
+impl Error for SendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidType(error) => Some(error),
+            Self::Json(error) => Some(error),
+            Self::Encode(error) => Some(error),
+            Self::QueueFull | Self::Closed => None,
+        }
+    }
+}
+
+impl<T> From<mpsc::error::TrySendError<T>> for SendError {
+    fn from(error: mpsc::error::TrySendError<T>) -> Self {
+        match error {
+            mpsc::error::TrySendError::Full(_) => Self::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => Self::Closed,
+        }
+    }
+}
+
+// Encode once per command. A broadcast shares this allocation across all peers.
+type Outbound = Arc<Vec<u8>>;
+
+#[derive(Clone, Copy)]
+struct Encoder {
     codec: FrameCodec,
-    config: ClientConfig,
-    mut outbound_rx: mpsc::Receiver<WireFrame>,
-    events_tx: mpsc::Sender<ClientEvent>,
-    state: Arc<AtomicU8>,
-) {
-    let mut reconnect_attempts = 0;
+    json: JsonLimits,
+}
 
-    let ping_type = MessageType::new("sys.ping").unwrap();
-    let pong_type = MessageType::new("sys.pong").unwrap();
-
-    loop {
-        state.store(
-            if reconnect_attempts > 0 {
-                ClientState::Reconnecting
-            } else {
-                ClientState::Connecting
-            } as u8,
-            Ordering::Relaxed,
-        );
-
-        match crate::connect(address, codec).await {
-            Ok(mut connection) => {
-                reconnect_attempts = 0;
-                state.store(ClientState::Connected as u8, Ordering::Relaxed);
-                if events_tx.send(ClientEvent::Connected).await.is_err() {
-                    return;
-                }
-
-                let mut ping_interval = tokio::time::interval(config.heartbeat_interval);
-                ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let mut missed_pongs = 0;
-                let heartbeat_limit = heartbeat_miss_limit(config.heartbeat_timeout, config.heartbeat_interval);
-                let disconnect_reason = 'session: loop {
-                    tokio::select! {
-                        frame_res = connection.read_frame() => {
-                            match frame_res {
-                                Ok(frame) => {
-                                    if frame.message_type() == &ping_type {
-                                        let reply = WireFrame::new(frame.version(), pong_type.clone(), Vec::new());
-                                        if connection.write_frame(&reply).await.is_err() {
-                                            break 'session Some(DisconnectReason::TransportError(
-                                                "failed to send pong".to_owned(),
-                                            ));
-                                        }
-                                    } else if frame.message_type() == &pong_type {
-                                        missed_pongs = 0;
-                                    } else {
-                                        if events_tx.send(ClientEvent::Message(frame)).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                                    Err(error) => {
-                                        let _ = events_tx
-                                            .send(ClientEvent::Error(error.to_string()))
-                                            .await;
-                                    break 'session Some(DisconnectReason::TransportError(error.to_string()));
-                                }
-                            }
-                        }
-                        outbound = outbound_rx.recv() => {
-                            if let Some(frame) = outbound {
-                                if connection.write_frame(&frame).await.is_err() {
-                                    break 'session Some(DisconnectReason::TransportError(
-                                        "failed to send application frame".to_owned(),
-                                    ));
-                                }
-                            } else {
-                                // outbound channel dropped -> shutdown client
-                                break 'session Some(DisconnectReason::LocalShutdown);
-                            }
-                        }
-                        _ = ping_interval.tick() => {
-                            if heartbeat_limit != u64::MAX && missed_pongs >= heartbeat_limit {
-                                break 'session Some(DisconnectReason::HeartbeatTimeout);
-                            }
-                            missed_pongs += 1;
-                            let ping_frame = WireFrame::new(ProtocolVersion::new(1), ping_type.clone(), Vec::new());
-                            if connection.write_frame(&ping_frame).await.is_err() {
-                                break 'session Some(DisconnectReason::TransportError(
-                                    "failed to send heartbeat".to_owned(),
-                                ));
-                            }
-                        }
-                    }
-                }.unwrap_or(DisconnectReason::RemoteClosed);
-
-                state.store(ClientState::Disconnected as u8, Ordering::Relaxed);
-                let event = ClientEvent::DisconnectedWithReason(disconnect_reason);
-                if events_tx.send(event).await.is_err() {
-                    return;
-                }
-            }
-            Err(error) => {
-                reconnect_attempts += 1;
-                let _ = events_tx
-                    .send(ClientEvent::Error(format!("Connection failed: {error}")))
-                    .await;
-                if reconnect_attempts > config.max_reconnect_attempts {
-                    state.store(ClientState::Disconnected as u8, Ordering::Relaxed);
-                    let _ = events_tx
-                        .send(ClientEvent::DisconnectedWithReason(
-                            DisconnectReason::ReconnectExhausted,
-                        ))
-                        .await;
-                    return;
-                }
-                tokio::time::sleep(config.reconnect_interval).await;
-            }
+impl Encoder {
+    fn encode<T: Serialize>(&self, name: &str, value: &T) -> Result<Outbound, SendError> {
+        let limits = self.codec.limits();
+        if name.len() > limits.max_type_name_bytes {
+            return Err(SendError::Encode(FrameEncodeError::TypeNameTooLarge {
+                actual: name.len(),
+                limit: limits.max_type_name_bytes,
+            }));
         }
+        let message_type = MessageType::new(name).map_err(SendError::InvalidType)?;
+        let available = limits.max_frame_bytes - FRAME_FIXED_BYTES - name.len();
+        let payload = encode_json_bounded(value, available.min(self.json.max_json_bytes))
+            .map_err(SendError::Json)?;
+        let frame = WireFrame::new(ProtocolVersion::new(1), message_type, payload);
+        self.codec
+            .encode(&frame)
+            .map(Arc::new)
+            .map_err(SendError::Encode)
     }
 }
 
-/// Commands sent from the server facade to the server worker task.
-enum ServerCommand {
-    Send(ClientId, WireFrame),
-    Broadcast(WireFrame),
-    BroadcastExcept(WireFrame, ClientId),
-    Disconnect(ClientId),
-}
-
-enum ClientCommand {
-    Outbound(WireFrame),
-    Disconnect,
-}
-
-/// Thread-safe server facade communicating with an accept loop and client session tasks.
-pub struct NetServer {
-    events_rx: mpsc::Receiver<ServerEvent>,
-    commands_tx: mpsc::Sender<ServerCommand>,
-    local_addr: SocketAddr,
-}
-
-impl NetServer {
-    /// Binds to a network address and starts accepting connections asynchronously.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `BindError` if the TCP address cannot be bound.
-    pub fn bind(address: SocketAddr, codec: FrameCodec, config: ServerConfig) -> Result<Self, crate::BindError> {
-        let (events_tx, events_rx) = mpsc::channel(1024);
-        let (commands_tx, commands_rx) = mpsc::channel(1024);
-
-        let listener = std::net::TcpListener::bind(address).map_err(|source| crate::BindError {
-            address,
-            source,
-        })?;
-
-        let local_addr = listener.local_addr().map_err(|source| crate::BindError {
-            address,
-            source,
-        })?;
-
-        tokio::spawn(async move {
-            let tokio_listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
-            server_worker_loop(tokio_listener, codec, config, commands_rx, events_tx).await;
-        });
-
-        Ok(Self {
-            events_rx,
-            commands_tx,
-            local_addr,
-        })
-    }
-
-    /// Returns the local socket address this server is listening on.
-    #[must_use]
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    /// Polls for the next server event (new connection, message, disconnect).
-    pub fn poll_event(&mut self) -> Option<ServerEvent> {
-        self.events_rx.try_recv().ok()
-    }
-
-    /// Sends a JSON-serialized message to a specific client.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the message type name is invalid, serialization fails,
-    /// or the background server loop is shut down.
-    pub fn send<T: Serialize>(&self, client_id: ClientId, message_type: &str, payload: &T) -> Result<(), String> {
-        let msg_type = MessageType::new(message_type).map_err(|error| error.to_string())?;
-        let payload_bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
-        let frame = WireFrame::new(ProtocolVersion::new(1), msg_type, payload_bytes);
-        self.commands_tx
-            .try_send(ServerCommand::Send(client_id, frame))
-            .map_err(|error| error.to_string())
-    }
-
-    /// Broadcasts a JSON-serialized message to all connected clients.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the message type name is invalid, serialization fails,
-    /// or the background server loop is shut down.
-    pub fn broadcast<T: Serialize>(&self, message_type: &str, payload: &T) -> Result<(), String> {
-        let msg_type = MessageType::new(message_type).map_err(|error| error.to_string())?;
-        let payload_bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
-        let frame = WireFrame::new(ProtocolVersion::new(1), msg_type, payload_bytes);
-        self.commands_tx
-            .try_send(ServerCommand::Broadcast(frame))
-            .map_err(|error| error.to_string())
-    }
-
-    /// Broadcasts a JSON-serialized message to all clients except one.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the message type name is invalid, serialization fails,
-    /// or the background server loop is shut down.
-    pub fn broadcast_except<T: Serialize>(&self, message_type: &str, payload: &T, except: ClientId) -> Result<(), String> {
-        let msg_type = MessageType::new(message_type).map_err(|error| error.to_string())?;
-        let payload_bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
-        let frame = WireFrame::new(ProtocolVersion::new(1), msg_type, payload_bytes);
-        self.commands_tx
-            .try_send(ServerCommand::BroadcastExcept(frame, except))
-            .map_err(|error| error.to_string())
-    }
-
-    /// Forcefully disconnects a specific client.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the server worker loop is shut down.
-    pub fn disconnect(&self, client_id: ClientId) -> Result<(), String> {
-        self.commands_tx
-            .try_send(ServerCommand::Disconnect(client_id))
-            .map_err(|error| error.to_string())
-    }
-}
-
-enum ClientTaskEvent {
-    Message(WireFrame),
-    Disconnected(DisconnectReason),
-}
-
-async fn server_worker_loop(
-    listener: tokio::net::TcpListener,
-    codec: FrameCodec,
-    config: ServerConfig,
-    mut commands_rx: mpsc::Receiver<ServerCommand>,
-    events_tx: mpsc::Sender<ServerEvent>,
-) {
-    let mut clients: HashMap<ClientId, mpsc::Sender<ClientCommand>> = HashMap::new();
-    let mut next_client_id = 1;
-
-    let (client_events_tx, mut client_events_rx) = mpsc::channel::<(ClientId, ClientTaskEvent)>(1024);
-
-    loop {
-        tokio::select! {
-            accept_res = listener.accept() => {
-                if let Ok((stream, _peer_addr)) = accept_res {
-                    let _ = stream.set_nodelay(true);
-                    let client_id = next_client_id;
-                    next_client_id += 1;
-
-                    let (client_tx, client_rx) = mpsc::channel(128);
-                    clients.insert(client_id, client_tx);
-
-                    let client_events_tx_clone = client_events_tx.clone();
-                    tokio::spawn(async move {
-                        client_session_task(client_id, stream, codec, config, client_rx, client_events_tx_clone).await;
-                    });
-
-                    if events_tx.send(ServerEvent::ClientConnected(client_id)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-            client_event = client_events_rx.recv() => {
-                if let Some((client_id, event)) = client_event {
-                    match event {
-                        ClientTaskEvent::Message(frame) => {
-                            if events_tx.send(ServerEvent::ClientMessage(client_id, frame)).await.is_err() {
-                                return;
-                            }
-                        }
-                        ClientTaskEvent::Disconnected(reason) => {
-                            if clients.remove(&client_id).is_some() {
-                                if events_tx
-                                    .send(ServerEvent::ClientDisconnectedWithReason(
-                                        client_id,
-                                        reason,
-                                    ))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            cmd = commands_rx.recv() => {
-                if let Some(cmd) = cmd {
-                    match cmd {
-                        ServerCommand::Send(client_id, frame) => {
-                            if let Some(tx) = clients.get(&client_id) {
-                                let _ = tx.send(ClientCommand::Outbound(frame)).await;
-                            }
-                        }
-                        ServerCommand::Broadcast(frame) => {
-                            for tx in clients.values() {
-                                let _ = tx
-                                    .send(ClientCommand::Outbound(frame.clone()))
-                                    .await;
-                            }
-                        }
-                        ServerCommand::BroadcastExcept(frame, except) => {
-                            for (&id, tx) in &clients {
-                                if id != except {
-                                    let _ = tx.send(ClientCommand::Outbound(frame.clone())).await;
-                                }
-                            }
-                        }
-                        ServerCommand::Disconnect(client_id) => {
-                            if let Some(tx) = clients.get(&client_id) {
-                                let _ = tx.send(ClientCommand::Disconnect).await;
-                            }
-                        }
-                    }
-                } else {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-async fn client_session_task(
-    client_id: ClientId,
-    mut stream: tokio::net::TcpStream,
-    codec: FrameCodec,
-    config: ServerConfig,
-    mut outbound_rx: mpsc::Receiver<ClientCommand>,
-    events_tx: mpsc::Sender<(ClientId, ClientTaskEvent)>,
-) {
-    let mut ping_interval = tokio::time::interval(config.heartbeat_interval);
-    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut missed_pongs = 0;
-    let heartbeat_limit = heartbeat_miss_limit(config.heartbeat_timeout, config.heartbeat_interval);
-
-    let ping_type = MessageType::new("sys.ping").unwrap();
-    let pong_type = MessageType::new("sys.pong").unwrap();
-
-    let disconnect_reason = loop {
-        tokio::select! {
-            frame_res = codec.read_frame(&mut stream) => {
-                match frame_res {
-                    Ok(frame) => {
-                        if frame.message_type() == &ping_type {
-                            let reply = WireFrame::new(frame.version(), pong_type.clone(), Vec::new());
-                            if codec.write_frame(&mut stream, &reply).await.is_err() {
-                                break Some(DisconnectReason::TransportError(
-                                    "failed to send pong".to_owned(),
-                                ));
-                            }
-                        } else if frame.message_type() == &pong_type {
-                            missed_pongs = 0;
-                        } else {
-                            if events_tx.send((client_id, ClientTaskEvent::Message(frame))).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        break Some(DisconnectReason::RemoteClosed);
-                    }
-                }
-            }
-            outbound = outbound_rx.recv() => {
-                if let Some(command) = outbound {
-                    match command {
-                        ClientCommand::Outbound(frame) => {
-                            if codec.write_frame(&mut stream, &frame).await.is_err() {
-                                break Some(DisconnectReason::TransportError(
-                                    "failed to send application frame".to_owned(),
-                                ));
-                            }
-                        }
-                        ClientCommand::Disconnect => {
-                            break Some(DisconnectReason::AdminDisconnect);
-                        }
-                    }
-                } else {
-                    break Some(DisconnectReason::LocalShutdown);
-                }
-            }
-            _ = ping_interval.tick() => {
-                if heartbeat_limit != u64::MAX && missed_pongs >= heartbeat_limit {
-                    break Some(DisconnectReason::HeartbeatTimeout);
-                }
-                missed_pongs += 1;
-                let ping_frame = WireFrame::new(ProtocolVersion::new(1), ping_type.clone(), Vec::new());
-                if codec.write_frame(&mut stream, &ping_frame).await.is_err() {
-                    break Some(DisconnectReason::TransportError(
-                        "failed to send heartbeat".to_owned(),
-                    ));
-                }
-            }
-        }
-    }.unwrap_or(DisconnectReason::RemoteClosed);
-
-    let _ = events_tx
-        .send((
-            client_id,
-            ClientTaskEvent::Disconnected(disconnect_reason),
-        ))
-        .await;
-}
+type MessageHandler<Ctx> =
+    Box<dyn FnMut(&mut Ctx, ClientId, &[u8]) -> Result<(), serde_json::Error> + Send + Sync>;
 
 /// Message router dispatcher to register type-safe JSON callback handlers.
 pub struct MessageRouter<Ctx> {
-    handlers: HashMap<
-        String,
-        Box<
-            dyn FnMut(&mut Ctx, ClientId, &[u8]) -> Result<(), serde_json::Error>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    >,
+    handlers: HashMap<String, MessageHandler<Ctx>>,
 }
 
 impl<Ctx> Default for MessageRouter<Ctx> {
@@ -663,7 +334,12 @@ impl<Ctx> MessageRouter<Ctx> {
     /// # Errors
     ///
     /// Returns a `serde_json::Error` if payload parsing fails.
-    pub fn handle(&mut self, context: &mut Ctx, client_id: ClientId, frame: &WireFrame) -> Result<bool, serde_json::Error> {
+    pub fn handle(
+        &mut self,
+        context: &mut Ctx,
+        client_id: ClientId,
+        frame: &WireFrame,
+    ) -> Result<bool, serde_json::Error> {
         if let Some(handler) = self.handlers.get_mut(frame.message_type().as_str()) {
             handler(context, client_id, frame.payload())?;
             Ok(true)
