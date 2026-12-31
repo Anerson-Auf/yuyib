@@ -43,7 +43,7 @@ pub use yuyib_gameplay as gameplay;
 pub use yuyib_gltf as gltf;
 #[cfg(any(feature = "two-d-runtime", feature = "three-d"))]
 pub use yuyib_image as image;
-#[cfg(any(feature = "ui", feature = "three-d"))]
+#[cfg(any(feature = "ui", feature = "three-d", feature = "gamepad-2d"))]
 pub use yuyib_input as input;
 #[cfg(feature = "three-d")]
 pub use yuyib_model as model;
@@ -118,7 +118,7 @@ pub mod prelude {
     pub use crate::app::{
         ApplicationUi, ApplicationUiLayer, ComponentRefresh, NativeTextInput, NativeUiTextConfig,
         NativeUiTextError, NativeUiTextInitError, NativeUiTooltip, TextInputResponse, UiDrawList,
-        UiVisualStyle, pause_overlay_tree,
+        UiPoll, UiVisualStyle, pause_overlay_tree,
     };
     #[cfg(all(windows, feature = "windows-accessibility"))]
     pub use crate::app::{NativeTextGroup, TextFieldState, WindowsTextAccess};
@@ -265,6 +265,8 @@ pub mod prelude {
         Rgba8ReferenceMetrics, compress_rgba8_luminance, encode_png_rgba8, reference_metrics_rgba8,
         rgba8_luminance, write_png_rgba8,
     };
+    #[cfg(any(feature = "ui", feature = "three-d", feature = "gamepad-2d"))]
+    pub use crate::input::GamepadNavigation2d;
     #[cfg(feature = "three-d")]
     pub use crate::input::{
         CharacterCameraMode3d, CharacterFollowCamera3d, CharacterFollowCameraError3d,
@@ -275,6 +277,10 @@ pub mod prelude {
         PlayerCharacterControlConfig3d, PlayerCharacterControlError3d, PlayerCharacterControls3d,
         ThirdPersonCameraConfig3d, ThirdPersonCameraError3d, ThirdPersonCameraUpdate3d,
         ThirdPersonOrbit3d, WinitKeyboardAdapter, player_actions,
+    };
+    #[cfg(feature = "gamepad-2d")]
+    pub use crate::input::{
+        GamepadButton, GilrsGamepadAdapter2d, GilrsGamepadError2d, VirtualStick2d,
     };
     #[cfg(any(feature = "ui", feature = "three-d"))]
     pub use crate::input::{UiDpiPolicy, WinitUiAdapter};
