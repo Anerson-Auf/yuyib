@@ -18,13 +18,34 @@ struct Fade {
 }
 
 impl Fade {
-    fn finished(&self, duration: Duration) -> bool {
+    fn remaining(&self, duration: Duration) -> Duration {
         if self.toward_visible {
-            self.phase >= duration
+            duration - self.phase
         } else {
-            self.phase.is_zero()
+            self.phase
         }
     }
+
+    // Both update paths retire the entry when this returns false. Checking
+    // the distance first also bounds the arithmetic for Duration::MAX.
+    fn advance(&mut self, delta: Duration, duration: Duration) -> bool {
+        if delta >= self.remaining(duration) {
+            return false;
+        }
+        if self.toward_visible {
+            self.phase += delta;
+        } else {
+            self.phase -= delta;
+        }
+        true
+    }
+}
+
+fn weight(phase: Duration, duration: Duration) -> f32 {
+    let t = phase.div_duration_f64(duration);
+    #[allow(clippy::cast_possible_truncation)]
+    let amount = (t * t * (3.0 - 2.0 * t)) as f32;
+    amount.clamp(0.0, 1.0)
 }
 
 /// Blends remembered and visible **terrain colours** for one team and floor.
@@ -99,6 +120,8 @@ impl FogFade2d {
     ///
     /// At capacity, existing fades can still reverse. Other cells display
     /// their target immediately, with no deferred work when slots free up.
+    /// For an incremental map, apply [`Self::amount`] right after each change
+    /// and hide unknown cells. An immediate transition leaves no later callback.
     pub fn change(&mut self, cell: [u32; 2], state: TileVisibility2d) {
         if state == TileVisibility2d::Unknown {
             self.active.remove(&cell);
@@ -110,7 +133,7 @@ impl FogFade2d {
             Entry::Occupied(mut slot) => {
                 let fade = slot.get_mut();
                 fade.toward_visible = toward_visible;
-                if fade.finished(self.duration) {
+                if fade.remaining(self.duration).is_zero() {
                     slot.remove();
                 }
             }
@@ -138,14 +161,62 @@ impl FogFade2d {
             self.clear();
             return;
         }
-        self.active.retain(|_, fade| {
-            fade.phase = if fade.toward_visible {
-                fade.phase.saturating_add(delta)
-            } else {
-                fade.phase.saturating_sub(delta)
-            };
-            !fade.finished(self.duration)
+        self.active
+            .retain(|_, fade| fade.advance(delta, self.duration));
+    }
+
+    /// Advances like [`Self::advance`] and reports new terrain weights in one
+    /// pass, at most once per cell. Use one of these methods per frame.
+    ///
+    /// A zero delta emits nothing. Intermediate weights that round to the same
+    /// `f32` are skipped. A finishing cell always emits its exact target once
+    /// before removal, even when the frame skips the rest of the transition.
+    /// Apply [`Self::change`] separately for new fog states.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use yuyib_game_2d::TileVisibility2d::Visible;
+    /// use yuyib_profile_2d::FogFade2d;
+    ///
+    /// let mut fade = FogFade2d::new(Duration::from_millis(160), 256).unwrap();
+    /// let tile = [3, 5];
+    /// fade.change(tile, Visible);
+    /// let mut edits = vec![(tile, fade.amount(tile, Visible))];
+    /// fade.advance_with(Duration::from_millis(200), |cell, weight| {
+    ///     edits.push((cell, weight));
+    /// });
+    /// assert_eq!(edits, [(tile, 0.0), (tile, 1.0)]);
+    /// assert_eq!(fade.remaining(), Duration::ZERO);
+    /// ```
+    pub fn advance_with(&mut self, delta: Duration, mut changed: impl FnMut([u32; 2], f32)) {
+        if delta.is_zero() {
+            return;
+        }
+        self.active.retain(|&cell, fade| {
+            let previous = fade.phase;
+            if !fade.advance(delta, self.duration) {
+                changed(cell, if fade.toward_visible { 1.0 } else { 0.0 });
+                return false;
+            }
+            let current = weight(fade.phase, self.duration);
+            if current.to_bits() != weight(previous, self.duration).to_bits() {
+                changed(cell, current);
+            }
+            true
         });
+    }
+
+    /// Time until the last current transition finishes, or zero when idle.
+    /// Scans only active cells and accounts for their current directions.
+    #[must_use]
+    pub fn remaining(&self) -> Duration {
+        self.active
+            .values()
+            .map(|fade| fade.remaining(self.duration))
+            .max()
+            .unwrap_or_default()
     }
 
     /// Weight of visible terrain colour between memory (0) and full light (1).
@@ -160,10 +231,7 @@ impl FogFade2d {
         if let Some(fade) = self.active.get(&cell)
             && fade.toward_visible == visible
         {
-            let t = fade.phase.div_duration_f64(self.duration);
-            #[allow(clippy::cast_possible_truncation)]
-            let weight = (t * t * (3.0 - 2.0 * t)) as f32;
-            return weight.clamp(0.0, 1.0);
+            return weight(fade.phase, self.duration);
         }
         if visible { 1.0 } else { 0.0 }
     }

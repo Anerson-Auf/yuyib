@@ -20,6 +20,99 @@ fn check(fade: &FogFade2d, cell: [u32; 2], state: TileVisibility2d, expected: f3
     );
 }
 
+fn edits(fade: &mut FogFade2d, delta: Duration) -> Vec<([u32; 2], f32)> {
+    let mut changes = Vec::new();
+    fade.advance_with(delta, |cell, amount| changes.push((cell, amount)));
+    changes.sort_unstable_by_key(|&(cell, _)| cell);
+    changes
+}
+
+#[test]
+fn advance_with_reports_new_weights_and_retires_each_cell_once() {
+    let mut fade = FogFade2d::new(FULL, 3).unwrap();
+    assert_eq!(fade.remaining(), Duration::ZERO);
+    fade.change(A, Visible);
+    fade.change(B, Explored);
+    assert_eq!(fade.remaining(), FULL);
+    assert!(edits(&mut fade, Duration::ZERO).is_empty());
+    assert_eq!(edits(&mut fade, FULL / 4), [(A, 0.15625), (B, 0.84375)]);
+
+    fade.change(A, Explored);
+    assert_eq!(fade.remaining(), FULL * 3 / 4);
+    fade.change(C, Visible);
+    assert_eq!(
+        edits(&mut fade, FULL / 4),
+        [(A, 0.0), (B, 0.5), (C, 0.15625)]
+    );
+    assert_eq!(fade.len(), 2);
+    assert_eq!(fade.remaining(), FULL * 3 / 4);
+    fade.change(C, Explored);
+    assert_eq!(fade.remaining(), FULL / 2);
+    fade.change(C, Visible);
+    assert_eq!(edits(&mut fade, Duration::MAX), [(B, 0.0), (C, 1.0)]);
+    assert_eq!(fade.remaining(), Duration::ZERO);
+    assert!(edits(&mut fade, FULL).is_empty());
+}
+
+#[test]
+fn advance_with_skips_unchanged_intermediate_weights_and_delivers_the_endpoint() {
+    let mut fade = FogFade2d::new(Duration::MAX, 1).unwrap();
+    fade.change(A, Visible);
+    let half = Duration::MAX / 2;
+    assert_eq!(edits(&mut fade, half), [(A, 0.5)]);
+    assert!(edits(&mut fade, TICK).is_empty());
+    assert_eq!(fade.remaining(), Duration::MAX - half - TICK);
+    // At this scale the final nanosecond rounds to the same f32 as the target.
+    fade.advance(fade.remaining() - TICK);
+    assert_eq!(fade.remaining(), TICK);
+    assert_eq!(edits(&mut fade, TICK), [(A, 1.0)]);
+    assert!(fade.is_empty());
+}
+
+#[test]
+fn advance_with_has_no_deferred_edits_after_immediate_changes_or_clear() {
+    let mut fade = FogFade2d::new(FULL, 1).unwrap();
+    fade.change(A, Visible);
+    fade.change(B, Visible); // No slot.
+    check(&fade, B, Visible, 1.0);
+    fade.change(A, Explored); // Reversed at the initial weight.
+    check(&fade, A, Explored, 0.0);
+    assert_eq!(fade.remaining(), Duration::ZERO);
+    assert!(edits(&mut fade, FULL).is_empty());
+
+    fade.change(B, Explored);
+    assert_eq!(edits(&mut fade, FULL / 2), [(B, 0.5)]);
+    fade.change(B, Unknown);
+    assert!(edits(&mut fade, FULL).is_empty());
+    fade.change(C, Visible);
+    fade.clear();
+    assert_eq!(fade.remaining(), Duration::ZERO);
+    assert!(edits(&mut fade, FULL).is_empty());
+}
+
+#[test]
+fn advance_with_matches_plain_advance_across_staggered_frames() {
+    let mut plain = FogFade2d::new(FULL, 2).unwrap();
+    plain.change(A, Visible);
+    plain.advance(FULL / 4);
+    plain.change(B, Explored);
+    let mut reported = plain.clone();
+    for millis in [0, 7, 33, 80, 19, 39] {
+        let delta = Duration::from_millis(millis);
+        plain.advance(delta);
+        reported.advance_with(delta, |cell, amount| {
+            let state = if cell == A { Visible } else { Explored };
+            check(&plain, cell, state, amount);
+        });
+        assert_eq!(plain.len(), reported.len());
+        assert_eq!(plain.remaining(), reported.remaining());
+        for (cell, state) in [(A, Visible), (B, Explored)] {
+            check(&reported, cell, state, plain.amount(cell, state));
+        }
+    }
+    assert!(!reported.is_active());
+}
+
 #[test]
 fn limits_and_initial_targets_do_not_depend_on_grid_dimensions() {
     assert!(FogFade2d::new(Duration::ZERO, 1).is_none());
