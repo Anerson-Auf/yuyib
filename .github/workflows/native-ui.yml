@@ -111,7 +111,7 @@ jobs:
         run: >
           cargo test --locked -p yuyib-ui -p yuyib-ui-render -p yuyib-app -p yuyib-render
           --lib --features yuyib-app/ui-text
-          -- components::minimap:: image_tests:: control_tints caption:: surface_format::
+          -- components::minimap:: image_tests:: images::updates:: control_tints caption:: surface_format::
           application_retains_the_requested_presentation_format dpi_changes_relayout
       - name: Interactive island without an actual GPU or display
         run: >
