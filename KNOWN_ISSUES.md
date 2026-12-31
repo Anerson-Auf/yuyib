@@ -42,9 +42,14 @@
 
 ## Native UI / WebView
 
-- Nested clipping stack, scroll inertia, virtualization, IME и accessibility —
-  открыты (есть bounded `ScrollView`: wheel + thumb drag/track jump + image
-  extract; GPU textured UI pass ещё нет).
+- У [виртуального списка](docs/site/src/guides/native-components.md#поиск-по-слоям-в-windows)
+  в Windows UI Automation доступны видимые строки и полная длина.
+  На снимок окна действует [лимит в 256 видимых элементов](docs/site/src/reference/limits-and-compatibility.md#нативные-компоненты-и-windows).
+- В [ручной проверке ввода](docs/site/src/guides/native-text-layout.md#windows-ui-automation)
+  остаются системная IME и экранный диктор. В скрытом окне события
+  композиции воспроизводятся программно.
+- Проверка инерции прокрутки и отрисовки текстур при разных DPI
+  остаётся в [плане M6](docs/architecture/ROADMAP.md#m6--application-capability-completion).
 - WebView — native overlay, не GPU texture; composition hosting не в scope.
 
 ## Assets / cook
