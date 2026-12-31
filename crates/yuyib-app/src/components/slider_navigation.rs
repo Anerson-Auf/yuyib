@@ -72,6 +72,9 @@ fn tab_then_consecutive_keys_read_back_the_typed_model_and_only_refresh_on_chang
     assert!(!ui.components_dirty());
     assert!(ui.navigate_slider(VIEW, Right).unwrap());
     assert!(ui.components_dirty());
+    // A second source still holds the old snapshot until the typed remount.
+    assert!(!ui.change_slider_value(LEVEL, |_| Some(1)));
+    assert_eq!(*values.borrow(), [1]);
     assert!(!ui.navigate_slider(VIEW, Escape).unwrap());
     assert!(ui.components_dirty());
     assert!(ui.navigate_slider(VIEW, Right).unwrap());
@@ -92,6 +95,40 @@ fn tab_then_consecutive_keys_read_back_the_typed_model_and_only_refresh_on_chang
     assert_eq!(ui.input_state().unwrap().focused(), None);
     assert!(!ui.focus_control(VIEW, LEVEL).unwrap());
     assert_eq!(model.borrow().value(), 0);
+}
+
+#[test]
+fn absolute_requests_reject_stale_or_invalid_targets_and_deliver_each_change_once() {
+    let tree = UiBuilder::new(ROOT, LayoutKind::Column)
+        .child(slider(LEVEL))
+        .child(slider(OTHER))
+        .build()
+        .unwrap();
+    let values = Rc::new(RefCell::new(Vec::new()));
+    let log = values.clone();
+    let mut behaviors = UiBehaviorRegistry::default();
+    behaviors
+        .on_slider_value(LEVEL, move |value| log.borrow_mut().push(value))
+        .on_slider_value(LIST, |_| panic!("unmounted slider"));
+    let mut ui = ApplicationUi::new(tree).with_behaviors(behaviors);
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    let revision = ui.tree_revision;
+    let initial = UiSliderRange::new(0, 12).unwrap();
+    let maximum = UiSliderRange::new(12, 12).unwrap();
+    let request =
+        |expected, value| move |mounted: UiSliderRange| (mounted == expected).then_some(value);
+    assert!(!ui.change_slider_value(OTHER, |_| panic!("missing handler")));
+    assert!(!ui.change_slider_value(LIST, |_| panic!("missing widget")));
+    assert!(!ui.change_slider_value(LEVEL, |_| Some(13)));
+    assert!(ui.change_slider_value(LEVEL, request(initial, 0)));
+    assert!(values.borrow().is_empty());
+    assert!(ui.change_slider_value(LEVEL, request(initial, 12)));
+    assert!(!ui.change_slider_value(LEVEL, request(initial, 6)));
+    assert!(ui.change_slider_value(LEVEL, request(maximum, 12)));
+    assert!(ui.change_slider_value(LEVEL, |range| range.navigated(Navigation::Right)));
+    assert_eq!(*values.borrow(), [12]);
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    assert_eq!(ui.tree_revision, revision.wrapping_add(1));
 }
 
 #[test]

@@ -330,22 +330,44 @@ impl ApplicationUi {
         if next.focused() != Some(id) || !next.focus(layout, id) {
             return Ok(false);
         }
+        Ok(self.change_slider_value(id, |range| range.navigated(direction)))
+    }
+
+    /// Applies a value request to the current mount. The caller checks input
+    /// readiness, visibility, enabled state and any required focus first.
+    /// Return `None` from `update` to reject a stale snapshot. A valid request
+    /// for the current value succeeds without dispatching or invalidating it.
+    pub(super) fn change_slider_value(
+        &mut self,
+        id: WidgetId,
+        update: impl FnOnce(UiSliderRange) -> Option<u32>,
+    ) -> bool {
+        // A typed handler may have snapped the last request to another value.
+        // Never replay it against the old range while reflow is pending.
+        if self.components_dirty() {
+            return false;
+        }
         let refresh = self.component_refresh();
-        let (Some(registry), Some(range)) = (&mut self.behaviors, self.tree.slider_range_mut(id))
+        let Some(registry) = self
+            .behaviors
+            .as_mut()
+            .filter(|registry| registry.has_slider_handler(id))
         else {
-            return Ok(false);
+            return false;
         };
-        let Some(updated) = range
-            .navigated(direction)
-            .and_then(|value| UiSliderRange::new(value, range.steps()))
+        let Some(range) = self.tree.slider_range_mut(id) else {
+            return false;
+        };
+        let Some(updated) =
+            update(*range).and_then(|value| UiSliderRange::new(value, range.steps()))
         else {
-            return Ok(false);
+            return false;
         };
         if updated == *range {
-            return Ok(true);
+            return true;
         }
         if !registry.dispatch_slider_value(id, *range, updated.value()) {
-            return Ok(false);
+            return false;
         }
         if let Some(refresh) = refresh {
             refresh.request();
@@ -356,7 +378,7 @@ impl ApplicationUi {
                 self.tree_revision = self.tree_revision.wrapping_add(1);
             }
         }
-        Ok(true)
+        true
     }
 
     fn prepare_control_input(
