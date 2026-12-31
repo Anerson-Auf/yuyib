@@ -89,6 +89,7 @@ impl TileRoute2d {
         self.remaining.clear();
         self.remaining.extend(remaining.iter().copied());
         self.elapsed = elapsed;
+        self.via.clear();
         Ok(())
     }
 }

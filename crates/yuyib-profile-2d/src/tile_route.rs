@@ -5,6 +5,7 @@ use std::{collections::VecDeque, error::Error, fmt, time::Duration};
 use yuyib_game_2d::{TileNavGrid2d, TileNavOutcome2d, TileNavStats2d};
 
 mod resume;
+mod via;
 pub use resume::TileRouteResumeError2d;
 
 #[cfg(test)]
@@ -41,7 +42,7 @@ pub enum TileRouteError2d {
     InvalidStart,
     /// The supplied grid changed dimensions or registered floor.
     WrongGrid,
-    /// Destination outside the grid.
+    /// Destination outside the grid or waypoint count outside the request limits.
     Outside,
 }
 
@@ -51,7 +52,7 @@ impl fmt::Display for TileRouteError2d {
             Self::InvalidTiming => "route step and step budget must be positive",
             Self::InvalidStart => "cannot start a route on a closed or missing cell",
             Self::WrongGrid => "route belongs to a different grid or floor",
-            Self::Outside => "destination outside the route grid",
+            Self::Outside => "destination or waypoint count outside route limits",
         })
     }
 }
@@ -187,7 +188,8 @@ fn motion_duration(steps: usize, step: Duration, elapsed: Duration) -> Option<Du
 pub struct TileRouteUpdate2d {
     /// Newly reached cell centres in traversal order.
     pub entered: Vec<[u32; 2]>,
-    /// An invalidated segment required one new search. Failure stops travel.
+    /// An invalidated segment required one new plan through the pending
+    /// waypoints, with one shared search budget. Failure stops travel.
     pub replan: Option<TileRoutePlan2d>,
     /// The destination was reached in this call. A zero-step replan can
     /// return to the goal without adding a cell to [`Self::entered`].
@@ -199,7 +201,7 @@ pub struct TileRouteUpdate2d {
     pub dropped: Duration,
 }
 
-/// Owns a route from the last reached centre to a clicked cell. It never
+/// Owns a route from the last reached centre through ordered goals. It never
 /// mutates the navigation grid. Use one instance per agent on each floor.
 /// For standalone grids the caller owns level identity beyond grid size.
 ///
@@ -213,6 +215,8 @@ pub struct TileRoute2d {
     cell: [u32; 2],
     remaining: VecDeque<[u32; 2]>,
     elapsed: Duration,
+    // Only multi-goal trips need storage. Otherwise the queue tail is the goal.
+    via: Vec<[u32; 2]>,
 }
 
 impl TileRoute2d {
@@ -239,6 +243,7 @@ impl TileRoute2d {
             cell,
             remaining: VecDeque::new(),
             elapsed: Duration::ZERO,
+            via: Vec::new(),
         })
     }
 
@@ -287,6 +292,7 @@ impl TileRoute2d {
     pub fn cancel(&mut self) {
         self.remaining.clear();
         self.elapsed = Duration::ZERO;
+        self.via.clear();
     }
 
     fn validate(&self, nav: &TileNavGrid2d) -> Result<(), TileRouteError2d> {
@@ -323,12 +329,7 @@ impl TileRoute2d {
         goal: [u32; 2],
         allowed: impl Fn([u32; 2]) -> bool,
     ) -> Result<TileRoutePlan2d, TileRouteError2d> {
-        let preview = self.preview_where(nav, goal, allowed)?;
-        if matches!(preview.plan.outcome, TileRouteOutcome2d::Ready(_)) {
-            self.remaining = preview.remaining;
-            self.elapsed = preview.elapsed;
-        }
-        Ok(preview.plan)
+        self.move_via_where(nav, &[goal], allowed)
     }
 
     /// Predicts [`Self::move_to`] without changing the route, destination or
@@ -442,8 +443,9 @@ impl TileRoute2d {
 
     /// Checks the current and next cell before every segment, including
     /// partial steps. On obstruction, discard partial motion and replan
-    /// once from the last reached centre. With a stable predicate all
-    /// remaining segments of that new route are valid for this call.
+    /// once from the last reached centre through every pending waypoint.
+    /// With a stable predicate all remaining segments of that new route
+    /// are valid for this call.
     ///
     /// # Errors
     ///
@@ -480,9 +482,9 @@ impl TileRoute2d {
     ) -> Result<TileRouteUpdate2d, TileRouteError2d> {
         self.validate(nav)?;
         let mut frame = TileRouteUpdate2d::default();
-        let Some(goal) = self.destination() else {
+        if self.remaining.is_empty() {
             return Ok(frame);
-        };
+        }
         let cap = self
             .config
             .step
@@ -494,11 +496,11 @@ impl TileRoute2d {
                 .into_iter()
                 .any(|cell| !nav.is_walkable(cell) || !allowed(cell))
             {
-                self.cancel();
                 if frame.replan.is_some() {
+                    self.cancel();
                     break;
                 }
-                let plan = self.move_to_where(nav, goal, &allowed)?;
+                let plan = self.replan_via(nav, &allowed)?;
                 frame.arrived = plan.outcome == TileRouteOutcome2d::Ready(0);
                 frame.replan = Some(plan);
                 continue;
@@ -512,6 +514,7 @@ impl TileRoute2d {
             self.elapsed = Duration::ZERO;
             self.cell = next;
             self.remaining.pop_front();
+            self.consume_waypoint();
             frame.entered.push(next);
             frame.arrived = self.remaining.is_empty();
             if stop_at(next) {
