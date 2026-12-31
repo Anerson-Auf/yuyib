@@ -168,6 +168,7 @@ pub mod prelude {
     #[cfg(feature = "two-d-runtime")]
     pub use crate::profile_2d::{
         CameraCut2d, CameraDirector2d, CameraFollow2d, CameraFollowRuntime2d, CameraShake2d,
+        DaylightClock2d, DaylightCycle2d, DaylightError2d, DaylightKey2d, DaylightSample2d,
         Game2dProfile, Game2dProfileError, LevelCell2d, LevelFlow2d, LevelFlowUpdate2d, LevelNav2d,
         LevelNavError2d, LocationFrame2d, LocationPortal2d, LocationPortalAction2d,
         LocationStack2d, LocationStackError2d, MapCamera2d, PlayableLoop2d, PlayableLoopDesc2d,
@@ -216,7 +217,9 @@ pub mod prelude {
     };
     #[cfg(feature = "two-d-runtime")]
     pub use crate::render_2d::{
-        GpuVectorMesh2d, RetainedVectorScene2d, VectorBlendMode2d, VectorClipRect2d,
+        GpuVectorMesh2d, LightCone2d, LightRenderer2d, Lighting2d, LightingBudget2d,
+        LightingError2d, LightingSnapshot2d, LightingStats2d, PointLight2d, RetainedVectorScene2d,
+        ShadowQuery2d, ShadowRect2d, VectorBlendMode2d, VectorClipRect2d,
         VectorAabb2d, VectorDraw2d, VectorDrawStats2d, VectorFill2d, VectorGradientStop2d,
         VectorMesh2d, VectorMeshError2d, VectorMeshId2d, VectorPath2d, VectorPathCommand2d,
         VectorPathError2d, VectorRenderBudget2d, VectorRenderer2d, VectorSceneError2d,
@@ -397,13 +400,15 @@ pub mod prelude {
     #[cfg(feature = "ui")]
     pub use crate::ui::{
         CaptionAlign, CaptionStyle, KeyboardInput, LayoutWithMeasureError, UiAction, UiBuilder,
-        UiInputState, UiMeasurer,
-        UiTokens, layout_with_measurer,
+        UiInputState, UiMeasurer, UiSliderRange, UiTokens, layout_with_measurer,
     };
     #[cfg(feature = "ui")]
     pub use crate::ui::components::{
-        Minimap, MinimapAction, MinimapProjection, Tooltip, TooltipPlacement,
+        Minimap, MinimapAction, MinimapProjection, Slider, SliderAction, SliderProjection, Tooltip,
+        TooltipPlacement,
     };
+    #[cfg(feature = "ui")]
+    pub use crate::ui_render::UiSliderStyle;
     #[cfg(feature = "ui")]
     pub use crate::ui_text::{FontSource, TextEngine, TextLayoutOptions, TextLimits};
     #[cfg(feature = "ui")]
