@@ -1,10 +1,11 @@
 use super::{
-    CHEVRON, Canvas, DESTINATION, DOT, GLOW, HAZE, HERO, HOVER, PINE, RAISED, SHADOW, STAR, STONE,
-    TOWER,
+    CHEVRON, COURSE, COURSE_HOVER, Canvas, DESTINATION, DOT, GLOW, HAZE, HERO, HOVER, PINE, RAISED,
+    SHADOW, STAR, STONE, TOWER,
 };
 
 pub(super) fn paint(c: &mut Canvas, key: u32) {
     match key {
+        COURSE | COURSE_HOVER => course(c, key == COURSE_HOVER),
         CHEVRON => {
             for i in -7_i32..=7 {
                 let x = 14 - i.abs();
@@ -116,6 +117,40 @@ pub(super) fn paint(c: &mut Canvas, key: u32) {
         }
         _ => unreachable!(),
     }
+}
+
+// Face +X with the ridge between rows 11 and 12 so rotation keeps the tip
+// on the bearing. The hover chevron fits inside the notch behind the point.
+fn course(c: &mut Canvas, hover: bool) {
+    let navy = 0x10263d;
+    let gold = 0xffdf73;
+    let glint = 0xfff8c5;
+    for d in 0..7 {
+        for y in [11 - d, 12 + d] {
+            c.rect(9 - d, y - 1, 12 - d, 3, navy);
+            if hover && d < 4 {
+                c.rect(5 - d, y - 1, 4, 3, navy);
+            }
+        }
+    }
+    c.rect(21, 11, 1, 2, navy);
+
+    for d in 0..7 {
+        let back = 10 - d;
+        let bevel = 19 - 2 * d;
+        c.rect(back, 11 - d, 11 - d, 1, gold);
+        c.rect(back, 12 + d, 11 - d, 1, 0xffaf39);
+        c.rect(bevel, 11 - d, 2, 1, glint);
+        c.rect(bevel, 12 + d, 2, 1, 0xffd25c);
+        c.dot(back, 11 - d, 0xf3a637);
+        c.dot(back, 12 + d, 0xc36a2b);
+        if hover && d < 4 {
+            c.rect(6 - d, 11 - d, 2, 1, 0xb3ffe2);
+            c.rect(6 - d, 12 + d, 2, 1, 0x54dfc5);
+        }
+    }
+    c.rect(11, 11, 10, 1, glint);
+    c.rect(11, 12, 10, 1, gold);
 }
 
 pub(super) fn tower(c: &mut Canvas, x: i32, y: i32, lit: bool) {

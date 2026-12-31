@@ -25,7 +25,9 @@ pub const STAR: u32 = 53;
 pub const HAZE: u32 = 54;
 pub const RAISED: u32 = 55;
 pub const CHEVRON: u32 = 56;
-pub const LAST: u32 = CHEVRON;
+pub const COURSE: u32 = 57;
+pub const COURSE_HOVER: u32 = 58;
+pub const LAST: u32 = COURSE_HOVER;
 pub const SKY: [u32; 2] = [144, 48];
 
 struct Canvas {
@@ -150,4 +152,34 @@ pub fn sunset() -> Vec<u8> {
         }
     }
     c.pixels
+}
+
+#[test]
+fn course_markers_keep_the_east_tip_and_gain_a_mint_tail_on_hover() {
+    let image = atlas();
+    assert_eq!(image.len(), 192 * 192 * 4);
+    let pixel = |key: u32, x: u32, y: u32| -> [u8; 4] {
+        let col = key % SIDE * TILE + x;
+        let row = key / SIDE * TILE + y;
+        let at = ((row * EDGE + col) * 4) as usize;
+        image[at..at + 4].try_into().unwrap()
+    };
+    for key in [COURSE, COURSE_HOVER] {
+        for i in 0..TILE {
+            for (x, y) in [(0, i), (TILE - 1, i), (i, 0), (i, TILE - 1)] {
+                assert_eq!(pixel(key, x, y)[3], 0);
+            }
+        }
+        for y in [11, 12] {
+            let [red, green, blue, alpha] = pixel(key, 18, y);
+            assert!(red > 220 && green > 180 && blue < green && alpha == 255);
+            let [red, _, blue, alpha] = pixel(key, 21, y);
+            assert!(red < blue && blue < 110 && alpha == 255);
+            assert_eq!(pixel(key, 3, y)[3], 0);
+        }
+    }
+    assert!((0..10).any(|x| {
+        let [red, green, blue, alpha] = pixel(COURSE_HOVER, x, 11);
+        alpha == 255 && green > red && blue > red && green > 200 && pixel(COURSE, x, 11)[3] == 0
+    }));
 }
