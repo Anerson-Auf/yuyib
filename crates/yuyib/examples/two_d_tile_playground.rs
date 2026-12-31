@@ -135,8 +135,8 @@ fn create_playground() -> (Playground, DecodedImage) {
                 .with_size(PLAYER_SIZE)
                 .with_layer(10),
             AnimatedSprite2d::new(player_animation),
-            // Collision half-extents match the visible 28×40 sprite exactly;
-            // a larger controller creates a visible air gap at walls.
+            // The controller takes full dimensions. Use a smaller footprint
+            // than the 28×40 sprite so its artwork can overlap tile edges.
             KinematicSpriteController2d::new([PLAYER_SIZE[0] * 0.5, PLAYER_SIZE[1] * 0.5], 220.0)
                 .expect("finite controller"),
         ))
