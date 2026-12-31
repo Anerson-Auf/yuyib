@@ -1,4 +1,4 @@
-//! Semantic keyboard action maps and Winit adapters for Yuyib.
+//! Semantic input maps, persistent bindings and Winit adapters for Yuyib.
 //!
 //! [`KeyboardActionMap`] maps stable physical [`KeyCode`] values to
 //! [`ActionId`]s. [`WinitKeyboardAdapter`] consumes `winit` window events,
@@ -8,18 +8,22 @@
 //!
 //! # Supported input
 //!
-//! This initial Windows/Winit adapter handles only keyboard `KeyCode` events
-//! with an identified physical code. It deliberately does **not** claim mouse,
-//! text input, touch, gamepad HID, rebinding persistence, IME, or controller
-//! vibration support. Hosts can still feed filtered analog axes through
-//! [`VirtualStick2d`] into 2D playable loops. Focus loss clears every held
-//! mapped key and emits normal action cancellation on the next
-//! [`WinitKeyboardAdapter::emit_frame`] call.
+//! [`WinitKeyboardAdapter`] handles identified physical keys. [`InputProfile`]
+//! persists a map of keys, mouse buttons, wheel directions, gamepad buttons
+//! and stick axes. [`WinitProfileAdapter`] combines these sources into one
+//! semantic value per action. The host chooses the frame boundary and file
+//! location. See the `input_profile` example for a round trip without a window.
 //!
 //! [`WinitUiAdapter`] separately buffers Winit cursor, primary-mouse, and
 //! navigation-key input for a retained [`UiTree`]. It has no event loop or
 //! renderer ownership: the host chooses when to call
 //! [`WinitUiAdapter::emit_frame`] and supplies an explicit [`UiDpiPolicy`].
+//! With a retained view and an editor use [`WinitProfileAdapter::route_keyboard_event`]
+//! as the single keyboard entry point. Keep pointer input on its usual path.
+//! For scoped shortcuts and two-stroke sequences, supply a [`ShortcutMap`]
+//! to [`WinitProfileAdapter::route_shortcut_event`] with the host's clock.
+//! [`ShortcutRegistry`] resolves saved [`ShortcutProfile`] assignments by
+//! command name against the current window's panel IDs.
 //!
 //! # Свободная 3D-камера
 //!
@@ -41,21 +45,29 @@
 #![forbid(unsafe_code)]
 
 mod follow_camera;
-mod player_character;
-mod virtual_stick;
 #[cfg(feature = "gamepad")]
 mod gamepad;
+mod player_character;
+mod profile;
+mod virtual_stick;
 
 pub use follow_camera::{
     CharacterCameraMode3d, CharacterFollowCamera3d, CharacterFollowCameraError3d,
 };
+#[cfg(feature = "gamepad")]
+pub use gamepad::{GilrsGamepadAdapter2d, GilrsGamepadError2d};
 pub use player_character::{
     PlayerCharacterBindings3d, PlayerCharacterControlConfig3d, PlayerCharacterControlError3d,
     PlayerCharacterControls3d, actions as player_actions,
 };
+pub use profile::{
+    GamepadButton, GamepadStick, INPUT_PROFILE_VERSION, InputControl, InputProfile, KeyChord,
+    KeyStroke, KeyboardRoute, KeyboardTextInput, MAX_ACTION_ID_BYTES, MAX_PROFILE_BINDINGS,
+    MAX_PROFILE_BYTES, MAX_SHORTCUTS, ProfileError, SHORTCUT_PROFILE_VERSION, ShortcutError,
+    ShortcutKeys, ShortcutMap, ShortcutProfile, ShortcutProfileError, ShortcutRegistry,
+    ShortcutScope, StickAxis, TextKeyFilter, WheelDirection, WinitProfileAdapter,
+};
 pub use virtual_stick::{VirtualStick2d, VirtualStickError2d};
-#[cfg(feature = "gamepad")]
-pub use gamepad::{GilrsGamepadAdapter2d, GilrsGamepadError2d};
 
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -239,12 +251,19 @@ impl WinitKeyboardAdapter {
     /// cancellations. The new map starts with no pressed keys because Winit
     /// does not guarantee a replay of currently-held physical keys.
     pub fn replace_map(&mut self, map: KeyboardActionMap) {
+        self.release_keys();
+        self.map = map;
+    }
+
+    fn release_keys(&mut self) {
+        if self.pressed.is_empty() {
+            return;
+        }
         for binding in &self.map.bindings {
             if self.pressed.contains(&binding.key) {
                 self.dirty_actions.insert(binding.action.clone());
             }
         }
-        self.map = map;
         self.pressed.clear();
     }
 
@@ -261,12 +280,7 @@ impl WinitKeyboardAdapter {
                 if self.pressed.is_empty() {
                     return WinitInputUpdate::Ignored;
                 }
-                for binding in &self.map.bindings {
-                    if self.pressed.contains(&binding.key) {
-                        self.dirty_actions.insert(binding.action.clone());
-                    }
-                }
-                self.pressed.clear();
+                self.release_keys();
                 WinitInputUpdate::FocusLost
             }
             _ => WinitInputUpdate::Ignored,
@@ -311,7 +325,7 @@ impl WinitKeyboardAdapter {
     /// example when releasing one of two keys mapped to the same action while
     /// the other key remains held.
     pub fn emit_frame(&mut self, actions: &mut ActionStates, frame: u64) -> Vec<ActionEvent> {
-        let dirty = std::mem::take(&mut self.dirty_actions);
+        let dirty = self.take_changes();
         dirty
             .into_iter()
             .filter_map(|action| {
@@ -319,6 +333,10 @@ impl WinitKeyboardAdapter {
                 actions.submit(action, value, frame)
             })
             .collect()
+    }
+
+    fn take_changes(&mut self) -> BTreeSet<ActionId> {
+        std::mem::take(&mut self.dirty_actions)
     }
 }
 
@@ -598,15 +616,21 @@ impl WinitUiAdapter {
         let PhysicalKey::Code(key) = physical_key else {
             return WinitUiUpdate::Ignored;
         };
-        let input = match key {
-            KeyCode::Tab if self.modifiers.shift_key() => KeyboardInput::ShiftTab,
-            KeyCode::Tab => KeyboardInput::Tab,
-            KeyCode::Enter | KeyCode::NumpadEnter => KeyboardInput::Enter,
-            KeyCode::Space => KeyboardInput::Space,
-            _ => return WinitUiUpdate::Ignored,
+        let Some(input) = Self::keyboard_input(key, self.modifiers) else {
+            return WinitUiUpdate::Ignored;
         };
         self.buffered.push_back(BufferedUiInput::Keyboard(input));
         WinitUiUpdate::Buffered
+    }
+
+    fn keyboard_input(key: KeyCode, modifiers: ModifiersState) -> Option<KeyboardInput> {
+        Some(match key {
+            KeyCode::Tab if modifiers.shift_key() => KeyboardInput::ShiftTab,
+            KeyCode::Tab => KeyboardInput::Tab,
+            KeyCode::Enter | KeyCode::NumpadEnter => KeyboardInput::Enter,
+            KeyCode::Space => KeyboardInput::Space,
+            _ => return None,
+        })
     }
 
     /// Flushes buffered input at a caller-chosen UI frame boundary.

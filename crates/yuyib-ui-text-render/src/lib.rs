@@ -1,34 +1,37 @@
 //! Bounded glyph rasterization, atlas packing, draw-list output, and WGPU pass.
 //!
-//! [`TextRasterizer`] consumes [`yuyib_ui_text::ShapedText`] from an equivalent
-//! explicit font source, uses `cosmic-text` 0.19's [`SwashCache`] to rasterize
+//! [`TextRasterizer`] consumes [`yuyib_ui_text::ShapedText`] from the same
+//! explicit font source or shared [`FontSet`], uses `cosmic-text` 0.19's [`SwashCache`] to rasterize
 //! glyphs, and stores RGBA pixels in a deterministic shelf atlas.
-//! [`TextGlyphRenderer`] uploads or updates the explicitly supplied RGBA8
+//! [`TextGlyphRenderer`] synchronizes new shelf regions of the supplied RGBA8
 //! atlas and draws its [`TextDrawList`] as alpha-blended WGPU quads. The GPU
 //! pass has an explicit physical viewport plus an optional bounded scissor;
 //! it deliberately has no UI tree integration, nested clipping, scrolling,
 //! text editing, IME, global cache, or system-font discovery.
+//!
+//! Use [`TextGlyphRenderer::update_atlas`] to synchronize a resident texture
+//! after rasterization. [`GpuGlyphAtlas::last_upload`] reports the RGBA8
+//! payload. [`AtlasUpdateMode::Full`] forces a complete refresh.
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::HashMap,
-    error::Error,
-    fmt,
-    fs::File,
-    io::{self, Read},
-    mem::size_of,
-    path::PathBuf,
-};
+use std::{collections::HashMap, error::Error, fmt, io, mem::size_of, path::PathBuf, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{
     CacheKey, CacheKeyFlags, FontSystem, SwashCache, SwashContent,
-    fontdb::{Database, ID, Weight},
+    fontdb::{ID, Weight},
 };
 use wgpu::util::DeviceExt;
-use yuyib_render::{RenderFrame, Renderer, wgpu};
-use yuyib_ui_text::{FontSource, PositionedGlyph, ShapedText};
+use yuyib_render::{RenderDeviceId, RenderFrame, Renderer, wgpu};
+use yuyib_ui_text::{FontFace, FontSet, FontSource, PositionedGlyph, ShapedText, TextError};
+
+#[cfg(all(test, windows))]
+mod font_tests;
+
+mod upload;
+use upload::AtlasChanges;
+pub use upload::{AtlasUpdateMode, AtlasUpload, MAX_ATLAS_CHANGES};
 
 /// Immutable RGBA colour multiplied by a later text renderer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,7 +93,7 @@ pub struct GlyphAtlasConfig {
     pub max_glyphs: usize,
     /// Maximum RGBA atlas allocation in bytes.
     pub max_atlas_bytes: usize,
-    /// Maximum bytes read from an explicit rasterizer font source.
+    /// Maximum bytes for one font source, summed across a set.
     pub max_font_bytes: usize,
 }
 
@@ -150,17 +153,26 @@ impl GlyphBitmap {
     ///
     /// # Errors
     ///
-    /// Returns [`TextRenderError::InvalidBitmap`] for empty or mismatched data.
+    /// Returns [`TextRenderError::InvalidBitmap`] for empty or mismatched data,
+    /// or [`TextRenderError::AtlasSizeOverflow`] if the RGBA8 length overflows.
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, TextRenderError> {
-        let expected = rgba_bytes_len(width, height)?;
-        if width == 0 || height == 0 || pixels.len() != expected {
-            return Err(TextRenderError::InvalidBitmap);
-        }
-        Ok(Self {
+        let bitmap = Self {
             width,
             height,
             pixels,
-        })
+        };
+        bitmap.validate()?;
+        Ok(bitmap)
+    }
+
+    fn validate(&self) -> Result<(), TextRenderError> {
+        if self.width == 0
+            || self.height == 0
+            || self.pixels.len() != rgba_bytes_len(self.width, self.height)?
+        {
+            return Err(TextRenderError::InvalidBitmap);
+        }
+        Ok(())
     }
 }
 
@@ -193,6 +205,10 @@ impl AtlasRegion {
 }
 
 /// Deterministic shelf-packed RGBA8 glyph atlas.
+///
+/// Cloning copies the pixels. A clone shares the source snapshot until the
+/// next insertion, then each branch advances independently.
+#[derive(Clone)]
 pub struct GlyphAtlas {
     config: GlyphAtlasConfig,
     pixels: Vec<u8>,
@@ -200,6 +216,7 @@ pub struct GlyphAtlas {
     cursor_y: u32,
     row_height: u32,
     glyph_count: usize,
+    changes: AtlasChanges,
 }
 
 impl GlyphAtlas {
@@ -218,6 +235,7 @@ impl GlyphAtlas {
             cursor_y: 0,
             row_height: 0,
             glyph_count: 0,
+            changes: AtlasChanges::default(),
         })
     }
 
@@ -251,16 +269,19 @@ impl GlyphAtlas {
     ///
     /// # Errors
     ///
-    /// Returns cache or atlas-capacity errors.
+    /// Returns bitmap, cache or atlas-capacity errors.
     pub fn insert_bitmap(&mut self, bitmap: &GlyphBitmap) -> Result<AtlasRegion, TextRenderError> {
         if self.glyph_count == self.config.max_glyphs {
             return Err(TextRenderError::GlyphCacheFull {
                 limit: self.config.max_glyphs,
             });
         }
+        // Callers can construct or edit the public bitmap fields directly.
+        bitmap.validate()?;
         let region = self.allocate(bitmap.width, bitmap.height)?;
         self.copy_bitmap(region, bitmap);
-        self.glyph_count = self.glyph_count.saturating_add(1);
+        self.glyph_count += 1;
+        self.changes.record(region);
         Ok(region)
     }
 
@@ -282,12 +303,12 @@ impl GlyphAtlas {
         let mut cursor_x = self.cursor_x;
         let mut cursor_y = self.cursor_y;
         let mut row_height = self.row_height;
-        if cursor_x.saturating_add(horizontal) > self.config.width {
+        if horizontal > self.config.width - cursor_x {
             cursor_x = 0;
             cursor_y = cursor_y.saturating_add(row_height);
             row_height = 0;
         }
-        if cursor_y.saturating_add(vertical) > self.config.height {
+        if vertical > self.config.height - cursor_y {
             return Err(TextRenderError::AtlasFull);
         }
         let region = AtlasRegion {
@@ -587,6 +608,9 @@ pub struct GpuGlyphAtlas {
     size: [u32; 2],
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    owner: GlyphDevice,
+    revision: Arc<()>,
+    last_upload: AtlasUpload,
 }
 
 impl GpuGlyphAtlas {
@@ -608,6 +632,24 @@ pub struct TextGlyphDrawStats {
     pub draw_calls: u32,
 }
 
+// WGPU queue IDs can coincide across independent instances. Engine frames
+// supply a global device ID. A standalone pipeline owns its own atlases.
+#[derive(Clone)]
+enum GlyphDevice {
+    Host(RenderDeviceId),
+    Standalone(Arc<()>),
+}
+
+impl GlyphDevice {
+    fn check(&self, other: &Self) -> Result<(), TextGpuRenderError> {
+        match (self, other) {
+            (Self::Host(a), Self::Host(b)) if a == b => Ok(()),
+            (Self::Standalone(a), Self::Standalone(b)) if Arc::ptr_eq(a, b) => Ok(()),
+            _ => Err(TextGpuRenderError::DeviceMismatch),
+        }
+    }
+}
+
 /// Alpha-blended RGBA8 glyph-atlas renderer.
 ///
 /// The renderer is deliberately independent from retained UI: callers upload
@@ -616,6 +658,9 @@ pub struct TextGlyphDrawStats {
 /// GPU texture/bind group. Vertex uploads use per-draw buffers so multiple
 /// clipped batches in one frame cannot overwrite each other before submit.
 pub struct TextGlyphRenderer {
+    owner: GlyphDevice,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     atlas_bind_group_layout: wgpu::BindGroupLayout,
 }
@@ -625,88 +670,51 @@ impl TextGlyphRenderer {
     #[must_use]
     pub fn new(renderer: &Renderer) -> Self {
         let color_format = renderer.color_target_format();
-        renderer.with_raw_gpu(|device, _queue, _configuration| Self::create(device, color_format))
+        renderer.with_raw_gpu(|device, queue, _| {
+            Self::create(
+                device,
+                queue,
+                color_format,
+                GlyphDevice::Host(renderer.device_id()),
+            )
+        })
     }
 
     /// Creates glyph pipeline state from an active presentation frame.
     #[must_use]
     pub fn new_for_frame(frame: &RenderFrame<'_>) -> Self {
-        Self::create(frame.device(), frame.surface_format())
+        Self::create(
+            frame.device(),
+            frame.queue(),
+            frame.surface_format(),
+            GlyphDevice::Host(frame.device_id()),
+        )
     }
 
     /// Uploads a bounded CPU atlas into a new sampled RGBA8 GPU texture.
     ///
     /// # Errors
     ///
-    /// Returns [`TextGpuRenderError`] for invalid limits/atlas bytes or when
-    /// the selected WGPU device cannot support the atlas dimensions.
+    /// Returns [`TextGpuRenderError`] for invalid limits, atlas data, device
+    /// mismatch or dimensions exceeding the selected WGPU device's limits.
     pub fn upload_atlas(
         &self,
         frame: &RenderFrame<'_>,
         atlas: &GlyphAtlas,
         limits: TextGlyphRenderLimits,
     ) -> Result<GpuGlyphAtlas, TextGpuRenderError> {
-        validate_gpu_atlas(atlas, limits, frame.device())?;
-        let size = atlas.size();
-        let texture = frame.device().create_texture(&wgpu::TextureDescriptor {
-            label: Some("yuyib UI glyph RGBA8 atlas"),
-            size: wgpu::Extent3d {
-                width: size[0],
-                height: size[1],
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        write_gpu_atlas(frame.queue(), &texture, atlas)?;
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = frame.device().create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("yuyib UI glyph atlas sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let bind_group = frame
-            .device()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("yuyib UI glyph atlas bind group"),
-                layout: &self.atlas_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            });
-        Ok(GpuGlyphAtlas {
-            size,
-            texture,
-            bind_group,
-        })
+        self.owner.check(&GlyphDevice::Host(frame.device_id()))?;
+        self.create_atlas(atlas, limits)
     }
 
-    /// Updates every RGBA8 pixel of a same-size resident GPU atlas.
-    ///
-    /// This intentionally performs a complete bounded upload so a caller can
-    /// use the persistent CPU shelf atlas without tracking dirty rows. If the
-    /// atlas dimensions change, create a replacement with [`Self::upload_atlas`].
+    /// Synchronizes the resident atlas with new bitmaps. Unchanged snapshots
+    /// queue no writes. See [`GpuGlyphAtlas::last_upload`] for the actual work
+    /// and [`Self::update_atlas_with_mode`] for an explicit full refresh.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid bounds/data, unsupported dimensions, or a
-    /// CPU/GPU atlas size mismatch.
+    /// Returns an error for invalid bounds/data, unsupported dimensions,
+    /// another device or a size mismatch. On resize use [`Self::upload_atlas`].
     pub fn update_atlas(
         &self,
         frame: &RenderFrame<'_>,
@@ -714,14 +722,9 @@ impl TextGlyphRenderer {
         atlas: &GlyphAtlas,
         limits: TextGlyphRenderLimits,
     ) -> Result<(), TextGpuRenderError> {
-        validate_gpu_atlas(atlas, limits, frame.device())?;
-        if gpu_atlas.size != atlas.size() {
-            return Err(TextGpuRenderError::AtlasSizeChanged {
-                gpu: gpu_atlas.size,
-                cpu: atlas.size(),
-            });
-        }
-        write_gpu_atlas(frame.queue(), &gpu_atlas.texture, atlas)
+        self.owner.check(&GlyphDevice::Host(frame.device_id()))?;
+        self.update_atlas_with_mode(gpu_atlas, atlas, limits, AtlasUpdateMode::Incremental)?;
+        Ok(())
     }
 
     /// Draws a prepared list from an already resident atlas over a frame.
@@ -746,35 +749,71 @@ impl TextGlyphRenderer {
         draw_list: &TextDrawList,
         options: TextGlyphDrawOptions,
     ) -> Result<TextGlyphDrawStats, TextGpuRenderError> {
+        self.owner.check(&GlyphDevice::Host(frame.device_id()))?;
+        self.owner.check(&gpu_atlas.owner)?;
         let prepared =
             prepare_glyph_draw(draw_list, gpu_atlas.size, frame.surface_size(), options)?;
-        if prepared.vertices.is_empty() || prepared.scissor.is_none() {
-            return Ok(TextGlyphDrawStats::default());
+        self.draw_prepared(frame, gpu_atlas, &prepared)
+    }
+
+    /// Draws into a caller-owned WGPU pass on this device. The pass must
+    /// target the pipeline's colour format with a full-size viewport.
+    /// Sets the pipeline, bind group 0, vertex slot 0 and scissor.
+    ///
+    /// # Errors
+    /// Returns the same validation errors as [`Self::draw`].
+    pub fn draw_in_pass(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        surface: [u32; 2],
+        gpu_atlas: &GpuGlyphAtlas,
+        draw_list: &TextDrawList,
+        options: TextGlyphDrawOptions,
+    ) -> Result<TextGlyphDrawStats, TextGpuRenderError> {
+        self.owner.check(&gpu_atlas.owner)?;
+        let prepared = prepare_glyph_draw(draw_list, gpu_atlas.size, surface, options)?;
+        self.record(pass, gpu_atlas, &prepared)
+    }
+
+    fn draw_prepared(
+        &self,
+        frame: &mut RenderFrame<'_>,
+        gpu_atlas: &GpuGlyphAtlas,
+        prepared: &PreparedGlyphDraw,
+    ) -> Result<TextGlyphDrawStats, TextGpuRenderError> {
+        let mut result = Ok(TextGlyphDrawStats::default());
+        if prepared.scissor.is_some() {
+            frame.with_surface_pass(wgpu::LoadOp::Load, |pass| {
+                result = self.record(pass, gpu_atlas, prepared);
+            });
         }
-        let vertices = u32::try_from(prepared.vertices.len())
-            .map_err(|_| TextGpuRenderError::TooManyVertices)?;
+        result
+    }
+
+    fn record(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        gpu_atlas: &GpuGlyphAtlas,
+        prepared: &PreparedGlyphDraw,
+    ) -> Result<TextGlyphDrawStats, TextGpuRenderError> {
         let Some(scissor) = prepared.scissor else {
             return Ok(TextGlyphDrawStats::default());
         };
-        // Per-draw buffer: a reused mapped buffer rewritten between
-        // `with_surface_pass` calls is unsafe — later `queue.write_buffer`
-        // overwrites vertices still referenced by earlier unsubmitted passes
-        // (titles/scroll vanished; only the last clip batch stayed visible).
-        let vertex_buffer =
-            frame
-                .device()
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("yuyib UI glyph vertices"),
-                    contents: bytemuck::cast_slice(&prepared.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-        frame.with_surface_pass(wgpu::LoadOp::Load, |pass| {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &gpu_atlas.bind_group, &[]);
-            pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-            pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-            pass.draw(0..vertices, 0..1);
-        });
+        let vertices = u32::try_from(prepared.vertices.len())
+            .map_err(|_| TextGpuRenderError::TooManyVertices)?;
+        // Each unsubmitted batch needs its own buffer, including across clips.
+        let vertex_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("yuyib UI glyph vertices"),
+                contents: bytemuck::cast_slice(&prepared.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &gpu_atlas.bind_group, &[]);
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+        pass.draw(0..vertices, 0..1);
         let quads = vertices / 6;
         Ok(TextGlyphDrawStats {
             quads,
@@ -785,9 +824,9 @@ impl TextGlyphRenderer {
 
     /// Updates the atlas then draws one [`TextAtlasFrame`] in one convenient call.
     ///
-    /// Use [`Self::draw`] when the atlas update is scheduled separately or no
-    /// new glyph bitmap was added. This helper does not inspect fonts and has
-    /// no dependency on a UI tree.
+    /// Use [`Self::draw`] after a separate update. This helper synchronizes
+    /// even when [`TextAtlasFrame::glyphs_added`] is zero, since an earlier
+    /// failed rasterization can leave cached glyphs awaiting upload.
     ///
     /// # Errors
     ///
@@ -801,12 +840,38 @@ impl TextGlyphRenderer {
         text_frame: &TextAtlasFrame,
         options: TextGlyphDrawOptions,
     ) -> Result<TextGlyphDrawStats, TextGpuRenderError> {
+        // Validate the entire draw before publishing a different resident snapshot.
+        let prepared = prepare_glyph_draw(
+            text_frame.draw_list(),
+            atlas.size(),
+            frame.surface_size(),
+            options,
+        )?;
         self.update_atlas(frame, gpu_atlas, atlas, options.limits)?;
-        self.draw(frame, gpu_atlas, text_frame.draw_list(), options)
+        self.draw_prepared(frame, gpu_atlas, &prepared)
+    }
+
+    /// Builds the same glyph pipeline for an explicit WGPU device and its
+    /// matching queue. The caller owns pass creation and command submission.
+    /// Use [`Self::create_atlas`], [`Self::update_atlas_with_mode`] and
+    /// [`Self::draw_in_pass`] on this instance. To work with [`RenderFrame`],
+    /// construct the renderer through [`Self::new`] or [`Self::new_for_frame`].
+    #[must_use]
+    pub fn new_for_gpu(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        Self::create(device, queue, format, GlyphDevice::Standalone(Arc::new(())))
     }
 
     #[allow(clippy::too_many_lines)] // WGPU pipeline descriptors are co-located for auditability.
-    fn create(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    fn create(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        owner: GlyphDevice,
+    ) -> Self {
         let atlas_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("yuyib UI glyph atlas layout"),
@@ -868,6 +933,9 @@ impl TextGlyphRenderer {
             cache: None,
         });
         Self {
+            owner,
+            device: device.clone(),
+            queue: queue.clone(),
             pipeline,
             atlas_bind_group_layout,
         }
@@ -884,6 +952,7 @@ struct CachedGlyph {
 /// Isolated glyph rasterizer and cache for a matching explicit text font source.
 pub struct TextRasterizer {
     font_system: FontSystem,
+    font_set: Option<FontSet>,
     faces: Vec<(ID, Weight)>,
     swash_cache: SwashCache,
     atlas: GlyphAtlas,
@@ -896,6 +965,7 @@ impl TextRasterizer {
     /// This uses an isolated font database and never scans installed fonts.
     /// For stable `font_index` matching, construct this rasterizer from the
     /// same immutable bytes (or unchanged explicit path) as the text engine.
+    /// With [`FontSource::Set`], pass a clone of the same prepared set.
     ///
     /// # Errors
     ///
@@ -905,19 +975,29 @@ impl TextRasterizer {
         config: GlyphAtlasConfig,
     ) -> Result<Self, TextRenderError> {
         config.validate()?;
-        let bytes = read_font_source(source, config.max_font_bytes)?;
-        let mut database = Database::new();
-        database.load_font_data(bytes);
-        let faces: Vec<_> = database
-            .faces()
-            .map(|face| (face.id, face.weight))
-            .collect();
-        if faces.is_empty() {
-            return Err(TextRenderError::InvalidFontData);
-        }
-        let font_system = FontSystem::new_with_locale_and_db(String::from("ru-RU"), database);
+        let (font_system, font_set) =
+            source
+                .into_font_system(config.max_font_bytes)
+                .map_err(|error| match error {
+                    TextError::FontRead { path, source } => {
+                        TextRenderError::FontRead { path, source }
+                    }
+                    TextError::FontTooLarge { actual, limit } => {
+                        TextRenderError::FontTooLarge { actual, limit }
+                    }
+                    _ => TextRenderError::InvalidFontData,
+                })?;
+        let faces = match &font_set {
+            Some(set) => set.faces().iter().map(FontFace::font_key).collect(),
+            None => font_system
+                .db()
+                .faces()
+                .map(|face| (face.id, face.weight))
+                .collect(),
+        };
         Ok(Self {
             font_system,
+            font_set,
             faces,
             swash_cache: SwashCache::new(),
             atlas: GlyphAtlas::new(config)?,
@@ -939,12 +1019,16 @@ impl TextRasterizer {
     ///
     /// # Errors
     ///
-    /// Returns a source-index, rasterization, bitmap, cache, or atlas error.
+    /// Rejects a different ordered set before mutating the cache. Also returns
+    /// source-index, rasterization, bitmap, cache, or atlas errors.
     pub fn rasterize(
         &mut self,
         shaped: &ShapedText,
         color: TextColor,
     ) -> Result<TextAtlasFrame, TextRenderError> {
+        if shaped.font_set() != self.font_set.as_ref() {
+            return Err(TextRenderError::FontSetMismatch);
+        }
         let mut quads = Vec::with_capacity(shaped.metrics().glyph_count);
         let mut glyphs_added = 0_usize;
         for line in shaped.lines() {
@@ -1049,6 +1133,8 @@ pub enum TextRenderError {
     },
     /// Font parsing produced no usable face.
     InvalidFontData,
+    /// Layout and rasterizer do not share the same ordered set.
+    FontSetMismatch,
     /// Bitmap dimensions/data are invalid.
     InvalidBitmap,
     /// Cache has reached its configured glyph region limit.
@@ -1106,6 +1192,9 @@ impl fmt::Display for TextRenderError {
             Self::InvalidFontData => {
                 formatter.write_str("raster font bytes contain no usable face")
             }
+            Self::FontSetMismatch => {
+                formatter.write_str("layout and rasterizer require the same ordered font set")
+            }
             Self::InvalidBitmap => formatter.write_str("glyph bitmap is not tightly packed RGBA8"),
             Self::GlyphCacheFull { limit } => {
                 write!(formatter, "glyph cache limit {limit} reached")
@@ -1150,6 +1239,8 @@ impl Error for TextRenderError {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum TextGpuRenderError {
+    /// The frame and atlas belong to another device or standalone renderer.
+    DeviceMismatch,
     /// A required GPU work limit is zero.
     InvalidLimits,
     /// Atlas pixels exceed the configured upload byte limit.
@@ -1215,6 +1306,9 @@ pub enum TextGpuRenderError {
 impl fmt::Display for TextGpuRenderError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DeviceMismatch => formatter.write_str(
+                "glyph atlas or frame belongs to a different device or standalone renderer",
+            ),
             Self::InvalidLimits => formatter.write_str("invalid glyph GPU render limits"),
             Self::AtlasTooLarge { actual, limit } => {
                 write!(
@@ -1313,7 +1407,7 @@ fn validate_gpu_atlas(
     atlas: &GlyphAtlas,
     limits: TextGlyphRenderLimits,
     device: &wgpu::Device,
-) -> Result<(), TextGpuRenderError> {
+) -> Result<u32, TextGpuRenderError> {
     limits.validate()?;
     let size = atlas.size();
     let actual =
@@ -1335,38 +1429,9 @@ fn validate_gpu_atlas(
             maximum,
         });
     }
-    Ok(())
-}
-
-fn write_gpu_atlas(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    atlas: &GlyphAtlas,
-) -> Result<(), TextGpuRenderError> {
-    let size = atlas.size();
-    let bytes_per_row = size[0]
+    size[0]
         .checked_mul(4)
-        .ok_or(TextGpuRenderError::RowPitchOverflow { width: size[0] })?;
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        atlas.pixels(),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(bytes_per_row),
-            rows_per_image: Some(size[1]),
-        },
-        wgpu::Extent3d {
-            width: size[0],
-            height: size[1],
-            depth_or_array_layers: 1,
-        },
-    );
-    Ok(())
+        .ok_or(TextGpuRenderError::RowPitchOverflow { width: size[0] })
 }
 
 fn prepare_glyph_draw(
@@ -1396,7 +1461,7 @@ fn prepare_glyph_draw(
     if draw_list.quads.is_empty() || scissor.is_none() {
         return Ok(PreparedGlyphDraw {
             vertices: Vec::new(),
-            scissor,
+            scissor: None,
         });
     }
     let capacity = draw_list
@@ -1597,38 +1662,6 @@ fn to_f32(value: u32) -> f32 {
 #[allow(clippy::cast_precision_loss)]
 fn to_f32_i32(value: i32) -> f32 {
     value as f32
-}
-
-fn read_font_source(source: FontSource, max_bytes: usize) -> Result<Vec<u8>, TextRenderError> {
-    match source {
-        FontSource::Bytes(bytes) => {
-            if bytes.len() > max_bytes {
-                return Err(TextRenderError::FontTooLarge {
-                    actual: bytes.len(),
-                    limit: max_bytes,
-                });
-            }
-            Ok(bytes)
-        }
-        FontSource::File(path) => {
-            let file = File::open(&path).map_err(|source| TextRenderError::FontRead {
-                path: path.clone(),
-                source,
-            })?;
-            let read_limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-            let mut bytes = Vec::new();
-            file.take(read_limit)
-                .read_to_end(&mut bytes)
-                .map_err(|source| TextRenderError::FontRead { path, source })?;
-            if bytes.len() > max_bytes {
-                return Err(TextRenderError::FontTooLarge {
-                    actual: bytes.len(),
-                    limit: max_bytes,
-                });
-            }
-            Ok(bytes)
-        }
-    }
 }
 
 fn bitmap_from_swash(
@@ -1868,7 +1901,7 @@ mod tests {
         let prepared = prepare_glyph_draw(&draw_list(vec![quad()]), [8, 8], [100, 100], options)
             .expect("empty clip is not an error");
 
-        assert!(prepared.vertices.is_empty());
+        assert_eq!(prepared.vertices, []);
         assert_eq!(prepared.scissor, None);
     }
 
@@ -1980,7 +2013,7 @@ mod tests {
             .expect("capture");
 
         let mut bright = 0_u32;
-        for pixel in capture.pixels().chunks_exact(4) {
+        for pixel in capture.pixels().as_chunks::<4>().0 {
             if pixel[0] > 32 || pixel[1] > 32 || pixel[2] > 32 {
                 bright += 1;
             }
@@ -2068,7 +2101,7 @@ mod tests {
         let mut top_bright = 0_u32;
         let mut bottom_bright = 0_u32;
         let width = capture.width() as usize;
-        for (index, pixel) in capture.pixels().chunks_exact(4).enumerate() {
+        for (index, pixel) in capture.pixels().as_chunks::<4>().0.iter().enumerate() {
             if pixel[0] <= 32 && pixel[1] <= 32 && pixel[2] <= 32 {
                 continue;
             }

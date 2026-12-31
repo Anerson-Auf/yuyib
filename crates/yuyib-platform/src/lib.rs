@@ -5,6 +5,9 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(all(windows, feature = "windows-clipboard"))]
+pub mod clipboard;
+
 use std::sync::Arc;
 
 pub use winit;
@@ -229,79 +232,6 @@ impl Default for WindowConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windowed_mode_uses_requested_size_and_resizability() {
-        let attributes = WindowConfig {
-            width: 960,
-            height: 540,
-            resizable: false,
-            ..Default::default()
-        }
-        .attributes();
-
-        assert_eq!(
-            attributes.inner_size,
-            Some(LogicalSize::new(960.0, 540.0).into())
-        );
-        assert!(!attributes.resizable);
-        assert!(attributes.decorations);
-        assert_eq!(attributes.fullscreen, None);
-    }
-
-    #[test]
-    fn windowed_mode_can_disable_decorations() {
-        let attributes = WindowConfig {
-            decorations: false,
-            ..Default::default()
-        }
-        .attributes();
-
-        assert!(!attributes.decorations);
-        assert_eq!(
-            attributes.inner_size,
-            Some(LogicalSize::new(1280.0, 720.0).into())
-        );
-    }
-
-    #[test]
-    fn borderless_mode_ignores_windowed_geometry() {
-        let attributes = WindowConfig {
-            width: 1,
-            height: 1,
-            resizable: true,
-            mode: WindowMode::Borderless,
-            ..Default::default()
-        }
-        .attributes();
-
-        assert_eq!(attributes.inner_size, None);
-        assert!(!attributes.resizable);
-        assert!(!attributes.decorations);
-        assert_eq!(attributes.fullscreen, None);
-    }
-
-    #[test]
-    fn fullscreen_mode_uses_borderless_primary_monitor_and_ignores_geometry() {
-        let attributes = WindowConfig {
-            width: 1,
-            height: 1,
-            resizable: true,
-            mode: WindowMode::Fullscreen,
-            ..Default::default()
-        }
-        .attributes();
-
-        assert_eq!(attributes.inner_size, None);
-        assert!(!attributes.resizable);
-        assert!(!attributes.decorations);
-        assert_eq!(attributes.fullscreen, Some(Fullscreen::Borderless(None)));
-    }
-}
-
 /// A shareable native window.
 ///
 /// The `Arc` ownership model allows a GPU surface to keep its handle source
@@ -318,8 +248,34 @@ impl Window {
     ///
     /// Returns [`OsError`] when the operating system rejects window creation.
     pub fn create(event_loop: &ActiveEventLoop, config: &WindowConfig) -> Result<Self, OsError> {
-        let inner = event_loop.create_window(config.attributes())?;
-        if config.mode == WindowMode::Borderless
+        Self::create_with_attributes(event_loop, config.mode, config.attributes())
+    }
+
+    /// Creates an inactive window for providers that must attach before first show.
+    /// Winit can activate fullscreen windows during creation. Apply the requested
+    /// fullscreen mode through [`Self::raw`] only after installing the provider.
+    ///
+    /// # Errors
+    /// Returns [`OsError`] when the operating system rejects window creation.
+    pub fn create_hidden(
+        event_loop: &ActiveEventLoop,
+        config: &WindowConfig,
+    ) -> Result<Self, OsError> {
+        let attributes = config
+            .attributes()
+            .with_fullscreen(None)
+            .with_visible(false)
+            .with_active(false);
+        Self::create_with_attributes(event_loop, config.mode, attributes)
+    }
+
+    fn create_with_attributes(
+        event_loop: &ActiveEventLoop,
+        mode: WindowMode,
+        attributes: WindowAttributes,
+    ) -> Result<Self, OsError> {
+        let inner = event_loop.create_window(attributes)?;
+        if mode == WindowMode::Borderless
             && let Some(monitor) = event_loop.primary_monitor()
         {
             // Borderless intentionally is not Winit fullscreen: it remains a
@@ -538,5 +494,78 @@ impl Window {
     #[must_use]
     pub const fn raw(&self) -> &Arc<WinitWindow> {
         &self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windowed_mode_uses_requested_size_and_resizability() {
+        let attributes = WindowConfig {
+            width: 960,
+            height: 540,
+            resizable: false,
+            ..Default::default()
+        }
+        .attributes();
+
+        assert_eq!(
+            attributes.inner_size,
+            Some(LogicalSize::new(960.0, 540.0).into())
+        );
+        assert!(!attributes.resizable);
+        assert!(attributes.decorations);
+        assert_eq!(attributes.fullscreen, None);
+    }
+
+    #[test]
+    fn windowed_mode_can_disable_decorations() {
+        let attributes = WindowConfig {
+            decorations: false,
+            ..Default::default()
+        }
+        .attributes();
+
+        assert!(!attributes.decorations);
+        assert_eq!(
+            attributes.inner_size,
+            Some(LogicalSize::new(1280.0, 720.0).into())
+        );
+    }
+
+    #[test]
+    fn borderless_mode_ignores_windowed_geometry() {
+        let attributes = WindowConfig {
+            width: 1,
+            height: 1,
+            resizable: true,
+            mode: WindowMode::Borderless,
+            ..Default::default()
+        }
+        .attributes();
+
+        assert_eq!(attributes.inner_size, None);
+        assert!(!attributes.resizable);
+        assert!(!attributes.decorations);
+        assert_eq!(attributes.fullscreen, None);
+    }
+
+    #[test]
+    fn fullscreen_mode_uses_borderless_primary_monitor_and_ignores_geometry() {
+        let attributes = WindowConfig {
+            width: 1,
+            height: 1,
+            resizable: true,
+            mode: WindowMode::Fullscreen,
+            ..Default::default()
+        }
+        .attributes();
+
+        assert_eq!(attributes.inner_size, None);
+        assert!(!attributes.resizable);
+        assert!(!attributes.decorations);
+        assert_eq!(attributes.fullscreen, Some(Fullscreen::Borderless(None)));
     }
 }

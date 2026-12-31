@@ -5,8 +5,8 @@ use std::{error::Error, fmt};
 /// Radial deadzone filter for a unit-circle stick (gamepad or virtual).
 ///
 /// The host samples raw hardware axes, runs [`Self::filter`], then injects the
-/// result into playable loops (`set_external_move_axis`). This crate does not
-/// open gilrs / HID — that stays an application adapter.
+/// result into playable loops (`set_external_move_axis`). When using
+/// [`crate::WinitProfileAdapter::handle_stick`], pass raw axes directly.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VirtualStick2d {
     deadzone: f32,
@@ -42,7 +42,10 @@ impl VirtualStick2d {
         if !deadzone.is_finite() || !(0.0..1.0).contains(&deadzone) {
             return Err(VirtualStickError2d::InvalidDeadzone);
         }
-        Ok(Self { deadzone })
+        // Signed zeros must have the same persisted representation.
+        Ok(Self {
+            deadzone: deadzone.abs(),
+        })
     }
 
     /// Default ~15% radial deadzone (common gamepad feel).
@@ -65,6 +68,14 @@ impl VirtualStick2d {
         if !raw[0].is_finite() || !raw[1].is_finite() {
             return [0.0, 0.0];
         }
+        // Outside the unit circle only the direction matters. Scale before
+        // squaring so even extreme finite virtual coordinates remain usable.
+        let peak = raw[0].abs().max(raw[1].abs());
+        let raw = if peak > 1.0 {
+            [raw[0] / peak, raw[1] / peak]
+        } else {
+            raw
+        };
         let mag = (raw[0] * raw[0] + raw[1] * raw[1]).sqrt();
         if mag <= self.deadzone || mag == 0.0 {
             return [0.0, 0.0];

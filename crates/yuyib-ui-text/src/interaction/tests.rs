@@ -3,7 +3,7 @@ use crate::{PositionedGlyph, TextMetrics};
 use TextAffinity::{After, Before};
 
 // Deterministic placements also cover hosts without a test font.
-fn measured(rows: &[&[(Range<usize>, f32, bool)]]) -> ShapedText {
+pub(super) fn measured(rows: &[&[(Range<usize>, f32, bool)]]) -> ShapedText {
     let mut lines = Vec::new();
     let mut line_maps = Vec::new();
     let mut metrics = TextMetrics {
@@ -59,6 +59,8 @@ fn measured(rows: &[&[(Range<usize>, f32, bool)]]) -> ShapedText {
         metrics.height += metrics.line_height;
     }
     ShapedText {
+        font_set: None,
+        source_len: line_maps.iter().map(|m| m.bytes.end).max().unwrap_or(0),
         metrics,
         lines,
         line_maps,

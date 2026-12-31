@@ -4,6 +4,8 @@ use cosmic_text::LayoutRun;
 
 use super::{PositionedLine, ShapedText, TextAlignment, TextLayoutOptions};
 
+pub mod accessibility;
+
 #[cfg(test)]
 mod tests;
 

@@ -10,6 +10,8 @@ description = "High-level native application facade for Yuyib."
 [features]
 ui = ["dep:yuyib-input", "dep:yuyib-ui", "dep:yuyib-ui-render"]
 ui-text = ["ui", "dep:yuyib-ui-text", "dep:yuyib-ui-text-render"]
+windows-clipboard = ["ui-text", "yuyib-platform/windows-clipboard"]
+windows-accessibility = ["ui-text", "yuyib-ui-text/windows-accessibility"]
 webview = ["dep:yuyib-webview"]
 
 [dependencies]
@@ -26,6 +28,10 @@ yuyib-webview = { path = "../yuyib-webview", optional = true }
 [[example]]
 name = "native_text_input"
 required-features = ["ui-text"]
+
+[[example]]
+name = "native_text_access"
+required-features = ["windows-accessibility"]
 
 [lints]
 workspace = true

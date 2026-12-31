@@ -36,8 +36,7 @@ impl TextEditor {
         x: f32,
         y: f32,
     ) -> Option<TextLayout<'a>> {
-        let stops = self.preedit.as_ref().map_or(&self.stops, |p| &p.stops);
-        Some(shaped.layout_at(x, y)?.for_editor(stops))
+        Some(shaped.layout_at(x, y)?.for_editor(self.display_stops()))
     }
 
     /// Starts or extends a selection at a hit in the committed text.

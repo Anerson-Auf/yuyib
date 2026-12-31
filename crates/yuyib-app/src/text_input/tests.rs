@@ -1,19 +1,40 @@
 use super::*;
 use yuyib_platform::winit::{dpi::PhysicalPosition, event::DeviceId};
-use yuyib_ui_text::{FontSource, TextEditLimits, TextLimits};
+use yuyib_ui_text::accessibility::{
+    AccessError, FIELD,
+    accesskit::{Action, ActionData, ActionRequest, TreeId},
+};
+use yuyib_ui_text::{FontSource, TextAffinity, TextEditLimits, TextLimits};
 
-fn bounds() -> Rect {
+mod atlas;
+mod clipboard;
+mod routing;
+
+pub(super) fn action(action: Action, value: Option<&str>) -> ActionRequest {
+    ActionRequest {
+        action,
+        data: value.map(|s| ActionData::Value(s.into())),
+        target_tree: TreeId::ROOT,
+        target_node: FIELD,
+    }
+}
+
+pub(super) fn bounds() -> Rect {
     Rect {
         origin: Point::new(47, 21),
         size: Size::new(220, 76),
     }
 }
 
-fn input(text: &str, limits: TextEditLimits, shape: TextLimits) -> NativeTextInput {
+fn font_source() -> FontSource {
     let path = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap())
         .join("Fonts")
         .join("segoeui.ttf");
-    let config = NativeUiTextConfig::new(FontSource::file(path)).with_text_limits(shape);
+    FontSource::file(path)
+}
+
+pub(super) fn input(text: &str, limits: TextEditLimits, shape: TextLimits) -> NativeTextInput {
+    let config = NativeUiTextConfig::new(font_source()).with_text_limits(shape);
     let mut field =
         NativeTextInput::new(TextEditor::new(text, limits).unwrap(), config, bounds()).unwrap();
     field.set_focused(true);
@@ -41,6 +62,131 @@ fn primary(state: ElementState) -> WindowEvent {
         state,
         button: MouseButton::Left,
     }
+}
+
+#[test]
+fn assistive_edit_reflows_like_keyboard_input_and_never_steals_window_focus() {
+    let mut field = input("е\u{301}🚀漢", Default::default(), Default::default());
+    let before = field.access_snapshot("Имя", bounds()).unwrap();
+    assert_eq!(before.selection_utf16(), Some((5, 5)));
+    let select = before.select_utf16(4, 0, TextAffinity::After).unwrap();
+    field.handle_access_action(&before, &select).unwrap();
+    let selected = field.access_snapshot("Имя", bounds()).unwrap();
+    assert_eq!(selected.selection_utf16(), Some((4, 0)));
+    assert_eq!(selected.selection_rects().len(), 1);
+    let replacement = action(Action::ReplaceSelectedText, Some("字"));
+    field.handle_access_action(&selected, &replacement).unwrap();
+    assert_eq!(field.editor().text(), "字漢");
+    assert!(matches!(
+        field.handle_access_action(&selected, &replacement),
+        Err(AccessError::StaleSnapshot)
+    ));
+    modifiers(&mut field, ModifiersState::CONTROL);
+    press(&mut field, KeyCode::KeyZ, None);
+    assert_eq!(field.editor().text(), "е\u{301}🚀漢");
+    assert_eq!(field.editor().selection().head, 0);
+    assert_eq!(field.editor().selection().anchor, 8);
+    field.handle_window_event(&WindowEvent::Focused(false));
+    let view = field.access_snapshot("Имя", bounds()).unwrap();
+    let focus = action(Action::Focus, None);
+    assert!(matches!(
+        field.handle_access_action(&view, &focus),
+        Err(AccessError::Edit(TextEditError::Unfocused))
+    ));
+    field.handle_window_event(&WindowEvent::Focused(true));
+    field.handle_access_action(&view, &focus).unwrap();
+    assert!(field.editor().is_focused());
+}
+
+#[test]
+fn assistive_edits_preserve_selection_and_history_on_layout_failure() {
+    let mut field = input(
+        "ёж",
+        Default::default(),
+        TextLimits {
+            max_glyphs: 2,
+            ..Default::default()
+        },
+    );
+    let before = field.access_snapshot("Имя", bounds()).unwrap();
+    let set = action(Action::SetValue, Some("слово"));
+    assert!(matches!(
+        field.handle_access_action(&before, &set),
+        Ok(TextInputResponse::LayoutRejected(
+            TextError::TooManyGlyphs { .. }
+        ))
+    ));
+    assert_eq!(field.editor().text(), "ёж");
+    let set = action(Action::SetValue, Some("я"));
+    field.handle_access_action(&before, &set).unwrap();
+    modifiers(&mut field, ModifiersState::CONTROL);
+    press(&mut field, KeyCode::KeyZ, None);
+    assert_eq!(field.editor().text(), "ёж");
+    assert_eq!(field.editor().selection().head, 4);
+}
+
+#[test]
+fn ime_and_accessibility_share_scrolled_clip_and_late_commit_guard() {
+    let mut field = input("", Default::default(), Default::default());
+    field.handle_window_event(&WindowEvent::Ime(Ime::Enabled));
+    let preview = "界\n".repeat(12) + "東京";
+    let end = preview.len();
+    field.handle_window_event(&WindowEvent::Ime(Ime::Preedit(
+        preview,
+        Some((end - 6, end)),
+    )));
+    assert!(field.scroll[1] > 0.0);
+    let area = field.ime_area().unwrap();
+    let clip = Rect {
+        origin: Point::new(area.origin.x - 4, area.origin.y + 2),
+        size: Size::new(5, 6),
+    };
+    let view = field.access_snapshot("Имя", clip).unwrap();
+    assert_eq!(view.composition_utf16(), Some(0..26));
+    assert_eq!(view.selection_utf16(), Some((24, 26)));
+    assert!(
+        view.selection_rects()
+            .iter()
+            .all(|r| r.width() <= 5.0 && r.height() <= 6.0)
+    );
+    let clipped = field.ime_area_with_clip(clip).unwrap();
+    assert_eq!(clipped.size, Size::new(1, 6));
+    assert_eq!(view.caret().unwrap().height(), 6.0);
+    assert!(field.ime_area_with_clip(Rect::default()).is_none());
+    assert!(matches!(
+        field.handle_access_action(&view, &action(Action::SetValue, Some("x"))),
+        Err(AccessError::Composing)
+    ));
+    assert!(matches!(
+        field.handle_access_action(&view, &action(Action::Blur, None)),
+        Ok(TextInputResponse::Blurred)
+    ));
+    field.set_focused(true);
+    field.handle_window_event(&WindowEvent::Ime(Ime::Commit("東京".into())));
+    assert_eq!(field.editor().text(), "");
+}
+
+#[test]
+fn empty_ime_commit_drops_preview_without_deleting_the_selection() {
+    let mut field = input("ёлка", Default::default(), Default::default());
+    modifiers(&mut field, ModifiersState::CONTROL);
+    press(&mut field, KeyCode::KeyA, None);
+    field.handle_window_event(&WindowEvent::Ime(Ime::Enabled));
+    field.handle_window_event(&WindowEvent::Ime(Ime::Preedit("案".into(), None)));
+    field.handle_window_event(&WindowEvent::Ime(Ime::Commit(String::new())));
+    assert_eq!(field.editor().display_text(), "ёлка");
+    assert_eq!(field.editor().selection().range(), 0..8);
+}
+
+#[test]
+fn hidden_cursor_keeps_ime_anchor_when_the_preview_joins_a_suffix() {
+    let mut field = input("💻", Default::default(), Default::default());
+    press(&mut field, KeyCode::Home, None);
+    field.handle_window_event(&WindowEvent::Ime(Ime::Enabled));
+    field.handle_window_event(&WindowEvent::Ime(Ime::Preedit("👩‍".into(), None)));
+    assert_eq!(field.editor().display_text(), "👩‍💻");
+    assert!(field.caret().is_none());
+    assert!(field.ime_area().is_some());
 }
 
 #[test]

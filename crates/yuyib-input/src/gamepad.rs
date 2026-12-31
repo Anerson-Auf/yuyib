@@ -1,14 +1,18 @@
 //! Optional gilrs HID adapter for 2D virtual sticks.
 //!
 //! Enable with crate feature `gamepad`. Host pumps events each frame, then
-//! injects [`Self::left_stick_axis`] into playable loops via
+//! injects [`GilrsGamepadAdapter2d::left_stick_axis`] into playable loops via
 //! `set_external_move_axis`. Y is flipped to match Y-down sprite space.
 
 use std::{error::Error, fmt};
 
-use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
+use gilrs::{
+    Axis, Button, EventType, Filter, GamepadId, Gilrs, GilrsBuilder,
+    ev::filter::{Jitter, axis_dpad_to_button, deadzone},
+};
 
-use crate::VirtualStick2d;
+use crate::{VirtualStick2d, WinitProfileAdapter};
+use winit::event::ElementState;
 
 /// Polls gilrs and exposes a filtered left-stick axis for 2D movement.
 pub struct GilrsGamepadAdapter2d {
@@ -43,7 +47,13 @@ impl GilrsGamepadAdapter2d {
     ///
     /// Returns gilrs init failures.
     pub fn new(stick: VirtualStick2d) -> Result<Self, GilrsGamepadError2d> {
-        let gilrs = Gilrs::new().map_err(|error| GilrsGamepadError2d::Init(error.to_string()))?;
+        // Select the filter chain while pumping. The default gilrs chain
+        // would otherwise rescale stick axes before the profile sees them.
+        let gilrs = GilrsBuilder::new()
+            .with_default_filters(false)
+            .set_update_state(false)
+            .build()
+            .map_err(|error| GilrsGamepadError2d::Init(error.to_string()))?;
         Ok(Self {
             gilrs,
             stick,
@@ -64,7 +74,36 @@ impl GilrsGamepadAdapter2d {
 
     /// Drains gilrs events and updates stick / jump edge state.
     pub fn pump(&mut self) {
-        while let Some(event) = self.gilrs.next_event() {
+        self.pump_events(None);
+    }
+
+    /// Drains once into both this adapter and the active input profile.
+    /// Use instead of [`Self::pump`]. The profile receives raw axes so its
+    /// own configured radial deadzone is applied only once.
+    pub fn pump_into(&mut self, input: &mut WinitProfileAdapter) {
+        self.pump_events(Some(input));
+    }
+
+    fn next_event(&mut self, raw_sticks: bool) -> Option<gilrs::Event> {
+        let event = self
+            .gilrs
+            .next_event()
+            .filter_ev(&axis_dpad_to_button, &mut self.gilrs);
+        if raw_sticks {
+            return event;
+        }
+        // Preserve the original gilrs defaults for standalone pump().
+        event
+            .filter_ev(&Jitter::new(), &mut self.gilrs)
+            .filter_ev(&deadzone, &mut self.gilrs)
+    }
+
+    fn pump_events(&mut self, mut input: Option<&mut WinitProfileAdapter>) {
+        while let Some(event) = self.next_event(input.is_some()) {
+            if event.is_dropped() {
+                continue;
+            }
+            self.gilrs.update(&event);
             if self.active.is_none() {
                 self.active = Some(event.id);
             }
@@ -72,21 +111,34 @@ impl GilrsGamepadAdapter2d {
                 continue;
             }
             match event.event {
-                EventType::AxisChanged(Axis::LeftStickX, value, _) => {
-                    self.raw[0] = value;
+                EventType::AxisChanged(axis, value, _) => {
+                    if let Some(adapter) = input.as_deref_mut() {
+                        adapter.handle_gilrs_axis(axis, value);
+                    }
+                    match axis {
+                        Axis::LeftStickX => self.raw[0] = value,
+                        Axis::LeftStickY => self.raw[1] = -value,
+                        _ => {}
+                    }
                 }
-                EventType::AxisChanged(Axis::LeftStickY, value, _) => {
-                    // gilrs Y-up → sprite Y-down
-                    self.raw[1] = -value;
+                EventType::ButtonPressed(button, _) => {
+                    if let Some(adapter) = input.as_deref_mut() {
+                        adapter.handle_gilrs_button(button, ElementState::Pressed);
+                    }
+                    self.jump_pressed |= button == Button::South;
                 }
-                EventType::ButtonPressed(Button::South, _) => {
-                    self.jump_pressed = true;
+                EventType::ButtonReleased(button, _) => {
+                    if let Some(adapter) = input.as_deref_mut() {
+                        adapter.handle_gilrs_button(button, ElementState::Released);
+                    }
                 }
                 EventType::Disconnected => {
-                    if self.active == Some(event.id) {
-                        self.active = None;
-                        self.raw = [0.0, 0.0];
+                    if let Some(adapter) = input.as_deref_mut() {
+                        adapter.disconnect_gamepad();
                     }
+                    self.active = None;
+                    self.raw = [0.0, 0.0];
+                    self.jump_pressed = false;
                 }
                 _ => {}
             }

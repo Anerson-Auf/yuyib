@@ -9,8 +9,9 @@
 cargo +1.101.0 run --locked -p yuyib-app --features ui-text --example native_text_input -j 2 -- --headless
 ```
 
-С `--headless` пример воспроизводит события и проверяет пиксели четырёх
-кадров без окна. Уберите этот флаг для интерактивного режима.
+С `--headless` пример воспроизводит события и проверяет пиксели пяти
+кадров без окна. В последнем кадре поле подсвечивает графему, выделенную
+через AccessKit. Уберите этот флаг для интерактивного режима.
 
 - Щелчок или Tab даёт полю фокус. Тяните мышь или удерживайте Shift
   со стрелками для выделения. Ctrl со стрелками влево и вправо
@@ -28,6 +29,83 @@ cargo +1.101.0 run --locked -p yuyib-app --features ui-text --example native_tex
 границ по размеру окна и обработчик `TextInputResponse`. Границы, позиция
 мыши и область подсказки IME заданы в физических пикселях клиентской области.
 Для вставки из своего буфера используйте `NativeTextInput::replace_selection`.
+
+## Windows UI Automation
+
+В Windows запустите системную проверку из корня проекта.
+
+```sh
+cargo +1.101.0 run --locked -p yuyib-ui-text --features windows-accessibility --example windows_text_access -j 2
+```
+
+Пример создаёт скрытое окно Winit. Отдельный клиент Windows PowerShell
+читает текст через `TextPattern`, двигает каретку, выделяет две графемы,
+находит эмодзи по экранной точке и выделяет строку на иврите. Затем
+клиент очищает поле и вставляет японский текст через `ValuePattern.SetValue`.
+Для другого шрифта добавьте `--` и путь к файлу.
+
+Для своего цикла Winit включите `ui-text` у `yuyib-app` и
+`windows-accessibility` у `yuyib-ui-text`. Создайте окно с
+`with_visible(false)` и `with_active(false)`. В потоке окна передайте его,
+первый `field.access_snapshot("Note", clip)?` и функцию пробуждения цикла
+в `WindowsTextAdapter::attach`. Функция может вызвать
+`EventLoopProxy::send_event`. Окно доступно через `adapter.window()`.
+Показывайте его после установки адаптера.
+
+Обработчик события от адаптера может выглядеть так.
+
+```rust
+use yuyib_app::{NativeTextInput, TextInputResponse};
+use yuyib_ui::Rect;
+use yuyib_ui_text::accessibility::{AccessError, windows::WindowsTextAdapter};
+
+fn dispatch(
+    field: &mut NativeTextInput,
+    adapter: &mut WindowsTextAdapter,
+    clip: Rect,
+) -> Result<(), Box<dyn std::error::Error>> {
+    while let Some((view, action)) = adapter.next_request() {
+        match field.handle_access_action(&view, &action) {
+            Err(AccessError::StaleSnapshot) => continue,
+            Err(error) => return Err(error.into()),
+            Ok(TextInputResponse::LayoutRejected(error)) => return Err(error.into()),
+            Ok(_) => {
+                field.sync_ime(adapter.window(), clip);
+                adapter.publish(field.access_snapshot("Note", clip)?);
+                adapter.window().request_redraw();
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+Передавайте в `clip` видимую часть клиентской области в физических
+пикселях. После ввода, прокрутки, смены фокуса, размера или DPI обновите
+границы поля, вызовите `sync_ime` и опубликуйте свежий снимок. В
+`TextEditor::access_snapshot` можно передать логические координаты и
+масштаб окна. Для физических координат масштаб равен `1.0`.
+
+`selection_utf16` возвращает неподвижный и активный концы выделения в единицах
+UTF-16. `select_utf16` отклоняет позицию внутри суррогатной пары или
+графемы. `composition_utf16` показывает диапазон предварительного ввода.
+Во время композиции поле доступно для чтения. Потеря фокуса отменяет
+предварительный ввод. Команда для устаревшего снимка возвращает
+`StaleSnapshot`. Лимит очереди равен 16 запросам, число отброшенных
+запросов возвращает `take_dropped`. Графема длиннее 255 байт UTF-8
+не помещается в `character_lengths` AccessKit и даёт `GraphemeTooLong`.
+
+Действия AccessKit включают `Focus`, `Blur`, `SetTextSelection`, `SetValue`
+и `ReplaceSelectedText`. В Windows выделение задаёт `TextPatternRange.Select`,
+а `ValuePattern.SetValue` заменяет значение целиком. Замена только выделенной
+части доступна через API AccessKit.
+
+Адаптер обслуживает одно поле и одно выделение. Фокус окна остаётся
+под управлением приложения. `Application::run_with_text_input` сам
+не устанавливает провайдер UI Automation. Каретка доступна через
+вырожденное выделение `GetSelection`. В этой версии нет `GetCaretRange`,
+`GetVisibleRanges`, `FindText` и отдельных событий `TextEditPattern`
+для композиции IME.
 
 ## Модель редактирования
 

@@ -81,8 +81,15 @@ pub use yuyib_ui_render::{
 
 #[cfg(feature = "ui-text")]
 mod text_input;
+#[cfg(all(windows, feature = "windows-accessibility"))]
+pub use text_input::{NativeTextGroup, TextFieldState, TextGroupError};
 #[cfg(feature = "ui-text")]
 pub use text_input::{NativeTextInput, TextInputResponse};
+#[cfg(all(windows, feature = "windows-accessibility"))]
+#[path = "text_input/windows.rs"]
+mod windows_text;
+#[cfg(all(windows, feature = "windows-accessibility"))]
+pub use windows_text::{UiAccessError, WindowsTextAccess, WindowsTextError};
 
 /// Render scheduling policy for a high-level application.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -853,6 +860,8 @@ impl Error for NativeUiTextError {
 /// chrome via [`Self::with_visual_style`]. [`Self::with_images`] enables
 /// sampled icons in retained paint order. For custom passes use
 /// [`Self::extract_draw_list`] and [`Self::extract_image_draw_list`].
+/// With `windows-accessibility`, `run_with_accessible_ui` exposes retained
+/// buttons, checkboxes and switches to Windows UI Automation.
 /// [`Widget::custom`] can use [`Self::with_behaviors`] for detailed events and
 /// [`Self::with_custom_paint`] for retained, bounded rectangle paint.
 #[cfg(feature = "ui")]
@@ -863,6 +872,8 @@ pub struct ApplicationUi {
     visuals: UiVisualStyle,
     /// Cached layout keyed by presentation size and scroll fingerprint.
     layout: Option<(UiSize, u64, UiLayout)>,
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    tree_revision: u64,
     renderer: Option<UiRenderer>,
     images: Option<UiImages>,
     scale: UiScale,
@@ -877,7 +888,14 @@ pub struct ApplicationUi {
 }
 
 #[cfg(feature = "ui")]
-type UiResponseCallback = Box<dyn FnMut(&UiResponse)>;
+type UiRebuildCallback =
+    Box<dyn FnMut(&[UiResponse], &mut UiInputState, UiSize) -> Result<Option<UiTree>, UiError>>;
+
+#[cfg(feature = "ui")]
+enum UiResponseCallback {
+    Observe(Box<dyn FnMut(&UiResponse)>),
+    Rebuild(UiRebuildCallback),
+}
 
 #[cfg(feature = "ui")]
 struct ApplicationUiInput {
@@ -1375,6 +1393,8 @@ impl ApplicationUi {
             limits: UiRenderLimits::default(),
             visuals: UiVisualStyle::default(),
             layout: None,
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            tree_revision: 0,
             renderer: None,
             images: None,
             scale: UiScale::default(),
@@ -1513,15 +1533,23 @@ impl ApplicationUi {
     /// (used by dialogue overlays that rebuild per node). Keyboard focus is
     /// also cleared.
     pub fn replace_tree(&mut self, tree: UiTree) {
-        self.tree = tree;
-        self.layout = None;
-        #[cfg(feature = "ui-text")]
-        if let Some(text) = &mut self.text {
-            text.invalidate_frame_caches();
-        }
+        self.install_tree(tree);
         self.suspend_input();
         if let Some(input) = &mut self.input {
             input.state.clear();
+        }
+    }
+
+    fn install_tree(&mut self, tree: UiTree) {
+        self.tree = tree;
+        self.layout = None;
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
+        #[cfg(feature = "ui-text")]
+        if let Some(text) = &mut self.text {
+            text.invalidate_frame_caches();
         }
     }
 
@@ -1594,16 +1622,48 @@ impl ApplicationUi {
     /// response reference: it cannot borrow window or GPU internals.
     #[must_use]
     pub fn with_winit_input(
-        mut self,
+        self,
         adapter: WinitUiAdapter,
         on_response: impl FnMut(&UiResponse) + 'static,
+    ) -> Self {
+        self.with_input_callback(adapter, UiResponseCallback::Observe(Box::new(on_response)))
+    }
+
+    /// Routes input through the ordinary response path and lets the model
+    /// replace its retained tree. Use the same handler for Winit and UI
+    /// Automation. Resolve [`yuyib_ui::components::ActionMap`] against the
+    /// current tree. Return `Some` after a change, e.g. [`yuyib_ui::UiAction::Toggled`].
+    ///
+    /// Each nonempty batch comes from one tree. Resolve all events against
+    /// its bindings before replacing them. The callback also receives the
+    /// live input state and logical viewport used by layout. Return a new
+    /// tree after scrolling a virtual list so the next rows are mounted
+    /// before painting. Scrolling preserves momentum and the focused row key.
+    #[must_use]
+    pub fn with_rebuilding_input(
+        self,
+        adapter: WinitUiAdapter,
+        on_batch: impl FnMut(
+            &[UiResponse],
+            &mut UiInputState,
+            UiSize,
+        ) -> Result<Option<UiTree>, UiError>
+        + 'static,
+    ) -> Self {
+        self.with_input_callback(adapter, UiResponseCallback::Rebuild(Box::new(on_batch)))
+    }
+
+    fn with_input_callback(
+        mut self,
+        adapter: WinitUiAdapter,
+        on_response: UiResponseCallback,
     ) -> Self {
         let mut state = UiInputState::default();
         state.set_scroll_inertia(self.scroll_inertia);
         self.input = Some(ApplicationUiInput {
             adapter,
             state,
-            on_response: Box::new(on_response),
+            on_response,
             pending_error: None,
             pixel_remainder: 0.0,
             suppress_inertia: false,
@@ -1799,7 +1859,6 @@ impl ApplicationUi {
             tree,
             layout,
             input,
-            behaviors,
             ..
         } = self;
         let Some(input) = input else {
@@ -1828,15 +1887,55 @@ impl ApplicationUi {
                 responses.push(response);
             }
         }
-        for response in &responses {
-            if let Some(behaviors) = behaviors.as_mut() {
+        self.dispatch_responses(&responses, size)?;
+        self.layout_for(size)?;
+        Ok(self.is_active()
+            && self
+                .input_state()
+                .is_some_and(|state| state.scroll_inertia_target().is_some()))
+    }
+
+    fn dispatch_responses(
+        &mut self,
+        responses: &[UiResponse],
+        size: UiSize,
+    ) -> Result<(), ApplicationUiError> {
+        let Some(input) = &mut self.input else {
+            return Ok(());
+        };
+        for response in responses {
+            if let Some(behaviors) = self.behaviors.as_mut() {
                 behaviors.dispatch(response);
             }
-            (input.on_response)(response);
+            if let UiResponseCallback::Observe(callback) = &mut input.on_response {
+                callback(response);
+            }
         }
-        let more = input.state.scroll_inertia_target().is_some();
-        self.layout_for(size)?;
-        Ok(more && self.is_active())
+        if !responses.is_empty()
+            && let UiResponseCallback::Rebuild(callback) = &mut input.on_response
+            && let Some(tree) =
+                callback(responses, &mut input.state, size).map_err(ApplicationUiError::Layout)?
+        {
+            let mut actions = responses.iter().flat_map(UiResponse::actions);
+            let scrolling = actions.clone().any(|a| matches!(a, UiAction::Scrolled(_)))
+                && !actions.any(|a| {
+                    matches!(
+                        a,
+                        UiAction::Clicked(_) | UiAction::Activated(_) | UiAction::Toggled(_, _)
+                    )
+                });
+            self.install_tree(tree);
+            self.layout_for(size)?;
+            // An offscreen virtual row can return with the same focus key.
+            // Only a model change retires missing controls and stops motion.
+            if !scrolling
+                && let (Some(input), Some((_, _, layout))) = (&mut self.input, &self.layout)
+            {
+                input.state.stop_scroll();
+                input.state.reconcile(layout);
+            }
+        }
+        Ok(())
     }
 
     /// Draws the same overlay used by [`Application`] to a full surface or
@@ -2221,6 +2320,9 @@ pub enum ApplicationUiError {
     /// Native text rasterization or its ordered UI pass failed.
     #[cfg(feature = "ui-text")]
     TextRender(NativeUiTextError),
+    /// The requested Windows UI Automation provider could not run.
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    TextAccess(WindowsTextError),
 }
 
 #[cfg(feature = "ui")]
@@ -2251,6 +2353,8 @@ impl fmt::Display for ApplicationUiError {
             Self::TextRender(source) => {
                 write!(formatter, "application UI text render failed: {source}")
             }
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            Self::TextAccess(source) => source.fmt(formatter),
         }
     }
 }
@@ -2266,6 +2370,8 @@ impl Error for ApplicationUiError {
             Self::Render(source) => Some(source),
             #[cfg(feature = "ui-text")]
             Self::TextRender(source) => Some(source),
+            #[cfg(all(windows, feature = "windows-accessibility"))]
+            Self::TextAccess(source) => Some(source),
             Self::NotInitialized | Self::LayoutCacheUnavailable => None,
         }
     }
@@ -2660,12 +2766,16 @@ fn cursor_control_to_restore_on_focus_gain(
     (matches!(event, WindowEvent::Focused(true)) && requested.is_none()).then_some(desired)
 }
 
-impl ApplicationHandler for ApplicationHost {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+impl ApplicationHost {
+    fn resume_with(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        create: fn(&ActiveEventLoop, &WindowConfig) -> Result<Window, OsError>,
+    ) {
         if self.window.is_some() || self.failure.is_some() {
             return;
         }
-        let window = match Window::create(event_loop, &self.application.window) {
+        let window = match create(event_loop, &self.application.window) {
             Ok(window) => window,
             Err(error) => {
                 self.fail(event_loop, ApplicationError::Window(error));
@@ -2713,6 +2823,12 @@ impl ApplicationHandler for ApplicationHost {
         }
         self.window = Some(window);
         self.renderer = Some(renderer);
+    }
+}
+
+impl ApplicationHandler for ApplicationHost {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.resume_with(event_loop, Window::create);
     }
 
     #[allow(clippy::too_many_lines)] // Event lifecycle branches remain adjacent for ordering review.
