@@ -52,3 +52,50 @@ impl LightCone2d {
         ]
     }
 }
+
+// Inward half-plane normals in the same light-local coordinates as the
+// shader's segment test. Compute them once per visible directional light.
+pub(super) struct ShadowSector {
+    normals: [[f64; 2]; 3],
+}
+
+impl ShadowSector {
+    // Both WGSL dot products, length and division round in f32. Widen the
+    // cosine itself: near 1 a few ulps can cover a much larger angle.
+    const GUARD: f32 = 32.0 * f32::EPSILON;
+
+    pub(super) fn new(packed: [f32; 4]) -> Option<Self> {
+        let [x, y, outer, _] = packed.map(f64::from);
+        let c = outer - f64::from(Self::GUARD);
+        // A sector wider than a half-plane is not convex. Keep the circular
+        // query for it and for any degenerate boundary calculation.
+        let s2 = x * x + y * y - c * c;
+        if c <= 0.0 || s2 <= 0.0 || !s2.is_finite() {
+            return None;
+        }
+        // For axis a and ray p, a·p >= c|p| implies a·p >= 0 and
+        // sqrt(|a|² - c²) (a·p) >= c |perp(a)·p|. Use the actual packed
+        // axis length so a rounded sin/cos pair need not be exactly unit.
+        let s = s2.sqrt();
+        Some(Self {
+            normals: [
+                [x, y],
+                [s * x - c * y, s * y + c * x],
+                [s * x + c * y, s * y - c * x],
+            ],
+        })
+    }
+
+    pub(super) fn intersects(&self, bounds: [f32; 4]) -> bool {
+        let [left, top, right, bottom] = bounds.map(f64::from);
+        // Reject only if one plane excludes the entire box. Different
+        // corners can maximize different planes when a beam crosses a wall.
+        // Bounds are normalized to the radius (about ±1). An absolute guard
+        // keeps rounded SAT contacts and the near-zero length case in WGSL.
+        self.normals.iter().all(|&[nx, ny]| {
+            let x = if nx < 0.0 { left } else { right };
+            let y = if ny < 0.0 { top } else { bottom };
+            nx * x + ny * y >= -f64::from(Self::GUARD)
+        })
+    }
+}

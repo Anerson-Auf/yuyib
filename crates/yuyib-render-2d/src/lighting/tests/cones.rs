@@ -58,7 +58,7 @@ fn cones_validate_original_indices_even_when_the_pass_is_skipped() {
 }
 
 #[test]
-fn cones_keep_culling_indices_and_full_shadow_budgets() {
+fn cones_keep_culling_indices_and_filter_only_the_directional_slot() {
     let view = RenderViewport::new(4, 6, 32, 32).unwrap();
     let camera = Camera2d::default();
     let point = |x| PointLight2d::new([x, 0.0], 12.0, [1.0; 3]);
@@ -79,17 +79,23 @@ fn cones_keep_culling_indices_and_full_shadow_budgets() {
         .prepare_with_cones(camera, view, &cones)
         .unwrap()
         .unwrap();
-    assert_eq!(snapshot.stats(), radial.stats());
-    assert_eq!(snapshot.stats().shadow_pairs, 3);
+    assert_eq!(radial.stats().shadow_pairs, 3);
+    assert_eq!(snapshot.stats().shadow_pairs, 2);
+    assert_eq!(snapshot.stats().visible_lights, 3);
     assert_eq!(snapshot.data.cells, [[7, 0, 0, 0]]);
     let scene = &snapshot.data.scene;
+    // Both radial lights see the wall. The downward cone between them does not.
+    assert_eq!(
+        [0, 1, 2].map(|i| scene.lights[i].end - scene.lights[i].first),
+        [1, 0, 1]
+    );
     assert_eq!(scene.cone_slots, 2);
     assert_eq!(scene.cones[0].map(f32::to_bits), [0; 4]);
     for (actual, expected) in scene.cones[1].into_iter().zip([0.0, 1.0, 0.5, 1.0]) {
         assert!((actual - expected).abs() < 1.0e-6);
     }
     assert_eq!(radial.data.scene.cone_slots, 0);
-    input.budget.max_shadow_pairs = 2;
+    input.budget.max_shadow_pairs = 1;
     assert!(matches!(
         input.prepare_with_cones(camera, view, &cones),
         Err(LightingError2d::BudgetExceeded {
@@ -97,8 +103,8 @@ fn cones_keep_culling_indices_and_full_shadow_budgets() {
             ..
         })
     ));
-    input.budget.max_shadow_pairs = 3;
-    input.budget.max_pixel_tests = radial.stats().pixel_tests - 1;
+    input.budget.max_shadow_pairs = 2;
+    input.budget.max_pixel_tests = snapshot.stats().pixel_tests - 1;
     assert!(matches!(
         input.prepare_with_cones(camera, view, &cones),
         Err(LightingError2d::BudgetExceeded {
@@ -106,6 +112,109 @@ fn cones_keep_culling_indices_and_full_shadow_budgets() {
             ..
         })
     ));
+}
+
+#[test]
+fn cones_reduce_shadow_work_before_budget_checks_and_match_full_ray_tests() {
+    let view = RenderViewport::new(0, 0, 32, 32).unwrap();
+    let camera = Camera2d::default();
+    let lights = [PointLight2d::new([0.0; 2], 16.0, [1.0; 3])];
+    let walls = [
+        // The beam crosses the first wall even though all four corners
+        // are outside it. The third wall touches just the ray y = x.
+        ShadowRect2d::new([7.0, -10.0], [1.0, 20.0]),
+        ShadowRect2d::new([3.0, 1.0], [1.0; 2]),
+        ShadowRect2d::new([3.0, 4.0], [1.0; 2]),
+        ShadowRect2d::new([-8.0, -1.0], [1.0, 2.0]),
+        ShadowRect2d::new([-3.0, 4.0], [1.0; 2]),
+        ShadowRect2d::new([1.0, 8.0], [1.0; 2]),
+        ShadowRect2d::new([2.0, -9.0], [2.0, 1.0]),
+    ];
+    let mut input = Lighting2d::new([0.0; 3], &lights, &walls);
+    let radial = input.prepare(camera, view).unwrap().unwrap();
+    let baseline = radial.stats();
+    assert_eq!((baseline.shadow_pairs, baseline.pixel_tests), (7, 9216));
+    assert_eq!(
+        input
+            .prepare_with_cones(camera, view, &[None])
+            .unwrap()
+            .unwrap()
+            .stats(),
+        baseline
+    );
+    input.budget.max_shadow_pairs = 3;
+    input.budget.max_pixel_tests = 5120;
+    assert!(matches!(
+        input.prepare(camera, view),
+        Err(LightingError2d::BudgetExceeded {
+            resource: "shadow pairs",
+            ..
+        })
+    ));
+    let cone = LightCone2d::new(0.0, FRAC_PI_4, FRAC_PI_4);
+    let snapshot = input
+        .prepare_with_cones(camera, view, &[Some(cone)])
+        .unwrap()
+        .unwrap();
+    let stats = snapshot.stats();
+    assert_eq!((stats.shadow_pairs, stats.pixel_tests), (3, 5120));
+    assert_eq!(stats.visible_lights, baseline.visible_lights);
+    assert_eq!(snapshot.data.cells, radial.data.cells);
+
+    // Recover the submitted walls and independently compare closed segment
+    // intersections in world coordinates at every illuminated pixel centre.
+    let retained: Vec<_> = walls
+        .into_iter()
+        .filter(|wall| {
+            let bounds = lights[0].relative_bounds(wall.origin, wall.far()).unwrap();
+            snapshot.data.walls.contains(&bounds)
+        })
+        .collect();
+    assert_eq!(retained, walls[..3]);
+    for y in -16..16 {
+        for x in 0..16 {
+            let p = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+            if p[1].abs() <= p[0] && p[0].hypot(p[1]) < 16.0 {
+                let blocked = |list: &[ShadowRect2d]| {
+                    list.iter().any(|&wall| crosses_wall([0.0; 2], p, wall))
+                };
+                assert_eq!(blocked(&retained), blocked(&walls), "ray to {p:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cones_keep_parallel_contacts_rounded_edges_and_wide_sectors() {
+    let view = RenderViewport::new(0, 0, 32, 32).unwrap();
+    let lights = [PointLight2d::new([0.0; 2], 16.0, [1.0; 3])];
+    let stats = |direction, angle, wall| {
+        let cone = LightCone2d::new(direction, 0.0, angle);
+        Lighting2d::new([0.0; 3], &lights, &[wall])
+            .prepare_with_cones(Camera2d::default(), view, &[Some(cone)])
+            .unwrap()
+            .unwrap()
+            .stats()
+    };
+    let parallel = ShadowRect2d::new([4.0, 0.0], [8.0, 0.01]);
+    assert_eq!(stats(0.0, 0.0, parallel).shadow_pairs, 1);
+    assert_eq!(stats(FRAC_PI_4, FRAC_PI_4, parallel).shadow_pairs, 1);
+    assert_eq!(stats(FRAC_PI_2, 0.0, parallel).shadow_pairs, 0);
+    // A very small angular offset can round to a cosine of exactly one.
+    let grazing = ShadowRect2d::new([4.0, 0.0001], [1.0, 0.01]);
+    assert_eq!(stats(-0.00001, 0.0, grazing).shadow_pairs, 1);
+    // At this distance length(p) can underflow to zero in the shader.
+    let near = ShadowRect2d::new([-2.0e-22, 0.0], [1.0e-22; 2]);
+    assert_eq!(stats(0.0, 0.0, near).shadow_pairs, 1);
+    let behind = ShadowRect2d::new([-2.0, 4.0], [1.0; 2]);
+    assert_eq!(stats(0.0, FRAC_PI_4, behind).shadow_pairs, 0);
+    assert_eq!(stats(0.0, 2.0 * FRAC_PI_3, behind).shadow_pairs, 1);
+    assert_eq!(stats(0.0, PI, behind).shadow_pairs, 1);
+    let side = ShadowRect2d::new([-1.0, 3.0], [1.0; 2]);
+    assert_eq!(stats(0.0, FRAC_PI_2, side).shadow_pairs, 1);
+    // A closed wall with the emitter on its edge still suppresses the light.
+    let touching = ShadowRect2d::new([-1.0, -0.5], [1.0; 2]);
+    assert_eq!(stats(0.0, FRAC_PI_4, touching).visible_lights, 0);
 }
 
 #[test]
@@ -179,9 +288,10 @@ fn offscreen_light_cones_preserve_falloff_shadows_and_radial_lights() {
                 renderer.draw_with_cones(frame, camera, input, &[None, None]),
                 Err(LightingError2d::InvalidLight(2))
             );
-            renderer
+            let stats = renderer
                 .draw_with_cones(frame, camera, input, &[None, None, Some(hard)])
                 .unwrap();
+            assert_eq!((stats.visible_lights, stats.shadow_pairs), (2, 1));
         })
         .unwrap();
     expect_pixel(&capture, 22, 17, [255, 0, 255, 255]);
