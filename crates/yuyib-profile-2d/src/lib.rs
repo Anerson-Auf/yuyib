@@ -51,7 +51,7 @@ pub use location_stack::{
     LocationFrame2d, LocationPortal2d, LocationPortalAction2d, LocationStack2d,
     LocationStackError2d,
 };
-pub use map_camera::MapCamera2d;
+pub use map_camera::{MapCamera2d, MapEdgeIndicator2d};
 pub use playable_loop::{PlayableLoop2d, PlayableLoopDesc2d, PlayableLoopError2d};
 pub use tile_route::{
     TileRoute2d, TileRouteConfig2d, TileRouteError2d, TileRouteOutcome2d, TileRoutePlan2d,
