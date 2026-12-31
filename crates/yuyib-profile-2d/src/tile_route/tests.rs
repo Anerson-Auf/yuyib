@@ -4,6 +4,7 @@ use yuyib_game_2d::{TileCollision2d, TileFog2d, TileVision2d};
 
 mod preview;
 mod timing;
+mod via;
 
 fn grid(size: [u32; 2]) -> TileNavGrid2d {
     let c = TileCollision2d::new(size, vec![false; (size[0] * size[1]) as usize]).unwrap();
