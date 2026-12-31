@@ -1,6 +1,7 @@
 //! Дальний свет. Explore a charted island and light three beacons.
 //!
-//! Run with `cargo run -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d`.
+//! Run with `cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d`.
+//! Add `-- --help` for launch options and the features available in this build.
 //! Add `-- --check` to complete a deterministic expedition without a window or GPU.
 //! F5/F9 use memory by default. Pass `-- --slot <file>` for a persistent local save.
 //! Use T for lighting presets, the pause slider for quarter hours, or `-- --time 21:00`.
@@ -429,6 +430,10 @@ impl Demo {
 fn main() -> Result<()> {
     use options::Launch;
     let mode = options::parse(std::env::args_os().skip(1))?;
+    if matches!(mode, Launch::Help) {
+        println!("{}", options::help());
+        return Ok(());
+    }
     if matches!(mode, Launch::Check) {
         return check();
     }
