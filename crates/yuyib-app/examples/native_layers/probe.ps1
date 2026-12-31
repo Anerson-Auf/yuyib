@@ -8,20 +8,32 @@ $window = Get-TextWindow
 $scope = [Windows.Automation.TreeScope]::Children
 $listId = 'ui:0000000000000005'
 $layerSelector = [Windows.Automation.PropertyCondition]::new($key, $listId)
+# A filter replaces the visible rows. Reading Current on a previous row
+# after FindAll can return a missing process id even in the same window.
+$cache = [Windows.Automation.CacheRequest]::new()
+$cache.TreeScope = [Windows.Automation.TreeScope]::Element -bor $scope
+$cache.Add([Windows.Automation.AutomationElement]::NameProperty)
+$cache.Add([Windows.Automation.AutomationElement]::ProcessIdProperty)
+$cache.Add([Windows.Automation.AutomationElement]::HasKeyboardFocusProperty)
+
 function Get-Rows {
-    $list = $window.FindFirst($scope, $layerSelector)
+    $cache.Push()
+    try { $list = $window.FindFirst($scope, $layerSelector) }
+    finally { $cache.Pop() }
     if (!$list) { return }
-    if ($list.Current.ProcessId -ne $owner -or $list.Current.Name -cne 'Слои') { throw 'Wrong list' }
-    $rows = $list.FindAll($scope, [Windows.Automation.Condition]::TrueCondition)
-    foreach ($row in $rows) {
-        if ($row.Current.ProcessId -ne $owner -or $row.Current.HasKeyboardFocus) { throw 'Unexpected focus or process' }
-        $row.Current.Name
+    if ($list.Cached.ProcessId -ne $owner -or $list.Cached.Name -cne 'Слои') { throw 'Wrong list' }
+    foreach ($row in $list.CachedChildren) {
+        if ($row.Cached.ProcessId -ne $owner) { throw 'Unexpected row process' }
+        if ($row.Cached.HasKeyboardFocus) { throw 'Row took keyboard focus' }
+        $row.Cached.Name
     }
 }
 function Set-Query([string] $Value) {
     $null = Get-TextWindow
     if ($focusSetting.GetValue($client) -ne 0) { throw 'Client focus policy changed' }
     $null = $set.Invoke($pattern, @($Value))
+    $current = $automation.GetType('UIAutomationClient.IUIAutomationValuePattern').GetProperty('CurrentValue')
+    Wait-TextCondition { $current.GetValue($pattern) -ceq $Value } 'Query did not reach the provider'
 }
 
 Wait-TextCondition { @(Get-Rows).Count -gt 3 } 'Expected visible rows'
