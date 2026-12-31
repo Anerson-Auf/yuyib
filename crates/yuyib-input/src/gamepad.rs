@@ -1,4 +1,4 @@
-//! Optional gilrs HID adapter for 2D virtual sticks.
+//! Optional gilrs HID adapter for 2D sticks and buttons.
 //!
 //! Enable with crate feature `gamepad`. Host pumps events each frame, then
 //! injects [`GilrsGamepadAdapter2d::left_stick_axis`] into playable loops via
@@ -11,16 +11,111 @@ use gilrs::{
     ev::filter::{Jitter, axis_dpad_to_button, deadzone},
 };
 
-use crate::{VirtualStick2d, WinitProfileAdapter};
+use crate::{GamepadButton, VirtualStick2d, WinitProfileAdapter};
 use winit::event::ElementState;
 
-/// Polls gilrs and exposes a filtered left-stick axis for 2D movement.
+#[cfg(test)]
+mod tests;
+
+/// Polls one gamepad. Call either [`Self::pump`] or [`Self::pump_into`] once
+/// per frame before sampling axes, held buttons and pending presses.
 pub struct GilrsGamepadAdapter2d {
     gilrs: Gilrs,
     stick: VirtualStick2d,
     active: Option<GamepadId>,
+    controls: Controls,
+}
+
+impl GamepadButton {
+    pub(crate) fn from_gilrs(button: Button) -> Option<Self> {
+        Some(match button {
+            Button::South => Self::South,
+            Button::East => Self::East,
+            Button::North => Self::North,
+            Button::West => Self::West,
+            Button::C => Self::C,
+            Button::Z => Self::Z,
+            Button::LeftTrigger => Self::LeftTrigger,
+            Button::LeftTrigger2 => Self::LeftTrigger2,
+            Button::RightTrigger => Self::RightTrigger,
+            Button::RightTrigger2 => Self::RightTrigger2,
+            Button::Start => Self::Start,
+            Button::Select => Self::Select,
+            Button::Mode => Self::Mode,
+            Button::LeftThumb => Self::LeftThumb,
+            Button::RightThumb => Self::RightThumb,
+            Button::DPadLeft => Self::DPadLeft,
+            Button::DPadRight => Self::DPadRight,
+            Button::DPadUp => Self::DPadUp,
+            Button::DPadDown => Self::DPadDown,
+            Button::Unknown => return None,
+        })
+    }
+
+    // The 19 contiguous profile variants fit in a word. Hardware button
+    // codes are sparse and never used as bit positions.
+    const fn bit(self) -> u32 {
+        1 << self as u32
+    }
+}
+
+#[derive(Default)]
+struct Controls {
     raw: [f32; 2],
-    jump_pressed: bool,
+    held: u32,
+    pressed: u32,
+}
+
+impl Controls {
+    fn axis(&mut self, axis: Axis, value: f32, input: Option<&mut WinitProfileAdapter>) {
+        if let Some(adapter) = input {
+            adapter.handle_gilrs_axis(axis, value);
+        }
+        match axis {
+            Axis::LeftStickX => self.raw[0] = value,
+            Axis::LeftStickY => self.raw[1] = -value,
+            _ => {}
+        }
+    }
+
+    fn button(
+        &mut self,
+        button: Button,
+        state: ElementState,
+        input: Option<&mut WinitProfileAdapter>,
+    ) {
+        let Some(button) = GamepadButton::from_gilrs(button) else {
+            return;
+        };
+        let bit = button.bit();
+        if state.is_pressed() {
+            self.pressed |= bit & !self.held;
+            self.held |= bit;
+        } else {
+            self.held &= !bit;
+        }
+        if let Some(adapter) = input {
+            adapter.handle_gamepad_button(button, state);
+        }
+    }
+
+    fn button_held(&self, button: GamepadButton) -> bool {
+        self.held & button.bit() != 0
+    }
+
+    fn take_button_pressed(&mut self, button: GamepadButton) -> bool {
+        let bit = button.bit();
+        let pending = self.pressed & bit != 0;
+        self.pressed &= !bit;
+        pending
+    }
+
+    fn reset(&mut self, input: Option<&mut WinitProfileAdapter>) {
+        *self = Self::default();
+        if let Some(adapter) = input {
+            adapter.disconnect_gamepad();
+        }
+    }
 }
 
 /// Failure constructing the gilrs adapter.
@@ -58,8 +153,7 @@ impl GilrsGamepadAdapter2d {
             gilrs,
             stick,
             active: None,
-            raw: [0.0, 0.0],
-            jump_pressed: false,
+            controls: Controls::default(),
         })
     }
 
@@ -72,7 +166,7 @@ impl GilrsGamepadAdapter2d {
         Self::new(VirtualStick2d::default())
     }
 
-    /// Drains gilrs events and updates stick / jump edge state.
+    /// Drains gilrs events and updates axes, held buttons and press edges.
     pub fn pump(&mut self) {
         self.pump_events(None);
     }
@@ -112,33 +206,19 @@ impl GilrsGamepadAdapter2d {
             }
             match event.event {
                 EventType::AxisChanged(axis, value, _) => {
-                    if let Some(adapter) = input.as_deref_mut() {
-                        adapter.handle_gilrs_axis(axis, value);
-                    }
-                    match axis {
-                        Axis::LeftStickX => self.raw[0] = value,
-                        Axis::LeftStickY => self.raw[1] = -value,
-                        _ => {}
-                    }
+                    self.controls.axis(axis, value, input.as_deref_mut());
                 }
                 EventType::ButtonPressed(button, _) => {
-                    if let Some(adapter) = input.as_deref_mut() {
-                        adapter.handle_gilrs_button(button, ElementState::Pressed);
-                    }
-                    self.jump_pressed |= button == Button::South;
+                    self.controls
+                        .button(button, ElementState::Pressed, input.as_deref_mut());
                 }
                 EventType::ButtonReleased(button, _) => {
-                    if let Some(adapter) = input.as_deref_mut() {
-                        adapter.handle_gilrs_button(button, ElementState::Released);
-                    }
+                    self.controls
+                        .button(button, ElementState::Released, input.as_deref_mut());
                 }
                 EventType::Disconnected => {
-                    if let Some(adapter) = input.as_deref_mut() {
-                        adapter.disconnect_gamepad();
-                    }
                     self.active = None;
-                    self.raw = [0.0, 0.0];
-                    self.jump_pressed = false;
+                    self.controls.reset(input.as_deref_mut());
                 }
                 _ => {}
             }
@@ -148,14 +228,34 @@ impl GilrsGamepadAdapter2d {
     /// Filtered left-stick axis in sprite right/down space, typically `[-1, 1]`.
     #[must_use]
     pub fn left_stick_axis(&self) -> [f32; 2] {
-        self.stick.filter(self.raw)
+        self.stick.filter(self.controls.raw)
     }
 
-    /// Consumes a South-button press edge (A / Cross) for jump.
+    /// Whether this button is currently down. Reading it leaves press edges intact.
+    #[must_use]
+    pub fn button_held(&self, button: GamepadButton) -> bool {
+        self.controls.button_held(button)
+    }
+
+    /// Consumes one pending press, even if the button has already been released.
+    /// Multiple presses before a read coalesce. A held button needs a release
+    /// before it can register another press.
+    pub fn take_button_pressed(&mut self, button: GamepadButton) -> bool {
+        self.controls.take_button_pressed(button)
+    }
+
+    /// Consumes the same press as `take_button_pressed(GamepadButton::South)`
+    /// (A / Cross). Reading either one clears it for both.
     pub fn take_jump_pressed(&mut self) -> bool {
-        let pressed = self.jump_pressed;
-        self.jump_pressed = false;
-        pressed
+        self.take_button_pressed(GamepadButton::South)
+    }
+
+    /// Clears local axes, holds and pending presses while keeping the device
+    /// selected. On focus return, drain queued events first, then reset.
+    /// For a separate profile use [`WinitProfileAdapter::disconnect_gamepad`]
+    /// to release its gamepad samples too.
+    pub fn reset_controls(&mut self) {
+        self.controls.reset(None);
     }
 
     /// Returns whether any gamepad is currently tracked.
