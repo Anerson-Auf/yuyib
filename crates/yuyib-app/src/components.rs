@@ -6,8 +6,8 @@ use super::{
     UiResponseCallback, UiSize, UiTree, WinitUiAdapter,
 };
 use yuyib_ui::{
-    UiLimits,
-    components::{ActionMap, Element},
+    UiLimits, WidgetId,
+    components::{ActionMap, Element, Navigation},
 };
 
 #[cfg(test)]
@@ -176,6 +176,62 @@ impl ApplicationUi {
         Some(self.components()?.refresh.clone())
     }
 
+    /// Move focus inside a keyed list on a [typed layer](Self::from_components).
+    /// Pass physical surface dimensions. Earlier input is processed first.
+    /// Only the destination window of rows is mounted, even for Home and End.
+    /// Navigation never activates the row. Request a redraw after a move.
+    ///
+    /// Returns false for a missing or inactive list, an unsupported key, or
+    /// an unreachable row. The previous scroll and focus survive a failed move.
+    ///
+    /// # Errors
+    ///
+    /// Propagates input, component validation and text measurement failures.
+    pub fn navigate_list(
+        &mut self,
+        list: WidgetId,
+        key: Navigation,
+        size: UiSize,
+    ) -> Result<bool, ApplicationUiError> {
+        if self.components().is_none() || !self.is_active() || size.width == 0 || size.height == 0 {
+            return Ok(false);
+        }
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|input| input.adapter.pending_len() != 0 || input.pending_error.is_some())
+        {
+            self.update_input(size, std::time::Duration::ZERO)?;
+        }
+        if !self.is_active() {
+            return Ok(false);
+        }
+        let size = self.scale().logical_size(size)?;
+        self.layout_for(size)?;
+        let Some(input) = &mut self.input else {
+            return Ok(false);
+        };
+        let (_, _, layout) = self
+            .layout
+            .as_ref()
+            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        let Some((id, mut next)) = input
+            .state
+            .list_navigation(&self.tree, layout, list, key)
+            .map_err(ApplicationUiError::Layout)?
+        else {
+            return Ok(false);
+        };
+        if input.state.scroll_layout_fingerprint() == next.scroll_layout_fingerprint() {
+            if !next.focus(layout, id) {
+                return Ok(false);
+            }
+            input.state = next;
+            return Ok(true);
+        }
+        self.compose(size, None, Some((id, next)))
+    }
+
     pub(super) fn components(&self) -> Option<&Components> {
         match &self.input.as_ref()?.on_response {
             UiResponseCallback::Components(layer) => Some(layer),
@@ -199,7 +255,7 @@ impl ApplicationUi {
 
     pub(super) fn refresh_components(&mut self, size: UiSize) -> Result<(), ApplicationUiError> {
         if self.components_dirty() || self.components().is_some_and(|layer| layer.size != size) {
-            self.compose(size, None, false)?;
+            self.compose(size, None, None)?;
         }
         Ok(())
     }
@@ -208,16 +264,20 @@ impl ApplicationUi {
         &mut self,
         size: UiSize,
         response: Option<&UiResponse>,
-        scrolling: bool,
-    ) -> Result<(), ApplicationUiError> {
+        focus: Option<(WidgetId, UiInputState)>,
+    ) -> Result<bool, ApplicationUiError> {
         let Some(input) = &mut self.input else {
-            return Ok(());
+            return Ok(false);
         };
         input.cancel_stale_pointer(false);
         let UiResponseCallback::Components(layer) = &mut input.on_response else {
-            return Ok(());
+            return Ok(false);
         };
-        let mut next = input.state.clone();
+        let scrolling = response.is_some_and(|event| change(event) == Change::Scroll);
+        let (target, mut next) = match focus {
+            Some((id, state)) => (Some(id), state),
+            None => (None, input.state.clone()),
+        };
         if response.is_none() {
             next.clear_pointer();
         } else if !scrolling {
@@ -238,25 +298,32 @@ impl ApplicationUi {
                 )?;
                 Ok((tree, layout))
             });
-        layer.source.finish(candidate.is_ok());
         let (tree, layout) = match candidate {
             Ok(view) => view,
             Err(error) => {
+                layer.source.finish(false);
                 if dirty != Refresh::Clean || response.is_some() {
                     layer.refresh.request();
                 }
                 return Err(error);
             }
         };
+        if let Some(id) = target
+            && !next.focus(&layout, id)
+        {
+            layer.source.finish(false);
+            return Ok(false);
+        }
         if !scrolling {
             next.reconcile(&layout);
         }
+        layer.source.finish(true);
         layer.size = size;
         let scroll = next.scroll_layout_fingerprint();
         input.state = next;
         self.install_tree(tree);
         self.layout = Some((size, scroll, layout));
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn apply_component_response(
@@ -264,9 +331,8 @@ impl ApplicationUi {
         response: &UiResponse,
         size: UiSize,
     ) -> Result<(), ApplicationUiError> {
-        let change = change(response);
-        if change != Change::Overlay {
-            self.compose(size, Some(response), change == Change::Scroll)?;
+        if change(response) != Change::Overlay {
+            self.compose(size, Some(response), None)?;
         }
         Ok(())
     }
@@ -319,6 +385,12 @@ impl ApplicationUi {
                     input.adapter.discard_pointer_input();
                 }
                 return Err(error);
+            }
+            if !self.is_active() {
+                // A command may have closed this panel. Drop buffered input
+                // before it can activate a hidden or later reopened control.
+                self.suspend_input();
+                break;
             }
             if tick {
                 break;

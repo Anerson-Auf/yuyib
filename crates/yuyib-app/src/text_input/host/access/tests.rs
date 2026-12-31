@@ -22,6 +22,52 @@ use crate::{
 };
 
 #[test]
+fn single_editor_and_retained_button_share_tab_without_leaking_keys() {
+    use yuyib_input::{KeyStroke, UiDpiPolicy, WinitUiAdapter};
+    use yuyib_platform::winit::{event::ElementState, keyboard::KeyCode};
+    use yuyib_ui::{
+        UiAction, WidgetId,
+        components::{button, column},
+    };
+    let mut surface = Single {
+        field: Rc::new(RefCell::new(Field {
+            input: input("фильтр", Default::default(), Default::default()),
+            failure: None,
+        })),
+        bounds: |_: Size| bounds(),
+        on_response: |_: &TextEditor, _: TextInputResponse| {},
+    };
+    let id = WidgetId::new(1);
+    let (tree, _) = column(WidgetId::new(0))
+        .child(button(id, "Слой", ()))
+        .build()
+        .unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let actions = seen.clone();
+    let mut ui = ApplicationUi::new(tree).with_winit_input(
+        WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels).unwrap(),
+        move |event| actions.borrow_mut().extend_from_slice(event.actions()),
+    );
+    let clip = super::super::client_clip(PhysicalSize::new(800, 600));
+    let controls = controls::Controls::default();
+    let tab = KeyStroke {
+        key: KeyCode::Tab.into(),
+        state: ElementState::Pressed,
+        repeat: false,
+        text: None,
+        synthetic: false,
+    };
+    assert!(controls.navigate(&mut surface, &mut ui, clip, tab).unwrap());
+    assert_eq!(ui.input_state().unwrap().focused(), Some(id));
+    assert!(!surface.field.borrow().input.editor().is_focused());
+    assert!(controls.navigate(&mut surface, &mut ui, clip, tab).unwrap());
+    assert_eq!(ui.input_state().unwrap().focused(), None);
+    assert!(surface.field.borrow().input.editor().is_focused());
+    assert_eq!(surface.field.borrow().input.editor().text(), "фильтр");
+    assert_eq!(*seen.borrow(), [UiAction::Focused(id)]);
+}
+
+#[test]
 fn initial_editor_focus_cannot_transfer_before_the_window_has_focus() {
     use yuyib_ui_text::clipboard::{ClipboardAction, MemoryClipboard, TextClipboard};
     use yuyib_ui_text::{TextEditLimits, TextLimits};

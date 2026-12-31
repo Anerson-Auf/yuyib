@@ -21,7 +21,33 @@ pub(super) fn clipped_bounds(layout: &UiLayout, id: WidgetId, bounds: Rect) -> O
     }
 }
 
+impl UiLayout {
+    /// Bounds intersected with the root viewport and all scroll clips.
+    /// Hidden overscan and zero-sized controls have no visible bounds.
+    #[must_use]
+    pub fn visible_bounds(&self, id: WidgetId) -> Option<Rect> {
+        clipped_bounds(self, id, self.bounds(id)?)
+    }
+}
+
 impl UiInputState {
+    pub(super) fn reveal_list_ancestors(
+        &mut self,
+        tree: &crate::UiTree,
+        layout: &UiLayout,
+        list: WidgetId,
+        target: Rect,
+    ) -> bool {
+        if clipped_bounds(layout, list, target) == Some(target) {
+            return false;
+        }
+        let mut changed = false;
+        reveal_ancestors(tree.root(), layout, list, target, self, &mut |_| {
+            changed = true
+        });
+        changed
+    }
+
     /// Gives focus to a visible enabled control. Returns false without changing
     /// focus if it is absent, clipped out, disabled or non-interactive.
     pub fn focus(&mut self, layout: &UiLayout, id: WidgetId) -> bool {
@@ -32,6 +58,16 @@ impl UiInputState {
         } else {
             false
         }
+    }
+
+    /// Like [`Self::focus`], returning the same focus notification as Tab.
+    /// For hosts that combine retained controls and native text fields in
+    /// one keyboard traversal. Invalid targets leave the state untouched.
+    pub fn focus_response(&mut self, layout: &UiLayout, id: WidgetId) -> Option<crate::UiResponse> {
+        self.focus(layout, id).then(|| crate::UiResponse {
+            target: Some(id),
+            actions: vec![UiAction::Focused(id)],
+        })
     }
 
     /// Retires stale targets after replacing or filtering a model.

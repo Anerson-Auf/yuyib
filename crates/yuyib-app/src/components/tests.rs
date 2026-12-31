@@ -128,6 +128,65 @@ fn resize_or_external_edit_discards_only_stale_hit_tests() {
 }
 
 #[test]
+fn closing_a_panel_discards_the_remaining_commands_even_if_reopened() {
+    let active = Rc::new(Cell::new(true));
+    let open = active.clone();
+    let calls = Rc::new(Cell::new(0));
+    let observed = calls.clone();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEW, move |command, _, _| {
+        if command.is_some() {
+            observed.set(observed.get() + 1);
+            open.set(false);
+        }
+        Ok(column(ROOT).child(button(id(0), "Close", ())))
+    })
+    .unwrap()
+    .with_active_flag(active.clone());
+    tab(&mut ui);
+    enter(&mut ui);
+    enter(&mut ui);
+    assert!(!ui.update_input(VIEW, Duration::ZERO).unwrap());
+    assert!(!active.get());
+    assert_eq!(calls.get(), 1);
+    active.set(true);
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert_eq!(calls.get(), 1);
+    enter(&mut ui);
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn inertia_remounts_only_while_a_virtual_window_is_moving() {
+    let order = keys(0..100);
+    let builds = Rc::new(Cell::new(0));
+    let count = builds.clone();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEW, move |_, state, size| {
+        count.set(count.get() + 1);
+        list(&order, state, size)
+    })
+    .unwrap()
+    .with_scroll_inertia(yuyib_ui::UiScrollInertia::default());
+    let _ = input(&mut ui)
+        .handle_cursor_position(PhysicalPosition::new(4., 12.))
+        .unwrap();
+    let _ = input(&mut ui).handle_mouse_wheel(MouseScrollDelta::LineDelta(0., -1.));
+    assert!(ui.update_input(VIEW, Duration::MAX).unwrap());
+    assert_eq!(ui.input_state().unwrap().scroll_offset(LIST), 24);
+    let step = Duration::from_millis(90);
+    assert!(ui.update_input(VIEW, step).unwrap());
+    assert_eq!(ui.input_state().unwrap().scroll_offset(LIST), 42);
+    assert!(!ui.update_input(VIEW, step).unwrap());
+    assert_eq!(ui.input_state().unwrap().scroll_offset(LIST), 48);
+    assert_eq!(
+        ui.cached_layout().unwrap().bounds(id(2)).unwrap().origin.y,
+        0
+    );
+    assert!(!ui.update_input(VIEW, step).unwrap());
+    assert_eq!(builds.get(), 4);
+}
+
+#[test]
 fn failed_scroll_mount_restores_last_published_geometry_and_offset() {
     let order = keys(0..100);
     let mut ui = ApplicationUi::from_components(adapter(), VIEW, move |_, state, size| {
@@ -154,6 +213,50 @@ fn failed_scroll_mount_restores_last_published_geometry_and_offset() {
         0
     );
     assert_eq!(ui.input_state().unwrap().scroll_offset(LIST), 24);
+}
+
+#[test]
+fn navigation_remounts_only_the_destination_and_commits_after_measuring() {
+    let order = keys(0..100_000);
+    let renders = Rc::new(Cell::new(0));
+    let count = renders.clone();
+    let can_jump = Rc::new(Cell::new(false));
+    let allow = can_jump.clone();
+    let seen = Rc::new(Cell::new(None));
+    let activated = seen.clone();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEW, move |command, state, size| {
+        if let Some(key) = command {
+            activated.set(Some(key));
+        }
+        count.set(count.get() + 1);
+        if state.scroll_offset(LIST) > 500 && !allow.get() {
+            // A proposed window of rows cannot expose the requested control.
+            return Ok(column(ROOT));
+        }
+        list(&order, state, size)
+    })
+    .unwrap();
+    tab(&mut ui);
+    assert!(ui.navigate_list(LIST, Navigation::Down, VIEW).unwrap());
+    assert_eq!(renders.get(), 1);
+    assert_eq!(ui.input_state().unwrap().focused(), Some(id(1)));
+    assert!(ui.navigate_list(LIST, Navigation::PageDown, VIEW).unwrap());
+    assert_eq!(renders.get(), 2);
+    assert_eq!(ui.input_state().unwrap().focused(), Some(id(5)));
+    assert!(!ui.navigate_list(LIST, Navigation::End, VIEW).unwrap());
+    assert_eq!(ui.input_state().unwrap().focused(), Some(id(5)));
+    assert_eq!(ui.input_state().unwrap().scroll_offset(LIST), 96);
+    can_jump.set(true);
+    assert!(ui.navigate_list(LIST, Navigation::End, VIEW).unwrap());
+    assert_eq!(ui.input_state().unwrap().focused(), Some(id(99_999)));
+    assert_eq!(renders.get(), 4);
+    assert!(ui.tree().widget_count() <= 9);
+    assert_eq!(seen.get(), None);
+    enter(&mut ui);
+    assert!(ui.navigate_list(LIST, Navigation::Home, VIEW).unwrap());
+    assert_eq!(seen.get(), Some(id(99_999)));
+    assert_eq!(ui.input_state().unwrap().focused(), Some(id(0)));
+    assert!(!ui.navigate_list(LIST, Navigation::Escape, VIEW).unwrap());
 }
 
 #[test]

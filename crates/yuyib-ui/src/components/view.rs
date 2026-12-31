@@ -87,28 +87,7 @@ impl<A> ViewLayer<A> {
     /// Excludes off-screen overscan from custom paint and text passes.
     #[must_use]
     pub fn visible_bounds(&self, id: WidgetId) -> Option<crate::Rect> {
-        super::focus::clipped_bounds(&self.layout, id, self.layout.bounds(id)?)
-    }
-
-    fn reveal_list_ancestors(
-        &self,
-        list: WidgetId,
-        target: crate::Rect,
-        input: &mut UiInputState,
-    ) -> bool {
-        if super::focus::clipped_bounds(&self.layout, list, target) == Some(target) {
-            return false;
-        }
-        let mut changed = false;
-        super::focus::reveal_ancestors(
-            self.tree.root(),
-            &self.layout,
-            list,
-            target,
-            input,
-            &mut |_| changed = true,
-        );
-        changed
+        self.layout.visible_bounds(id)
     }
 
     fn restored_row(&self, previous: &Self) -> Option<(WidgetId, crate::Rect)> {
@@ -296,7 +275,7 @@ impl<V: View> ViewState<V> {
         } else if !scrolling {
             if let Some((list, target)) = next.restored_row(&self.base) {
                 let mut input = next.input.clone();
-                if next.reveal_list_ancestors(list, target, &mut input) {
+                if input.reveal_list_ancestors(&next.tree, &next.layout, list, target) {
                     input.clear_pointer();
                     next = ViewLayer::build(model.render(size, &mut input)?, size, input)?;
                 }
@@ -431,15 +410,12 @@ impl<V: View> ViewState<V> {
 
     pub(super) fn commit_list_focus(
         &mut self,
-        list: WidgetId,
         id: WidgetId,
-        target: crate::Rect,
         mut input: UiInputState,
     ) -> Result<bool, UiError> {
         if self.popup.is_some() {
             return Ok(false);
         }
-        self.base.reveal_list_ancestors(list, target, &mut input);
         if input.scroll_offsets == self.base.input.scroll_offsets {
             if !input.focus(&self.base.layout, id) {
                 return Ok(false);

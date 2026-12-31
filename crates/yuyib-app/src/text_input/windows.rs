@@ -39,6 +39,8 @@ impl WindowsTextAccess {
     /// checkboxes and switches alongside the editors on this HWND.
     /// Uses the Winit input adapter's DPI policy and requires nonempty labels.
     /// A live IME composition makes these controls temporarily unavailable.
+    /// In mixed windows Tab visits enabled editors in registration order,
+    /// followed by the visible retained controls. Shift+Tab reverses the order.
     #[must_use]
     pub fn with_ui_controls(mut self) -> Self {
         self.controls = true;
@@ -49,6 +51,9 @@ impl WindowsTextAccess {
     /// with the total number of records and the position of each visible
     /// button, checkbox or switch. Enables [`Self::with_ui_controls`].
     /// Unnamed lists keep their existing flat representation.
+    /// On [typed layers](crate::ApplicationUi::from_components) Tab treats
+    /// this list as one stop. Arrow keys, Page Up/Down, Home and End then
+    /// move inside the list. Enter or Space activates the focused row.
     /// Use a nonempty label within [`Self::MAX_CONTROL_LABEL_BYTES`].
     #[must_use]
     pub fn with_list_label(mut self, list: WidgetId, label: impl Into<String>) -> Self {

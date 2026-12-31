@@ -16,6 +16,8 @@ use super::super::{Request, TextSurface};
 use super::{surface::GroupSurface, *};
 use crate::text_input::tests::input;
 
+mod navigation;
+
 const CLIENT: Rect = Rect {
     origin: Point::new(0, 0),
     size: Size::new(640, 480),

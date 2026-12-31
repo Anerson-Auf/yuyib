@@ -25,7 +25,7 @@ use crate::{
 };
 
 mod controls;
-pub(super) use controls::validate_controls;
+pub(super) use controls::{EditorStops, validate_controls};
 pub(in crate::text_input) mod group;
 #[cfg(test)]
 mod tests;
@@ -243,6 +243,24 @@ impl Request<'_> {
 }
 
 impl<S: TextSurface> TextHost<S> {
+    pub(super) fn route_navigation(
+        &mut self,
+        key: yuyib_input::KeyStroke<'_>,
+    ) -> Result<bool, ApplicationUiError> {
+        let Some(controls) = self
+            .access
+            .as_ref()
+            .filter(|provider| !provider.hidden())
+            .and_then(|provider| provider.controls.as_ref())
+        else {
+            return Ok(false);
+        };
+        let Some(ui) = &mut self.app.application.ui else {
+            return Ok(false);
+        };
+        controls.navigate(&mut self.surface, ui, self.clip, key)
+    }
+
     pub(super) fn refresh_controls(&mut self, events: &ActiveEventLoop) {
         if !events.exiting()
             && let Some(provider) = &self.access

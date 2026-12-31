@@ -277,6 +277,10 @@ trait TextSurface {
     fn action(&mut self, request: access::Request<'_>) -> Result<bool, access::AccessError>;
     #[cfg(all(windows, feature = "windows-accessibility"))]
     fn blur_for_control(&mut self);
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn editor_stops(&self, clip: Rect) -> Option<access::EditorStops>;
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn focus_editor(&mut self, index: usize);
 }
 
 impl<B, F: FnMut(&TextEditor, TextInputResponse)> Single<B, F> {
@@ -361,6 +365,27 @@ impl<B: Fn(Size) -> Rect, F: FnMut(&TextEditor, TextInputResponse)> TextSurface 
             drop(field);
             self.respond(response);
         }
+    }
+
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn editor_stops(&self, clip: Rect) -> Option<access::EditorStops> {
+        use super::accessibility::physical;
+        let field = self.field.borrow();
+        let input = &field.input;
+        input.window_focused.then(|| access::EditorStops {
+            current: input.has_text_focus().then_some(0),
+            next: (!physical(input.content())
+                .intersect(physical(clip))
+                .is_empty())
+            .then_some(0),
+            modifiers: input.modifiers,
+        })
+    }
+
+    #[cfg(all(windows, feature = "windows-accessibility"))]
+    fn focus_editor(&mut self, _index: usize) {
+        let response = self.field.borrow_mut().input.set_focused(true);
+        self.respond(response);
     }
 }
 
@@ -484,6 +509,21 @@ impl<S: TextSurface> ApplicationHandler for TextHost<S> {
                 return;
             }
             _ => {}
+        }
+        #[cfg(all(windows, feature = "windows-accessibility"))]
+        if let Some(key) = KeyStroke::from_window_event(&event) {
+            match self.route_navigation(key) {
+                Ok(true) => {
+                    self.redraw();
+                    self.sync_field(events);
+                    return;
+                }
+                Err(error) => {
+                    self.app.fail(events, ApplicationError::Ui(error));
+                    return;
+                }
+                Ok(false) => {}
+            }
         }
         let (updated, consumed) = self.surface.route(
             &event,

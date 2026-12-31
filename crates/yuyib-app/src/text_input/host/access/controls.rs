@@ -14,6 +14,9 @@ use crate::{
     text_input::accessibility::physical,
 };
 
+mod navigation;
+pub(in crate::text_input::host) use navigation::EditorStops;
+
 #[cfg(test)]
 mod tests;
 

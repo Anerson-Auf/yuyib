@@ -51,7 +51,7 @@ impl NativeTextGroup {
         }
     }
 
-    fn step(&self, reverse: bool) -> Option<usize> {
+    pub(super) fn step(&self, reverse: bool) -> Option<usize> {
         let count = self.entries.len();
         if count == 0 {
             return None;

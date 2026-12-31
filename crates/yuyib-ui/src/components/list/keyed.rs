@@ -1,6 +1,6 @@
 use super::UniformList;
 use crate::components::{Component, Element, Navigation, View, ViewLayer, ViewState};
-use crate::{Rect, UiError, UiInputState, WidgetId};
+use crate::{Rect, UiError, UiInputState, UiLayout, UiTree, WidgetId};
 use std::{collections::HashMap, fmt, sync::Arc};
 
 /// Immutable order of the application's stable row IDs. Build this once per
@@ -335,29 +335,11 @@ impl<A> ViewLayer<A> {
         &self,
         list: WidgetId,
     ) -> impl DoubleEndedIterator<Item = VisibleListRow> + '_ {
-        self.input
-            .keyed_lists
-            .get(&list)
-            .into_iter()
-            .flat_map(move |mounted| {
-                mounted.list.range(&self.input).filter_map(move |index| {
-                    let id = mounted.keys.as_slice()[index];
-                    Some(VisibleListRow {
-                        id,
-                        index,
-                        count: mounted.keys.len(),
-                        bounds: self.visible_bounds(id)?,
-                        focused: self.input.focused == Some(id),
-                    })
-                })
-            })
+        self.input.visible_list_rows(&self.layout, list)
     }
 
     pub(in crate::components) fn focused_list(&self, id: WidgetId) -> Option<WidgetId> {
-        self.input
-            .keyed_lists
-            .iter()
-            .find_map(|(&list, mounted)| mounted.keys.index_of(id).map(|_| list))
+        self.input.list_for_row(id)
     }
 
     // A fixed-height list can stay mounted while its window has no area.
@@ -396,7 +378,11 @@ impl<V: View> ViewState<V> {
         let Some(index) = mounted.keys.index_of(row) else {
             return Ok(false);
         };
-        self.reveal_list_row(mounted.list, row, index, layer.input.clone())
+        let mut input = layer.input.clone();
+        if !input.reveal_list_row(layer.tree(), layer.layout(), mounted.list, index)? {
+            return Ok(false);
+        }
+        self.commit_list_focus(row, input)
     }
 
     /// Direct arrow, page, Home or End keys to a specific keyed list. With no
@@ -413,21 +399,83 @@ impl<V: View> ViewState<V> {
     /// Propagates a failed rebuild without committing the proposed scroll.
     pub fn navigate_list(&mut self, list: WidgetId, key: Navigation) -> Result<bool, UiError> {
         let layer = self.active();
-        let Some(mounted) = layer.input.keyed_lists.get(&list) else {
+        let Some((id, input)) =
+            layer
+                .input
+                .list_navigation(layer.tree(), layer.layout(), list, key)?
+        else {
             return Ok(false);
         };
-        let mut visible = layer.visible_list_rows(list);
+        self.commit_list_focus(id, input)
+    }
+}
+
+impl UiInputState {
+    /// Find a mounted keyed list that owns this globally unique row ID.
+    /// The row may be outside the window.
+    #[must_use]
+    pub fn list_for_row(&self, id: WidgetId) -> Option<WidgetId> {
+        self.keyed_lists
+            .iter()
+            .find_map(|(&list, mounted)| mounted.keys.index_of(id).map(|_| list))
+    }
+
+    /// Reading order and clipped bounds of mounted rows that actually appear
+    /// on screen. Pass the layout measured with this state.
+    pub fn visible_list_rows<'a>(
+        &'a self,
+        layout: &'a UiLayout,
+        list: WidgetId,
+    ) -> impl DoubleEndedIterator<Item = VisibleListRow> + 'a {
+        self.keyed_lists
+            .get(&list)
+            .into_iter()
+            .flat_map(move |mounted| {
+                mounted.list.range(self).filter_map(move |index| {
+                    let id = mounted.keys.as_slice()[index];
+                    Some(VisibleListRow {
+                        id,
+                        index,
+                        count: mounted.keys.len(),
+                        bounds: layout.visible_bounds(id)?,
+                        focused: self.focused == Some(id),
+                    })
+                })
+            })
+    }
+
+    /// Plan an arrow, page, Home or End move without changing the displayed
+    /// state. For custom hosts with a text measurer. For ordinary views use
+    /// [`ViewState::navigate_list`].
+    ///
+    /// If the scroll offsets changed, rebuild with the returned state first.
+    /// Only publish it after [`Self::focus`] accepts the returned key in that
+    /// layout. A missing list, empty viewport or unrelated key returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the supplied layout is missing list geometry.
+    pub fn list_navigation(
+        &self,
+        tree: &UiTree,
+        layout: &UiLayout,
+        list: WidgetId,
+        key: Navigation,
+    ) -> Result<Option<(WidgetId, Self)>, UiError> {
+        let Some(mounted) = self.keyed_lists.get(&list) else {
+            return Ok(None);
+        };
+        let mut visible = self.visible_list_rows(layout, list);
         let Some(first) = visible.next() else {
-            return Ok(false);
+            return Ok(None);
         };
         let end = mounted.keys.len() - 1;
-        let current = layer
-            .input
+        let current = self
             .focused
-            .filter(|&id| layer.visible_bounds(id).is_some())
+            .filter(|&id| layout.visible_bounds(id).is_some())
             .and_then(|id| mounted.keys.index_of(id));
         let geometry = mounted.list;
-        let mut input = layer.input.clone();
+        let mut input = self.clone();
         let index = match key {
             Navigation::Up => current.map_or_else(
                 || visible.next_back().unwrap_or(first).index,
@@ -435,7 +483,7 @@ impl<V: View> ViewState<V> {
             ),
             Navigation::Down => current.map_or(first.index, |i| (i + 1).min(end)),
             Navigation::PageUp | Navigation::PageDown => {
-                let height = layer
+                let height = layout
                     .visible_bounds(list)
                     .ok_or(UiError::UnknownLayoutWidget(list))?
                     .size
@@ -463,36 +511,40 @@ impl<V: View> ViewState<V> {
             }
             Navigation::Home => 0,
             Navigation::End => end,
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         let id = mounted.keys.as_slice()[index];
-        drop(visible);
-        self.reveal_list_row(geometry, id, index, input)
+        if !input.reveal_list_row(tree, layout, geometry, index)? {
+            return Ok(None);
+        }
+        Ok(Some((id, input)))
     }
 
     fn reveal_list_row(
         &mut self,
+        tree: &UiTree,
+        layout: &UiLayout,
         geometry: UniformList,
-        id: WidgetId,
         index: usize,
-        mut input: UiInputState,
     ) -> Result<bool, UiError> {
         let list = geometry.id;
-        if self.size().width == 0 || self.size().height == 0 || !geometry.reveal(&mut input, index)
+        if layout
+            .viewport()
+            .is_none_or(|v| v.size.width == 0 || v.size.height == 0)
+            || !geometry.reveal(self, index)
         {
             return Ok(false);
         }
-        input.clear_pointer();
-        let mut target = self
-            .active()
-            .layout
+        self.clear_pointer();
+        let mut target = layout
             .bounds(list)
             .ok_or(UiError::UnknownLayoutWidget(list))?;
         let top = geometry
             .row_top(index)
-            .saturating_sub(input.scroll_offset(list));
+            .saturating_sub(self.scroll_offset(list));
         target.origin.y = target.origin.y.saturating_add(crate::to_i32(top));
         target.size.height = geometry.row.min(target.size.height.saturating_sub(top));
-        self.commit_list_focus(list, id, target, input)
+        self.reveal_list_ancestors(tree, layout, list, target);
+        Ok(true)
     }
 }

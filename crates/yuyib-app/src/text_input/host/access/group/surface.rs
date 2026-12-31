@@ -18,7 +18,9 @@ impl Application {
     /// `bounds` receives the stable key, physical client size and current DPI
     /// scale at startup and on resize or scale changes. Return physical pixels.
     /// Fields draw in registration order. A click chooses the topmost field.
-    /// Tab and Shift+Tab skip hidden, clipped and disabled entries.
+    /// Tab and Shift+Tab skip hidden, clipped and disabled entries. With
+    /// [`WindowsTextAccess::with_ui_controls`], retained controls follow
+    /// the editors in the same traversal order.
     ///
     /// `on_response` can inspect the group or change its membership, focus
     /// and visibility. Changes are published together after the event. The
@@ -179,6 +181,21 @@ where
     fn blur_for_control(&mut self) {
         let mut replies = Replies::new();
         self.group.borrow_mut().switch(None, &mut replies);
+        self.notify(replies);
+    }
+
+    fn editor_stops(&self, _clip: Rect) -> Option<super::super::EditorStops> {
+        let group = self.group.borrow();
+        group.window_focused.then(|| super::super::EditorStops {
+            current: group.active(),
+            next: group.step(group.modifiers.shift_key()),
+            modifiers: group.modifiers,
+        })
+    }
+
+    fn focus_editor(&mut self, index: usize) {
+        let mut replies = Replies::new();
+        self.group.borrow_mut().switch(Some(index), &mut replies);
         self.notify(replies);
     }
 }
