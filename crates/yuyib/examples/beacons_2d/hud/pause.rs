@@ -9,7 +9,8 @@ pub(super) fn pause(
     let vh = view.height();
     // Leave the island visible while the player previews the lighting.
     root = root.child(panel(50, box_at(0, 0, vw, vh), Color::rgba(4, 13, 26, 74)));
-    if vw < 270 || vh < 159 {
+    let compact = (204..270).contains(&vw) && vh >= 230;
+    if !compact && (vw < 270 || vh < 159) {
         if vw > 110 && vh > 50 {
             root = root.child(
                 label(51, "Пауза", box_at(0, vh / 2 - 20, vw, 40), 29, TEXT)
@@ -26,13 +27,20 @@ pub(super) fn pause(
     let track_offset = toggle_height + 6;
     let base = clock_offset + track_offset + dial::HEIGHT + 10 + slot_height;
     // Keep at least 32 points of the island above and below a fourth hint.
-    let max_lines = if vh >= base + 4 * 24 + 64 { 4 } else { 3 };
+    let max_lines = if compact {
+        0
+    } else if vh >= base + 4 * 24 + 64 {
+        4
+    } else {
+        3
+    };
     let lines = (vh.saturating_sub(base + 8) / 24).min(max_lines);
     let height = base + lines * 24;
-    let width = (vw - 16).min(348);
+    let width = if compact { vw - 12 } else { (vw - 16).min(348) };
     let top = (vh - height) / 2;
     let left = (vw - width) / 2;
-    let inner = width - 32;
+    let inset = if compact { 8 } else { 16 };
+    let inner = width - 2 * inset;
     root = root.child(panel(
         55,
         box_at(left, top, width, height),
@@ -42,6 +50,8 @@ pub(super) fn pause(
         label(51, "Пауза", box_at(left, top + 4, width, 34), 25, TEXT)
             .with_caption(caption(25, CaptionAlign::Center)),
     );
+    // Pausing suspends movement but keeps the destination and the meaning of Y.
+    let has_route = game.status.target.is_some();
     let help = [
         (
             52,
@@ -51,14 +61,30 @@ pub(super) fn pause(
         (
             53,
             "F — к герою     M — весь остров",
-            "X — мост     Y — разведка",
+            match (has_route, lines) {
+                (true, 4) => "X — мост     L3 — к герою",
+                (true, _) => "X — мост     Y — точка",
+                (false, _) => "X — мост     Y — разведка",
+            },
         ),
         (
             54,
             "B — мост     Esc — продолжить",
             "LB/RB — меню     B — назад",
         ),
-        (60, "V — весь путь", "R3 — весь путь"),
+        if has_route {
+            (
+                60,
+                "V — весь путь     Q — точка",
+                "R3 — весь путь     Y — точка",
+            )
+        } else {
+            (
+                60,
+                "E — разведка     C — авто",
+                "L3 — к герою     Select — обзор",
+            )
+        },
     ];
     let size = if width < 304 { 13 } else { 15 };
     for (i, (id, keyboard, pad)) in help.into_iter().take(lines as usize).enumerate() {
@@ -85,58 +111,62 @@ pub(super) fn pause(
         104
     };
     let title_width = inner - button - gap;
-    let title = match (title_width < full_title, game.pad_hints) {
-        (true, false) => "Время  ·  T",
-        (true, true) => "Время  ·  A",
-        (false, false) => "Время суток  ·  T",
-        (false, true) => "Время суток  ·  A",
+    // The narrowest row leaves 64 px beside the 104 px toggle.
+    let title = match (compact, title_width < full_title, game.pad_hints) {
+        (true, _, false) => "Время · T",
+        (true, _, true) => "Время · A",
+        (_, true, false) => "Время  ·  T",
+        (_, true, true) => "Время  ·  A",
+        (_, false, false) => "Время суток  ·  T",
+        (_, false, true) => "Время суток  ·  A",
     };
+    let (title_size, offset) = if compact { (13, 3) } else { (15, 1) };
+    let x = left + inset;
     root = root
-        .child(panel(56, box_at(left + 16, row - 6, inner, 1), BUTTON))
+        .child(panel(56, box_at(x, row - 6, inner, 1), BUTTON))
         .child(label(
             57,
             title,
-            box_at(left + 16, row + 1, title_width, 21),
-            15,
+            box_at(x, row + offset, title_width, 21),
+            title_size,
             TEXT,
         ))
         .child(dial::automatic(
             game,
-            box_at(left + width - 16 - button, row, button, toggle_height),
+            box_at(x + inner - button, row, button, toggle_height),
         ))
         .child(dial::control(
             game,
-            box_at(left + 16, row + track_offset, inner, dial::HEIGHT),
+            box_at(x, row + track_offset, inner, dial::HEIGHT),
         ));
 
     if show_slot {
-        let col = inner / 2;
+        let margin = if compact { 8 } else { 12 };
+        let col = (width - 2 * margin - gap) / 2;
         let row = top + height - slot_height;
+        let slot = |id, text: &str, key, command, offset| {
+            let caption = if game.pad_hints || width < 292 {
+                text.to_owned()
+            } else {
+                format!("{text}  ·  {key}")
+            };
+            let button = action(
+                id,
+                caption,
+                Command::Checkpoint(command),
+                box_at(left + margin + offset, row, col, 32),
+                BUTTON,
+                TEXT,
+            );
+            if compact {
+                button.with_accessible_label(format!("{text} игру. Клавиша {key}."))
+            } else {
+                button
+            }
+        };
         root = root
-            .child(action(
-                SAVE,
-                if game.pad_hints || width < 292 {
-                    "Сохранить"
-                } else {
-                    "Сохранить  ·  F5"
-                },
-                Command::Checkpoint(SlotAction::Save),
-                box_at(left + 12, row, col, 32),
-                BUTTON,
-                TEXT,
-            ))
-            .child(action(
-                LOAD,
-                if game.pad_hints || width < 292 {
-                    "Загрузить"
-                } else {
-                    "Загрузить  ·  F9"
-                },
-                Command::Checkpoint(SlotAction::Load),
-                box_at(left + 20 + col, row, col, 32),
-                BUTTON,
-                TEXT,
-            ));
+            .child(slot(SAVE, "Сохранить", "F5", SlotAction::Save, 0))
+            .child(slot(LOAD, "Загрузить", "F9", SlotAction::Load, col + gap));
     }
     root
 }
