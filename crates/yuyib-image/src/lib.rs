@@ -318,14 +318,14 @@ pub fn rgba8_luminance(r: f32, g: f32, b: f32) -> f32 {
 /// Panics when `pixels.len()` is not a multiple of four.
 pub fn compress_rgba8_luminance(pixels: &mut [u8], contrast: f32) {
     assert!(
-        pixels.len() % 4 == 0,
+        pixels.len().is_multiple_of(4),
         "RGBA8 luminance compress requires a multiple of 4 bytes, got {}",
         pixels.len()
     );
 
     let mut luminance_sum = 0.0_f32;
     let mut opaque_count = 0_usize;
-    for pixel in pixels.chunks_exact(4) {
+    for pixel in pixels.as_chunks::<4>().0 {
         if pixel[3] == 0 {
             continue;
         }
@@ -341,7 +341,7 @@ pub fn compress_rgba8_luminance(pixels: &mut [u8], contrast: f32) {
     let mean = luminance_sum / opaque_count as f32;
     const EPSILON: f32 = 1.0e-6;
 
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         if pixel[3] == 0 {
             continue;
         }
@@ -411,7 +411,7 @@ pub fn reference_metrics_rgba8(
     non_clear_threshold: u8,
 ) -> Rgba8ReferenceMetrics {
     assert!(
-        pixels.len() % 4 == 0,
+        pixels.len().is_multiple_of(4),
         "RGBA8 metrics require a pixel buffer whose length is divisible by four"
     );
 
@@ -419,7 +419,7 @@ pub fn reference_metrics_rgba8(
     let mut total_luminance = 0.0_f32;
     let mut non_clear_brightness_histogram = [0_usize; 4];
 
-    for pixel in pixels.chunks_exact(4) {
+    for pixel in pixels.as_chunks::<4>().0 {
         let max_delta = pixel
             .iter()
             .zip(clear)
