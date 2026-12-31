@@ -19,6 +19,15 @@ pub(super) struct Region {
 }
 
 impl Region {
+    pub(super) fn full(size: Size) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            width: size.width,
+            height: size.height,
+        }
+    }
+
     fn new(bounds: Rect, size: Size) -> Option<Self> {
         let left = u32::try_from(bounds.origin.x).ok()?;
         let top = u32::try_from(bounds.origin.y).ok()?;
@@ -52,6 +61,15 @@ impl Region {
             width: (self.left + self.width).max(other.left + other.width) - left,
             height: (self.top + self.height).max(other.top + other.height) - top,
         }
+    }
+
+    fn merge(self, other: Self) -> (Self, isize) {
+        let union = self.union(other);
+        // Every region fits the validated source (at most isize::MAX bytes).
+        // Subtract one area first: both operands fit, even for overlapping
+        // rectangles where combining the two writes saves bytes.
+        let growth = union.len() - self.len();
+        (union, growth.cast_signed() - other.len().cast_signed())
     }
 }
 
@@ -87,23 +105,39 @@ impl Damage {
     }
 
     fn extend(&mut self, area: Region) {
-        let mut best = (usize::MAX, 0, area);
+        let mut best = (isize::MAX, 0, area);
         for (i, &existing) in self.regions().iter().enumerate() {
-            let union = existing.union(area);
-            let growth = union.len() - existing.len();
-            if growth == 0 {
+            let (union, cost) = existing.merge(area);
+            if union.len() == existing.len() {
                 return;
             }
-            if growth < best.0 {
-                best = (growth, i, union);
+            if cost < best.0 {
+                best = (cost, i, union);
             }
         }
-        if self.count < MAX_REGIONS && best.0 > area.len() + MERGE_BYTES {
+        if self.count < MAX_REGIONS && best.0 > MERGE_BYTES.cast_signed() {
             self.slots[self.count] = area;
             self.count += 1;
-        } else {
-            self.slots[best.1] = best.2;
+            return;
         }
+        if self.count == MAX_REGIONS {
+            // Only a full plan needs the other 28 pairs. Prefer the
+            // incoming merge on ties, then the first pair in slot order.
+            let mut freed = None;
+            for (i, &a) in self.slots.iter().enumerate() {
+                for (j, &b) in self.slots[..i].iter().enumerate() {
+                    let (union, cost) = a.merge(b);
+                    if cost < best.0 {
+                        best = (cost, j, union);
+                        freed = Some(i);
+                    }
+                }
+            }
+            if let Some(i) = freed {
+                self.slots[i] = area;
+            }
+        }
+        self.slots[best.1] = best.2;
     }
 
     fn compact(self) -> Self {
@@ -149,6 +183,12 @@ impl History {
 }
 
 impl Source {
+    pub(super) fn damage_since(&self, revision: u64) -> Damage {
+        self.history
+            .since(revision)
+            .unwrap_or_else(|| Damage::one(Region::full(self.size)))
+    }
+
     fn record(&mut self, damage: Damage) {
         if self.history.revision == u64::MAX {
             self.identity = Arc::new(());
@@ -241,7 +281,8 @@ impl UiImages {
     /// Each renderer coalesces up to 16 revisions into at most eight
     /// rectangles per image publication. The sum of their byte counts
     /// never exceeds a single bounding rectangle. A cold or older renderer
-    /// uploads the full source.
+    /// uploads the full source. An older renderer can refresh its existing
+    /// texture in place even after the history expires.
     /// Editing an image already drawn in the same frame also needs a fresh
     /// full upload, preserving the pixels referenced by the earlier pass.
     ///

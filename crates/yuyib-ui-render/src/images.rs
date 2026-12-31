@@ -15,6 +15,9 @@ use yuyib_ui::{Rect, Size};
 mod updates;
 use updates::{History, Region};
 
+#[cfg(test)]
+mod tests;
+
 /// Limits for decoded, tightly packed RGBA8 images. The resident byte limit
 /// counts texels, not backend allocation padding or in-flight command buffers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -368,9 +371,10 @@ impl TextureCache {
             }
             // Queue writes precede submission. Never rewrite a texture
             // referenced by a draw already encoded in this frame.
+            // Matching residents can take even a full refresh in place.
             let damage = resident
                 .filter(|r| r.used_frame != serial)
-                .and_then(|r| source.history.since(r.revision));
+                .map(|r| source.damage_since(r.revision));
             bytes += damage
                 .as_ref()
                 .map_or(source.pixels.len(), updates::Damage::bytes);
@@ -507,17 +511,7 @@ impl ImagePipeline {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        write_region(
-            frame,
-            &texture,
-            source,
-            Region {
-                left: 0,
-                top: 0,
-                width,
-                height,
-            },
-        );
+        write_region(frame, &texture, source, Region::full(source.size));
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = if source.options.linear_filter {
             &self.linear

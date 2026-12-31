@@ -12,6 +12,60 @@ fn single(x: u32, y: u32) -> Region {
 }
 
 #[test]
+fn ninth_edit_merges_nearby_old_regions_instead_of_the_far_corner() {
+    let images = UiImages::default();
+    images
+        .insert_rgba8(ICON, Size::new(1024, 1024), &vec![0; 4 * 1024 * 1024])
+        .unwrap();
+    let edit = |x, y| {
+        let pixel = (Point::new(x, y), [255; 4]);
+        assert_eq!(images.patch_pixels_rgba8(ICON, &[pixel]), Ok(1));
+    };
+    for y in [0, 260] {
+        for x in [0, 260, 520, 780] {
+            edit(x, y);
+        }
+    }
+    edit(1023, 1023);
+
+    let catalog = images.sources.borrow();
+    let history = &catalog.entries[&ICON].history;
+    let plan = history.since(0).unwrap();
+    // The first of several tied pairs spans 261 pixels. Seven singles
+    // remain, so the lagging view spends 1,072 bytes instead of 745,692.
+    assert_eq!(plan.regions().len(), 8);
+    assert_eq!(plan.bytes(), 1072);
+    let first = plan.regions()[0];
+    assert_eq!(
+        (first.left, first.top, first.width, first.height),
+        (0, 0, 261, 1)
+    );
+    let corner = plan.regions()[1];
+    assert_eq!((corner.left, corner.top, corner.len()), (1023, 1023, 4));
+    assert_eq!(history.since(8).unwrap().bytes(), 4);
+}
+
+#[test]
+fn seventeen_edits_refresh_the_full_image_only_for_the_lagging_view() {
+    let images = UiImages::default();
+    let size = Size::new(3, 2);
+    images.insert_rgba8(ICON, size, &[0; 24]).unwrap();
+    for value in 1..=17 {
+        let edit = (Point::new(2, 1), [value; 4]);
+        assert_eq!(images.patch_pixels_rgba8(ICON, &[edit]), Ok(1));
+    }
+    let catalog = images.sources.borrow();
+    let source = &catalog.entries[&ICON];
+    let full = source.damage_since(0);
+    assert_eq!(full.regions().len(), 1);
+    assert_eq!(full.regions()[0].offset(size), 0);
+    assert_eq!(full.bytes(), 24);
+    let partial = source.damage_since(1);
+    assert_eq!(partial.bytes(), 4);
+    assert_eq!(partial.regions()[0].offset(size), 20);
+}
+
+#[test]
 fn arbitrary_clusters_are_bounded_cover_every_point_and_never_cost_more_than_the_union() {
     // Includes sparse corners, one-pixel strips, dense areas, duplicates,
     // a large cloud and far more disconnected points than the queue cap.
