@@ -112,9 +112,13 @@ pub struct TileRouteUpdate2d {
     pub entered: Vec<[u32; 2]>,
     /// An invalidated segment required one new search. Failure stops travel.
     pub replan: Option<TileRoutePlan2d>,
-    /// The destination was reached in this call.
+    /// The destination was reached in this call. A zero-step replan can
+    /// return to the goal without adding a cell to [`Self::entered`].
     pub arrived: bool,
-    /// Frame time discarded by the catch-up limit or a stop trigger.
+    /// For an active route, the part of this frame's delta unused by motion.
+    /// Includes time above the catch-up limit and any remaining time after
+    /// arrival, a stop trigger or a failed replan. Partial steps consume time.
+    /// If the route was already idle, the entire update is empty and this is zero.
     pub dropped: Duration,
 }
 
@@ -370,6 +374,8 @@ impl TileRoute2d {
     /// The triggering cell is the last in [`TileRouteUpdate2d::entered`].
     /// `arrived` reports whether it was the requested destination. The
     /// unused frame tail is included in [`TileRouteUpdate2d::dropped`].
+    /// A replan that finds the goal at the last reached centre reports
+    /// arrival without calling `stop_at` again for that cell.
     ///
     /// # Errors
     ///
@@ -401,13 +407,15 @@ impl TileRoute2d {
                 if frame.replan.is_some() {
                     break;
                 }
-                frame.replan = Some(self.move_to_where(nav, goal, &allowed)?);
+                let plan = self.move_to_where(nav, goal, &allowed)?;
+                frame.arrived = plan.outcome == TileRouteOutcome2d::Ready(0);
+                frame.replan = Some(plan);
                 continue;
             }
             let left = self.config.step - self.elapsed;
             if time < left {
                 self.elapsed += time;
-                break;
+                return Ok(frame);
             }
             time -= left;
             self.elapsed = Duration::ZERO;
@@ -417,10 +425,11 @@ impl TileRoute2d {
             frame.arrived = self.remaining.is_empty();
             if stop_at(next) {
                 self.cancel();
-                frame.dropped += time;
                 break;
             }
         }
+        // Travel ended. Only the unused part of the capped delta remains.
+        frame.dropped += time;
         Ok(frame)
     }
 }
