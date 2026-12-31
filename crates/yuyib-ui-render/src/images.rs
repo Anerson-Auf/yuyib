@@ -10,7 +10,10 @@ use std::{
 };
 
 use super::{RenderFrame, UiImageId, UiRenderError, wgpu};
-use yuyib_ui::Size;
+use yuyib_ui::{Rect, Size};
+
+mod updates;
+use updates::{History, Region};
 
 /// Limits for decoded, tightly packed RGBA8 images. The resident byte limit
 /// counts texels, not backend allocation padding or in-flight command buffers.
@@ -55,6 +58,15 @@ pub struct UiImageOptions {
 pub enum UiImageError {
     /// An image visible in the current pass has no CPU source.
     Missing(UiImageId),
+    /// An empty rectangle or a patch crossing a source edge.
+    InvalidRegion {
+        /// Rejected image.
+        id: UiImageId,
+        /// Destination in image pixels.
+        bounds: Rect,
+        /// Size of the registered image.
+        size: Size,
+    },
     /// An empty, oversized or unrepresentable RGBA8 image.
     InvalidSize {
         /// Rejected image.
@@ -98,6 +110,11 @@ impl fmt::Display for UiImageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing(id) => write!(f, "missing visible UI image {id}"),
+            Self::InvalidRegion { id, bounds, size } => write!(
+                f,
+                "invalid patch {bounds:?} for {id} ({}x{})",
+                size.width, size.height
+            ),
             Self::InvalidSize { id, size, limit } => write!(
                 f,
                 "invalid dimensions {}x{} for {id}, maximum {limit}",
@@ -125,10 +142,13 @@ impl fmt::Display for UiImageError {
 
 impl Error for UiImageError {}
 
+#[derive(Clone)]
 struct Source {
     size: Size,
     pixels: Box<[u8]>,
     options: UiImageOptions,
+    identity: Arc<()>,
+    history: History,
 }
 
 #[derive(Default)]
@@ -250,6 +270,8 @@ impl UiImages {
                 size,
                 pixels: pixels.into(),
                 options,
+                identity: Arc::new(()),
+                history: History::default(),
             }),
         );
         sources.bytes = bytes;
@@ -273,13 +295,16 @@ impl UiImages {
 }
 
 struct Resident {
-    source: Weak<Source>,
+    source: Weak<()>,
+    revision: u64,
+    used_frame: u64,
+    texture: wgpu::Texture,
     binding: wgpu::BindGroup,
 }
 
 impl Resident {
-    fn matches(&self, source: &Arc<Source>) -> bool {
-        self.source.ptr_eq(&Arc::downgrade(source))
+    fn matches(&self, source: &Source) -> bool {
+        self.source.ptr_eq(&Arc::downgrade(&source.identity))
     }
 }
 
@@ -329,25 +354,31 @@ impl TextureCache {
         let limit = frame.device().limits().max_texture_dimension_2d;
         let mut pending = Vec::new();
         let mut bytes = 0usize;
+        let serial = frame.frame_serial();
         for &id in visible {
-            if self.residents.contains_key(&id) {
+            let source = catalog.entries.get(&id).ok_or(UiImageError::Missing(id))?;
+            let resident = self.residents.get(&id);
+            if resident.is_some_and(|r| r.revision == source.history.revision) {
                 continue;
             }
-            let source = catalog.entries.get(&id).ok_or(UiImageError::Missing(id))?;
             let size = source.size;
             if size.width.max(size.height) > limit {
                 return Err(UiImageError::InvalidSize { id, size, limit }.into());
             }
-            bytes += source.pixels.len();
-            pending.push((id, Arc::clone(source)));
+            // Queue writes precede submission. Never rewrite a texture
+            // referenced by a draw already encoded in this frame.
+            let region = resident
+                .filter(|r| r.used_frame != serial)
+                .and_then(|r| source.history.since(r.revision));
+            bytes += region.map_or(source.pixels.len(), Region::len);
+            pending.push((id, Arc::clone(source), region));
         }
         drop(catalog);
-        if pending.is_empty() {
-            return Ok((0, 0));
-        }
         let uploads = self.uploads.saturating_add(pending.len());
         let total = self.bytes.saturating_add(bytes);
-        if uploads > limits.max_uploads_per_frame || total > limits.max_upload_bytes_per_frame {
+        if !pending.is_empty()
+            && (uploads > limits.max_uploads_per_frame || total > limits.max_upload_bytes_per_frame)
+        {
             return Err(UiImageError::UploadLimit {
                 uploads,
                 bytes: total,
@@ -355,17 +386,37 @@ impl TextureCache {
             }
             .into());
         }
+        for id in visible {
+            if let Some(resident) = self.residents.get_mut(id) {
+                resident.used_frame = serial;
+            }
+        }
+        if pending.is_empty() {
+            return Ok((0, 0));
+        }
         // Validate the entire visible set before the first queue write.
         let pipeline = self
             .pipeline
             .get_or_insert_with(|| ImagePipeline::new(frame));
         let count = pending.len();
-        for (id, source) in pending {
-            let binding = pipeline.upload(frame, &source);
+        for (id, source, region) in pending {
+            if let Some(region) = region {
+                let resident = self
+                    .residents
+                    .get_mut(&id)
+                    .expect("planned resident upload");
+                write_region(frame, &resident.texture, &source, region);
+                resident.revision = source.history.revision;
+                continue;
+            }
+            let (texture, binding) = pipeline.upload(frame, &source);
             self.residents.insert(
                 id,
                 Resident {
-                    source: Arc::downgrade(&source),
+                    source: Arc::downgrade(&source.identity),
+                    revision: source.history.revision,
+                    used_frame: serial,
+                    texture,
                     binding,
                 },
             );
@@ -430,7 +481,7 @@ impl ImagePipeline {
         }
     }
 
-    fn upload(&self, frame: &RenderFrame<'_>, source: &Source) -> wgpu::BindGroup {
+    fn upload(&self, frame: &RenderFrame<'_>, source: &Source) -> (wgpu::Texture, wgpu::BindGroup) {
         let Size { width, height } = source.size;
         let size = wgpu::Extent3d {
             width,
@@ -451,15 +502,16 @@ impl ImagePipeline {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        frame.queue().write_texture(
-            texture.as_image_copy(),
-            &source.pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
+        write_region(
+            frame,
+            &texture,
+            source,
+            Region {
+                left: 0,
+                top: 0,
+                width,
+                height,
             },
-            size,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = if source.options.linear_filter {
@@ -467,7 +519,7 @@ impl ImagePipeline {
         } else {
             &self.nearest
         };
-        frame
+        let binding = frame
             .device()
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("UI image binding"),
@@ -482,8 +534,29 @@ impl ImagePipeline {
                         resource: wgpu::BindingResource::Sampler(sampler),
                     },
                 ],
-            })
+            });
+        (texture, binding)
     }
+}
+
+fn write_region(frame: &RenderFrame<'_>, texture: &wgpu::Texture, source: &Source, region: Region) {
+    let mut dst = texture.as_image_copy();
+    dst.origin.x = region.left;
+    dst.origin.y = region.top;
+    frame.queue().write_texture(
+        dst,
+        &source.pixels[region.offset(source.size)..],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(source.size.width * 4),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width: region.width,
+            height: region.height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 const IMAGE_WGSL: &str = r"

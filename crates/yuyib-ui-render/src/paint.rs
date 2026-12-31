@@ -115,6 +115,24 @@ pub(super) struct Slots {
 }
 
 impl Slots {
+    pub(super) fn image_count(&self) -> usize {
+        self.images.quads.len()
+    }
+
+    pub(super) fn image(
+        &mut self,
+        quad: UiImageQuad,
+        after: usize,
+        limits: UiRenderLimits,
+    ) -> Result<(), UiRenderError> {
+        let index = self.image_count();
+        push_image_quad(quad, limits, &mut self.images)?;
+        if self.image_count() != index {
+            self.positions.push((after, Slot::Image(index)));
+        }
+        Ok(())
+    }
+
     pub(super) fn record(
         &mut self,
         widget: &Widget,
@@ -124,20 +142,16 @@ impl Slots {
         limits: UiRenderLimits,
     ) -> Result<(), UiRenderError> {
         if let Some(image) = widget.image_id() {
-            let index = self.images.quads.len();
-            push_image_quad(
+            self.image(
                 UiImageQuad {
                     widget: widget.id(),
                     image,
                     bounds,
                     clip,
                 },
+                after,
                 limits,
-                &mut self.images,
             )?;
-            if self.images.quads.len() != index {
-                self.positions.push((after, Slot::Image(index)));
-            }
         } else if widget.text().is_some() && clip.is_none_or(|c| c.intersection(bounds).is_some()) {
             self.positions.push((after, Slot::Text(widget.id())));
         }
@@ -145,7 +159,7 @@ impl Slots {
     }
 }
 
-/// Retained paint order for backgrounds, images, text slots, custom rectangles,
+/// Retained paint order for backgrounds, images, text slots, custom paint,
 /// scroll thumbs and the final focus outline.
 #[derive(Default)]
 pub struct UiPaintList {

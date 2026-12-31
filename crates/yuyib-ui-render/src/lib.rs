@@ -346,7 +346,12 @@ impl<'a> UiCustomPaintContext<'a> {
     }
 }
 
-/// Bounded rectangle canvas exposed to one custom paint callback.
+enum CanvasItem {
+    Rectangle(UiRectangle),
+    Image(UiImageQuad),
+}
+
+/// Bounded rectangle and image canvas exposed to one custom paint callback.
 ///
 /// Every rectangle automatically inherits the custom element's current clip
 /// and is later subject to the same CPU clipping and WGPU scissor limits as
@@ -356,9 +361,10 @@ pub struct UiPaintCanvas {
     widget: WidgetId,
     default_bounds: yuyib_ui::Rect,
     clip: Option<UiClipRect>,
-    capacity: usize,
-    rectangles: Vec<UiRectangle>,
-    overflowed: bool,
+    remaining: UiRenderLimits,
+    items: Vec<CanvasItem>,
+    overflow: Option<UiRenderError>,
+    limits: UiRenderLimits,
 }
 
 impl UiPaintCanvas {
@@ -366,15 +372,17 @@ impl UiPaintCanvas {
         widget: WidgetId,
         default_bounds: yuyib_ui::Rect,
         clip: Option<UiClipRect>,
-        capacity: usize,
+        remaining: UiRenderLimits,
+        limits: UiRenderLimits,
     ) -> Self {
         Self {
             widget,
             default_bounds,
             clip,
-            capacity,
-            rectangles: Vec::new(),
-            overflowed: false,
+            remaining,
+            items: Vec::new(),
+            overflow: None,
+            limits,
         }
     }
 
@@ -385,16 +393,57 @@ impl UiPaintCanvas {
 
     /// Appends one logical-pixel filled rectangle in this element's paint layer.
     pub fn rectangle(&mut self, bounds: yuyib_ui::Rect, color: Color) {
-        if self.rectangles.len() >= self.capacity {
-            self.overflowed = true;
+        if self.remaining.max_rectangles == 0 {
+            let limit = self.limits.max_rectangles;
+            self.overflow
+                .get_or_insert(UiRenderError::TooManyRectangles {
+                    actual: limit.saturating_add(1),
+                    limit,
+                });
             return;
         }
-        self.rectangles.push(UiRectangle {
+        self.remaining.max_rectangles -= 1;
+        self.items.push(CanvasItem::Rectangle(UiRectangle {
             widget: self.widget,
             bounds,
             color,
             clip: self.clip,
-        });
+        }));
+    }
+
+    /// Paints the entire registered image into a logical destination. The
+    /// widget, scroll and pass clips crop the result without stretching it.
+    /// The image stays between the preceding and following fills. Use
+    /// [`UiPaintList::extract`] for combined output. Rectangle-only extraction
+    /// omits images, and tree-only image extraction does not execute painters.
+    pub fn image(&mut self, bounds: yuyib_ui::Rect, image: UiImageId) {
+        let clip = match self.clip {
+            Some(clip) => {
+                let Some(area) = clip.intersection(self.default_bounds) else {
+                    return;
+                };
+                UiClipRect::new(area)
+            }
+            None => UiClipRect::new(self.default_bounds),
+        };
+        if clip.intersection(bounds).is_none() {
+            return;
+        }
+        if self.remaining.max_images == 0 {
+            let limit = self.limits.max_images;
+            self.overflow.get_or_insert(UiRenderError::TooManyImages {
+                actual: limit.saturating_add(1),
+                limit,
+            });
+            return;
+        }
+        self.remaining.max_images -= 1;
+        self.items.push(CanvasItem::Image(UiImageQuad {
+            widget: self.widget,
+            image,
+            bounds,
+            clip: Some(clip),
+        }));
     }
 
     /// Appends an inside-aligned rectangular frame.
@@ -456,16 +505,6 @@ impl UiPaintCanvas {
             );
         }
     }
-
-    fn finish(self, limits: UiRenderLimits) -> Result<Vec<UiRectangle>, UiRenderError> {
-        if self.overflowed {
-            return Err(UiRenderError::TooManyRectangles {
-                actual: limits.max_rectangles.saturating_add(1),
-                limit: limits.max_rectangles,
-            });
-        }
-        Ok(self.rectangles)
-    }
 }
 
 /// Paint implementation for one application-defined retained widget.
@@ -518,9 +557,9 @@ impl UiCustomPaintRegistry {
     fn paint_widget(
         &mut self,
         context: UiCustomPaintContext<'_>,
-        capacity: usize,
+        remaining: UiRenderLimits,
         limits: UiRenderLimits,
-    ) -> Result<Vec<UiRectangle>, UiRenderError> {
+    ) -> Result<Vec<CanvasItem>, UiRenderError> {
         if !context.widget().is_custom() {
             return Ok(Vec::new());
         }
@@ -531,10 +570,11 @@ impl UiCustomPaintRegistry {
             context.widget().id(),
             context.bounds(),
             context.clip(),
-            capacity,
+            remaining,
+            limits,
         );
         painter.paint(context, &mut canvas);
-        canvas.finish(limits)
+        canvas.overflow.map_or(Ok(canvas.items), Err)
     }
 }
 
@@ -1275,11 +1315,19 @@ fn extract_widget(
         )?;
     }
     if let Some(custom_paint) = context.custom_paint.as_deref_mut() {
-        let capacity = context
-            .limits
-            .max_rectangles
-            .saturating_sub(context.rectangles.len());
-        let rectangles = custom_paint.paint_widget(
+        let remaining = UiRenderLimits {
+            max_rectangles: context
+                .limits
+                .max_rectangles
+                .saturating_sub(context.rectangles.len()),
+            max_images: context.limits.max_images.saturating_sub(
+                context
+                    .slots
+                    .as_deref()
+                    .map_or(0, paint::Slots::image_count),
+            ),
+        };
+        let items = custom_paint.paint_widget(
             UiCustomPaintContext {
                 widget,
                 bounds,
@@ -1287,11 +1335,20 @@ fn extract_widget(
                 tokens: context.tokens,
                 input: context.input,
             },
-            capacity,
+            remaining,
             context.limits,
         )?;
-        for rectangle in rectangles {
-            push_rectangle(rectangle, context.limits, context.rectangles)?;
+        for item in items {
+            match item {
+                CanvasItem::Rectangle(rect) => {
+                    push_rectangle(rect, context.limits, context.rectangles)?
+                }
+                CanvasItem::Image(quad) => {
+                    if let Some(slots) = context.slots.as_deref_mut() {
+                        slots.image(quad, context.rectangles.len(), context.limits)?;
+                    }
+                }
+            }
         }
     }
     for child in widget.children() {

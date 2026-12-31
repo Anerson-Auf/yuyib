@@ -1,4 +1,6 @@
 use super::*;
+mod canvas;
+mod updates;
 use yuyib_render::{CapturedFrameRgba8, ClearColor, OffscreenRenderer, RenderViewport};
 use yuyib_ui::{
     ColorToken, Dimension, LayoutConstraints, LayoutKind, Point, Rect, Size, UiBuilder, UiTree,
