@@ -6,6 +6,9 @@
 
 ## Быстрый старт в Windows
 
+Чтобы [открыть пример карты в 2D](../../docs/site/src/guides/scene-views.md#просмотр-карты-без-кода),
+достаточно `scene_views`. Для редактирования соберите Yuyib Maps.
+
 Из корня Yuyib с Rust 1.101.0, MSVC и Windows SDK выполните следующие команды.
 
 ```powershell
@@ -17,7 +20,18 @@ cargo build --workspace --locked
 
 Для правки панелей и анимаций нажмите Ctrl+Shift+D или запустите `yuyib-map-studio.exe --design`. В комплекте есть [панель](examples/panel.yui) и [анимация](examples/rotor.ysprite) с [листом кадров](examples/rotor.png). Команда `cargo run --locked -p yuyib-map-studio --example load_design` проверяет их в движке без окна.
 
-Для [просмотра текущей карты по F5](studio/README.md#посмотреть-карту-в-2d-и-3d) соберите `cargo build --locked --release -p yuyib --example scene_views` в корне репозитория и положите `target/release/examples/scene_views.exe` рядом с исполняемым файлом редактора. Без этого файла редактирование и проверка карт по-прежнему доступны.
+Для [просмотра по F5](studio/README.md#посмотреть-карту-в-2d-и-3d) и открытия
+ZIP с этажами соберите `scene_views`. После сборки редактора откройте
+второй терминал в корне Yuyib. Команды рассчитаны на стандартные каталоги Cargo.
+
+```powershell
+cargo build --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views
+Copy-Item -LiteralPath target/debug/examples/scene_views.exe -Destination tools/maps/target/debug/
+```
+
+Для ZIP с этажами нужен `world-bundle`. Он не входит в `desktop-full`.
+Редактор ищет `scene_views.exe` рядом с собой. Без просмотрщика можно
+править и проверять карты.
 
 В редакторе используйте «Сохранить как» и новую папку. Для проверки обмена без окна выполните следующие команды из `tools/maps` с новыми именами файлов.
 
@@ -30,6 +44,10 @@ cargo build --workspace --locked
 
 Команда `demo` создаёт TMX и соседний `post07.png`. Уже существующий идентичный атлас используется повторно. При конфликте выберите пустую папку. Для чистого плана используйте `new`.
 
+`mapcheck pack` собирает архив исходников. Для просмотра распакуйте
+`review.zip` и откройте `map.tmx` с соседним PNG. Напрямую в `scene_views`
+открывается [ZIP с этажами](#редактор-этажей) от `mapcheck bundle`.
+
 ## Импорт в Yuyib
 
 [Тест обмена](tests/yuyib.rs) передаёт точные байты TMX через `ImportSource` в [TiledMapImporter](../../crates/yuyib-tiled/src/lib.rs). Он сверяет размер, имя PNG, обе сетки и точки со свойствами. В `visual_layers()` плитка с GID 1 соответствует региону 0, GID 2 соответствует региону 1. Пустая клетка даёт `None`.
@@ -38,9 +56,11 @@ cargo build --workspace --locked
 
 ## Этажи в одном окне
 
-Команда `cargo build --locked --release -p yuyib-map-studio --bins` собирает
-редактор и оконный просмотрщик. Положите рядом с ними `scene_views.exe` из
-той же версии движка. Откройте в редакторе `examples/levels.yworld` через
+В `tools/maps` команда `cargo build --locked --release -p yuyib-map-studio --bins`
+собирает редактор и оконный просмотрщик. Для этой сборки добавьте `--release`
+к команде сборки `scene_views` в корне Yuyib и скопируйте
+`target/release/examples/scene_views.exe` в `tools/maps/target/release/`.
+Откройте в редакторе `examples/levels.yworld` через
 Ctrl+O или перетащите файл на `yuyib-viewer.exe`. Первый пример использует
 два редактируемых плана, `survey.tmx` и `upper.tmx`. Синяя метка и клавиша
 Enter переводят на другой этаж. Формат и ограничения описаны в

@@ -6,20 +6,28 @@
 
 ## Просмотр карты без кода
 
-Из корня репозитория запустите пример.
+Откройте терминал в корне клона Yuyib. Карта `survey.tmx` и её атлас
+`post07.png` уже лежат в `tools/maps/examples`. Запустите просмотрщик.
 
 ```powershell
-cargo run -p yuyib --no-default-features --features game,two-d,three-d --example scene_views
+cargo run --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views -- tools/maps/examples/survey.tmx --mode 2d
 ```
 
-При запуске из корня без аргументов откроется `tools/maps/examples/survey.tmx`.
-Для своей карты добавьте `-- path/to/room.tmx`. В готовой сборке можно
-перетащить TMX, YPACK или YWORLD на [yuyib-viewer.exe](map-studio.md#посмотреть-готовые-этажи)
-для просмотра без консоли. Команды для терминала принимает `scene_views.exe`.
-Если рядом с программой
-есть `examples/levels.yworld`, двойной щелчок откроет его. В остальных случаях
-программа ищет `examples/survey.tmx`. Команды `--pack` и `--route` без пути
-всегда выбирают пример с одной картой.
+В окне появится план размером 26 × 18 клеток. Приблизьте его колесом,
+нажмите Tab для сравнения с 3D и Esc для выхода. Для своей карты замените
+путь после `--`. Оставьте [PNG рядом с TMX](#что-берётся-из-tmx).
+
+`--mode 2d` задаёт начальный вид. Для сборки `scene_views` во всех режимах
+нужны Cargo features `game,two-d,three-d`. Этого достаточно для TMX,
+YPACK и YWORLD. В командах руководства также включён `world-bundle`
+для [ZIP с этажами](#открыть-zip-без-распаковки).
+
+В готовой сборке перетащите один TMX, YPACK, YWORLD или ZIP с этажами
+на [yuyib-viewer.exe](map-studio.md#посмотреть-готовые-этажи).
+Параметры командной строки принимает `scene_views.exe`. Без пути он ищет
+рядом с программой сначала `examples/levels.yworld`, затем `examples/survey.tmx`.
+Последним он проверяет `tools/maps/examples/survey.tmx` в рабочем каталоге.
+С `--pack` или `--route` поиск начинается с `survey.tmx`.
 
 | Действие | Результат |
 | --- | --- |
@@ -36,8 +44,9 @@ cargo run -p yuyib --no-default-features --features game,two-d,three-d --example
 | Home | Снять выделение, показать всю карту и вернуть исходный ракурс 3D |
 | Esc | Закрыть окно |
 
-Для автоматической проверки передайте `--headless`. Параметр
-`--output preview.png` рендерит кадр без окна и записывает новый файл.
+Для проверки без окна добавьте `--headless` к первой команде. При успехе
+программа напечатает `Rendered tools/maps/examples/survey.tmx at 1360x820`.
+Параметр `--output preview.png` сам включает этот режим и записывает новый файл.
 Существующий PNG сохраняется, программа возвращает ошибку.
 `--mode split`, `--mode 2d` и `--mode 3d` задают начальный вид.
 Даже без окна требуется адаптер Vulkan или DX12.
@@ -46,8 +55,10 @@ cargo run -p yuyib --no-default-features --features game,two-d,three-d --example
 
 Для просмотра у коллеги соберите пакет из исходного TMX и соседнего PNG.
 Команда `--pack` проверяет карту, атлас и ограничения сцены без запуска GPU.
-Укажите свободное имя. Вторую команду можно выполнить на другом компьютере,
-где есть только программа и файл `deck.ypack`.
+Используйте её отдельно от параметров просмотра, включая `--mode` и `--headless`.
+В примерах с `.\scene_views.exe` запускайте команды из папки готовой сборки,
+где рядом с программой лежит каталог `examples`. Укажите свободное имя пакета.
+Для второй команды достаточно программы и файла `deck.ypack`.
 
 ```powershell
 .\scene_views.exe examples/survey.tmx --pack deck.ypack
@@ -68,7 +79,7 @@ cargo run -p yuyib --no-default-features --features game,two-d,three-d --example
 проверку из корня проекта.
 
 ```powershell
-cargo run --locked -p yuyib --example scene_views -- --route "3,14" "22,14" --output route.png
+cargo run --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views -- tools/maps/examples/survey.tmx --route "3,14" "22,14" --output route.png
 ```
 
 Числа задают столбец и строку от нуля. Просмотрщик строит путь по четырём
@@ -90,7 +101,7 @@ cargo run --locked -p yuyib --example scene_views -- --route "3,14" "22,14" --ou
 и вернитесь к цели с другой стороны стены. Весь путь занимает 35 шагов.
 
 ```powershell
-cargo run -p yuyib --no-default-features --features game,two-d,three-d --example scene_views -- tools/maps/examples/levels.yworld
+cargo run --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views -- tools/maps/examples/levels.yworld
 ```
 
 1. Выберите синюю клетку на плане или в 3D. В заголовке появятся имя этажа и координаты выхода.
@@ -115,12 +126,12 @@ Backspace позволяет увидеть предыдущее положен�
 записи файла. Параметры `--level` и `--step` нельзя задавать вместе.
 
 ```powershell
-cargo run --locked -p yuyib --no-default-features --features game,two-d,three-d --example scene_views -- tools/maps/examples/levels.yworld --step 4 --output landing.png
+cargo run --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views -- tools/maps/examples/levels.yworld --step 4 --output landing.png
 ```
 
-Для снимка всего этажа добавьте `--level Тоннель --output lower.png`. Если этаж не указан,
-просмотр начинается с точки отправления или с первой карты при отсутствии
-маршрута. Список этажей идёт снизу вверх.
+Для снимка всего этажа замените `--step 4` на `--level Тоннель` и выберите
+другое имя PNG. По умолчанию просмотр начинается с точки отправления
+или с первой карты при отсутствии маршрута. Список этажей идёт снизу вверх.
 
 Для [правки без кода](map-studio.md#связать-этажи) нажмите Ctrl+Shift+L в
 Yuyib Maps и откройте нужный проект. Для проверки пути без окна используйте
@@ -141,7 +152,7 @@ Yuyib Maps и откройте нужный проект. Для проверк�
 ```powershell
 .\scene_views.exe examples/levels.yworld --block Верх "4,5"
 .\scene_views.exe examples/levels.yworld --block Верх "4,5" --block Верх "11,5" --step 6 --output detour.png
-.\scene_views.exe examples/levels.zip --block Тоннель "21,14" --level Тоннель
+.\scene_views.exe examples/levels.yworld --block Тоннель "21,14" --level Тоннель
 ```
 
 Вторая команда добавит ещё один обход. На шаге 6 из 39 вы увидите вход
@@ -154,17 +165,24 @@ Yuyib Maps и откройте нужный проект. Для проверк�
 
 #### Открыть ZIP без распаковки
 
-В корне репозитория подготовьте [комплект этажей](map-studio.md#передать-этажи)
-и проверьте его нижний этаж в двух камерах.
+Для ZIP соберите `scene_views` с `world-bundle`. Этот флаг отсутствует
+в стандартном наборе `desktop-full`. Из корня репозитория выполните две
+команды. Первая создаёт [комплект этажей](map-studio.md#передать-этажи),
+вторая сохраняет снимок нижнего этажа в двух камерах.
+Выберите свободные имена для обоих файлов.
 
 ```powershell
 cargo run --locked --manifest-path tools/maps/Cargo.toml -p yuyib-map-tools --bin mapcheck -- bundle tools/maps/examples/levels.yworld floors.zip
 cargo run --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views -- floors.zip --level Тоннель --output lower.png
 ```
 
+Чтобы открыть план тоннеля в окне, замените `--output lower.png` на
+`--mode 2d`. Для ZIP с исходниками от `mapcheck pack` сначала распакуйте
+архив и откройте `map.tmx` с соседним PNG.
+
 Функция `yuyib::profile_2d::world_bundle::load(bytes)` принимает содержимое
-архива. Включите возможность `world-bundle` в фасаде `yuyib` или в
-`yuyib-profile-2d`. Весь комплект ограничен 96 МиБ. В него входят один
+архива. При прямой зависимости от `yuyib-profile-2d` для чтения ZIP достаточно
+`cooked-world`. Комплект ограничен 96 МиБ. В него входят один
 `world.yworld` и от одного до восьми файлов `level-N.ypack` без сжатия ZIP.
 Одна карта может использоваться на нескольких этажах. Каждый этаж
 учитывается в общем лимите сеток и изображений. Другие файлы, ссылки,
@@ -392,7 +410,7 @@ fn pick(camera: Camera3d, view: RenderViewport, cursor: [f64; 2], boxes: &[[f32;
 ## Проверка
 
 ```powershell
-cargo test -p yuyib --no-default-features --features game,two-d,three-d --example scene_views -- --include-ignored
+cargo test --locked -p yuyib --no-default-features --features game,two-d,three-d,world-bundle --example scene_views -- --include-ignored
 cargo test -p yuyib-render-3d --lib -- --include-ignored
 ```
 
