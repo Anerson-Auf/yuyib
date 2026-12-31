@@ -2,8 +2,8 @@
 
 use super::Navigation;
 use crate::{
-    LayoutKind, Point, Rect, Size, UiCustomEvent, UiCustomPointerEventKind, Widget, WidgetId,
-    to_i32,
+    LayoutKind, Point, Rect, Size, UiCustomEvent, UiCustomPointerEventKind, UiSliderRange, Widget,
+    WidgetId, to_i32,
 };
 
 #[cfg(test)]
@@ -14,8 +14,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SliderProjection {
     bounds: Rect,
-    steps: u32,
-    value: u32,
+    range: UiSliderRange,
     radius: u32,
 }
 
@@ -50,7 +49,7 @@ impl SliderProjection {
     #[must_use]
     pub fn handle(self) -> Point {
         let track = self.track();
-        let offset = scale(self.value, self.steps, track.size.width - 1);
+        let offset = scale(self.range.value(), self.range.steps(), track.size.width - 1);
         Point::new(track.origin.x + to_i32(offset), track.origin.y)
     }
 
@@ -76,7 +75,7 @@ impl SliderProjection {
         let left = track.origin.x;
         let span = track.size.width - 1;
         let offset = point.x.max(left).abs_diff(left).min(span);
-        scale(offset, span, self.steps)
+        scale(offset, span, self.range.steps())
     }
 }
 
@@ -105,8 +104,9 @@ impl Press {
         };
         // Scale the total displacement from the exact initial value. Mapping
         // a rounded handle pixel back to a step would drift on dense ranges.
+        let range = self.start.range;
         if point.x == grab {
-            return self.start.value;
+            return range.value();
         }
         let track = self.start.track();
         let span = track.size.width - 1;
@@ -115,13 +115,13 @@ impl Press {
         let right = point.x > grab;
         let remaining = if right { span - offset } else { offset };
         if distance >= remaining {
-            return if right { self.start.steps } else { 0 };
+            return if right { range.steps() } else { 0 };
         }
-        let delta = scale(distance, span, self.start.steps);
+        let delta = scale(distance, span, range.steps());
         if right {
-            self.start.value.saturating_add(delta).min(self.start.steps)
+            range.value().saturating_add(delta).min(range.steps())
         } else {
-            self.start.value.saturating_sub(delta)
+            range.value().saturating_sub(delta)
         }
     }
 }
@@ -140,8 +140,10 @@ impl Press {
 /// let mut volume = Slider::new(id, 100).unwrap();
 /// let widget = volume.widget().with_accessible_label("Volume");
 /// assert!(widget.enabled());
+/// assert_eq!(widget.slider_range().unwrap().jump(), 10);
 /// volume.set_value(49);
 /// assert!(volume.navigate(Navigation::Right));
+/// assert_eq!(volume.widget().slider_range().unwrap().value(), 50);
 /// let area = Rect { origin: Point::new(0, 0), size: Size::new(113, 24) };
 /// let paint = volume.projection(area).unwrap();
 /// assert_eq!(paint.handle(), Point::new(56, 12));
@@ -152,8 +154,7 @@ impl Press {
 #[derive(Clone, Debug)]
 pub struct Slider {
     id: WidgetId,
-    steps: u32,
-    value: u32,
+    range: UiSliderRange,
     enabled: bool,
     press: Option<Press>,
 }
@@ -163,19 +164,23 @@ impl Slider {
     /// is constant even for `u32::MAX` intervals.
     #[must_use]
     pub fn new(id: WidgetId, steps: u32) -> Option<Self> {
-        (steps != 0).then_some(Self {
+        Some(Self {
             id,
-            steps,
-            value: 0,
+            range: UiSliderRange::new(0, steps)?,
             enabled: true,
             press: None,
         })
     }
 
-    /// The retained custom widget. Rebuild it after changing [`Self::enabled`].
+    /// The retained custom widget with its current [`UiSliderRange`].
+    /// Rebuild it after changing [`Self::value`] or [`Self::enabled`].
+    /// Register absolute value requests with
+    /// [`crate::UiBehaviorRegistry::on_slider_value`].
     #[must_use]
     pub fn widget(&self) -> Widget {
-        Widget::custom(self.id, LayoutKind::Absolute).with_enabled(self.enabled)
+        Widget::custom(self.id, LayoutKind::Absolute)
+            .with_enabled(self.enabled)
+            .with_slider_range(self.range)
     }
 
     /// Returns `None` for a width below two pixels, zero height or bounds
@@ -192,8 +197,7 @@ impl Slider {
         let radius = 6.min((height - 1) / 2).min((width - 1) / 4);
         Some(SliderProjection {
             bounds,
-            steps: self.steps,
-            value: self.value,
+            range: self.range,
             radius,
         })
     }
@@ -201,25 +205,23 @@ impl Slider {
     /// Number of intervals, also the maximum value.
     #[must_use]
     pub const fn steps(&self) -> u32 {
-        self.steps
+        self.range.steps()
     }
 
     /// Current value, including any uncommitted pointer preview.
     #[must_use]
     pub const fn value(&self) -> u32 {
-        self.value
+        self.range.value()
     }
 
     /// Sets the model value, clamped to the maximum, even while disabled.
     /// A different value supersedes a pending drag. Echoing the preview
     /// leaves capture intact. Returns whether the value changed.
     pub fn set_value(&mut self, value: u32) -> bool {
-        let value = value.min(self.steps);
-        if value == self.value {
+        if !self.range.set_clamped(value) {
             return false;
         }
         self.press = None;
-        self.value = value;
         true
     }
 
@@ -254,7 +256,7 @@ impl Slider {
         let Some(press) = self.press.take() else {
             return false;
         };
-        self.value = press.start.value;
+        self.range = press.start.range;
         true
     }
 
@@ -267,14 +269,14 @@ impl Slider {
         if !self.enabled || (self.dragging() && direction != Navigation::Escape) {
             return false;
         }
-        let page = self.steps.div_ceil(10);
+        let value = self.value();
         self.set_value(match direction {
-            Navigation::Left | Navigation::Down => self.value.saturating_sub(1),
-            Navigation::Right | Navigation::Up => self.value.saturating_add(1),
-            Navigation::PageDown => self.value.saturating_sub(page),
-            Navigation::PageUp => self.value.saturating_add(page),
+            Navigation::Left | Navigation::Down => value.saturating_sub(1),
+            Navigation::Right | Navigation::Up => value.saturating_add(1),
+            Navigation::PageDown => value.saturating_sub(self.range.jump()),
+            Navigation::PageUp => value.saturating_add(self.range.jump()),
             Navigation::Home => 0,
-            Navigation::End => self.steps,
+            Navigation::End => self.steps(),
             Navigation::Escape => return self.cancel_pointer(),
         })
     }
@@ -289,11 +291,11 @@ impl Slider {
             return None;
         }
         let UiCustomEvent::Pointer(event) = event else {
-            return (!self.dragging()).then_some(SliderAction::Committed(self.value));
+            return (!self.dragging()).then_some(SliderAction::Committed(self.value()));
         };
         if self.press.is_some_and(|p| p.start.bounds != event.bounds()) {
             self.cancel_pointer();
-            return Some(SliderAction::Cancelled(self.value));
+            return Some(SliderAction::Cancelled(self.value()));
         }
         let point = event.position();
         match event.kind() {
@@ -311,9 +313,8 @@ impl Slider {
             }
             Move | Release => {}
         }
-        let value = self.press?.value_at(point);
-        let changed = value != self.value;
-        self.value = value;
+        let changed = self.range.set_clamped(self.press?.value_at(point));
+        let value = self.value();
         if event.kind() == Release {
             self.press = None;
             Some(SliderAction::Committed(value))

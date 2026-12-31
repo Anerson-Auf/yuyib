@@ -10,6 +10,96 @@ const ID: WidgetId = WidgetId::new(12);
 const SIZE: Size = Size::new(113, 24);
 
 #[test]
+fn slider_range_checks_both_limits_and_matches_keyboard_pages() {
+    assert_eq!(UiSliderRange::new(0, 0), None);
+    assert_eq!(UiSliderRange::new(1, 0), None);
+    assert_eq!(UiSliderRange::new(101, 100), None);
+    assert_eq!(UiSliderRange::new(u32::MAX, u32::MAX - 1), None);
+    for (steps, jump) in [(1, 1), (10, 1), (11, 2), (u32::MAX, 429_496_730)] {
+        let maximum = UiSliderRange::new(steps, steps).unwrap();
+        assert_eq!(maximum.value(), steps);
+        assert_eq!(maximum.steps(), steps);
+        assert_eq!(maximum.jump(), jump);
+        let mut slider = Slider::new(ID, steps).unwrap();
+        assert_eq!(slider.widget().slider_range(), UiSliderRange::new(0, steps));
+        assert!(slider.navigate(Navigation::PageUp));
+        assert_eq!(slider.value(), maximum.jump());
+        slider.set_value(steps);
+        assert_eq!(slider.widget().slider_range(), Some(maximum));
+    }
+}
+
+#[test]
+fn slider_range_is_a_custom_widget_snapshot_including_preview_and_disabled_value() {
+    let range = UiSliderRange::new(25, 100).unwrap();
+    let button = Widget::button(ID, "Volume");
+    assert_eq!(button.clone().with_slider_range(range), button);
+    assert_eq!(
+        Widget::custom(ID, LayoutKind::Absolute).slider_range(),
+        None
+    );
+    let mut t = TestSlider::new(100, 25, SIZE);
+    let first = t.slider.widget().with_accessible_label("Volume");
+    assert_eq!(first.accessible_label(), Some("Volume"));
+    assert_eq!(first.slider_range(), Some(range));
+    assert_eq!(t.mouse(PrimaryDown(Point::new(96, 12))), [Changed(90)]);
+    let preview = t.slider.widget();
+    assert_eq!(preview.slider_range(), UiSliderRange::new(90, 100));
+    assert_eq!(first.slider_range(), Some(range));
+    assert!(t.slider.set_enabled(false));
+    let disabled = t.slider.widget();
+    assert!(!disabled.enabled());
+    assert_eq!(disabled.slider_range(), Some(range));
+    assert_eq!(disabled.accessible_label(), None);
+}
+
+#[test]
+fn slider_value_dispatch_checks_range_replaces_owner_and_keeps_input_separate() {
+    use crate::UiBehaviorRegistry;
+    use std::{cell::RefCell, rc::Rc};
+
+    let mut t = TestSlider::new(100, 25, SIZE);
+    let range = t.slider.widget().slider_range().unwrap();
+    let mut registry = UiBehaviorRegistry::default();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let press = events.clone();
+    let activation = events.clone();
+    registry
+        .on_press(ID, move |_| press.borrow_mut().push("press"))
+        .on_activate(ID, move |_| activation.borrow_mut().push("activate"));
+    assert!(!registry.has_slider_handler(ID));
+    assert!(!registry.dispatch_slider_value(ID, range, 50));
+
+    let values = Rc::new(RefCell::new(Vec::new()));
+    let received = values.clone();
+    registry
+        .on_slider_value(ID, |_| panic!("replaced owner"))
+        .on_slider_value(ID, move |value| received.borrow_mut().push(value));
+    let other = WidgetId::new(13);
+    assert!(registry.has_slider_handler(ID));
+    assert!(!registry.has_slider_handler(other));
+    assert!(!registry.dispatch_slider_value(other, range, 50));
+    assert!(!registry.dispatch_slider_value(ID, range, 101));
+    assert!(values.borrow().is_empty());
+    for value in [0, 25, 100] {
+        assert!(registry.dispatch_slider_value(ID, range, value));
+    }
+    assert_eq!(*values.borrow(), [0, 25, 100]);
+    assert!(events.borrow().is_empty());
+
+    let layout = layout_with_input_state(&t.tree, t.size, &t.state).unwrap();
+    let at = Point::new(31, 12);
+    for input in [PrimaryDown(at), PrimaryUp(at)] {
+        registry.dispatch(&handle_input(&t.tree, &layout, &mut t.state, input).unwrap());
+    }
+    registry.dispatch(
+        &handle_keyboard_input(&t.tree, &layout, &mut t.state, KeyboardInput::Enter).unwrap(),
+    );
+    assert_eq!(*events.borrow(), ["press", "activate"]);
+    assert_eq!(*values.borrow(), [0, 25, 100]);
+}
+
+#[test]
 fn discrete_keys_and_pages_saturate_without_wrapping() {
     use Navigation::{Down, End, Escape, Home, Left, PageDown, PageUp, Right, Up};
     assert!(Slider::new(ID, 0).is_none());
