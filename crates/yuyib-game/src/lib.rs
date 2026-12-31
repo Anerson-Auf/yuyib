@@ -55,27 +55,39 @@ impl FixedUpdateConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error for a zero timestep, zero step budget, or a frame-delta
-    /// limit shorter than one fixed tick.
+    /// Returns the same errors as [`Self::validate`].
     pub fn new(
         timestep: Duration,
         max_steps_per_frame: u32,
         max_frame_delta: Duration,
     ) -> Result<Self, FixedUpdateConfigError> {
-        if timestep.is_zero() {
-            return Err(FixedUpdateConfigError::ZeroTimestep);
-        }
-        if max_steps_per_frame == 0 {
-            return Err(FixedUpdateConfigError::ZeroStepBudget);
-        }
-        if max_frame_delta < timestep {
-            return Err(FixedUpdateConfigError::FrameDeltaBelowTimestep);
-        }
-        Ok(Self {
+        let config = Self {
             timestep,
             max_steps_per_frame,
             max_frame_delta,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Checks the current fields, including values supplied by a struct literal.
+    /// [`Game::run`] repeats this check before startup.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a zero timestep, a zero step budget, or a frame-delta limit
+    /// shorter than one fixed tick.
+    pub fn validate(&self) -> Result<(), FixedUpdateConfigError> {
+        if self.timestep.is_zero() {
+            return Err(FixedUpdateConfigError::ZeroTimestep);
+        }
+        if self.max_steps_per_frame == 0 {
+            return Err(FixedUpdateConfigError::ZeroStepBudget);
+        }
+        if self.max_frame_delta < self.timestep {
+            return Err(FixedUpdateConfigError::FrameDeltaBelowTimestep);
+        }
+        Ok(())
     }
 }
 
@@ -316,7 +328,8 @@ impl Game {
         self
     }
 
-    /// Replaces the bounded fixed-update policy.
+    /// Replaces the fixed-update policy. [`Self::run`] validates the final
+    /// configuration before calling any startup code.
     #[must_use]
     pub const fn fixed_update(mut self, config: FixedUpdateConfig) -> Self {
         self.fixed_update = config;
@@ -475,9 +488,14 @@ impl Game {
     ///
     /// # Errors
     ///
-    /// Возвращает ошибку окна, GPU-surface или event loop, которую выдал
-    /// `Application`.
+    /// При неверных параметрах [`FixedUpdateConfig`] возвращает
+    /// [`ApplicationError::Configuration`] с причиной [`FixedUpdateConfigError`]
+    /// до вызова [`Self::on_start`], систем [`GameSchedule::Startup`], создания
+    /// окна и инициализации GPU. Ошибки [`Application::run`] передаются вызывающему коду.
     pub fn run(mut self) -> Result<(), ApplicationError> {
+        self.fixed_update
+            .validate()
+            .map_err(|error| ApplicationError::Configuration(Box::new(error)))?;
         if let Some(on_start) = self.on_start.take() {
             on_start(&mut self.world);
         }
@@ -514,11 +532,12 @@ impl Game {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{error::Error, time::Duration};
 
     use super::{
         FixedTime, FixedUpdateConfig, FixedUpdateConfigError, Game, GameRuntimeState, GameTime,
     };
+    use yuyib_app::ApplicationError;
     use yuyib_core::FrameInfo;
     use yuyib_ecs::bevy_ecs::prelude::Resource;
     use yuyib_ecs::bevy_ecs::{schedule::Schedule, world::World};
@@ -578,6 +597,62 @@ mod tests {
             FixedUpdateConfig::new(Duration::from_millis(10), 1, Duration::from_millis(5)),
             Err(FixedUpdateConfigError::FrameDeltaBelowTimestep)
         );
+    }
+
+    #[test]
+    fn fixed_update_configuration_accepts_exactly_one_tick() {
+        let tick = Duration::from_nanos(1);
+        let config = FixedUpdateConfig::new(tick, 1, tick).expect("one tick fits");
+        assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn fixed_update_literals_are_rejected_by_run_before_startup() {
+        fn unexpected_startup() {
+            panic!("startup system ran with an invalid fixed-update policy");
+        }
+
+        let valid = FixedUpdateConfig::default();
+        for (config, expected) in [
+            (
+                FixedUpdateConfig {
+                    timestep: Duration::ZERO,
+                    ..valid
+                },
+                FixedUpdateConfigError::ZeroTimestep,
+            ),
+            (
+                FixedUpdateConfig {
+                    max_steps_per_frame: 0,
+                    ..valid
+                },
+                FixedUpdateConfigError::ZeroStepBudget,
+            ),
+            (
+                FixedUpdateConfig {
+                    max_frame_delta: valid.timestep - Duration::from_nanos(1),
+                    ..valid
+                },
+                FixedUpdateConfigError::FrameDeltaBelowTimestep,
+            ),
+        ] {
+            assert_eq!(config.validate(), Err(expected));
+            let error = Game::new()
+                .fixed_update(config)
+                .on_start(|_| panic!("on_start ran before validation"))
+                .add_startup_systems(unexpected_startup)
+                .on_window_event(|_, _| panic!("unexpected native window event"))
+                .run()
+                .expect_err("invalid policy must fail before opening a window");
+            assert!(matches!(error, ApplicationError::Configuration(_)));
+            assert_eq!(
+                error
+                    .source()
+                    .and_then(|cause| cause.downcast_ref::<FixedUpdateConfigError>()),
+                Some(&expected)
+            );
+            assert!(error.to_string().contains(&expected.to_string()));
+        }
     }
 
     #[test]
