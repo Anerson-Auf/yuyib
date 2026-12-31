@@ -226,7 +226,9 @@ pub struct Renderer {
     device_id: RenderDeviceId,
     queue: Queue,
     configuration: SurfaceConfiguration,
-    depth: DepthAttachment,
+    // A configured surface always has a matching depth attachment. Delay
+    // both until an acquisition is needed, including on hidden windows.
+    depth: Option<DepthAttachment>,
     viewport_depths: HashMap<RenderViewport, Arc<DepthAttachment>>,
     minimized: bool,
     reconfigure_pending: bool,
@@ -1014,7 +1016,8 @@ impl Renderer {
         self.device_id
     }
 
-    /// Creates and configures a GPU surface synchronously for simple apps and demos.
+    /// Creates a GPU surface and selects its configuration synchronously.
+    /// Presentation resources are allocated on the first drawable frame.
     ///
     /// Production hosts with their own async lifecycle may prefer
     /// [`Self::new_async`]. This call blocks only while an adapter and device are
@@ -1086,11 +1089,6 @@ impl Renderer {
         let configuration = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or(RendererInitError::SurfaceUnsupported)?;
-        if !minimized {
-            surface.configure(&device, &configuration);
-        }
-        let depth = DepthAttachment::new(&device, configuration.width, configuration.height);
-
         Ok(Self {
             instance,
             window: native_window,
@@ -1099,10 +1097,10 @@ impl Renderer {
             device_id: RenderDeviceId::allocate(),
             queue,
             configuration,
-            depth,
+            depth: None,
             viewport_depths: HashMap::new(),
             minimized,
-            reconfigure_pending: minimized,
+            reconfigure_pending: false,
             state: if minimized {
                 RendererState::Minimized
             } else {
@@ -1157,8 +1155,14 @@ impl Renderer {
         }
         self.configuration.width = width;
         self.configuration.height = height;
-        self.reconfigure_pending = true;
-        self.state = RendererState::Recovering;
+        // Before the first acquisition only the requested extent changes.
+        // There is no old swapchain to retire or extra redraw to schedule.
+        self.reconfigure_pending = self.depth.is_some();
+        self.state = if self.reconfigure_pending {
+            RendererState::Recovering
+        } else {
+            RendererState::Ready
+        };
     }
 
     /// Returns the current presentation lifecycle state.
@@ -1257,7 +1261,11 @@ impl Renderer {
             self.state = RendererState::Minimized;
             return Ok(RenderStatus::SkippedMinimized);
         }
-        if self.reconfigure_pending {
+        if self.depth.is_none() {
+            // A window can be resized, minimized and closed without ever
+            // presenting. Do not leave an unused swapchain on that path.
+            self.configure();
+        } else if self.reconfigure_pending {
             self.configure();
             return Ok(RenderStatus::Reconfigured);
         }
@@ -1328,7 +1336,7 @@ impl Renderer {
                     self.configuration.height,
                 ]),
                 format: color_format,
-                depth_view: &self.depth.view,
+                depth_view: &self.depth.as_ref().ok_or(SurfaceValidationError)?.view,
                 viewport_depths: &mut self.viewport_depths,
                 anisotropic_filtering_supported: self.anisotropic_filtering_supported,
                 frame_serial: self.frame_serial,
@@ -1359,11 +1367,11 @@ impl Renderer {
     fn configure(&mut self) {
         self.state = RendererState::Recovering;
         self.surface.configure(&self.device, &self.configuration);
-        self.depth = DepthAttachment::new(
+        self.depth = Some(DepthAttachment::new(
             &self.device,
             self.configuration.width,
             self.configuration.height,
-        );
+        ));
         self.viewport_depths.clear();
         self.reconfigure_pending = false;
         self.state = RendererState::Ready;

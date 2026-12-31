@@ -291,6 +291,10 @@ fn one_provider_survives_repeated_resume_minimize_and_suspend() {
             let minimized = WindowEvent::Resized(PhysicalSize::new(0, 0));
             host.window_event(events, id, minimized);
             assert_eq!(host.clip.size, Size::new(0, 0));
+            assert_eq!(
+                host.app.renderer.as_ref().unwrap().state(),
+                RendererState::Minimized
+            );
             host.suspended(events);
             assert_eq!(
                 host.surface.field.borrow().input.editor().display_text(),
@@ -298,6 +302,12 @@ fn one_provider_survives_repeated_resume_minimize_and_suspend() {
             );
             host.resumed(events);
             assert_ne!(host.clip.size, Size::new(0, 0));
+            // Resume alone restores a drawable extent. Close without
+            // acquiring a texture to cover early shutdown on Windows.
+            assert_eq!(
+                host.app.renderer.as_ref().unwrap().state(),
+                RendererState::Ready
+            );
             assert!(!host.surface.field.borrow().input.editor().is_focused());
             assert!(host.app.failure.is_none());
             host.exiting(events);

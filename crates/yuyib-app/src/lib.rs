@@ -2834,7 +2834,21 @@ impl ApplicationHost {
         event_loop: &ActiveEventLoop,
         create: fn(&ActiveEventLoop, &WindowConfig) -> Result<Window, OsError>,
     ) {
-        if self.window.is_some() || self.failure.is_some() {
+        if self.failure.is_some() {
+            return;
+        }
+        if let Some(window) = &self.window {
+            // Resume can precede the restore resize event. The retained
+            // renderer must see a drawable extent before the next redraw.
+            if let Some(renderer) = &mut self.renderer
+                && renderer.state() == yuyib_render::RendererState::Minimized
+            {
+                let size = window.physical_size();
+                if size.width != 0 && size.height != 0 {
+                    renderer.resize(size.width, size.height);
+                    window.request_redraw();
+                }
+            }
             return;
         }
         let window = match create(event_loop, &self.application.window) {
