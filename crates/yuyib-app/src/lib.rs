@@ -1009,8 +1009,9 @@ impl ApplicationUiInput {
                 let update = self
                     .adapter
                     .handle_mouse_wheel(MouseScrollDelta::PixelDelta(logical));
-                // Keep mixed pixel and line samples in this frame immediate.
-                self.suppress_inertia |= update == WinitUiUpdate::Buffered;
+                // Even a subpixel sample ends wheel momentum. A preceding
+                // line impulse may still be waiting in the same frame.
+                self.suppress_inertia |= self.adapter.pending_len() != 0;
                 return Ok(update);
             }
             WindowEvent::MouseWheel { .. }
@@ -4325,6 +4326,33 @@ mod textured_ui_tests {
         assert!(ui.handle_window_event(&down()));
         assert!(ui.update_input(size, STEP).unwrap());
         assert_eq!(offset(&ui), 81);
+    }
+
+    #[test]
+    fn a_fractional_trackpad_sample_cancels_a_buffered_wheel_step() {
+        let mut ui = ApplicationUi::new(scrolling_tree())
+            .with_winit_input(
+                WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 2.0 }).unwrap(),
+                |_| {},
+            )
+            .with_scroll_inertia(UiScrollInertia::default());
+        let size = UiSize::new(128, 128);
+        let fractional = wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, -0.8,
+        )));
+        assert!(ui.handle_window_event(&pointer(16.0, 16.0)));
+        assert!(ui.handle_window_event(&down()));
+        assert!(!ui.handle_window_event(&fractional));
+        assert!(!ui.update_input(size, STEP).unwrap());
+        assert_eq!(offset(&ui), 24);
+        assert!(!ui.update_input(size, STEP).unwrap());
+        assert_eq!(offset(&ui), 24);
+        // Keep the 0.4 logical pixels for the next trackpad event.
+        assert!(ui.handle_window_event(&fractional));
+        assert!(!ui.update_input(size, STEP).unwrap());
+        assert_eq!(offset(&ui), 25);
+        assert!(ui.handle_window_event(&down()));
+        assert!(ui.update_input(size, STEP).unwrap());
     }
 
     #[test]

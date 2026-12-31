@@ -3,7 +3,7 @@
 use std::{fmt, time::Duration};
 
 use super::{
-    UiError, UiInputState, UiLayout, UiResponse, UiTree, WidgetId, intersect_rect,
+    ScrollTarget, UiError, UiInputState, UiLayout, UiResponse, UiTree, WidgetId, intersect_rect,
     scroll_view_metrics, set_scroll_offset,
 };
 
@@ -96,7 +96,7 @@ impl std::error::Error for UiScrollInertiaError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Motion {
-    target: WidgetId,
+    target: ScrollTarget,
     start: u32,
     end: u32,
     elapsed: Duration,
@@ -139,7 +139,7 @@ impl UiInputState {
     /// where rounding has not yet moved the content a whole layout unit.
     #[must_use]
     pub fn scroll_inertia_target(&self) -> Option<WidgetId> {
-        self.motion.map(|motion| motion.target)
+        self.motion.map(|motion| motion.target.id)
     }
 
     /// Cancels kinetic motion while retaining offset, focus and configuration.
@@ -147,7 +147,7 @@ impl UiInputState {
         self.motion = None;
     }
 
-    pub(super) fn wheel_moved(&mut self, target: WidgetId, old: u32, next: u32, maximum: u32) {
+    pub(super) fn wheel_moved(&mut self, target: ScrollTarget, old: u32, next: u32, maximum: u32) {
         let Some(policy) = self.inertia else { return };
         let previous = self.motion.take();
         if old == next || self.scroll_dragging().is_some() {
@@ -183,6 +183,8 @@ impl UiInputState {
 /// the returned [`super::UiAction::Scrolled`] like a regular scroll action,
 /// then refresh layout or remount visible rows before drawing. A new wheel
 /// step already moved the viewport, so start advancing on the next frame.
+/// Keep the same IDs for the viewport, its content root and the enclosing
+/// scroll view while remounting rows. Replacing any of them ends the motion.
 ///
 /// # Errors
 ///
@@ -196,7 +198,7 @@ pub fn advance_scroll(
     let (Some(mut motion), Some(policy)) = (state.motion, state.inertia) else {
         return Ok(UiResponse::default());
     };
-    let id = motion.target;
+    let id = motion.target.id;
     let Some(metrics) = scroll_view_metrics(tree, layout, id)? else {
         state.stop_scroll();
         return Ok(UiResponse::default());
@@ -210,7 +212,8 @@ pub fn advance_scroll(
         return set_scroll_offset(state, id, maximum);
     }
     let visible = layout.clip(id).unwrap_or(metrics.viewport);
-    if state.scroll_dragging().is_some()
+    if motion.target != metrics.target
+        || state.scroll_dragging().is_some()
         || motion.offset(policy.duration) != current
         || layout
             .viewport()

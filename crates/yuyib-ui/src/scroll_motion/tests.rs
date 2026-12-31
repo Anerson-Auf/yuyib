@@ -205,13 +205,16 @@ fn resized_or_removed_content_stops_before_a_stale_target_can_move() {
 }
 
 fn nested(inner_height: u32) -> UiTree {
+    nested_ids(inner_height, SCROLL, WidgetId::new(5))
+}
+
+fn nested_ids(inner_height: u32, parent: WidgetId, content: WidgetId) -> UiTree {
     let inner = Widget::scroll_view(INNER)
         .with_constraints(height(48))
         .with_children(vec![
-            Widget::container(WidgetId::new(5), LayoutKind::Column)
-                .with_constraints(height(inner_height)),
+            Widget::container(content, LayoutKind::Column).with_constraints(height(inner_height)),
         ]);
-    let outer = Widget::scroll_view(SCROLL)
+    let outer = Widget::scroll_view(parent)
         .with_constraints(height(64))
         .with_children(vec![
             Widget::container(WidgetId::new(4), LayoutKind::Column)
@@ -222,6 +225,31 @@ fn nested(inner_height: u32) -> UiTree {
         .child(outer)
         .build()
         .unwrap()
+}
+
+#[test]
+fn nested_list_only_carries_momentum_within_the_same_content_and_parent() {
+    let original = nested(256);
+    for (tree, same) in [
+        (nested(256), true),
+        (nested_ids(256, SCROLL, WidgetId::new(50)), false),
+        (nested_ids(256, WidgetId::new(10), WidgetId::new(5)), false),
+    ] {
+        let mut state = enabled(80);
+        let layout = layout_with_input_state(&original, VIEW, &state).unwrap();
+        wheel(&original, &layout, &mut state, -24);
+        let layout = layout_with_input_state(&tree, VIEW, &state).unwrap();
+        let mut repeated = state.clone();
+        let result = advance_scroll(&tree, &layout, &mut state, TOTAL / 2).unwrap();
+        assert_eq!(state.scroll_offset(INNER), if same { 42 } else { 24 });
+        assert_eq!(state.scroll_inertia_target(), same.then_some(INNER));
+        assert_eq!(result.actions().is_empty(), !same);
+        // A new impulse before the next animation frame must also forget
+        // the unused travel from a retired list.
+        wheel(&tree, &layout, &mut repeated, -8);
+        advance_scroll(&tree, &layout, &mut repeated, TOTAL).unwrap();
+        assert_eq!(repeated.scroll_offset(INNER), if same { 64 } else { 40 });
+    }
 }
 
 #[test]

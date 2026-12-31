@@ -1756,7 +1756,7 @@ pub fn handle_scroll_input(
         return Ok(UiResponse::default());
     }
     let mut target: Option<WheelStep> = None;
-    visit_scroll_path(tree.root(), layout, point, &mut |id, metrics| {
+    visit_scroll_path(tree.root(), layout, point, None, &mut |metrics| {
         if target
             .as_ref()
             .is_some_and(|step| step.current != step.next)
@@ -1766,7 +1766,7 @@ pub fn handle_scroll_input(
         let maximum = metrics
             .content_height
             .saturating_sub(metrics.viewport.size.height);
-        let current = state.scroll_offset(id).min(maximum);
+        let current = state.scroll_offset(metrics.target.id).min(maximum);
         let next = if vertical_delta.is_positive() {
             current.saturating_sub(vertical_delta.unsigned_abs())
         } else {
@@ -1776,7 +1776,7 @@ pub fn handle_scroll_input(
         };
         if current != next || target.is_none() {
             target = Some(WheelStep {
-                id,
+                target: metrics.target,
                 current,
                 next,
                 maximum,
@@ -1788,13 +1788,13 @@ pub fn handle_scroll_input(
         return Ok(UiResponse::default());
     };
     if vertical_delta != 0 {
-        state.wheel_moved(step.id, step.current, step.next, step.maximum);
+        state.wheel_moved(step.target, step.current, step.next, step.maximum);
     }
-    set_scroll_offset(state, step.id, step.next)
+    set_scroll_offset(state, step.target.id, step.next)
 }
 
 struct WheelStep {
-    id: WidgetId,
+    target: ScrollTarget,
     current: u32,
     next: u32,
     maximum: u32,
@@ -1866,7 +1866,8 @@ fn visit_scroll_path(
     widget: &Widget,
     layout: &UiLayout,
     point: Point,
-    visit: &mut impl FnMut(WidgetId, ScrollViewMetrics),
+    parent: Option<WidgetId>,
+    visit: &mut impl FnMut(ScrollViewMetrics),
 ) -> Result<bool, UiError> {
     let is_scroll = matches!(widget.kind, WidgetKind::ScrollView);
     if is_scroll
@@ -1881,14 +1882,15 @@ fn visit_scroll_path(
     }
     // Both layout paths paint parents before children, in tree order.
     let mut hit = false;
+    let enclosing = is_scroll.then_some(widget.id).or(parent);
     for child in widget.children.iter().rev() {
-        if visit_scroll_path(child, layout, point, visit)? {
+        if visit_scroll_path(child, layout, point, enclosing, visit)? {
             hit = true;
             break;
         }
     }
     if is_scroll && widget.enabled() {
-        visit(widget.id, scroll_metrics(widget, layout)?);
+        visit(scroll_metrics(widget, layout, parent)?);
         hit = true;
     }
     Ok(hit)
@@ -1901,7 +1903,8 @@ fn hit_scrollbar(
     point: Point,
 ) -> Result<Option<ScrollbarHit>, UiError> {
     let mut hit = None;
-    visit_scroll_path(tree.root(), layout, point, &mut |id, metrics| {
+    visit_scroll_path(tree.root(), layout, point, None, &mut |metrics| {
+        let id = metrics.target.id;
         if hit.is_some() {
             return;
         }
@@ -1958,7 +1961,17 @@ fn track_hit_bounds(viewport: Rect) -> Rect {
     }
 }
 
+// A virtual list replaces rows while keeping this triple stable. Reusing the
+// viewport ID for a different list must not transfer its wheel momentum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ScrollTarget {
+    id: WidgetId,
+    content: WidgetId,
+    parent: Option<WidgetId>,
+}
+
 struct ScrollViewMetrics {
+    target: ScrollTarget,
     viewport: Rect,
     content_height: u32,
 }
@@ -1968,23 +1981,37 @@ fn scroll_view_metrics(
     layout: &UiLayout,
     id: WidgetId,
 ) -> Result<Option<ScrollViewMetrics>, UiError> {
-    let Some(widget) = scroll_view_by_id(tree.root(), id).filter(|widget| widget.enabled()) else {
+    let Some((widget, parent)) =
+        scroll_view_by_id(tree.root(), id, None).filter(|(widget, _)| widget.enabled())
+    else {
         return Ok(None);
     };
-    scroll_metrics(widget, layout).map(Some)
+    scroll_metrics(widget, layout, parent).map(Some)
 }
 
-fn scroll_metrics(widget: &Widget, layout: &UiLayout) -> Result<ScrollViewMetrics, UiError> {
+fn scroll_metrics(
+    widget: &Widget,
+    layout: &UiLayout,
+    parent: Option<WidgetId>,
+) -> Result<ScrollViewMetrics, UiError> {
     let id = widget.id;
     let viewport = layout.bounds(id).ok_or(UiError::UnknownLayoutWidget(id))?;
     let content = widget
         .children
         .first()
-        .and_then(|child| layout.bounds(child.id))
+        .map(Widget::id)
+        .ok_or(UiError::UnknownLayoutWidget(id))?;
+    let bounds = layout
+        .bounds(content)
         .ok_or(UiError::UnknownLayoutWidget(id))?;
     Ok(ScrollViewMetrics {
+        target: ScrollTarget {
+            id,
+            content,
+            parent,
+        },
         viewport,
-        content_height: content.size.height,
+        content_height: bounds.size.height,
     })
 }
 
@@ -2787,14 +2814,20 @@ fn intersect_rect(first: Rect, second: Rect) -> Option<Rect> {
     })
 }
 
-fn scroll_view_by_id(widget: &Widget, id: WidgetId) -> Option<&Widget> {
-    if widget.id == id && matches!(widget.kind, WidgetKind::ScrollView) {
-        return Some(widget);
+fn scroll_view_by_id(
+    widget: &Widget,
+    id: WidgetId,
+    parent: Option<WidgetId>,
+) -> Option<(&Widget, Option<WidgetId>)> {
+    let is_scroll = matches!(widget.kind, WidgetKind::ScrollView);
+    if widget.id == id && is_scroll {
+        return Some((widget, parent));
     }
+    let enclosing = is_scroll.then_some(widget.id).or(parent);
     widget
         .children
         .iter()
-        .find_map(|child| scroll_view_by_id(child, id))
+        .find_map(|child| scroll_view_by_id(child, id, enclosing))
 }
 
 fn widget_by_id(widget: &Widget, id: WidgetId) -> Option<&Widget> {
