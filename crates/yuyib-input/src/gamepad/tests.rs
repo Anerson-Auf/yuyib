@@ -1,6 +1,10 @@
 //! Feed decoded events through the same controls as the pump without opening HID.
 
-use super::{Axis, Button, Controls, GamepadButton, WinitProfileAdapter};
+use super::{
+    Axis, Button, Controls,
+    EventType::{Connected, Disconnected},
+    GamepadButton, WinitProfileAdapter,
+};
 use crate::{GamepadStick, InputControl, InputProfile};
 use winit::{
     event::ElementState::{Pressed, Released},
@@ -123,6 +127,71 @@ fn one_transition_feeds_both_local_edges_and_profile_samples() {
 }
 
 #[test]
+fn disconnect_survives_immediate_reconnect_and_later_input_until_taken() {
+    for replacement in [1, 2] {
+        let mut pad = Controls::default();
+        let mut active = None;
+        pad.event(&mut active, 1, Connected, None);
+        pad.button(Button::South, Pressed, None);
+
+        // All three events can be drained before the host samples the adapter.
+        pad.event(&mut active, 1, Disconnected, None);
+        pad.event(&mut active, replacement, Connected, None);
+        pad.button(Button::East, Pressed, None);
+        assert_eq!(active, Some(replacement));
+        assert!(!pad.button_held(GamepadButton::South));
+        assert!(!pad.take_button_pressed(GamepadButton::South));
+
+        // Further pumps may update controls before the host reads the loss.
+        pad.axis(Axis::LeftStickX, 0.75, None);
+        pad.button(Button::East, Released, None);
+        assert!(pad.take_disconnected());
+        assert!(!pad.take_disconnected());
+        assert_eq!(pad.raw, [0.75, 0.0]);
+        assert!(pad.take_button_pressed(GamepadButton::East));
+    }
+}
+
+#[test]
+fn disconnect_of_an_unselected_device_neither_claims_nor_clears_controls() {
+    let mut pad = Controls::default();
+    let mut active = None;
+    pad.event(&mut active, 2, Disconnected, None);
+    assert_eq!(active, None);
+    assert!(!pad.take_disconnected());
+
+    pad.event(&mut active, 1, Connected, None);
+    pad.button(Button::Start, Pressed, None);
+    pad.event(&mut active, 2, Connected, None);
+    pad.event(&mut active, 2, Disconnected, None);
+    assert_eq!(active, Some(1));
+    assert!(!pad.take_disconnected());
+    assert!(pad.button_held(GamepadButton::Start));
+    assert!(pad.take_button_pressed(GamepadButton::Start));
+}
+
+#[test]
+fn disconnects_coalesce_and_explicit_reset_discards_the_notification() {
+    let mut pad = Controls::default();
+    let mut active = None;
+    for id in [1, 2] {
+        pad.event(&mut active, id, Connected, None);
+        pad.event(&mut active, id, Disconnected, None);
+    }
+    assert!(pad.take_disconnected());
+    assert!(!pad.take_disconnected());
+    pad.event(&mut active, 2, Disconnected, None);
+    assert!(!pad.take_disconnected());
+
+    pad.event(&mut active, 3, Connected, None);
+    pad.event(&mut active, 3, Disconnected, None);
+    pad.event(&mut active, 4, Connected, None);
+    pad.reset(None);
+    assert!(!pad.take_disconnected());
+    assert_eq!(active, Some(4));
+}
+
+#[test]
 fn disconnect_releases_profile_gamepad_samples_but_keeps_keyboard_input() {
     let mut map = InputProfile::default();
     map.bind(InputControl::Button(GamepadButton::Start), "pause")
@@ -131,11 +200,14 @@ fn disconnect_releases_profile_gamepad_samples_but_keeps_keyboard_input() {
     let mut input = WinitProfileAdapter::new(map);
     assert!(input.handle_key_code(KeyCode::KeyW, Pressed));
     let mut pad = Controls::default();
+    let mut active = Some(1);
     pad.button(Button::Start, Pressed, Some(&mut input));
     pad.axis(Axis::LeftStickY, 1.0, Some(&mut input));
     assert!(input.value(&"pause".into()).is_active());
     assert_eq!(input.stick_axis(GamepadStick::Left), [0.0, -1.0]);
-    pad.reset(Some(&mut input));
+    pad.event(&mut active, 1, Disconnected, Some(&mut input));
+    assert_eq!(active, None);
+    assert!(pad.take_disconnected());
     assert_eq!(pad.raw, [0.0; 2]);
     assert!(!pad.button_held(GamepadButton::Start));
     assert!(!pad.take_button_pressed(GamepadButton::Start));
