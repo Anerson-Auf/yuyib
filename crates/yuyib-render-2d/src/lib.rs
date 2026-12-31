@@ -1505,6 +1505,7 @@ struct VertexOutput {
     @location(0) uv: vec2<f32>,
     @location(1) tint: vec4<f32>,
     @location(2) @interpolate(flat) array_layer: u32,
+    @location(3) @interpolate(flat) region: vec4<f32>,
 };
 
 @vertex
@@ -1521,17 +1522,31 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.uv = mix(input.uv_min, input.uv_max, input.local_uv);
     output.tint = input.tint;
     output.array_layer = input.array_layer;
+    output.region = vec4<f32>(input.uv_min, input.uv_max);
     return output;
+}
+
+// Subpixel placement and mirroring may put a covered pixel exactly on
+// the exclusive atlas edge. Clamp the sample, not the vertex UVs. Moving
+// the vertex UVs would stretch the interior and shift texel boundaries.
+fn atlas_uv(input: VertexOutput, dimensions: vec2<u32>) -> vec2<f32> {
+    let half_texel = vec2<f32>(0.5) / vec2<f32>(dimensions);
+    let first = input.region.xy + half_texel;
+    return clamp(input.uv, first, max(first, input.region.zw - half_texel));
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(sprite_texture, sprite_sampler, input.uv) * input.tint;
+    let uv = atlas_uv(input, textureDimensions(sprite_texture, 0));
+    return textureSampleLevel(sprite_texture, sprite_sampler, uv, 0.0) * input.tint;
 }
 
 @fragment
 fn fs_array(input: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(sprite_array, sprite_sampler, input.uv, i32(input.array_layer)) * input.tint;
+    let uv = atlas_uv(input, textureDimensions(sprite_array, 0));
+    // Keep the original footprint even for a clamped, one-texel region.
+    return textureSampleGrad(sprite_array, sprite_sampler, uv, i32(input.array_layer),
+                             dpdx(input.uv), dpdy(input.uv)) * input.tint;
 }
 ";
 
@@ -1780,6 +1795,55 @@ mod tests {
             }
         }
         assert_eq!(batch.len(), 131_072);
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 or Vulkan adapter"]
+    fn offscreen_atlas_keeps_neighbour_texels_out_at_half_pixel_boundaries() {
+        use yuyib_render::{ClearColor, OffscreenRenderer};
+
+        let mut target = OffscreenRenderer::new(420, 460).unwrap();
+        let mut textures = Assets::new();
+        let size = TextureSize::new(192, 192).unwrap();
+        let texture = Texture::new(size);
+        let handle = textures.insert(texture.clone());
+        let cell = TextureRegion::new(
+            handle,
+            size,
+            PixelPoint { x: 96, y: 96 },
+            TextureSize::new(24, 24).unwrap(),
+        )
+        .unwrap();
+        let green = [0, 255, 0, 255];
+        let red = [255, 0, 0, 255];
+        let mut pixels = red.repeat(192 * 192);
+        for y in 96..120 {
+            pixels[4 * (y * 192 + 96)..4 * (y * 192 + 120)].copy_from_slice(&green.repeat(24));
+        }
+        let capture = target
+            .render_and_capture_rgba8(ClearColor::linear(0., 0., 0., 1.), |frame| {
+                let mut renderer = SpriteRenderer::new_for_frame(frame);
+                let gpu = renderer
+                    .upload_pixels_for_frame(frame, handle, &texture, &pixels)
+                    .unwrap();
+                // Every second row starts at a pixel centre. Cover both
+                // orientations and require a seamless sheet of solid green.
+                let batch = gpu
+                    .prepare((0..28).flat_map(|y| (0..32).map(move |x| {
+                        let scale = if x < 15 { 1. } else { -1. };
+                        SpriteDraw::new(cell)
+                            .with_position([x as f32 + 0.5, y as f32 + 0.5])
+                            .with_size([scale; 2])
+                    })))
+                    .unwrap();
+                renderer
+                    .draw(frame, Camera2d::new([15.5, 14.], 16.5), &gpu, &batch)
+                    .unwrap();
+            })
+            .unwrap();
+        for (i, &pixel) in capture.pixels().as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(pixel, green, "atlas seam at ({}, {})", i % 420, i / 420);
+        }
     }
 
     #[test]
