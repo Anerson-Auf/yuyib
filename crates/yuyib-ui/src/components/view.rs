@@ -1,6 +1,6 @@
 use super::{ActionMap, Binding, Choice, Element, Navigation, focus::visible, navigation::Popup};
 use crate::{
-    Size, UiAction, UiError, UiInputState, UiLayout, UiResponse, UiTree, WidgetId,
+    Size, UiAction, UiError, UiInputState, UiLayout, UiResponse, UiScrollInertia, UiTree, WidgetId,
     layout_with_input_state,
 };
 
@@ -54,10 +54,11 @@ impl<A> ViewLayer<A> {
     pub(super) fn build(
         element: Element<A>,
         size: Size,
-        input: UiInputState,
+        mut input: UiInputState,
     ) -> Result<Self, UiError> {
         let (tree, actions) = element.build()?;
         let layout = layout_with_input_state(&tree, size, &input)?;
+        input.reconcile_lists(&layout);
         Ok(Self {
             tree,
             actions,
@@ -87,6 +88,54 @@ impl<A> ViewLayer<A> {
     #[must_use]
     pub fn visible_bounds(&self, id: WidgetId) -> Option<crate::Rect> {
         super::focus::clipped_bounds(&self.layout, id, self.layout.bounds(id)?)
+    }
+
+    fn reveal_list_ancestors(
+        &self,
+        list: WidgetId,
+        target: crate::Rect,
+        input: &mut UiInputState,
+    ) -> bool {
+        if super::focus::clipped_bounds(&self.layout, list, target) == Some(target) {
+            return false;
+        }
+        let mut changed = false;
+        super::focus::reveal_ancestors(
+            self.tree.root(),
+            &self.layout,
+            list,
+            target,
+            input,
+            &mut |_| changed = true,
+        );
+        changed
+    }
+
+    fn restored_row(&self, previous: &Self) -> Option<(WidgetId, crate::Rect)> {
+        let old = previous.input.focused()?;
+        let list = previous.focused_list(old)?;
+        let current = self.input.focused()?;
+        if self.focused_list(current)? != list {
+            return None;
+        }
+        // Preserve the fraction hidden by the list itself. Only the clipping
+        // imposed by its ancestors should trigger an additional scroll.
+        let target =
+            crate::intersect_rect(self.layout.bounds(current)?, self.layout.bounds(list)?)?;
+        let visible = self.visible_bounds(current);
+        if visible == Some(target) {
+            return None;
+        }
+        // A wheel may have left the focus partly visible. An activation or
+        // unrelated model edit must not snap that row back into full view.
+        if let Some(before) = previous.visible_bounds(old) {
+            if visible.is_some() && before.size.height < previous.layout.bounds(old)?.size.height {
+                return None;
+            }
+        } else if !previous.input.keyed_lists.get(&list)?.suspended(old) {
+            return None;
+        }
+        Some((list, target))
     }
 
     /// Input to use for hover, focus and scroll feedback.
@@ -147,6 +196,30 @@ impl<V: View> ViewState<V> {
     pub fn active(&self) -> &ViewLayer<V::Action> {
         self.popup.as_ref().map_or(&self.base, |popup| &popup.layer)
     }
+
+    /// Enables or disables wheel deceleration for this view and its menus.
+    pub fn set_scroll_inertia(&mut self, policy: Option<UiScrollInertia>) {
+        self.base.input.set_scroll_inertia(policy);
+        if let Some(popup) = &mut self.popup {
+            popup.layer.input.set_scroll_inertia(policy);
+        }
+    }
+
+    /// Advances the active layer and remounts virtual rows only when the
+    /// integer offset changes. Returns whether to request another frame.
+    ///
+    /// # Errors
+    ///
+    /// Propagates layout and view errors without committing a partial update.
+    pub fn advance_scroll(&mut self, elapsed: std::time::Duration) -> Result<bool, UiError> {
+        if self.active().input.scroll_inertia_target().is_none() {
+            return Ok(false);
+        }
+        self.route::<UiError>(|tree, layout, input| {
+            Ok(vec![crate::advance_scroll(tree, layout, input, elapsed)?])
+        })?;
+        Ok(self.active().input.scroll_inertia_target().is_some())
+    }
     /// Layers in paint order. Paint the full base, including text, before the popup.
     pub fn layers(&self) -> impl Iterator<Item = &ViewLayer<V::Action>> {
         std::iter::once(&self.base).chain(self.popup.as_ref().map(|popup| &popup.layer))
@@ -161,7 +234,8 @@ impl<V: View> ViewState<V> {
         self.update(|model| model.update(action))
     }
 
-    /// Atomically apply several local edits with at most one rebuild.
+    /// Atomically apply several local edits as a single revision. Revealing
+    /// a relocated row in an ancestor can require a second composition.
     ///
     /// # Errors
     ///
@@ -184,7 +258,7 @@ impl<V: View> ViewState<V> {
         input
     }
 
-    /// Reflow once when the viewport changes. Cancel any active press and
+    /// Reflow when the viewport changes. Cancel any active press and
     /// dismiss a popup whose anchor may have moved.
     ///
     /// # Errors
@@ -209,12 +283,24 @@ impl<V: View> ViewState<V> {
         mut input: UiInputState,
         scrolling: bool,
     ) -> Result<(), UiError> {
+        if !scrolling {
+            input.stop_scroll();
+        }
         let element = model.render(size, &mut input)?;
         let mut next = ViewLayer::build(element, size, input)?;
         // A tab can temporarily unmount its list. Keep offsets keyed to the
         // view lifetime, while retiring targets removed by a model change.
         // Minimizing a window can temporarily leave a list with no rows.
-        if !scrolling && size.width > 0 && size.height > 0 {
+        if size.width == 0 || size.height == 0 {
+            next.suspend_visible_row(&self.base);
+        } else if !scrolling {
+            if let Some((list, target)) = next.restored_row(&self.base) {
+                let mut input = next.input.clone();
+                if next.reveal_list_ancestors(list, target, &mut input) {
+                    input.clear_pointer();
+                    next = ViewLayer::build(model.render(size, &mut input)?, size, input)?;
+                }
+            }
             next.input.reconcile_controls(&next.layout);
         }
         self.base = next;
@@ -322,7 +408,9 @@ impl<V: View> ViewState<V> {
         let Some(index) = index else {
             return Ok(false);
         };
-        self.mount(trigger, UiInputState::default(), Some(index))?;
+        let mut input = UiInputState::default();
+        input.set_scroll_inertia(self.base.input.scroll_inertia());
+        self.mount(trigger, input, Some(index))?;
         Ok(true)
     }
 
@@ -341,12 +429,41 @@ impl<V: View> ViewState<V> {
         layer.input.focus(&layer.layout, id)
     }
 
-    /// Route arrows, Home, End and Escape. Returns whether the control
+    pub(super) fn commit_list_focus(
+        &mut self,
+        list: WidgetId,
+        id: WidgetId,
+        target: crate::Rect,
+        mut input: UiInputState,
+    ) -> Result<bool, UiError> {
+        if self.popup.is_some() {
+            return Ok(false);
+        }
+        self.base.reveal_list_ancestors(list, target, &mut input);
+        if input.scroll_offsets == self.base.input.scroll_offsets {
+            if !input.focus(&self.base.layout, id) {
+                return Ok(false);
+            }
+            self.base.input = input;
+        } else {
+            let element = self.model.render(self.size, &mut input)?;
+            let mut next = ViewLayer::build(element, self.size, input)?;
+            if !next.input.focus(&next.layout, id) {
+                return Ok(false);
+            }
+            self.base = next;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(true)
+    }
+
+    /// Route arrows, Page Up, Page Down, Home, End and Escape. Page keys
+    /// are reserved for keyed lists. Returns whether the focused control
     /// consumed the key, so the host can retain unrelated shortcuts.
     ///
     /// # Errors
     ///
-    /// Returns a failed menu layout or tab update.
+    /// Returns a failed menu layout, keyed list rebuild or tab update.
     pub fn navigate(&mut self, key: Navigation) -> Result<bool, UiError> {
         if key == Navigation::Escape {
             return Ok(self.dismiss());
@@ -354,6 +471,12 @@ impl<V: View> ViewState<V> {
         let Some(current) = self.active().input.focused() else {
             return Ok(false);
         };
+        if let Some(list) = self.active().focused_list(current) {
+            return self.navigate_list(list, key);
+        }
+        if matches!(key, Navigation::PageUp | Navigation::PageDown) {
+            return Ok(false);
+        }
         if let Some(popup) = &self.popup {
             if matches!(key, Navigation::Left | Navigation::Right) {
                 return Ok(false);

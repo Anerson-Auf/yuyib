@@ -6,12 +6,19 @@ use crate::{
 use std::num::NonZeroU32;
 use std::ops::Range;
 
+mod keyed;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use keyed::MountedList;
+pub use keyed::{ListKeys, VisibleListRow};
+
 /// A fixed-height vertical list backed by the native scroll view.
 ///
 /// Rebuild the list after scrolling, resizing, sorting or changing the data.
-/// The application owns the records and supplies stable row keys. Use the same
-/// [`UiInputState`] for mounting, layout and event dispatch.
-#[derive(Clone, Copy, Debug)]
+/// Use [`Self::keyed_rows`] to retain the viewport and keyboard focus across
+/// data changes. Use the same [`UiInputState`] for mounting, layout and events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UniformList {
     id: WidgetId,
     row: u32,
@@ -68,10 +75,13 @@ impl UniformList {
     /// The rows to mount, with one extra row on either side for Tab traversal.
     #[must_use]
     pub fn range(self, state: &UiInputState) -> Range<usize> {
+        self.range_at(state.scroll_offset(self.id).min(self.max_offset()))
+    }
+
+    fn range_at(self, offset: u32) -> Range<usize> {
         if self.height == 0 {
             return 0..0;
         }
-        let offset = state.scroll_offset(self.id).min(self.max_offset());
         let start = (offset / self.row).saturating_sub(1);
         let end = offset
             .saturating_add(self.height)
@@ -87,14 +97,24 @@ impl UniformList {
         if self.height == 0 || index >= (self.content / self.row) as usize {
             return false;
         }
-        let top = index as u32 * self.row;
-        let bottom = top + self.row;
+        state.stop_scroll();
         let offset = state.scroll_offset(self.id);
-        let next = offset.max(bottom.saturating_sub(self.height)).min(top);
+        let next = self.revealed_offset(index, offset);
         if offset != next {
             state.scroll_offsets.insert(self.id, next);
         }
         true
+    }
+
+    fn revealed_offset(self, index: usize, offset: u32) -> u32 {
+        let top = self.row_top(index);
+        offset
+            .max((top + self.row).saturating_sub(self.height))
+            .min(top)
+    }
+
+    fn row_top(self, index: usize) -> u32 {
+        u32::try_from(index).expect("row index within validated content height") * self.row
     }
 
     /// Mounts just the current range and clamps stale offsets after filtering.
@@ -105,15 +125,24 @@ impl UniformList {
     pub fn rows<A, C: Component<A>>(
         self,
         state: &mut UiInputState,
-        mut render: impl FnMut(usize) -> C,
+        render: impl FnMut(usize) -> C,
     ) -> Element<A> {
+        state.keyed_lists.remove(&self.id);
         let offset = state.scroll_offset(self.id);
         if offset > self.max_offset() {
             state.scroll_offsets.insert(self.id, self.max_offset());
         }
-        let range = self.range(state);
+        self.rows_at(offset.min(self.max_offset()), render)
+    }
+
+    fn rows_at<A, C: Component<A>>(
+        self,
+        offset: u32,
+        mut render: impl FnMut(usize) -> C,
+    ) -> Element<A> {
+        let range = self.range_at(offset);
         let padding = Insets {
-            top: range.start as u32 * self.row,
+            top: self.row_top(range.start),
             ..Insets::default()
         };
         let size = |height| {

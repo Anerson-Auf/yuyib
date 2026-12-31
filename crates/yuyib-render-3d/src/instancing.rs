@@ -1,4 +1,4 @@
-//! Пакеты непрозрачных примитивов в исходном порядке сцены.
+//! Пакеты непрозрачных примитивов и масок Lambert в исходном порядке сцены.
 
 use std::{
     cell::{OnceCell, RefCell},
@@ -8,7 +8,7 @@ use std::{
 
 use super::{
     Camera3d, DepthLoad, ExtractedModels, GpuLitMesh, GpuTexturedLitMaterial, GpuTexturedLitMesh,
-    LIT_VERTEX_LAYOUT, LambertLighting3d, LambertRasterization, LitMaterial3d, LitMeshInstance3d,
+    LIT_VERTEX_LAYOUT, LambertLighting3d, LambertRasterization, LitMeshInstance3d,
     LitMeshRenderError, LitMeshRenderer3d, LitMeshUniform, LitSceneGpuPrimitive,
     LitSceneRenderError, LitSceneRenderer3d, LitVertex, MeshRenderError, MeshRenderer3d,
     RenderFrame, SceneDrawStats, StandardRenderError, TEXTURED_LIT_VERTEX_LAYOUT,
@@ -206,7 +206,7 @@ pub(super) struct LambertInstances {
     pages: RefCell<Pages>,
     camera_layout: wgpu::BindGroupLayout,
     shader: OnceCell<wgpu::ShaderModule>,
-    pipelines: [OnceCell<wgpu::RenderPipeline>; 8],
+    pipelines: [OnceCell<wgpu::RenderPipeline>; 16],
 }
 
 impl LambertInstances {
@@ -223,13 +223,20 @@ impl LambertInstances {
         Pages::supported(limits, 14)
     }
 
-    fn pipeline(&self, frame: &RenderFrame<'_>, item: Item<'_>) -> &wgpu::RenderPipeline {
+    fn pipeline(&self, frame: &RenderFrame<'_>, run: &[Item<'_>]) -> &wgpu::RenderPipeline {
+        let item = run[0];
+        // A solid run may start with an opaque instance and contain different
+        // cutoffs. Only entirely opaque runs use a discard-free entry point.
+        let masked = run
+            .iter()
+            .any(|draw| draw.instance.material.alpha_cutoff.is_some());
         let textured = item.geometry.textured();
         let mirrored = matches!(
             item.raster,
             LambertRasterization::Mirrored | LambertRasterization::MirroredDoubleSided
         );
-        let variant = usize::from(textured) * 4
+        let variant = usize::from(masked) * 8
+            + usize::from(textured) * 4
             + usize::from(mirrored) * 2
             + usize::from(item.double_sided());
         self.pipelines[variant].get_or_init(|| {
@@ -281,7 +288,12 @@ impl LambertInstances {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: shader,
-                    entry_point: Some(if textured { "fs_textured" } else { "fs_solid" }),
+                    entry_point: Some(match (textured, masked) {
+                        (false, false) => "fs_solid",
+                        (true, false) => "fs_textured",
+                        (false, true) => "fs_solid_mask",
+                        (true, true) => "fs_textured_mask",
+                    }),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: frame.surface_format(),
@@ -302,7 +314,8 @@ impl LitMeshRenderer3d {
     /// Предел страниц одного рендерера до отправки кадра.
     pub const MAX_INSTANCE_PAGES: usize = MAX_PAGES;
 
-    /// Рисует один непрозрачный меш с разными матрицами, цветами и светом.
+    /// Рисует один меш с разными матрицами, цветами, светом и порогами маски.
+    /// Для маски используйте [`crate::StandardMaterial3d::lit_material`].
     /// Порядок сохраняется. Смена ориентации граней разделяет команды.
     /// Пустой срез не трогает глубину. Одиночные элементы и страницы сверх
     /// бюджета используют обычный путь Lambert.
@@ -432,10 +445,9 @@ impl LitMeshRenderer3d {
         let runs = items
             .chunk_by(Item::compatible)
             .map(|run| {
-                let item = run[0];
                 (
-                    self.instances.pipeline(frame, item),
-                    item.geometry,
+                    self.instances.pipeline(frame, run),
+                    run[0].geometry,
                     run.len() as u32,
                 )
             })
@@ -526,7 +538,7 @@ impl LitSceneRenderer3d {
                         ),
                         instance: LitMeshInstance3d::new(
                             draw.model_matrix,
-                            LitMaterial3d::new(primitive.material.base_color_factor),
+                            primitive.material.lit_material(),
                             lighting,
                         ),
                     });

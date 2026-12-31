@@ -6,11 +6,25 @@
 //! code.
 
 #![forbid(unsafe_code)]
+#![doc = include_str!("../README.md")]
 
+mod color_lut;
+mod frame_time;
 mod graph;
 mod offscreen;
 mod post_process;
 mod readback;
+mod timing;
+
+pub use color_lut::{
+    COLOR_LUT_VERSION, ColorLutError, CookedColorLut, GpuColorLut, MAX_COLOR_LUT_BYTES,
+    MAX_COLOR_LUT_EDGE, MAX_COLOR_LUT_VIEWS,
+};
+pub use frame_time::FrameTimePercentiles;
+pub use timing::{
+    GPU_TIMING_SLOTS, GpuFrameTiming, GpuPassTiming, GpuTimestampError, GpuTimingError,
+    GpuTimingMode, GpuTimingStats, GpuTimingStatus, GpuTimingUnavailable, MAX_GPU_TIMED_PASSES,
+};
 
 pub use graph::{
     BoxedRenderPassError, RenderGraph, RenderGraphBuildError, RenderGraphExecution,
@@ -18,12 +32,14 @@ pub use graph::{
     RenderPassTiming, RenderPhase, RenderResourceId, RenderResourceIdError,
 };
 pub use offscreen::{
-    CapturedFrameRgba8, MAX_OFFSCREEN_DIMENSION, OFFSCREEN_COLOR_FORMAT, OffscreenRenderer,
-    OffscreenRendererInitError,
+    CapturedFrameRgba8, MAX_OFFSCREEN_DIMENSION, OFFSCREEN_COLOR_FORMAT, OffscreenBackend,
+    OffscreenRenderer, OffscreenRendererInitError,
 };
 pub use post_process::{
-    BLOOM_LEVELS, BloomConfig, ColorGradeConfig, ColorPostProcess, ColorPostProcessError,
-    FxaaConfig, FxaaQuality, HDR_SCENE_FORMAT, MAX_EXPOSURE_EV, MIN_EXPOSURE_EV, ToneMapping,
+    BLOOM_LEVELS, BloomConfig, BloomError, BloomThresholdMode, ColorGradeConfig, ColorPostProcess,
+    ColorPostProcessError, FxaaConfig, FxaaError, FxaaQuality, HDR_SCENE_FORMAT,
+    MAX_BLOOM_METER_SAMPLES, MAX_BLOOM_VIEWS, MAX_EXPOSURE_EV, MAX_FXAA_VIEWS, MIN_EXPOSURE_EV,
+    ToneMapping,
 };
 pub use readback::{
     TEXTURE_READBACK_BYTES_PER_ROW_ALIGNMENT, TextureReadbackError, TextureReadbackFormat,
@@ -34,12 +50,11 @@ use std::{collections::HashMap, error::Error, fmt, sync::Arc};
 
 pub use wgpu;
 use wgpu::{
-    Backends, Color, CommandEncoderDescriptor, CurrentSurfaceTexture, Device, DeviceDescriptor,
-    DownlevelFlags, Extent3d, Features, Instance, InstanceDescriptor, Limits, LoadOp, Operations,
-    PowerPreference, Queue, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
-    RenderPassDescriptor, RequestAdapterOptions, StoreOp, Surface, SurfaceConfiguration,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
-    TextureViewDescriptor,
+    Backends, Color, CommandEncoderDescriptor, CurrentSurfaceTexture, Device, DownlevelFlags,
+    Extent3d, Instance, InstanceDescriptor, Limits, LoadOp, Operations, Queue,
+    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, StoreOp,
+    Surface, SurfaceConfiguration, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureView, TextureViewDescriptor,
 };
 use yuyib_platform::{Window, winit};
 
@@ -186,12 +201,29 @@ impl fmt::Display for SurfaceValidationError {
 
 impl Error for SurfaceValidationError {}
 
+/// Process-local cache key for one GPU device. WGPU resource numbers can
+/// coincide across independent instances, including two offscreen renderers.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RenderDeviceId(u64);
+
+impl RenderDeviceId {
+    fn allocate() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("render device identifiers exhausted"),
+        )
+    }
+}
+
 /// A presentable GPU surface with deliberate low-level WGPU access.
 pub struct Renderer {
     instance: Instance,
     window: Arc<winit::window::Window>,
     surface: Surface<'static>,
     device: Device,
+    device_id: RenderDeviceId,
     queue: Queue,
     configuration: SurfaceConfiguration,
     depth: DepthAttachment,
@@ -199,9 +231,9 @@ pub struct Renderer {
     minimized: bool,
     reconfigure_pending: bool,
     state: RendererState,
-    color_post_process: Option<ColorPostProcess>,
-    post_process_resources: Option<post_process::PostProcessResources>,
+    post_process: post_process::PostProcessState,
     anisotropic_filtering_supported: bool,
+    gpu_timings: timing::GpuTimer,
     frame_serial: u64,
 }
 
@@ -633,8 +665,11 @@ fn apply_render_viewport(pass: &mut wgpu::RenderPass<'_>, viewport: RenderViewpo
 /// may encode passes but cannot retain the surface texture or present it.
 pub struct RenderFrame<'frame> {
     device: &'frame Device,
+    device_id: RenderDeviceId,
     queue: &'frame Queue,
     encoder: &'frame mut wgpu::CommandEncoder,
+    timing: Option<&'frame mut timing::Slot>,
+    frame_effects: Option<&'frame mut post_process::FrameEffects>,
     surface_view: &'frame wgpu::TextureView,
     width: u32,
     height: u32,
@@ -647,6 +682,12 @@ pub struct RenderFrame<'frame> {
 }
 
 impl RenderFrame<'_> {
+    /// Stable across frames, nested viewports and targets on the same device.
+    #[must_use]
+    pub const fn device_id(&self) -> RenderDeviceId {
+        self.device_id
+    }
+
     /// Returns the WGPU device used by this frame.
     #[must_use]
     pub const fn device(&self) -> &Device {
@@ -730,8 +771,11 @@ impl RenderFrame<'_> {
         }));
         let mut nested = RenderFrame {
             device: self.device,
+            device_id: self.device_id,
             queue: self.queue,
             encoder: &mut *self.encoder,
+            timing: self.timing.as_deref_mut(),
+            frame_effects: self.frame_effects.as_deref_mut(),
             surface_view: self.surface_view,
             width: self.width,
             height: self.height,
@@ -784,8 +828,11 @@ impl RenderFrame<'_> {
         let mut target_viewport_depths = HashMap::new();
         let mut nested = RenderFrame {
             device: self.device,
+            device_id: self.device_id,
             queue: self.queue,
             encoder: &mut *self.encoder,
+            timing: self.timing.as_deref_mut(),
+            frame_effects: None,
             surface_view: target.color_view,
             width: target.size[0],
             height: target.size[1],
@@ -961,6 +1008,12 @@ impl RenderFrame<'_> {
 }
 
 impl Renderer {
+    /// Key shared with all frames produced by this device.
+    #[must_use]
+    pub const fn device_id(&self) -> RenderDeviceId {
+        self.device_id
+    }
+
     /// Creates and configures a GPU surface synchronously for simple apps and demos.
     ///
     /// Production hosts with their own async lifecycle may prefer
@@ -982,6 +1035,31 @@ impl Renderer {
     /// Returns [`RendererInitError`] when the window cannot obtain a compatible
     /// WGPU surface, adapter, device or presentation configuration.
     pub async fn new_async(window: &Window) -> Result<Self, RendererInitError> {
+        Self::new_async_with_gpu_timings(window, GpuTimingMode::Disabled).await
+    }
+
+    /// Opens a surface with optional GPU timestamp queries. Inspect
+    /// [`Self::gpu_timing_stats`] to check whether the device supports them.
+    ///
+    /// # Errors
+    ///
+    /// Same baseline surface and device failures as [`Self::new`].
+    pub fn new_with_gpu_timings(
+        window: &Window,
+        mode: GpuTimingMode,
+    ) -> Result<Self, RendererInitError> {
+        pollster::block_on(Self::new_async_with_gpu_timings(window, mode))
+    }
+
+    /// Async counterpart of [`Self::new_with_gpu_timings`].
+    ///
+    /// # Errors
+    ///
+    /// Same failures as [`Self::new_with_gpu_timings`].
+    pub async fn new_async_with_gpu_timings(
+        window: &Window,
+        mode: GpuTimingMode,
+    ) -> Result<Self, RendererInitError> {
         let mut instance_descriptor = InstanceDescriptor::new_without_display_handle();
         instance_descriptor.backends = Backends::DX12 | Backends::VULKAN;
         let instance = Instance::new(instance_descriptor);
@@ -989,28 +1067,19 @@ impl Renderer {
         let surface = instance
             .create_surface(native_window.clone())
             .map_err(RendererInitError::CreateSurface)?;
-        let adapter = instance
-            .request_adapter(&RequestAdapterOptions {
-                power_preference: PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                ..Default::default()
-            })
-            .await
-            .map_err(RendererInitError::RequestAdapter)?;
+        let (adapter, device, queue, gpu_timings) = timing::request_device(
+            &instance,
+            Some(&surface),
+            "yuyib primary device",
+            mode,
+            RendererInitError::RequestAdapter,
+            RendererInitError::RequestDevice,
+        )
+        .await?;
         let anisotropic_filtering_supported = adapter
             .get_downlevel_capabilities()
             .flags
             .contains(DownlevelFlags::ANISOTROPIC_FILTERING);
-        let (device, queue) = adapter
-            .request_device(&DeviceDescriptor {
-                label: Some("yuyib primary device"),
-                required_features: Features::empty(),
-                required_limits: required_device_limits(),
-                ..Default::default()
-            })
-            .await
-            .map_err(RendererInitError::RequestDevice)?;
 
         let size = window.physical_size();
         let minimized = size.width == 0 || size.height == 0;
@@ -1027,6 +1096,7 @@ impl Renderer {
             window: native_window,
             surface,
             device,
+            device_id: RenderDeviceId::allocate(),
             queue,
             configuration,
             depth,
@@ -1038,16 +1108,49 @@ impl Renderer {
             } else {
                 RendererState::Ready
             },
-            color_post_process: None,
-            post_process_resources: None,
+            post_process: post_process::PostProcessState::default(),
             anisotropic_filtering_supported,
+            gpu_timings,
             frame_serial: 0,
         })
     }
 
+    /// Timing support, occupied slots and dropped samples. Existing constructors
+    /// return [`GpuTimingStatus::Disabled`].
+    #[must_use]
+    pub fn gpu_timing_stats(&self) -> GpuTimingStats {
+        self.gpu_timings.stats()
+    }
+
+    /// Consumes the oldest completed sample without waiting for the GPU.
+    /// Call regularly even after a reset to retire outstanding readbacks.
+    /// `None` means nothing is ready or timing is inactive.
+    ///
+    /// # Errors
+    ///
+    /// An invalid counter pair drops only that sample. Poll or mapping failures
+    /// disable further queries and leave the renderer's ordinary path available.
+    pub fn poll_gpu_timing(&mut self) -> Result<Option<GpuFrameTiming>, GpuTimingError> {
+        self.gpu_timings.poll(&self.device, self.device_id)
+    }
+
+    /// Clears counters and discards all pending results without blocking.
+    /// Pending slots remain occupied until the mapping callbacks complete.
+    pub fn reset_gpu_timings(&mut self) {
+        self.gpu_timings.reset();
+    }
+
     /// Records a resize. The surface is configured before the next acquisition.
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.minimized = width == 0 || height == 0;
+        let minimized = width == 0 || height == 0;
+        if self.minimized != minimized
+            || (!minimized
+                && [width, height] != [self.configuration.width, self.configuration.height])
+        {
+            self.gpu_timings.reset();
+            self.post_process.invalidate_targets();
+        }
+        self.minimized = minimized;
         if self.minimized {
             self.state = RendererState::Minimized;
             return;
@@ -1081,11 +1184,7 @@ impl Renderer {
     /// color post-processing is enabled.
     #[must_use]
     pub const fn color_target_format(&self) -> TextureFormat {
-        if self.color_post_process.is_some() {
-            HDR_SCENE_FORMAT
-        } else {
-            self.configuration.format
-        }
+        self.post_process.target_format(self.configuration.format)
     }
 
     /// Enables or disables renderer-owned HDR exposure and tone mapping.
@@ -1093,22 +1192,34 @@ impl Renderer {
     /// Set this before constructing cached render pipelines. Frame-local
     /// renderers automatically observe the active target format.
     pub fn set_color_post_process(&mut self, config: Option<ColorPostProcess>) {
-        let previous = self.color_post_process;
-        let target_format_changes = previous.is_some() != config.is_some();
-        let bloom_changes = previous.and_then(ColorPostProcess::bloom).is_some()
-            != config.and_then(ColorPostProcess::bloom).is_some();
-        let fxaa_changes = previous.and_then(ColorPostProcess::fxaa).is_some()
-            != config.and_then(ColorPostProcess::fxaa).is_some();
-        self.color_post_process = config;
-        if target_format_changes || bloom_changes || fxaa_changes {
-            self.post_process_resources = None;
-        }
+        self.post_process.configure(config);
     }
 
     /// Returns the active opt-in color post-processing policy.
     #[must_use]
     pub const fn color_post_process(&self) -> Option<ColorPostProcess> {
-        self.color_post_process
+        self.post_process.config
+    }
+
+    /// Uploads one validated 3D cube. The returned handle survives resize and
+    /// post-process changes. Keep it to switch looks without resending texels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ColorLutError::DeviceLimit`] if the cube exceeds device limits.
+    pub fn upload_color_lut(&self, lut: &CookedColorLut) -> Result<GpuColorLut, ColorLutError> {
+        GpuColorLut::upload(self.device_id, &self.device, &self.queue, lut)
+    }
+
+    /// Selects the global LUT after parametric grading and before FXAA.
+    /// Passing `None` or disabling post-processing clears the selection.
+    ///
+    /// # Errors
+    ///
+    /// A foreign handle or disabled post-processing rejects a new look without
+    /// changing the current selection.
+    pub fn set_color_lut(&mut self, lut: Option<&GpuColorLut>) -> Result<(), ColorLutError> {
+        self.post_process.set_lut(self.device_id, lut)
     }
 
     /// Returns whether the selected adapter reports active anisotropic sampling.
@@ -1129,11 +1240,14 @@ impl Renderer {
 
     /// Acquires one presentation texture, records passes, then submits and presents it.
     ///
+    /// # Panics
+    ///
+    /// Panics if the frame serial would exceed `u64::MAX`.
+    ///
     /// # Errors
     ///
     /// Returns [`SurfaceValidationError`] when WGPU rejects the active surface
     /// configuration during texture acquisition.
-    #[allow(clippy::too_many_lines)]
     pub fn render_frame(
         &mut self,
         clear: ClearColor,
@@ -1159,6 +1273,7 @@ impl Renderer {
                 return Ok(RenderStatus::Reconfigured);
             }
             CurrentSurfaceTexture::Lost => {
+                self.gpu_timings.reset();
                 self.state = RendererState::Recovering;
                 let Ok(surface) = self.instance.create_surface(self.window.clone()) else {
                     self.state = RendererState::Failed;
@@ -1181,56 +1296,30 @@ impl Renderer {
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("yuyib frame"),
             });
-        if self.color_post_process.is_some()
-            && self
-                .post_process_resources
-                .as_ref()
-                .is_none_or(|resources| {
-                    !resources.matches(
-                        self.configuration.width,
-                        self.configuration.height,
-                        self.configuration.format,
-                        self.color_post_process
-                            .and_then(ColorPostProcess::bloom)
-                            .is_some(),
-                        self.color_post_process
-                            .and_then(ColorPostProcess::fxaa)
-                            .is_some(),
-                    )
-                })
+        let color_format = self.color_target_format();
+        let (color_view, frame_effects) = self.post_process.prepare(
+            &self.device,
+            [self.configuration.width, self.configuration.height],
+            self.configuration.format,
+            &view,
+        );
+        self.frame_serial = self
+            .frame_serial
+            .checked_add(1)
+            .expect("renderer frame serial exhausted u64");
+        let mut timing = self.gpu_timings.begin(
+            &mut encoder,
+            self.frame_serial,
+            [self.configuration.width, self.configuration.height],
+        );
         {
-            self.post_process_resources = Some(post_process::PostProcessResources::new(
-                &self.device,
-                self.configuration.width,
-                self.configuration.height,
-                self.configuration.format,
-                self.color_post_process.and_then(ColorPostProcess::bloom),
-                self.color_post_process.and_then(ColorPostProcess::fxaa),
-            ));
-        }
-        if let (Some(config), Some(resources)) =
-            (self.color_post_process, &self.post_process_resources)
-        {
-            resources.write_parameters(&self.queue, config);
-        }
-        {
-            self.frame_serial = self
-                .frame_serial
-                .checked_add(1)
-                .expect("renderer frame serial exhausted u64");
-            let color_view = self
-                .post_process_resources
-                .as_ref()
-                .map_or(&view, post_process::PostProcessResources::hdr_view);
-            let color_format = if self.post_process_resources.is_some() {
-                HDR_SCENE_FORMAT
-            } else {
-                self.configuration.format
-            };
             let mut frame = RenderFrame {
                 device: &self.device,
+                device_id: self.device_id,
                 queue: &self.queue,
                 encoder: &mut encoder,
+                timing: timing.slot.as_deref_mut(),
+                frame_effects,
                 surface_view: color_view,
                 width: self.configuration.width,
                 height: self.configuration.height,
@@ -1247,12 +1336,9 @@ impl Renderer {
             frame.with_surface_pass(LoadOp::Clear(clear.into()), |_| {});
             record(&mut frame);
         }
-        if let (Some(config), Some(resources)) =
-            (self.color_post_process, &self.post_process_resources)
-        {
-            resources.resolve(&mut encoder, &self.device, &view, config);
-        }
-        self.queue.submit([encoder.finish()]);
+        self.post_process
+            .resolve(&mut encoder, &self.device, &self.queue, &view);
+        timing.submit(encoder, &self.queue);
         self.window.pre_present_notify();
         self.queue.present(surface_texture);
         self.reconfigure_pending = reconfigure_after_present;

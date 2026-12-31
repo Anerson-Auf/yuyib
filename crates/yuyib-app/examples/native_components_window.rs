@@ -1,4 +1,7 @@
 //! Перемещение спрайта, выбор палитры и шага сетки в одном окне WGPU.
+//! Во вкладке палитры F2 меняет порядок, F3 оставляет нечётные номера.
+//! F6 возвращает фокус к выбранному образцу, если он остался в списке.
+//! Page Up и Page Down перемещают фокус на страницу. Enter применяет цвет.
 //! `cargo run -p yuyib-app --features ui-text --example native_components_window`
 
 use std::{cell::RefCell, error::Error, num::NonZeroU32, path::PathBuf, rc::Rc};
@@ -19,13 +22,13 @@ use yuyib_ui::{
     Insets, LayoutConstraints, LayoutKind, Point, Rect, Size, UiAction, UiCustomEvent,
     UiCustomPointerEventKind, UiError, UiInputState, UiTokens, Widget, WidgetId, WidgetStyle,
     components::{
-        Choice, Element, Navigation, UniformList, View, ViewLayer, ViewState, column, custom,
-        menu_button, row, tabs,
+        Choice, Element, ListKeys, Navigation, UniformList, View, ViewLayer, ViewState, button,
+        column, custom, menu_button, row, tabs,
     },
 };
 use yuyib_ui_render::{
-    UiCustomPaintRegistry, UiPaintCanvas, UiRectangle, UiRenderLimits, UiRenderer, UiVisualStyle,
-    extract_draw_list_with_input_and_custom_paint,
+    UiClipRect, UiCustomPaintRegistry, UiPaintCanvas, UiRectangle, UiRenderLimits, UiRenderer,
+    UiScale, UiVisualStyle, extract_draw_list_with_input_and_custom_paint,
 };
 use yuyib_ui_text::{FontSource, TextEngine, TextLayoutOptions, TextLimits};
 use yuyib_ui_text_render::{
@@ -41,6 +44,7 @@ const LIST: WidgetId = WidgetId::new(5);
 const GRID: WidgetId = WidgetId::new(6);
 const SNAP: WidgetId = WidgetId::new(7);
 const PALETTE_LEN: usize = 100_000;
+const SWATCH_HEIGHT: u32 = 44;
 const SWATCH_BASE: u64 = 10_000;
 const GAP: u32 = 12;
 const PADDING: u32 = 16;
@@ -66,6 +70,8 @@ enum Edit {
 #[derive(Clone, Debug, PartialEq)]
 struct Scene {
     palette: bool,
+    swatches: PaletteOrder,
+    row_height: NonZeroU32,
     selected: usize,
     grid: bool,
     snap: bool,
@@ -77,6 +83,8 @@ impl Default for Scene {
     fn default() -> Self {
         Self {
             palette: false,
+            swatches: PaletteOrder::default(),
+            row_height: NonZeroU32::new(SWATCH_HEIGHT).unwrap(),
             selected: 0,
             grid: true,
             snap: true,
@@ -200,12 +208,52 @@ fn swatch_id(index: usize) -> WidgetId {
     WidgetId::new(SWATCH_BASE + index as u64)
 }
 
+fn swatch_bounds(area: Rect) -> Result<Rect, UiError> {
+    let inset = area.size.height.saturating_sub(28) / 2;
+    let x = area
+        .origin
+        .x
+        .checked_add(8)
+        .ok_or(UiError::CoordinateOverflow)?;
+    let y = area
+        .origin
+        .y
+        .checked_add_unsigned(inset)
+        .ok_or(UiError::CoordinateOverflow)?;
+    Ok(rect(x, y, 28, 28))
+}
+
 fn swatch_index(id: WidgetId) -> Option<usize> {
     let index = id.get().checked_sub(SWATCH_BASE)?;
     (index < PALETTE_LEN as u64).then_some(index as usize)
 }
 
-fn palette_list(viewport: Size) -> Result<UniformList, UiError> {
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PaletteOrder {
+    keys: ListKeys,
+    reversed: bool,
+    filtered: bool,
+}
+
+impl PaletteOrder {
+    fn new(reversed: bool, filtered: bool) -> Self {
+        let mut ids = (0..PALETTE_LEN)
+            .step_by(if filtered { 2 } else { 1 })
+            .map(swatch_id)
+            .collect::<Vec<_>>();
+        if reversed {
+            ids.reverse();
+        }
+        let keys = ListKeys::new(ids).expect("unique palette control IDs");
+        Self {
+            keys,
+            reversed,
+            filtered,
+        }
+    }
+}
+
+fn palette_list(viewport: Size, scene: &Scene) -> Result<UniformList, UiError> {
     let width = viewport.width.saturating_sub(2 * PADDING);
     let header = if width < 480 { 94 } else { 44 };
     let available = viewport.height.saturating_sub(2 * PADDING + header + GAP);
@@ -214,7 +262,7 @@ fn palette_list(viewport: Size) -> Result<UniformList, UiError> {
     } else {
         available
     };
-    UniformList::new(LIST, PALETTE_LEN, NonZeroU32::new(44).unwrap(), height)
+    UniformList::new(LIST, scene.swatches.keys.len(), scene.row_height, height)
 }
 
 fn switch(id: WidgetId, title: &str, action: Edit) -> Element<Edit> {
@@ -236,7 +284,12 @@ impl View for Scene {
 
     fn update(&mut self, command: Edit) {
         match command {
-            Edit::Palette(open) => self.palette = open,
+            Edit::Palette(open) => {
+                if open && self.swatches.keys.is_empty() {
+                    self.swatches = PaletteOrder::new(false, false);
+                }
+                self.palette = open;
+            }
             Edit::Color(index) => self.selected = index,
             Edit::Grid => self.grid = !self.grid,
             Edit::Snap => {
@@ -247,24 +300,13 @@ impl View for Scene {
                 self.step = step;
                 self.align_to_grid();
             }
-            Edit::Reset => *self = Self::default(),
+            Edit::Reset => {
+                *self = Self {
+                    row_height: self.row_height,
+                    ..Self::default()
+                }
+            }
         }
-    }
-
-    fn resized(
-        &mut self,
-        previous: &ViewLayer<Edit>,
-        viewport: Size,
-        input: &mut UiInputState,
-    ) -> Result<(), UiError> {
-        if self.palette
-            && let Some(id) = input.focused()
-            && let Some(index) = swatch_index(id)
-            && (previous.visible_bounds(id).is_some() || previous.visible_bounds(LIST).is_none())
-        {
-            palette_list(viewport)?.reveal(input, index);
-        }
-        Ok(())
     }
 
     fn render(&self, viewport: Size, input: &mut UiInputState) -> Result<Element<Edit>, UiError> {
@@ -326,30 +368,24 @@ impl View for Scene {
                 .child(switch(SNAP, "Привязка", Edit::Snap));
             return Ok(content.child(board).child(switches));
         }
-        let list = palette_list(viewport)?.rows(input, |index| {
-            let id = swatch_id(index);
-            let background = if index == self.selected {
-                ColorToken::Accent
-            } else {
-                ColorToken::SurfaceMuted
-            };
-            custom(id, LayoutKind::Row, Edit::Color(index))
-                .with_style(
+        let list =
+            palette_list(viewport, self)?.keyed_rows(input, &self.swatches.keys, |_, id| {
+                let index = swatch_index(id).expect("palette record");
+                let background = if index == self.selected {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::SurfaceMuted
+                };
+                button(id, format!("Образец {}", index + 1), Edit::Color(index)).with_style(
                     WidgetStyle::default()
                         .with_background(background)
-                        .with_padding(Insets::all(8))
-                        .with_gap(12),
+                        .with_padding(Insets {
+                            left: 48,
+                            top: self.row_height.get().saturating_sub(28) / 2,
+                            ..Insets::default()
+                        }),
                 )
-                .child(
-                    Widget::spacer(id.child("color"))
-                        .with_style(panel(swatch(index)))
-                        .with_constraints(size(Points(28), Fill)),
-                )
-                .child(
-                    Widget::label(id.child("name"), format!("Образец {}", index + 1))
-                        .with_constraints(size(Fill, Fill)),
-                )
-        });
+            })?;
         if width < 620 {
             Ok(content.child(board).child(list))
         } else {
@@ -480,11 +516,36 @@ impl Demo {
     }
 
     fn shortcut(&mut self, key: &Key) -> Result<bool, UiError> {
+        if self.view.model().palette && self.view.open_menu().is_none() {
+            let order = &self.view.model().swatches;
+            let next = match key {
+                Key::Named(NamedKey::F6) => {
+                    let selected = swatch_id(self.view.model().selected);
+                    let found = self.view.focus_list_row(LIST, selected)?;
+                    if found {
+                        self.grab = None;
+                    }
+                    return Ok(found);
+                }
+                Key::Named(NamedKey::F2) => {
+                    Some(PaletteOrder::new(!order.reversed, order.filtered))
+                }
+                Key::Named(NamedKey::F3) => {
+                    Some(PaletteOrder::new(order.reversed, !order.filtered))
+                }
+                _ => None,
+            };
+            if let Some(next) = next {
+                return self.view.update(|scene| scene.swatches = next);
+            }
+        }
         let nav = match key {
             Key::Named(NamedKey::ArrowUp) => Navigation::Up,
             Key::Named(NamedKey::ArrowDown) => Navigation::Down,
             Key::Named(NamedKey::ArrowLeft) => Navigation::Left,
             Key::Named(NamedKey::ArrowRight) => Navigation::Right,
+            Key::Named(NamedKey::PageUp) => Navigation::PageUp,
+            Key::Named(NamedKey::PageDown) => Navigation::PageDown,
             Key::Named(NamedKey::Home) => Navigation::Home,
             Key::Named(NamedKey::End) => Navigation::End,
             Key::Named(NamedKey::Escape) => Navigation::Escape,
@@ -498,7 +559,7 @@ impl Demo {
             return Ok(false);
         }
         if self.view.model().palette {
-            return self.move_in_palette(nav);
+            return self.view.navigate_list(LIST, nav);
         }
         if let Some(bounds) = self.view.active().visible_bounds(BOARD) {
             return self.view.update(|scene| scene.nudge(nav, bounds.size));
@@ -506,37 +567,17 @@ impl Demo {
         Ok(false)
     }
 
-    fn move_in_palette(&mut self, nav: Navigation) -> Result<bool, UiError> {
-        let layer = self.view.active();
-        if layer.visible_bounds(LIST).is_none() {
-            return Ok(false);
-        }
-        let list = palette_list(self.view.size())?;
-        let current = layer
-            .input()
-            .focused()
-            .filter(|id| layer.visible_bounds(*id).is_some())
-            .and_then(swatch_index);
-        let mut visible = list
-            .range(layer.input())
-            .filter(|&i| layer.visible_bounds(swatch_id(i)).is_some());
-        let index = match (nav, current) {
-            (Navigation::Home, _) => Some(0),
-            (Navigation::End, _) => Some(PALETTE_LEN - 1),
-            (Navigation::Down, Some(i)) => Some((i + 1).min(PALETTE_LEN - 1)),
-            (Navigation::Up, Some(i)) => Some(i.saturating_sub(1)),
-            (Navigation::Down, None) => visible.next(),
-            (Navigation::Up, None) => visible.next_back(),
-            _ => None,
-        };
-        let Some(index) = index else {
-            return Ok(false);
-        };
-        self.view.route::<UiError>(|_, _, input| {
-            list.reveal(input, index);
-            Ok(Vec::new())
-        })?;
-        Ok(self.view.focus(swatch_id(index)))
+    fn scale_changed(&mut self, scale: f64) -> Result<bool, Failure> {
+        let dpi = UiScale::new(scale)
+            .map_err(|_| yuyib_input::WinitUiError::InvalidScaleFactor(scale))?;
+        // Ввод и поверхность остаются в физических пикселях. Высота строки
+        // меняется вместе с масштабом, текст и цветовой образец остаются по центру.
+        let area = dpi
+            .physical_rect(rect(0, 0, 1, SWATCH_HEIGHT))
+            .map_err(|_| UiError::CoordinateOverflow)?;
+        let row = NonZeroU32::new(area.size.height).ok_or(UiError::CoordinateOverflow)?;
+        UniformList::new(LIST, PALETTE_LEN, row, 0)?;
+        Ok(self.view.update(|scene| scene.row_height = row)?)
     }
 
     fn resize(&mut self, size: Size) -> Result<bool, UiError> {
@@ -552,6 +593,9 @@ impl Demo {
             WindowEvent::Resized(size) => {
                 return Ok(self.resize(Size::new(size.width, size.height))?);
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                return self.scale_changed(*scale_factor);
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
@@ -562,7 +606,12 @@ impl Demo {
                         && matches!(
                             event.physical_key,
                             PhysicalKey::Code(
-                                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space
+                                KeyCode::Enter
+                                    | KeyCode::NumpadEnter
+                                    | KeyCode::Space
+                                    | KeyCode::F2
+                                    | KeyCode::F3
+                                    | KeyCode::F6
                             )
                         )
                 {
@@ -763,6 +812,22 @@ impl Gpu {
             let list = rectangles(layer, &mut paint)?;
             self.ui.draw_list(frame, &list)?;
             let mut feedback = Vec::with_capacity(8);
+            for item in layer.visible_list_rows(LIST) {
+                let area = layer
+                    .layout()
+                    .bounds(item.id)
+                    .ok_or(UiError::UnknownLayoutWidget(item.id))?;
+                let clip = UiClipRect::new(item.bounds);
+                let Some(bounds) = clip.intersection(swatch_bounds(area)?) else {
+                    continue;
+                };
+                feedback.push(UiRectangle {
+                    widget: item.id,
+                    bounds,
+                    color: swatch(swatch_index(item.id).expect("palette record")),
+                    clip: Some(clip),
+                });
+            }
             if let Some(id) = layer.input().hovered().filter(|id| *id != BOARD)
                 && let Some(bounds) = layer.visible_bounds(id)
             {
@@ -972,6 +1037,8 @@ mod tests {
         let mut demo = Demo::new(WIDE).unwrap();
         key(&mut demo, KeyCode::Tab);
         assert_eq!(demo.view.active().input().focused(), Some(FIELD));
+        assert!(!demo.shortcut(&Key::Named(NamedKey::PageUp)).unwrap());
+        assert_eq!(demo.view.active().input().focused(), Some(FIELD));
         demo.shortcut(&Key::Named(NamedKey::ArrowRight)).unwrap();
         assert!(demo.view.model().palette);
         assert_eq!(demo.view.active().input().focused(), Some(PALETTE));
@@ -1061,6 +1128,55 @@ mod tests {
         mouse(&mut demo, ElementState::Released);
         assert_eq!(demo.view.model().offset, Point::default());
         assert!(demo.grab.is_none());
+    }
+
+    #[test]
+    fn winit_wheel_can_reach_the_panel_beyond_the_last_swatch() -> Result<(), Failure> {
+        use yuyib_ui::{components::Component, layout_with_input_state};
+
+        let panel = LIST.child("panel");
+        let viewport = Size::new(240, 2 * SWATCH_HEIGHT);
+        let mut input = UiInputState::default();
+        let mut scene = Scene::default();
+        scene.update(Edit::Palette(true));
+        let list = UniformList::new(LIST, PALETTE_LEN, scene.row_height, viewport.height)?;
+        let mut adapter = WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels)?;
+        adapter.handle_window_event(&WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(16.0, 8.0),
+        })?;
+        let last = u32::try_from(PALETTE_LEN - 2)? * SWATCH_HEIGHT;
+        for (vertical, target, inside, outside) in [
+            (-4_400_000.0, LIST, last, 0),
+            (-16.0, panel, last, 16),
+            (4_400_000.0, LIST, 0, 16),
+            (16.0, panel, 0, 0),
+        ] {
+            let rows = list.keyed_rows(&mut input, &scene.swatches.keys, |index, id| {
+                button(id, index.to_string(), id)
+            })?;
+            let content = column(panel.child("body"))
+                .with_constraints(size(Fill, Points(3 * SWATCH_HEIGHT)))
+                .child(rows)
+                .child(
+                    button(SETTINGS, "Параметры", SETTINGS)
+                        .with_constraints(size(Fill, Points(SWATCH_HEIGHT))),
+                );
+            let (tree, _) = Widget::scroll_view(panel).render().child(content).build()?;
+            let layout = layout_with_input_state(&tree, viewport, &input)?;
+            adapter.handle_window_event(&WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, vertical)),
+                phase: TouchPhase::Moved,
+            })?;
+            let replies = adapter.emit_frame(&tree, &layout, &mut input)?;
+            let wheel = replies.last().unwrap();
+            assert_eq!(wheel.target(), Some(target));
+            assert_eq!(wheel.actions(), &[UiAction::Scrolled(target)]);
+            assert_eq!(input.scroll_offset(LIST), inside);
+            assert_eq!(input.scroll_offset(panel), outside);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1181,19 +1297,292 @@ mod tests {
         assert_eq!(demo.view.model(), &Scene::default());
     }
 
+    fn check_rows(demo: &Demo, first: usize, current: usize, within: u32) {
+        let layer = demo.view.active();
+        let model = demo.view.model();
+        let rows = layer.visible_list_rows(LIST).collect::<Vec<_>>();
+        let mut visible = layer
+            .layout()
+            .focus_order()
+            .filter(|&id| swatch_index(id).is_some() && layer.visible_bounds(id).is_some());
+        assert_eq!(rows[0].id, swatch_id(first));
+        assert_eq!(rows[0].bounds.size.height, model.row_height.get() - within);
+        assert_eq!(layer.input().focused(), Some(swatch_id(current)));
+        assert_eq!(rows.iter().filter(|r| r.focused).count(), 1);
+        for row in rows {
+            assert_eq!(visible.next(), Some(row.id));
+            assert_eq!(row.count, model.swatches.keys.len());
+            assert_eq!(row.id, model.swatches.keys.as_slice()[row.index]);
+            assert_eq!(row.focused, row.id == swatch_id(current));
+            let mut stack = vec![layer.tree().root()];
+            let control = loop {
+                let widget = stack.pop().unwrap();
+                if widget.id() == row.id {
+                    break widget;
+                }
+                stack.extend(widget.children());
+            };
+            assert!(control.enabled());
+            assert_eq!(
+                control.kind(),
+                &yuyib_ui::WidgetKind::Button(format!(
+                    "Образец {}",
+                    swatch_index(row.id).unwrap() + 1
+                ))
+            );
+        }
+        assert!(visible.next().is_none());
+        assert!(layer.layout().paint_order().len() <= 24);
+    }
+
+    fn reorder_palette(
+        demo: &mut Demo,
+        mut inspect: impl FnMut(&Demo) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        demo.view.dispatch(Edit::Palette(true))?;
+        let p = center(demo, LIST);
+        cursor(demo, p);
+        demo.event(&WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -2_200_013.0)),
+            phase: TouchPhase::Moved,
+        })?;
+        click(demo, swatch_id(50_001));
+        demo.event(&WindowEvent::CursorLeft {
+            device_id: DeviceId::dummy(),
+        })?;
+        check_rows(demo, 50_000, 50_001, 13);
+        inspect(demo)?;
+        assert!(demo.shortcut(&Key::Named(NamedKey::F2))?);
+        check_rows(demo, 50_002, 50_001, 13);
+        inspect(demo)?;
+        assert!(demo.shortcut(&Key::Named(NamedKey::F3))?);
+        check_rows(demo, 50_002, 50_000, 13);
+        assert_eq!(demo.view.model().swatches.keys.len(), 50_000);
+        inspect(demo)?;
+        assert!(demo.scale_changed(1.25)?);
+        check_rows(demo, 50_002, 50_000, 16);
+        inspect(demo)?;
+        assert!(demo.scale_changed(1.0)?);
+        check_rows(demo, 50_002, 50_000, 13);
+        assert_eq!(demo.view.model().selected, 50_001);
+        // На странице помещается 2 или 10 целых шагов. Фильтр пропускает каждый второй ID.
+        let rows = if demo.view.size() == NARROW { 2 } else { 10 };
+        assert!(demo.shortcut(&Key::Named(NamedKey::PageDown))?);
+        check_rows(demo, 50_002 - 2 * rows, 50_000 - 2 * rows, 13);
+        inspect(demo)?;
+        assert!(demo.shortcut(&Key::Named(NamedKey::PageUp))?);
+        check_rows(demo, 50_002, 50_000, 13);
+        inspect(demo)?;
+        assert!(!demo.shortcut(&Key::Named(NamedKey::F6))?);
+        check_rows(demo, 50_002, 50_000, 13);
+        assert!(demo.shortcut(&Key::Named(NamedKey::F3))?);
+        assert!(demo.shortcut(&Key::Named(NamedKey::End))?);
+        let selected = swatch_id(50_001);
+        assert_eq!(demo.view.active().layout().bounds(selected), None);
+        let revision = demo.view.revision();
+        assert!(demo.shortcut(&Key::Named(NamedKey::F6))?);
+        assert_eq!(demo.view.revision(), revision + 1);
+        check_rows(demo, 50_001, 50_001, 0);
+        inspect(demo)?;
+        assert!(demo.shortcut(&Key::Named(NamedKey::F3))?);
+        assert_eq!(demo.view.model().selected, 50_001);
+        assert!(demo.shortcut(&Key::Named(NamedKey::ArrowDown))?);
+        key(demo, KeyCode::Enter);
+        assert_eq!(demo.view.model().selected, 49_998);
+        Ok(())
+    }
+
+    #[test]
+    fn winit_keyed_rows_keep_accessible_buttons_focus_and_dpi() -> Result<(), Failure> {
+        for size in [NARROW, WIDE] {
+            let mut demo = Demo::new(size)?;
+            reorder_palette(&mut demo, |_| Ok(()))?;
+            let revision = demo.view.revision();
+            for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, 1.0e12] {
+                assert!(demo.scale_changed(invalid).is_err());
+                assert_eq!(demo.view.revision(), revision);
+            }
+            click(&mut demo, SETTINGS);
+            assert!(demo.view.active().visible_list_rows(LIST).next().is_none());
+            let before = demo.view.active().input().clone();
+            assert!(!demo.view.focus_list_row(LIST, swatch_id(49_998))?);
+            for command in [NamedKey::PageUp, NamedKey::PageDown, NamedKey::F6] {
+                assert!(!demo.shortcut(&Key::Named(command))?);
+                assert_eq!(demo.view.active().input(), &before);
+            }
+            assert!(!demo.shortcut(&Key::Named(NamedKey::F3))?);
+            assert!(demo.view.model().swatches.filtered);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swatch_scale_rounds_half_pixels_and_rejects_overflow_atomically() -> Result<(), Failure> {
+        let mut demo = Demo::new(NARROW)?;
+        let unit = f64::from(SWATCH_HEIGHT);
+        let max_height = u32::try_from(i32::MAX)? / u32::try_from(PALETTE_LEN)?;
+        for (physical, expected) in [(0.5, 1), (44.5, 45), (f64::from(max_height), max_height)] {
+            assert!(demo.scale_changed(physical / unit)?);
+            assert_eq!(demo.view.model().row_height.get(), expected);
+        }
+        let revision = demo.view.revision();
+        for physical in [0.49, f64::from(max_height + 1), f64::MAX] {
+            let err = demo.scale_changed(physical / unit).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<UiError>(),
+                Some(&UiError::CoordinateOverflow)
+            );
+            assert_eq!(demo.view.revision(), revision);
+            assert_eq!(demo.view.model().row_height.get(), max_height);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swatch_bounds_keep_signed_origins_and_reject_overflow() {
+        assert_eq!(
+            swatch_bounds(rect(-8, -20, 200, 55)),
+            Ok(rect(0, -7, 28, 28))
+        );
+        assert_eq!(swatch_bounds(rect(0, 0, 200, 1)), Ok(rect(8, 0, 28, 28)));
+        assert_eq!(
+            swatch_bounds(rect(i32::MAX - 8, 14, 200, u32::MAX)),
+            Ok(rect(i32::MAX, i32::MAX, 28, 28))
+        );
+        for area in [rect(i32::MAX - 7, 0, 200, 44), rect(0, 15, 200, u32::MAX)] {
+            assert_eq!(swatch_bounds(area), Err(UiError::CoordinateOverflow));
+        }
+    }
+
+    fn verify_chips(demo: &Demo, frame: &yuyib_render::CapturedFrameRgba8) {
+        let layer = demo.view.active();
+        for row in layer.visible_list_rows(LIST) {
+            let area = layer.layout().bounds(row.id).unwrap();
+            let top = area.origin.y + (area.size.height as i32 - 28) / 2;
+            let color = swatch(swatch_index(row.id).unwrap());
+            for y in row.bounds.origin.y..row.bounds.origin.y + row.bounds.size.height as i32 {
+                for x in area.origin.x + 8..area.origin.x + 36 {
+                    let i = (y as usize * frame.width() as usize + x as usize) * 4;
+                    let pixel = &frame.pixels()[i..i + 3];
+                    let expected_color = (top..top + 28).contains(&y);
+                    assert_eq!(
+                        pixel == [color.red, color.green, color.blue],
+                        expected_color
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan and Windows Segoe UI"]
+    fn gpu_keyed_rows_vulkan() -> Result<(), Failure> {
+        check_gpu_list(yuyib_render::OffscreenBackend::Vulkan)
+    }
+
+    #[test]
+    #[ignore = "requires DX12 and Windows Segoe UI"]
+    fn gpu_keyed_rows_dx12() -> Result<(), Failure> {
+        check_gpu_list(yuyib_render::OffscreenBackend::Dx12)
+    }
+
+    // Выбор конкретного бэкенда доступен только у асинхронного конструктора.
+    fn list_target(
+        backend: yuyib_render::OffscreenBackend,
+    ) -> Result<yuyib_render::OffscreenRenderer, Failure> {
+        use std::{
+            pin::pin,
+            sync::Arc,
+            task::{Context, Poll, Wake, Waker},
+            thread,
+        };
+        use yuyib_render::{GpuTimingMode, OffscreenRenderer};
+
+        struct Notify(thread::Thread);
+        impl Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Notify(thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut init = pin!(OffscreenRenderer::new_async_with_backend(
+            NARROW.width,
+            NARROW.height,
+            GpuTimingMode::Disabled,
+            backend,
+        ));
+        loop {
+            match init.as_mut().poll(&mut context) {
+                Poll::Ready(result) => return Ok(result?),
+                Poll::Pending => thread::park(),
+            }
+        }
+    }
+
+    fn check_gpu_list(backend: yuyib_render::OffscreenBackend) -> Result<(), Failure> {
+        use yuyib_render::{CapturedFrameRgba8, ClearColor};
+        let mut demo = Demo::new(NARROW)?;
+        let mut target = list_target(backend)?;
+        let mut captions = system_captions()?;
+        let mut gpu = None;
+        for size in [NARROW, WIDE] {
+            target.resize(size.width, size.height)?;
+            resize(&mut demo, size);
+            let mut reference: Option<CapturedFrameRgba8> = None;
+            reorder_palette(&mut demo, |demo| {
+                captions.prepare(&demo.view)?;
+                let clear = ClearColor::linear(0.0, 0.0, 0.0, 1.0);
+                let image = target.render_and_capture_rgba8(clear, |frame| {
+                    let renderer = gpu.get_or_insert_with(|| Gpu::new(frame, &captions).unwrap());
+                    renderer.render(frame, &demo.view, &captions).unwrap();
+                })?;
+                assert_eq!((image.width(), image.height()), (size.width, size.height));
+                verify_chips(demo, &image);
+                let list = demo.view.active().visible_bounds(LIST).unwrap();
+                // За краями списка смена порядка и шага строк не меняет ни один канал.
+                if let Some(before) = &reference {
+                    let original = before.pixels().as_chunks::<4>().0;
+                    let current = image.pixels().as_chunks::<4>().0;
+                    for (i, (a, b)) in original.iter().zip(current).enumerate() {
+                        if a != b {
+                            let x = i % size.width as usize;
+                            let y = i / size.width as usize;
+                            assert!(
+                                list.contains(Point::new(x as i32, y as i32)),
+                                "pixel {x},{y}"
+                            );
+                        }
+                    }
+                } else {
+                    reference = Some(image);
+                }
+                Ok(())
+            })?;
+            for key in [NamedKey::F3, NamedKey::F2, NamedKey::Home] {
+                assert!(demo.shortcut(&Key::Named(key))?);
+            }
+            assert_eq!(demo.view.active().input().scroll_offset(LIST), 0);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a Vulkan or DX12 adapter and Windows Segoe UI"]
     fn offscreen_gpu_paints_tab_text_menu_and_selected_swatch() -> Result<(), Failure> {
         use yuyib_render::{CapturedFrameRgba8, ClearColor, OffscreenRenderer};
 
-        fn pixels(frame: &CapturedFrameRgba8, area: Rect) -> impl Iterator<Item = &[u8]> {
+        fn pixels(frame: &CapturedFrameRgba8, area: Rect) -> impl Iterator<Item = &[u8; 4]> {
             frame
                 .pixels()
                 .chunks_exact(frame.width() as usize * 4)
                 .skip(area.origin.y as usize)
                 .take(area.size.height as usize)
                 .flat_map(move |row| {
-                    row.chunks_exact(4)
+                    row.as_chunks::<4>()
+                        .0
+                        .iter()
                         .skip(area.origin.x as usize)
                         .take(area.size.width as usize)
                 })
@@ -1243,7 +1632,7 @@ mod tests {
             click(&mut demo, PALETTE);
             click(&mut demo, swatch_id(1));
             let palette = frame(&demo)?;
-            let label = swatch_id(1).child("name");
+            let label = swatch_id(1);
             check_label(&palette, demo.view.active().visible_bounds(label).unwrap());
             let swatch = swatch(1);
             let board = demo.view.active().visible_bounds(BOARD).unwrap();

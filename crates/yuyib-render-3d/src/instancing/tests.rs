@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CAMERA_UNIFORM_RING_CAPACITY, ModelTextureLoader};
+use crate::{CAMERA_UNIFORM_RING_CAPACITY, LitMaterial3d, ModelTextureLoader};
 use yuyib_2d::{Texture, TextureSize};
 use yuyib_assets::Assets;
 use yuyib_model::MeshPrimitive;
@@ -52,7 +52,30 @@ fn vertex_stream_and_pipeline_limits_match_the_shader() {
     )
     .validate(&module)
     .unwrap();
+    for name in [
+        "fs_solid",
+        "fs_textured",
+        "fs_solid_mask",
+        "fs_textured_mask",
+    ] {
+        assert!(
+            module
+                .entry_points
+                .iter()
+                .any(|entry| entry.stage == naga::ShaderStage::Fragment && entry.name == name)
+        );
+    }
     assert_eq!(STRIDE, 176);
+    let tail = INSTANCE_LAYOUT.attributes.last().unwrap();
+    assert_eq!(tail.format, wgpu::VertexFormat::Float32x4);
+    assert_eq!(
+        tail.offset,
+        std::mem::offset_of!(LitMeshUniform, ambient) as u64
+    );
+    assert_eq!(
+        tail.offset + 12,
+        std::mem::offset_of!(LitMeshUniform, alpha_cutoff) as u64
+    );
     assert_eq!(INSTANCE_LAYOUT.attributes.len(), 11);
     for (i, attr) in INSTANCE_LAYOUT.attributes.iter().enumerate() {
         assert_eq!(attr.shader_location, 3 + u32::try_from(i).unwrap());
@@ -141,6 +164,14 @@ fn invalid_tail_and_excess_camera_leave_prior_ranges_intact() {
                 ))
             ));
             items[PAGE] = placed(0.0, [-1.0; 4]);
+            assert!(matches!(
+                draw(camera, &items),
+                Err(LitMeshRenderError::InvalidBaseColorFactor)
+            ));
+            items[PAGE].material = LitMaterial3d {
+                base_color_factor: [1.0, 1.0, 1.0, 1.0_f32.next_up()],
+                alpha_cutoff: Some(0.5),
+            };
             assert!(matches!(
                 draw(camera, &items),
                 Err(LitMeshRenderError::InvalidBaseColorFactor)

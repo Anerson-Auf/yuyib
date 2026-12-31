@@ -1,10 +1,12 @@
 //! Screen-space ambient occlusion for the high-level 3D scene path.
 //!
 //! SSAO runs after opaque PBR into a half-resolution AO buffer, then multiplies
-//! onto the colour target. Sky / clear-depth pixels stay unoccluded. Depth-only
-//! MVP — GTAO and temporal accumulation remain open.
+//! onto the colour target. The optional bilateral path reads viewport-local
+//! depth for both separable blur passes and the full-resolution resolve.
 
-use yuyib_render::{RenderFrame, wgpu};
+mod gpu;
+
+pub(crate) use gpu::GpuSsao;
 
 use crate::{Camera3d, MeshRenderError};
 
@@ -15,6 +17,7 @@ pub struct SsaoPolicy {
     bias: f32,
     intensity: f32,
     sample_count: u32,
+    depth_delta: Option<f32>,
 }
 
 impl SsaoPolicy {
@@ -47,13 +50,49 @@ impl SsaoPolicy {
             bias,
             intensity,
             sample_count,
+            depth_delta: None,
         })
     }
 
     /// Indoor / street playable preset: short radius, readable contact darkening.
     #[must_use]
-    pub fn street_city() -> Self {
-        Self::new(0.55, 0.025, 0.85, 12).expect("street-city SSAO preset")
+    pub const fn street_city() -> Self {
+        Self {
+            radius: 0.55,
+            bias: 0.025,
+            intensity: 0.85,
+            sample_count: 12,
+            depth_delta: None,
+        }
+    }
+
+    /// Enables two five-tap blur passes and a depth-aware four-tap upsample.
+    /// Neighbours at or beyond this view-space depth difference contribute no
+    /// weight. The filtered path also supports scoped render viewports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SsaoPolicyError::InvalidDepthDelta`] for a non-normal or
+    /// non-positive difference, or a difference larger than the sample radius.
+    pub fn with_bilateral(mut self, max_depth_delta: f32) -> Result<Self, SsaoPolicyError> {
+        if !max_depth_delta.is_normal() || max_depth_delta <= 0.0 || max_depth_delta > self.radius {
+            return Err(SsaoPolicyError::InvalidDepthDelta);
+        }
+        self.depth_delta = Some(max_depth_delta);
+        Ok(self)
+    }
+
+    /// Restores the default full-target linear upsample without blur.
+    #[must_use]
+    pub const fn without_bilateral(mut self) -> Self {
+        self.depth_delta = None;
+        self
+    }
+
+    /// View-space cutoff for both filtering stages, or `None` for linear sampling.
+    #[must_use]
+    pub const fn bilateral_depth_delta(self) -> Option<f32> {
+        self.depth_delta
     }
 
     /// Approximate view-space sample radius.
@@ -92,6 +131,8 @@ pub enum SsaoPolicyError {
     InvalidIntensity,
     /// Sample count was outside the supported range.
     InvalidSampleCount,
+    /// Bilateral cutoff was non-normal or outside `(0, radius]`.
+    InvalidDepthDelta,
 }
 
 impl std::fmt::Display for SsaoPolicyError {
@@ -101,331 +142,19 @@ impl std::fmt::Display for SsaoPolicyError {
             Self::InvalidBias => "SSAO bias must be finite and >= 0",
             Self::InvalidIntensity => "SSAO intensity must be finite and > 0",
             Self::InvalidSampleCount => "SSAO sample count must be in 4..=32",
+            Self::InvalidDepthDelta => "SSAO depth delta must be normal and in (0, radius]",
         })
     }
 }
 
 impl std::error::Error for SsaoPolicyError {}
 
-pub(crate) struct GpuSsao {
-    width: u32,
-    height: u32,
-    color_format: wgpu::TextureFormat,
-    _ao_texture: wgpu::Texture,
-    ao_view: wgpu::TextureView,
-    params: wgpu::Buffer,
-    ao_sampler: wgpu::Sampler,
-    depth_sampler: wgpu::Sampler,
-    extract_pipeline: wgpu::RenderPipeline,
-    composite_pipeline: wgpu::RenderPipeline,
-    extract_layout: wgpu::BindGroupLayout,
-    composite_layout: wgpu::BindGroupLayout,
-}
-
-impl GpuSsao {
-    pub(crate) fn matches(
-        &self,
-        width: u32,
-        height: u32,
-        color_format: wgpu::TextureFormat,
-    ) -> bool {
-        self.width == width && self.height == height && self.color_format == color_format
-    }
-
-    pub(crate) fn new(frame: &RenderFrame<'_>) -> Self {
-        let full = frame.surface_size();
-        let width = (full[0] / 2).max(1);
-        let height = (full[1] / 2).max(1);
-        let color_format = frame.surface_format();
-        let device = frame.device();
-        let ao_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("yuyib SSAO ao"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let ao_view = ao_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib SSAO params"),
-            size: 96,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let ao_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("yuyib SSAO ao sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("yuyib SSAO depth sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let extract_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yuyib SSAO extract layout"),
-            entries: &[
-                uniform_entry(0),
-                depth_tex_entry(1),
-                non_filtering_sampler_entry(2),
-            ],
-        });
-        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yuyib SSAO composite layout"),
-            entries: &[
-                uniform_entry(0),
-                float_tex_entry(1),
-                filtering_sampler_entry(2),
-            ],
-        });
-        let extract_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib SSAO extract WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SSAO_EXTRACT_SHADER.into()),
-        });
-        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib SSAO composite WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SSAO_COMPOSITE_SHADER.into()),
-        });
-        let extract_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuyib SSAO extract"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("yuyib SSAO extract pipeline layout"),
-                bind_group_layouts: &[Some(&extract_layout)],
-                immediate_size: 0,
-            })),
-            vertex: wgpu::VertexState {
-                module: &extract_shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &extract_shader,
-                entry_point: Some("extract_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R16Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuyib SSAO composite"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("yuyib SSAO composite pipeline layout"),
-                bind_group_layouts: &[Some(&composite_layout)],
-                immediate_size: 0,
-            })),
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("composite_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::Src,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self {
-            width,
-            height,
-            color_format,
-            _ao_texture: ao_texture,
-            ao_view,
-            params,
-            ao_sampler,
-            depth_sampler,
-            extract_pipeline,
-            composite_pipeline,
-            extract_layout,
-            composite_layout,
-        }
-    }
-
-    pub(crate) fn encode(
-        &self,
-        frame: &mut RenderFrame<'_>,
-        camera: Camera3d,
-        policy: SsaoPolicy,
-    ) -> Result<(), MeshRenderError> {
-        let inv_proj = inverse_matrix4(projection_matrix(camera, frame.draw_size())?).ok_or(
-            MeshRenderError::InvalidCamera("SSAO inverse projection failed"),
-        )?;
-        let mut bytes = [0_u8; 96];
-        for (index, value) in inv_proj.iter().enumerate() {
-            bytes[index * 4..(index + 1) * 4].copy_from_slice(&value.to_ne_bytes());
-        }
-        bytes[64..68].copy_from_slice(&policy.radius.to_ne_bytes());
-        bytes[68..72].copy_from_slice(&policy.bias.to_ne_bytes());
-        bytes[72..76].copy_from_slice(&policy.intensity.to_ne_bytes());
-        bytes[76..80].copy_from_slice(&policy.sample_count.to_ne_bytes());
-        bytes[80..84].copy_from_slice(&(1.0 / self.width as f32).to_ne_bytes());
-        bytes[84..88].copy_from_slice(&(1.0 / self.height as f32).to_ne_bytes());
-        frame.queue().write_buffer(&self.params, 0, &bytes);
-
-        let extract_bg = {
-            let device = frame.device();
-            let depth_view = frame.camera_depth_view();
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("yuyib SSAO extract bind group"),
-                layout: &self.extract_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
-                    },
-                ],
-            })
-        };
-        frame.with_color_only_pass(
-            &self.ao_view,
-            wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-            |pass| {
-                pass.set_pipeline(&self.extract_pipeline);
-                pass.set_bind_group(0, Some(&extract_bg), &[]);
-                pass.draw(0..3, 0..1);
-            },
-        );
-
-        let composite_bg = {
-            let device = frame.device();
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("yuyib SSAO composite bind group"),
-                layout: &self.composite_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.ao_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.ao_sampler),
-                    },
-                ],
-            })
-        };
-        frame.with_surface_pass(wgpu::LoadOp::Load, |pass| {
-            pass.set_pipeline(&self.composite_pipeline);
-            pass.set_bind_group(0, Some(&composite_bg), &[]);
-            pass.draw(0..3, 0..1);
-        });
-        Ok(())
-    }
-}
-
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: wgpu::BufferSize::new(96),
-        },
-        count: None,
-    }
-}
-
-fn depth_tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Depth,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-fn float_tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-fn filtering_sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-        count: None,
-    }
-}
-
-fn non_filtering_sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-        count: None,
-    }
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "GPU texture dimensions fit the exact f32 integer range"
+)]
+fn dimensions(size: [u32; 2]) -> [f32; 2] {
+    size.map(|n| n as f32)
 }
 
 fn projection_matrix(
@@ -454,7 +183,8 @@ fn projection_matrix(
             "clip planes must be finite with 0 < near < far",
         ));
     }
-    let aspect = surface_size[0] as f32 / surface_size[1] as f32;
+    let [width, height] = dimensions(surface_size);
+    let aspect = width / height;
     let focal_length = 1.0 / (camera.vertical_fov_radians * 0.5).tan();
     Ok([
         focal_length / aspect,
@@ -520,134 +250,6 @@ fn inverse_matrix4(m: [f32; 16]) -> Option<[f32; 16]> {
     ])
 }
 
-const SSAO_EXTRACT_SHADER: &str = r"
-struct Params {
-    inv_projection: mat4x4<f32>,
-    radius: f32,
-    bias: f32,
-    intensity: f32,
-    sample_count: u32,
-    inv_ao_size: vec2<f32>,
-    _pad0: vec2<f32>,
-};
-
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var depth_tex: texture_depth_2d;
-@group(0) @binding(2) var depth_sampler: sampler;
-
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vertex_main(@builtin(vertex_index) index: u32) -> VertexOutput {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    var output: VertexOutput;
-    let pos = positions[index];
-    output.position = vec4<f32>(pos, 0.0, 1.0);
-    output.uv = pos * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    return output;
-}
-
-fn view_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    var view = params.inv_projection * ndc;
-    view = view / view.w;
-    return view.xyz;
-}
-
-fn ign(uv: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(uv, vec2<f32>(0.06711056, 0.00583715))));
-}
-
-@fragment
-fn extract_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let depth_size = vec2<f32>(textureDimensions(depth_tex));
-    let depth = textureSample(depth_tex, depth_sampler, input.uv);
-    if (depth >= 0.999) {
-        return vec4<f32>(1.0);
-    }
-    let origin = view_position(input.uv, depth);
-    let noise = ign(input.uv * depth_size);
-    var occlusion = 0.0;
-    let count = params.sample_count;
-    for (var i = 0u; i < 32u; i = i + 1u) {
-        if (i >= count) { break; }
-        let fi = f32(i) + 1.0;
-        let angle = fi * 2.399963 + noise * 6.283185;
-        let radius_scale = (fi / f32(count)) * params.radius;
-        let offset = vec3<f32>(
-            cos(angle),
-            sin(angle),
-            0.35 + 0.65 * fract(noise + fi * 0.17),
-        ) * radius_scale;
-        let scale = 8.0 / max(-origin.z, 0.05);
-        let sample_uv = clamp(
-            input.uv + vec2<f32>(offset.x, -offset.y) * params.inv_ao_size * scale,
-            vec2<f32>(0.0),
-            vec2<f32>(1.0),
-        );
-        let sample_depth = textureSample(depth_tex, depth_sampler, sample_uv);
-        if (sample_depth >= 0.999) { continue; }
-        let sample_view = view_position(sample_uv, sample_depth);
-        let dist = length(sample_view - origin);
-        let range_check = smoothstep(0.0, 1.0, params.radius / max(dist, 0.0001));
-        if (sample_view.z >= origin.z + params.bias) {
-            occlusion = occlusion + range_check;
-        }
-    }
-    let ao = clamp(1.0 - (occlusion / f32(count)), 0.0, 1.0);
-    return vec4<f32>(ao);
-}
-";
-
-const SSAO_COMPOSITE_SHADER: &str = r"
-struct Params {
-    inv_projection: mat4x4<f32>,
-    radius: f32,
-    bias: f32,
-    intensity: f32,
-    sample_count: u32,
-    inv_ao_size: vec2<f32>,
-    _pad0: vec2<f32>,
-};
-
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var ao_tex: texture_2d<f32>;
-@group(0) @binding(2) var ao_sampler: sampler;
-
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vertex_main(@builtin(vertex_index) index: u32) -> VertexOutput {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    var output: VertexOutput;
-    let pos = positions[index];
-    output.position = vec4<f32>(pos, 0.0, 1.0);
-    output.uv = pos * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-    return output;
-}
-
-@fragment
-fn composite_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let ao = textureSampleLevel(ao_tex, ao_sampler, input.uv, 0.0).r;
-    let factor = mix(1.0, ao, params.intensity);
-    return vec4<f32>(factor, factor, factor, 1.0);
-}
-";
-
 #[cfg(test)]
 mod tests {
     use super::{SsaoPolicy, SsaoPolicyError};
@@ -655,6 +257,7 @@ mod tests {
     #[test]
     fn street_city_preset_is_valid() {
         let policy = SsaoPolicy::street_city();
+        assert_eq!(Ok(policy), SsaoPolicy::new(0.55, 0.025, 0.85, 12));
         assert!(policy.radius() > 0.0);
         assert!(policy.intensity() > 0.0);
         assert!((4..=32).contains(&policy.sample_count()));
@@ -666,5 +269,44 @@ mod tests {
             SsaoPolicy::new(0.0, 0.01, 1.0, 8),
             Err(SsaoPolicyError::InvalidRadius)
         );
+    }
+
+    #[test]
+    fn bilateral_is_explicit_and_reversible() {
+        let policy = SsaoPolicy::street_city();
+        assert_eq!(policy.bilateral_depth_delta(), None);
+        let filtered = policy.with_bilateral(policy.radius()).unwrap();
+        assert_eq!(filtered.bilateral_depth_delta(), Some(policy.radius()));
+        assert_eq!(filtered.without_bilateral(), policy);
+    }
+
+    #[test]
+    fn rejects_invalid_depth_cutoffs() {
+        let policy = SsaoPolicy::street_city();
+        for delta in [
+            f32::NEG_INFINITY,
+            -0.1,
+            0.0,
+            f32::from_bits(1),
+            policy.radius().next_up(),
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            assert_eq!(
+                policy.with_bilateral(delta),
+                Err(SsaoPolicyError::InvalidDepthDelta)
+            );
+        }
+    }
+
+    #[test]
+    fn all_ssao_shader_entries_validate() {
+        let module = naga::front::wgsl::parse_str(include_str!("ssao/ssao.wgsl")).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
     }
 }

@@ -531,15 +531,17 @@ impl Game3dScene {
     /// Enables half-resolution SSAO after opaque PBR (multiplies HDR/LDR colour).
     #[must_use]
     pub fn with_ssao(mut self, policy: crate::SsaoPolicy) -> Self {
-        self.ssao_policy = Some(policy);
-        self.ssao = None;
+        self.set_ssao(Some(policy));
         self
     }
 
-    /// Replaces the active SSAO policy.
+    /// Replaces SSAO settings. Disabling SSAO releases its targets and pipelines.
     pub fn set_ssao(&mut self, policy: Option<crate::SsaoPolicy>) {
+        let filtered = |p: crate::SsaoPolicy| p.bilateral_depth_delta().is_some();
+        if self.ssao_policy.map(filtered) != policy.map(filtered) {
+            self.ssao = None;
+        }
         self.ssao_policy = policy;
-        self.ssao = None;
     }
 
     /// Replaces the active directional shadow policy.
@@ -861,8 +863,9 @@ impl Game3dScene {
     ///
     /// # Errors
     /// Rejects mismatched viewport dimensions or policies before GPU work.
-    /// Full-screen SSAO requires a full target. Other failures retain the
-    /// standard renderer error for the selected shading path.
+    /// Linear SSAO requires a full target. Use [`crate::SsaoPolicy::with_bilateral`]
+    /// for scoped viewports. SSAO requires sampleable depth and accepts up to
+    /// eight distinct sets of view parameters per frame.
     pub fn draw_snapshot(
         &mut self,
         frame: &mut RenderFrame<'_>,
@@ -894,12 +897,18 @@ impl Game3dScene {
         } else {
             return Err(Game3dSceneError::IncompatibleSnapshot);
         }
-        if self.config.shading == Game3dShading::Pbr
-            && self.ssao_policy.is_some()
-            && frame.draw_size() != frame.surface_size()
+        let ssao = if self.config.shading == Game3dShading::Pbr
+            && let Some(policy) = self.ssao_policy
         {
-            return Err(Game3dSceneError::SsaoNeedsFullTarget);
-        }
+            Some(crate::ssao::GpuSsao::prepare(
+                &mut self.ssao,
+                frame,
+                camera,
+                policy,
+            )?)
+        } else {
+            None
+        };
         let scene_extracted = &snapshot.world;
         let overlay_extracted = &snapshot.overlays;
         let mut shadow = SceneDrawStats::default();
@@ -1025,23 +1034,8 @@ impl Game3dScene {
                 draw
             }
         };
-        if self.config.shading == Game3dShading::Pbr
-            && let Some(policy) = self.ssao_policy
-        {
-            let full = frame.surface_size();
-            let half_w = (full[0] / 2).max(1);
-            let half_h = (full[1] / 2).max(1);
-            let recreate = self
-                .ssao
-                .as_ref()
-                .is_none_or(|ssao| !ssao.matches(half_w, half_h, frame.surface_format()));
-            if recreate {
-                self.ssao = Some(crate::ssao::GpuSsao::new(frame));
-            }
-            if let Some(ssao) = &self.ssao {
-                ssao.encode(frame, camera, policy)
-                    .map_err(Game3dSceneError::Camera)?;
-            }
+        if let Some(pass) = ssao {
+            pass.draw(frame, draw.primitive_draws != 0);
         }
         Ok(Game3dSceneStats {
             visible_models: snapshot.frustum.visible_draws,
@@ -1185,8 +1179,10 @@ impl Game3dSceneStats {
 pub enum Game3dSceneError {
     /// Snapshot dimensions or immutable render policies differ from the active view.
     IncompatibleSnapshot,
-    /// The full-screen ambient occlusion pass cannot be scoped to a partial view.
+    /// Linear SSAO cannot be scoped to a partial view.
     SsaoNeedsFullTarget,
+    /// A caller-owned depth texture was created without `TEXTURE_BINDING`.
+    SsaoNeedsSampleableDepth,
     /// Scene hierarchy propagation failed transactionally.
     Hierarchy(TransformHierarchyError),
     /// Camera-distance LOD selection failed.
@@ -1242,6 +1238,9 @@ impl fmt::Display for Game3dSceneError {
             Self::SsaoNeedsFullTarget => {
                 formatter.write_str("SSAO requires the full render target")
             }
+            Self::SsaoNeedsSampleableDepth => {
+                formatter.write_str("SSAO needs TEXTURE_BINDING on the camera depth texture")
+            }
             Self::Hierarchy(error) => write!(formatter, "3D hierarchy propagation failed: {error}"),
             Self::Lod(error) => write!(formatter, "3D LOD selection failed: {error}"),
             Self::Bounds(error) => write!(formatter, "3D model bounds failed: {error}"),
@@ -1291,6 +1290,7 @@ impl Error for Game3dSceneError {
             Self::Skin(error) => Some(error),
             Self::IncompatibleSnapshot
             | Self::SsaoNeedsFullTarget
+            | Self::SsaoNeedsSampleableDepth
             | Self::VisibleModelLimitExceeded { .. }
             | Self::PreparedShadingUnsupported { .. }
             | Self::PreparedShadingChanged { .. } => None,

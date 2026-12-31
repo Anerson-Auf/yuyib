@@ -26,6 +26,7 @@ impl UiInputState {
     /// focus if it is absent, clipped out, disabled or non-interactive.
     pub fn focus(&mut self, layout: &UiLayout, id: WidgetId) -> bool {
         if layout.interactive.contains(&id) && visible(layout, id) {
+            self.stop_scroll();
             self.focused = Some(id);
             true
         } else {
@@ -38,19 +39,34 @@ impl UiInputState {
     /// For an ordinary scroll keep the state instead. A temporarily unmounted
     /// row can then regain focus by key when it reappears.
     pub fn reconcile(&mut self, layout: &UiLayout) {
+        self.reconcile_lists(layout);
         self.reconcile_controls(layout);
         self.scroll_offsets
             .retain(|id, _| layout.bounds.contains_key(id));
     }
 
+    pub(super) fn reconcile_lists(&mut self, layout: &UiLayout) {
+        self.keyed_lists.retain(|id, _| {
+            layout.bounds.contains_key(id) && layout.bounds.contains_key(&id.child("content"))
+        });
+    }
+
     pub(super) fn reconcile_controls(&mut self, layout: &UiLayout) {
         let enabled = |id: &WidgetId| layout.interactive.contains(id);
-        self.focused = self.focused.filter(enabled);
+        self.focused = self
+            .focused
+            .filter(|id| enabled(id) || self.keyed_lists.values().any(|list| list.suspended(*id)));
         self.pressed = self.pressed.filter(enabled);
         self.hovered = self.hovered.filter(enabled);
         self.scroll_drag = self
             .scroll_drag
             .filter(|drag| layout.bounds.contains_key(&drag.scroll_view));
+        if self
+            .scroll_inertia_target()
+            .is_some_and(|id| !layout.bounds.contains_key(&id))
+        {
+            self.stop_scroll();
+        }
     }
 }
 
@@ -99,18 +115,34 @@ pub(crate) fn reveal_focus(
     state: &mut UiInputState,
     actions: &mut Vec<UiAction>,
 ) -> Option<Rect> {
+    reveal_ancestors(widget, layout, id, layout.bounds(id)?, state, &mut |view| {
+        actions.push(UiAction::Scrolled(view));
+    })
+}
+
+// For a virtual destination the row need not be mounted yet. The caller
+// supplies its bounds inside the list after the proposed inner scroll.
+pub(super) fn reveal_ancestors(
+    widget: &Widget,
+    layout: &UiLayout,
+    id: WidgetId,
+    bounds: Rect,
+    state: &mut UiInputState,
+    scrolled: &mut impl FnMut(WidgetId),
+) -> Option<Rect> {
     if widget.id() == id {
-        return layout.bounds(id);
+        return Some(bounds);
     }
     let mut target = widget
         .children()
         .iter()
-        .find_map(|child| reveal_focus(child, layout, id, state, actions))?;
+        .find_map(|child| reveal_ancestors(child, layout, id, bounds, state, scrolled))?;
     if matches!(widget.kind(), WidgetKind::ScrollView) {
         let viewport = layout.bounds(widget.id())?;
         let content = layout.bounds(widget.children().first()?.id())?;
         let max = content.size.height.saturating_sub(viewport.size.height);
-        let old = state.scroll_offset(widget.id());
+        // Layout already clamps stale offsets to the new scroll range on resize.
+        let old = state.scroll_offset(widget.id()).min(max);
         let delta = target.origin.y.saturating_sub(viewport.origin.y);
         let slack = to_i32(viewport.size.height.saturating_sub(target.size.height));
         let next = old
@@ -118,7 +150,7 @@ pub(crate) fn reveal_focus(
             .min(max);
         if next != old {
             state.scroll_offsets.insert(widget.id(), next);
-            actions.push(UiAction::Scrolled(widget.id()));
+            scrolled(widget.id());
             target.origin.y = target
                 .origin
                 .y

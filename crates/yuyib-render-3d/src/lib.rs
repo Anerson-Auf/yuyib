@@ -11,7 +11,8 @@
 //! currently supported solid, textured-unlit or colour-Lambert pipeline from
 //! model materials. Standard materials preserve per-material `doubleSided`
 //! rasterization through dedicated no-cull variants; lit back faces invert
-//! their normals before Lambert evaluation. The separate PBR path supports
+//! their normals before Lambert evaluation. Lambert masks test the product of
+//! texture and factor alpha before writing colour or depth. The PBR path supports
 //! factor-only and arbitrary core base/normal/metallic-roughness/emissive
 //! texture subsets with direct lighting. PBR alpha masks discard by the
 //! validated glTF cutoff while retaining opaque depth writes; blended textures
@@ -4441,8 +4442,8 @@ impl Error for SceneRenderError {
 /// Это обычный путь для карты: он один раз загружает меши и изображения модели,
 /// затем сам применяет один направленный свет ко всем извлечённым экземплярам.
 /// Цвет текстуры сохраняется; зелёный оттенок, например, задаётся цветом
-/// [`DirectionalLightDraw`], а не пост-обработкой.  Прозрачность, normal maps,
-/// тени и PBR намеренно не входят в этот первый проход.
+/// [`DirectionalLightDraw`]. Маска отбрасывает фрагменты с альфой ниже порога.
+/// Смешивание, normal maps, тени и PBR в этот проход не входят.
 ///
 /// Для нескольких светильников, теней либо собственного shader graph берите
 /// низкоуровневые [`TexturedLitMeshRenderer3d`] и [`LitMeshRenderer3d`].
@@ -4682,6 +4683,105 @@ fn lambert_rasterization(model_matrix: [f32; 16], double_sided: bool) -> Lambert
         (false, true) => LambertRasterization::DoubleSided,
         (true, false) => LambertRasterization::Mirrored,
         (true, true) => LambertRasterization::MirroredDoubleSided,
+    }
+}
+
+// Opaque entry points contain no discard. Compile masked variants only on
+// demand, independently of the number of textures, instances or cutoffs.
+struct LambertPipelines {
+    device: wgpu::Device,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    vertices: wgpu::VertexBufferLayout<'static>,
+    format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    variants: [[std::cell::OnceCell<wgpu::RenderPipeline>; 4]; 2],
+}
+
+impl LambertPipelines {
+    fn new(
+        device: &wgpu::Device,
+        layout: wgpu::PipelineLayout,
+        shader: wgpu::ShaderModule,
+        vertices: wgpu::VertexBufferLayout<'static>,
+        format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
+        let pipelines = Self {
+            device: device.clone(),
+            layout,
+            shader,
+            vertices,
+            format,
+            depth_format,
+            variants: Default::default(),
+        };
+        for raster in [
+            LambertRasterization::Regular,
+            LambertRasterization::DoubleSided,
+            LambertRasterization::Mirrored,
+            LambertRasterization::MirroredDoubleSided,
+        ] {
+            pipelines.get(raster, false);
+        }
+        pipelines
+    }
+
+    fn for_draw(&self, instance: &LitMeshInstance3d, double_sided: bool) -> &wgpu::RenderPipeline {
+        let raster = lambert_rasterization(instance.model_matrix, double_sided);
+        self.get(raster, instance.material.alpha_cutoff.is_some())
+    }
+
+    fn get(&self, raster: LambertRasterization, masked: bool) -> &wgpu::RenderPipeline {
+        self.variants[usize::from(masked)][raster as usize].get_or_init(|| {
+            let (front_face, cull_mode) = match raster {
+                LambertRasterization::Regular => (wgpu::FrontFace::Ccw, Some(wgpu::Face::Back)),
+                LambertRasterization::DoubleSided => (wgpu::FrontFace::Ccw, None),
+                LambertRasterization::Mirrored => (wgpu::FrontFace::Cw, Some(wgpu::Face::Back)),
+                LambertRasterization::MirroredDoubleSided => (wgpu::FrontFace::Cw, None),
+            };
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(if masked {
+                        "yuyib Lambert mask"
+                    } else {
+                        "yuyib Lambert opaque"
+                    }),
+                    layout: Some(&self.layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Some(self.vertices.clone())],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face,
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: self.depth_format,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Less),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some(if masked { "fs_mask" } else { "fs_main" }),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: self.format,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
     }
 }
 
@@ -5213,11 +5313,8 @@ impl LitSceneRenderer3d {
                                         primitive_index,
                                     }
                                 })?;
-                            // Lambert uses only base colour, UV0 and culling. PBR-only channels
-                            // have no effect on this deliberately projected pass; refusing an
-                            // otherwise usable map for them would make the high-level route less
-                            // useful than its stated contract. Alpha/spec-gloss semantics remain
-                            // rejected by this conversion.
+                            // Both the eager and budgeted paths keep the cutoff per draw.
+                            // A sampled binding can be shared by materials with different masks.
                             let material =
                                 StandardMaterial3d::from_model_material_for_lambert(material)
                                     .map_err(|source| LitSceneRenderError::Material {
@@ -6932,8 +7029,7 @@ pub struct GpuTexturedLitMaterial {
 
 /// One item for [`TexturedLitMeshRenderer3d::draw_batch_with_depth_load`].
 ///
-/// The batch is deliberately opaque-only.  Transparent materials need a
-/// sorted phase and must not be folded into this order-independent pass.
+/// Opaque and masked draws write depth. Blended draws require a sorted phase.
 pub struct TexturedLitBatchDraw<'a> {
     /// GPU mesh containing position, normal and UV0 streams.
     pub mesh: &'a GpuTexturedLitMesh,
@@ -6946,7 +7042,7 @@ pub struct TexturedLitBatchDraw<'a> {
 }
 
 impl<'a> TexturedLitBatchDraw<'a> {
-    /// Creates one opaque textured-Lambert batch item.
+    /// Creates one depth-writing textured Lambert batch item.
     #[must_use]
     pub const fn new(
         mesh: &'a GpuTexturedLitMesh,
@@ -7022,10 +7118,7 @@ impl<'texture> TexturedLitMaterial3d<'texture> {
 /// one directional Lambert light.  This is deliberately not PBR: normal maps,
 /// shadows, metallic/roughness and image based lighting are separate layers.
 pub struct TexturedLitMeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    mirrored_pipeline: wgpu::RenderPipeline,
-    mirrored_double_sided_pipeline: wgpu::RenderPipeline,
+    pipelines: LambertPipelines,
     camera_uniforms: CameraUniformRing,
     draw_uniforms: draw_uniforms::DrawUniforms<LitMeshUniform>,
     batch_capacity: usize,
@@ -7033,7 +7126,7 @@ pub struct TexturedLitMeshRenderer3d {
 }
 
 impl TexturedLitMeshRenderer3d {
-    /// Default opaque draws accepted by one textured-Lambert pass.
+    /// Default opaque and masked draw capacity of one textured Lambert pass.
     ///
     /// Specialized resident renderers may allocate a larger fixed capacity
     /// during loading, keeping GPU allocation out of gameplay frames.
@@ -7200,7 +7293,7 @@ impl TexturedLitMeshRenderer3d {
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             for (index, draw) in draws.iter().enumerate() {
-                pass.set_pipeline(self.pipeline_for(draw.instance.model_matrix, draw.double_sided));
+                pass.set_pipeline(self.pipelines.for_draw(&draw.instance, draw.double_sided));
                 let (group, offset) = batch.binding(index);
                 pass.set_bind_group(1, group, &[offset]);
                 pass.set_bind_group(2, draw.material.bind_group.as_ref(), &[]);
@@ -7267,7 +7360,8 @@ impl TexturedLitMeshRenderer3d {
         let texture = material
             .texture
             .ok_or(TexturedLitMeshRenderError::MissingTexture)?;
-        instance.material = LitMaterial3d::new(material.base_color_factor);
+        // Keep the per-instance cutoff when applying the texture's multiplier.
+        instance.material.base_color_factor = material.base_color_factor;
         let view_projection = camera
             .view_projection(frame.draw_size())
             .map_err(TexturedLitMeshRenderError::Mesh)?;
@@ -7285,7 +7379,7 @@ impl TexturedLitMeshRenderer3d {
             .map_err(TexturedLitMeshRenderError::Mesh)?;
         let (group, offset) = batch.binding(0);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(self.pipeline_for(instance.model_matrix, double_sided));
+            pass.set_pipeline(self.pipelines.for_draw(&instance, double_sided));
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             pass.set_bind_group(1, group, &[offset]);
             pass.set_bind_group(2, texture_bind_group.bind_group.as_ref(), &[]);
@@ -7300,7 +7394,6 @@ impl TexturedLitMeshRenderer3d {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
     fn create(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -7338,78 +7431,19 @@ impl TexturedLitMeshRenderer3d {
             ],
             immediate_size: 0,
         });
-        let make_pipeline = |label, front_face, cull_mode| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(TEXTURED_LIT_VERTEX_LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
         Self {
-            pipeline: make_pipeline(
-                "yuyib textured Lambert mesh pipeline",
-                wgpu::FrontFace::Ccw,
-                Some(wgpu::Face::Back),
-            ),
-            double_sided_pipeline: make_pipeline(
-                "yuyib textured Lambert mesh double-sided pipeline",
-                wgpu::FrontFace::Ccw,
-                None,
-            ),
-            mirrored_pipeline: make_pipeline(
-                "yuyib textured Lambert mesh mirrored pipeline",
-                wgpu::FrontFace::Cw,
-                Some(wgpu::Face::Back),
-            ),
-            mirrored_double_sided_pipeline: make_pipeline(
-                "yuyib textured Lambert mesh mirrored double-sided pipeline",
-                wgpu::FrontFace::Cw,
-                None,
+            pipelines: LambertPipelines::new(
+                device,
+                layout,
+                shader,
+                TEXTURED_LIT_VERTEX_LAYOUT,
+                format,
+                depth_format,
             ),
             camera_uniforms,
             draw_uniforms,
             batch_capacity,
             texture_layout,
-        }
-    }
-
-    fn pipeline_for(&self, model_matrix: [f32; 16], double_sided: bool) -> &wgpu::RenderPipeline {
-        match lambert_rasterization(model_matrix, double_sided) {
-            LambertRasterization::Regular => &self.pipeline,
-            LambertRasterization::DoubleSided => &self.double_sided_pipeline,
-            LambertRasterization::Mirrored => &self.mirrored_pipeline,
-            LambertRasterization::MirroredDoubleSided => &self.mirrored_double_sided_pipeline,
         }
     }
 
@@ -7694,7 +7728,8 @@ const TEXTURED_LIT_MESH_WGSL: &str = r"
 struct Camera { view_projection: mat4x4<f32>, };
 struct Draw {
     model: mat4x4<f32>, normal_matrix: mat3x3<f32>, base_color: vec4<f32>,
-    light_direction: vec4<f32>, light_color: vec4<f32>, ambient: vec4<f32>,
+    light_direction: vec4<f32>, light_color: vec4<f32>,
+    ambient: vec3<f32>, alpha_cutoff: f32,
 };
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var<uniform> draw: Draw;
@@ -7709,12 +7744,20 @@ struct VertexOutput { @builtin(position) clip_position: vec4<f32>, @location(0) 
     output.tex_coord = input.tex_coord;
     return output;
 }
-@fragment fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+fn shade(input: VertexOutput, front_facing: bool) -> vec4<f32> {
     let normal = select(-normalize(input.normal), normalize(input.normal), front_facing);
     let diffuse = max(dot(normal, normalize(-draw.light_direction.xyz)), 0.0);
-    let light = draw.ambient.xyz + draw.light_color.xyz * diffuse;
+    let light = draw.ambient + draw.light_color.xyz * diffuse;
     let base = textureSample(base_color_texture, base_color_sampler, input.tex_coord) * draw.base_color;
     return vec4<f32>(base.rgb * light, base.a);
+}
+@fragment fn fs_main(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    return shade(input, front_facing);
+}
+@fragment fn fs_mask(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    let color = shade(input, front_facing);
+    if (color.a < draw.alpha_cutoff) { discard; }
+    return color;
 }
 ";
 
@@ -8305,27 +8348,33 @@ impl fmt::Display for LambertLightingError {
 }
 impl Error for LambertLightingError {}
 
-/// Base-colour input for one lit opaque mesh draw.
-///
-/// The first lit phase intentionally accepts colour only. A later lit texture
-/// variant can reuse [`GpuTexturedMesh`] and add a material bind group without
-/// overloading this API with incomplete PBR semantics.
+/// Lambert multiplier and optional depth-writing mask for one draw.
+/// Use [`StandardMaterial3d::lit_material`] to retain an imported mask.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LitMaterial3d {
     base_color_factor: [f32; 4],
+    alpha_cutoff: Option<f32>,
 }
 
 impl LitMaterial3d {
-    /// Creates a linear RGBA base-colour multiplier.
+    /// Creates an opaque material with a linear RGBA base-colour multiplier.
     #[must_use]
     pub const fn new(base_color_factor: [f32; 4]) -> Self {
-        Self { base_color_factor }
+        Self {
+            base_color_factor,
+            alpha_cutoff: None,
+        }
     }
 
     /// Returns the linear RGBA base-colour multiplier.
     #[must_use]
     pub const fn base_color_factor(self) -> [f32; 4] {
         self.base_color_factor
+    }
+
+    fn has_valid_factor(self) -> bool {
+        non_negative_finite(&self.base_color_factor)
+            && (self.alpha_cutoff.is_none() || self.base_color_factor[3] <= 1.0)
     }
 }
 
@@ -8394,7 +8443,7 @@ impl GpuLitMesh {
     }
 }
 
-/// Opaque Lambert renderer with one directional light and ambient term.
+/// Depth-writing Lambert renderer with one directional light and ambient term.
 ///
 /// This is a deliberately narrow lighting phase: it uses vertex normals,
 /// Lambert diffuse and ambient RGB only. It has no shadow maps, normal maps,
@@ -8402,10 +8451,7 @@ impl GpuLitMesh {
 /// The CPU derives an inverse-transpose normal matrix from each model matrix,
 /// so non-uniform scale is handled correctly when the transform is invertible.
 pub struct LitMeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    mirrored_pipeline: wgpu::RenderPipeline,
-    mirrored_double_sided_pipeline: wgpu::RenderPipeline,
+    pipelines: LambertPipelines,
     camera_uniforms: CameraUniformRing,
     draw_uniforms: draw_uniforms::DrawUniforms<LitMeshUniform>,
     instances: instancing::LambertInstances,
@@ -8520,7 +8566,7 @@ impl LitMeshRenderer3d {
             .map_err(LitMeshRenderError::Mesh)?;
         let (group, offset) = batch.binding(0);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(self.pipeline_for(instance.model_matrix, double_sided));
+            pass.set_pipeline(self.pipelines.for_draw(&instance, double_sided));
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             pass.set_bind_group(1, group, &[offset]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -8534,7 +8580,6 @@ impl LitMeshRenderer3d {
         })
     }
 
-    #[allow(clippy::too_many_lines)] // Pipeline descriptors must remain co-located for review.
     fn create(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -8568,77 +8613,18 @@ impl LitMeshRenderer3d {
             bind_group_layouts: &[Some(&camera_layout), Some(&draw_layout)],
             immediate_size: 0,
         });
-        let make_pipeline = |label, front_face, cull_mode| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(LIT_VERTEX_LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
         Self {
-            pipeline: make_pipeline(
-                "yuyib Lambert mesh pipeline",
-                wgpu::FrontFace::Ccw,
-                Some(wgpu::Face::Back),
-            ),
-            double_sided_pipeline: make_pipeline(
-                "yuyib Lambert mesh double-sided pipeline",
-                wgpu::FrontFace::Ccw,
-                None,
-            ),
-            mirrored_pipeline: make_pipeline(
-                "yuyib Lambert mesh mirrored pipeline",
-                wgpu::FrontFace::Cw,
-                Some(wgpu::Face::Back),
-            ),
-            mirrored_double_sided_pipeline: make_pipeline(
-                "yuyib Lambert mesh mirrored double-sided pipeline",
-                wgpu::FrontFace::Cw,
-                None,
+            pipelines: LambertPipelines::new(
+                device,
+                pipeline_layout,
+                shader,
+                LIT_VERTEX_LAYOUT,
+                format,
+                depth_format,
             ),
             camera_uniforms,
             draw_uniforms,
             instances: instancing::LambertInstances::new(&camera_layout),
-        }
-    }
-
-    fn pipeline_for(&self, model_matrix: [f32; 16], double_sided: bool) -> &wgpu::RenderPipeline {
-        match lambert_rasterization(model_matrix, double_sided) {
-            LambertRasterization::Regular => &self.pipeline,
-            LambertRasterization::DoubleSided => &self.double_sided_pipeline,
-            LambertRasterization::Mirrored => &self.mirrored_pipeline,
-            LambertRasterization::MirroredDoubleSided => &self.mirrored_double_sided_pipeline,
         }
     }
 
@@ -8724,7 +8710,7 @@ pub enum LitMeshRenderError {
     Mesh(MeshRenderError),
     /// The model matrix has a non-invertible 3×3 basis, so normals cannot be transformed correctly.
     NonInvertibleNormalMatrix,
-    /// The linear RGBA base-colour multiplier contained non-finite or negative values.
+    /// Invalid linear RGBA multiplier or mask alpha outside the unit interval.
     InvalidBaseColorFactor,
 }
 
@@ -8760,7 +8746,7 @@ impl fmt::Display for LitMeshRenderError {
                 formatter.write_str("lit mesh model matrix has a non-invertible normal basis")
             }
             Self::InvalidBaseColorFactor => formatter
-                .write_str("lit material base colour factor must be finite and non-negative"),
+                .write_str("lit RGBA must be finite and non-negative with mask alpha in 0..=1"),
         }
     }
 }
@@ -8805,7 +8791,9 @@ struct LitMeshUniform {
     base_color: [f32; 4],
     light_direction: [f32; 4],
     light_color: [f32; 4],
-    ambient: [f32; 4],
+    ambient: [f32; 3],
+    // The mask uses the original fourth ambient lane. Opaque shaders ignore it.
+    alpha_cutoff: f32,
 }
 
 impl LitMeshUniform {
@@ -8819,7 +8807,7 @@ impl LitMeshUniform {
                 MeshRenderError::InvalidModelMatrix,
             ));
         }
-        if !non_negative_finite(&material.base_color_factor) {
+        if !material.has_valid_factor() {
             return Err(LitMeshRenderError::InvalidBaseColorFactor);
         }
         let normal_matrix =
@@ -8840,12 +8828,8 @@ impl LitMeshUniform {
                 lighting.light.color[2] * lighting.light.illuminance_lux,
                 0.0,
             ],
-            ambient: [
-                lighting.ambient[0],
-                lighting.ambient[1],
-                lighting.ambient[2],
-                0.0,
-            ],
+            ambient: lighting.ambient,
+            alpha_cutoff: material.alpha_cutoff.unwrap_or(-1.0),
         })
     }
 }
@@ -8858,7 +8842,8 @@ struct Draw {
     base_color: vec4<f32>,
     light_direction: vec4<f32>,
     light_color: vec4<f32>,
-    ambient: vec4<f32>,
+    ambient: vec3<f32>,
+    alpha_cutoff: f32,
 };
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var<uniform> draw: Draw;
@@ -8870,28 +8855,36 @@ struct VertexOutput { @builtin(position) clip_position: vec4<f32>, @location(0) 
     output.normal = normalize(draw.normal_matrix * input.normal);
     return output;
 }
+fn shade(input: VertexOutput, front_facing: bool) -> vec4<f32> {
+    let surface_normal = select(-normalize(input.normal), normalize(input.normal), front_facing);
+    let diffuse = max(dot(surface_normal, normalize(-draw.light_direction.xyz)), 0.0);
+    let lighting = draw.ambient + draw.light_color.xyz * diffuse;
+    return vec4<f32>(draw.base_color.rgb * lighting, draw.base_color.a);
+}
 @fragment fn fs_main(
     input: VertexOutput,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
-    let surface_normal = select(-normalize(input.normal), normalize(input.normal), front_facing);
-    let diffuse = max(dot(surface_normal, normalize(-draw.light_direction.xyz)), 0.0);
-    let lighting = draw.ambient.xyz + draw.light_color.xyz * diffuse;
-    return vec4<f32>(draw.base_color.rgb * lighting, draw.base_color.a);
+    return shade(input, front_facing);
+}
+@fragment fn fs_mask(
+    input: VertexOutput,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    let color = shade(input, front_facing);
+    if (color.a < draw.alpha_cutoff) { discard; }
+    return color;
 }
 ";
 
 /// A deliberately small high-level material distilled from [`Material`].
 ///
-/// It supports base-colour factor, optional base-colour texture and explicit
-/// double-sided rasterization. It is not a PBR material: normal maps, emissive
-/// maps and metallic/roughness maps are rejected at conversion. The strict
-/// [`Self::from_model_material`] conversion also rejects non-default
-/// metallic/roughness factors, because the general standard path would ignore
-/// them silently.
+/// The strict [`Self::from_model_material`] conversion supports opaque colour,
+/// UV0 textures and double-sided rasterization. [`Self::from_model_material_for_lambert`]
+/// additionally preserves alpha masks and projects out PBR-only channels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StandardMaterial3d {
-    base_color_factor: [f32; 4],
+    color: LitMaterial3d,
     base_color_texture: Option<ModelTextureIndex>,
     double_sided: bool,
 }
@@ -8911,20 +8904,15 @@ impl StandardMaterial3d {
 
     /// Converts a material for the Lambert-lit scene route.
     ///
-    /// The Lambert pass deliberately uses only base colour, base-colour texture
-    /// and culling. Therefore it explicitly projects out authored metallic,
-    /// roughness, normal and emissive channels; this is not PBR and does not
-    /// pretend those channels affected the result. Specular-glossiness and
-    /// alpha phases remain rejected because they change base-colour semantics.
-    ///
-    /// This is intentionally separate from [`Self::from_model_material`]: the
-    /// latter remains strict for callers that expect every accepted field to
-    /// participate in the general standard path.
+    /// [`AlphaMode::Mask`] discards only when texture alpha times factor alpha
+    /// is strictly below the cutoff. Without a texture the factor alone applies.
+    /// Surviving fragments write colour and depth in the opaque phase.
+    /// Metallic, roughness, normal and emissive channels have no effect here.
     ///
     /// # Errors
     ///
-    /// Returns [`StandardMaterialError`] for unsupported render phases,
-    /// workflows or a base texture using UV set other than zero.
+    /// Rejects blending, specular-glossiness, nonzero base UV sets and invalid
+    /// masks. Mask cutoff and factor alpha must be finite and in `0..=1`.
     pub fn from_model_material_for_lambert(
         material: &Material,
     ) -> Result<Self, StandardMaterialError> {
@@ -8934,29 +8922,40 @@ impl StandardMaterial3d {
     #[allow(clippy::float_cmp)] // The strict conversion must retain exact default-factor semantics.
     fn from_model_material_inner(
         material: &Material,
-        reject_metallic_roughness_factors: bool,
+        strict: bool,
     ) -> Result<Self, StandardMaterialError> {
-        if material.alpha_mode() != AlphaMode::Opaque {
-            return Err(StandardMaterialError::AlphaModeUnsupported);
+        let mut color = LitMaterial3d::new(material.base_color_factor());
+        match material.alpha_mode() {
+            AlphaMode::Opaque => {}
+            AlphaMode::Mask { cutoff } if !strict => {
+                if !(0.0..=1.0).contains(&cutoff) {
+                    return Err(StandardMaterialError::InvalidAlphaCutoff);
+                }
+                color.alpha_cutoff = Some(cutoff);
+                if !color.has_valid_factor() {
+                    return Err(StandardMaterialError::InvalidBaseColorFactor);
+                }
+            }
+            AlphaMode::Mask { .. } | AlphaMode::Blend => {
+                return Err(StandardMaterialError::AlphaModeUnsupported);
+            }
         }
         if material.specular_glossiness().is_some() {
             return Err(StandardMaterialError::SpecularGlossinessUnsupported);
         }
-        if reject_metallic_roughness_factors && material.normal_texture().is_some() {
+        if strict && material.normal_texture().is_some() {
             return Err(StandardMaterialError::NormalMapUnsupported);
         }
-        if reject_metallic_roughness_factors && material.metallic_roughness_texture().is_some() {
+        if strict && material.metallic_roughness_texture().is_some() {
             return Err(StandardMaterialError::MetallicRoughnessTextureUnsupported);
         }
-        if reject_metallic_roughness_factors && material.emissive_texture().is_some() {
+        if strict && material.emissive_texture().is_some() {
             return Err(StandardMaterialError::EmissiveTextureUnsupported);
         }
-        if reject_metallic_roughness_factors && material.emissive_factor() != [0.0; 3] {
+        if strict && material.emissive_factor() != [0.0; 3] {
             return Err(StandardMaterialError::EmissiveFactorUnsupported);
         }
-        if reject_metallic_roughness_factors
-            && (material.metallic_factor() != 1.0 || material.roughness_factor() != 1.0)
-        {
+        if strict && (material.metallic_factor() != 1.0 || material.roughness_factor() != 1.0) {
             return Err(StandardMaterialError::MetallicRoughnessFactorsUnsupported);
         }
         let base_color_texture = material.base_color_texture();
@@ -8968,7 +8967,7 @@ impl StandardMaterial3d {
             });
         }
         Ok(Self {
-            base_color_factor: material.base_color_factor(),
+            color,
             base_color_texture: base_color_texture.map(yuyib_model::TextureBinding::texture),
             double_sided: material.double_sided(),
         })
@@ -8977,7 +8976,19 @@ impl StandardMaterial3d {
     /// Returns the linear RGBA base-colour multiplier.
     #[must_use]
     pub const fn base_color_factor(self) -> [f32; 4] {
-        self.base_color_factor
+        self.color.base_color_factor
+    }
+
+    /// Returns the validated Lambert mask cutoff or `None` for opaque draws.
+    #[must_use]
+    pub const fn alpha_cutoff(self) -> Option<f32> {
+        self.color.alpha_cutoff
+    }
+
+    /// Returns the per-draw Lambert input, including the mask for shared textures.
+    #[must_use]
+    pub const fn lit_material(self) -> LitMaterial3d {
+        self.color
     }
 
     /// Returns the model-local base-colour texture slot, if any.
@@ -8999,8 +9010,12 @@ impl StandardMaterial3d {
 /// Conversion failure for [`StandardMaterial3d`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StandardMaterialError {
-    /// Alpha mask/blending requires an explicit transparent or masked pass.
+    /// Blending needs a sorted pass. Only the Lambert conversion accepts masks.
     AlphaModeUnsupported,
+    /// A Lambert cutoff was non-finite or outside the unit interval.
+    InvalidAlphaCutoff,
+    /// A masked factor was non-finite, negative or had alpha above one.
+    InvalidBaseColorFactor,
     /// The specular-glossiness workflow needs a dedicated PBR pipeline.
     SpecularGlossinessUnsupported,
     /// Normal-map sampling needs tangents and a dedicated pipeline.
@@ -9026,6 +9041,11 @@ impl fmt::Display for StandardMaterialError {
             Self::AlphaModeUnsupported => {
                 formatter.write_str("standard material does not select an alpha render phase")
             }
+            Self::InvalidAlphaCutoff => {
+                formatter.write_str("Lambert mask cutoff must be finite and in 0..=1")
+            }
+            Self::InvalidBaseColorFactor => formatter
+                .write_str("Lambert mask requires finite non-negative RGB and alpha in 0..=1"),
             Self::SpecularGlossinessUnsupported => formatter
                 .write_str("standard material does not support the specular-glossiness workflow"),
             Self::NormalMapUnsupported => {
@@ -9133,7 +9153,7 @@ pub struct StandardDraw3d {
     pub model_matrix: [f32; 16],
     /// Base-colour material subset.
     pub material: StandardMaterial3d,
-    /// Optional Lambert lighting. `None` uses the unlit pipelines.
+    /// Lambert lighting. `None` selects unlit rendering and rejects Lambert masks.
     pub lighting: Option<LambertLighting3d>,
 }
 
@@ -9271,8 +9291,8 @@ impl StandardRenderer3d {
     ///
     /// # Errors
     ///
-    /// Returns [`StandardRenderError`] for missing resources/streams,
-    /// missing resources/streams or an underlying low-level draw failure.
+    /// Returns [`StandardRenderError`] for a mask without Lambert lighting,
+    /// missing resources or streams, or an underlying low-level draw failure.
     pub fn draw(
         &self,
         frame: &mut RenderFrame<'_>,
@@ -9299,6 +9319,9 @@ impl StandardRenderer3d {
         textures: StandardTextureResources<'_>,
         depth_load: DepthLoad,
     ) -> Result<MeshDrawStats, StandardRenderError> {
+        if draw.lighting.is_none() && draw.material.alpha_cutoff().is_some() {
+            return Err(StandardRenderError::AlphaMaskRequiresLighting);
+        }
         match (draw.material.base_color_texture, draw.lighting) {
             (None, None) => self
                 .solid
@@ -9307,7 +9330,7 @@ impl StandardRenderer3d {
                     camera,
                     &mesh.solid,
                     draw.model_matrix,
-                    draw.material.base_color_factor,
+                    draw.material.base_color_factor(),
                     depth_load,
                     draw.material.double_sided,
                 )
@@ -9324,7 +9347,7 @@ impl StandardRenderer3d {
                         camera,
                         mesh,
                         draw.model_matrix,
-                        TexturedMaterial3d::new(texture, draw.material.base_color_factor),
+                        TexturedMaterial3d::new(texture, draw.material.base_color_factor()),
                         depth_load,
                         draw.material.double_sided,
                     )
@@ -9342,7 +9365,7 @@ impl StandardRenderer3d {
                         mesh,
                         LitMeshInstance3d::new(
                             draw.model_matrix,
-                            LitMaterial3d::new(draw.material.base_color_factor),
+                            draw.material.lit_material(),
                             lighting,
                         ),
                         depth_load,
@@ -9366,10 +9389,10 @@ impl StandardRenderer3d {
                         mesh,
                         LitMeshInstance3d::new(
                             draw.model_matrix,
-                            LitMaterial3d::new(draw.material.base_color_factor),
+                            draw.material.lit_material(),
                             lighting,
                         ),
-                        TexturedLitMaterial3d::new(texture, draw.material.base_color_factor),
+                        TexturedLitMaterial3d::new(texture, draw.material.base_color_factor()),
                         depth_load,
                         draw.material.double_sided,
                     )
@@ -9382,6 +9405,8 @@ impl StandardRenderer3d {
 /// High-level standard render failure.
 #[derive(Debug)]
 pub enum StandardRenderError {
+    /// A masked Lambert material was submitted to an unlit draw.
+    AlphaMaskRequiresLighting,
     /// The model's texture resolver has no binding for this model-local slot.
     MissingTextureBinding {
         /// Model-local texture slot.
@@ -9409,6 +9434,9 @@ pub enum StandardRenderError {
 impl fmt::Display for StandardRenderError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AlphaMaskRequiresLighting => {
+                formatter.write_str("a standard alpha mask requires Lambert lighting")
+            }
             Self::MissingTextureBinding { index } => write!(
                 formatter,
                 "model texture slot {} has no resolved binding",
@@ -10097,6 +10125,94 @@ mod tests {
         let lambert = StandardMaterial3d::from_model_material_for_lambert(&material)
             .expect("Lambert deliberately projects the material to base colour");
         assert_eq!(lambert.base_color_factor(), [0.2, 0.4, 0.6, 1.0]);
+    }
+
+    #[test]
+    fn lambert_mask_keeps_a_draw_local_cutoff_without_expanding_the_uniform() {
+        let binding = TextureBinding::new(ModelTextureIndex::new(4), 0);
+        let source = Material::new()
+            .with_double_sided(true)
+            .with_base_color_factor([0.25, 0.5, 1.0, 0.5])
+            .with_base_color_texture(binding);
+        let instance = LitMeshInstance3d::default();
+        assert_eq!(size_of::<LitMeshUniform>(), 176);
+        assert_eq!(std::mem::offset_of!(LitMeshUniform, alpha_cutoff), 172);
+        for cutoff in [0.0, 0.5_f32.next_down(), 0.5, 0.5_f32.next_up(), 1.0] {
+            let masked = source.clone().with_alpha_mode(AlphaMode::Mask { cutoff });
+            assert_eq!(
+                StandardMaterial3d::from_model_material(&masked),
+                Err(StandardMaterialError::AlphaModeUnsupported)
+            );
+            let material = StandardMaterial3d::from_model_material_for_lambert(&masked).unwrap();
+            assert!(material.double_sided());
+            assert_eq!(material.base_color_texture(), Some(binding.texture()));
+            assert_eq!(material.alpha_cutoff(), Some(cutoff));
+            let uniform = LitMeshUniform::new(
+                instance.model_matrix,
+                material.lit_material(),
+                instance.lighting,
+            )
+            .unwrap();
+            assert_eq!(uniform.alpha_cutoff.to_bits(), cutoff.to_bits());
+            assert_eq!(uniform.base_color[3].to_bits(), 0.5_f32.to_bits());
+        }
+        let opaque = StandardMaterial3d::from_model_material_for_lambert(&source).unwrap();
+        assert_eq!(opaque.alpha_cutoff(), None);
+    }
+
+    #[test]
+    fn lambert_mask_rejects_bad_cutoff_and_factor_before_upload() {
+        let convert = StandardMaterial3d::from_model_material_for_lambert;
+        for value in [
+            -f32::EPSILON,
+            1.0_f32.next_up(),
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+        ] {
+            let invalid = Material::new().with_alpha_mode(AlphaMode::Mask { cutoff: value });
+            assert_eq!(
+                convert(&invalid),
+                Err(StandardMaterialError::InvalidAlphaCutoff)
+            );
+            let invalid = Material::new()
+                .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
+                .with_base_color_factor([1.0, 1.0, 1.0, value]);
+            assert_eq!(
+                convert(&invalid),
+                Err(StandardMaterialError::InvalidBaseColorFactor)
+            );
+        }
+        let mask = Material::new().with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 });
+        assert_eq!(
+            convert(
+                &mask
+                    .clone()
+                    .with_base_color_factor([f32::NAN, 1.0, 1.0, 0.5])
+            ),
+            Err(StandardMaterialError::InvalidBaseColorFactor)
+        );
+        let uv1 = TextureBinding::new(ModelTextureIndex::new(0), 1);
+        assert_eq!(
+            convert(&mask.with_base_color_texture(uv1)),
+            Err(StandardMaterialError::BaseTextureUvSetUnsupported { actual: 1 })
+        );
+    }
+
+    #[test]
+    fn lambert_shaders_validate_both_depth_writing_entry_points() {
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+        for source in [LIT_MESH_WGSL, TEXTURED_LIT_MESH_WGSL] {
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&module)
+                .unwrap();
+            for entry in ["fs_main", "fs_mask"] {
+                assert!(module.entry_points.iter().any(|point| {
+                    point.name == entry && point.stage == naga::ShaderStage::Fragment
+                }));
+            }
+        }
     }
 
     #[test]

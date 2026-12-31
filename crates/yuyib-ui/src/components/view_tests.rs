@@ -337,3 +337,55 @@ fn failing_input_keeps_the_prior_popup_frame_and_selected_command() {
     assert_eq!(view.model().choice, Some(19));
     assert_eq!(view.active().input().focused(), Some(MENU));
 }
+
+#[test]
+fn kinetic_list_remounts_only_after_motion_and_settles_before_tab_or_data_changes() {
+    use crate::UiScrollInertia;
+    use std::time::Duration;
+    let mut view = Screen::new(Model::default(), SIZE).unwrap();
+    let policy = UiScrollInertia::default();
+    view.set_scroll_inertia(Some(policy));
+    wheel(&mut view, -64);
+    let revision = view.revision();
+    assert!(view.advance_scroll(Duration::from_nanos(1)).unwrap());
+    assert_eq!(view.revision(), revision);
+    assert!(view.advance_scroll(policy.duration() / 2).unwrap());
+    assert_eq!(view.active().input().scroll_offset(LIST), 112);
+    assert!(view.active().layout().paint_order().len() < 20);
+    assert_eq!(view.revision(), revision + 1);
+    view.dispatch(Action::Page(true)).unwrap();
+    assert!(!view.advance_scroll(policy.duration()).unwrap());
+    view.dispatch(Action::Page(false)).unwrap();
+    assert_eq!(view.active().input().scroll_offset(LIST), 112);
+    wheel(&mut view, -20);
+    view.dispatch(Action::Row(12)).unwrap();
+    assert!(!view.advance_scroll(policy.duration()).unwrap());
+    assert_eq!(view.active().input().scroll_offset(LIST), 132);
+    wheel(&mut view, -20);
+    view.resize(Size::new(220, 280)).unwrap();
+    assert!(!view.advance_scroll(policy.duration()).unwrap());
+    assert_eq!(view.active().input().scroll_offset(LIST), 152);
+    assert_eq!(view.active().input().scroll_inertia(), Some(policy));
+}
+
+#[test]
+fn modal_scroll_motion_does_not_transfer_to_the_underlying_list() {
+    let mut view = Screen::new(Model::default(), SIZE).unwrap();
+    let policy = crate::UiScrollInertia::default();
+    view.set_scroll_inertia(Some(policy));
+    wheel(&mut view, -32);
+    assert!(view.focus(MENU));
+    assert!(view.navigate(Navigation::Down).unwrap());
+    assert_eq!(view.open_menu(), Some(MENU));
+    let first = view.active().visible_bounds(item(0)).unwrap();
+    let point = Point::new(first.origin.x + 1, first.origin.y + 1);
+    view.route::<UiError>(|tree, layout, input| {
+        Ok(vec![handle_scroll_input(tree, layout, input, point, -20)?])
+    })
+    .unwrap();
+    assert!(view.advance_scroll(policy.duration() / 2).unwrap());
+    assert!(view.navigate(Navigation::Escape).unwrap());
+    assert!(!view.advance_scroll(policy.duration()).unwrap());
+    assert_eq!(view.active().input().scroll_offset(LIST), 32);
+    assert_eq!(view.active().input().focused(), Some(MENU));
+}

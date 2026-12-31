@@ -33,7 +33,8 @@ mod view;
 mod view_tests;
 
 pub(super) use focus::{focus_target, reveal_focus};
-pub use list::UniformList;
+pub(crate) use list::MountedList;
+pub use list::{ListKeys, UniformList, VisibleListRow};
 pub use navigation::{Choice, Navigation, menu_button, tabs};
 pub use view::{View, ViewLayer, ViewState};
 
