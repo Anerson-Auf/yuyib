@@ -6,10 +6,13 @@ use super::{
     UiResponseCallback, UiSize, UiTree, WinitUiAdapter,
 };
 use yuyib_ui::{
-    UiLimits, WidgetId,
+    KeyboardInput, UiLayout, UiLimits, WidgetId,
     components::{ActionMap, Element, Navigation},
+    handle_keyboard_input,
 };
 
+#[cfg(test)]
+mod control_navigation;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +47,35 @@ fn change(response: &UiResponse) -> Change {
         }
     }
     result
+}
+
+// Plain UiBuilder trees include clipped controls in their keyboard order.
+// Find the first (Tab) or last (Shift+Tab) visible stop on either side of
+// the hidden one. Wrap only if there is no candidate in the given direction.
+fn visible_neighbor(layout: &UiLayout, hidden: WidgetId, key: KeyboardInput) -> Option<WidgetId> {
+    let forward = match key {
+        KeyboardInput::Tab => true,
+        KeyboardInput::ShiftTab => false,
+        KeyboardInput::Enter | KeyboardInput::Space => return None,
+    };
+    let mut before = None;
+    let mut after = None;
+    let mut passed = false;
+    for id in layout.focus_order() {
+        if id == hidden {
+            passed = true;
+            continue;
+        }
+        let candidate = if passed { &mut after } else { &mut before };
+        if (!forward || candidate.is_none()) && layout.visible_bounds(id).is_some() {
+            *candidate = Some(id);
+        }
+    }
+    if forward {
+        after.or(before)
+    } else {
+        before.or(after)
+    }
 }
 
 impl ComponentRefresh {
@@ -172,6 +204,131 @@ impl ApplicationUi {
     #[must_use]
     pub fn component_refresh(&self) -> Option<ComponentRefresh> {
         Some(self.components()?.refresh.clone())
+    }
+
+    /// Focus a visible, enabled control without activating it. Pass physical
+    /// surface dimensions after flushing native input with [`Self::update_input`].
+    ///
+    /// Returns true when a focus response was dispatched, even for the current
+    /// focus. Returns false for an unreachable target, inactive or empty surface,
+    /// missing input handler, queued input, pointer capture or a new refresh
+    /// requested during layout.
+    ///
+    /// # Errors
+    ///
+    /// Propagates input, layout, text measurement and callback failures.
+    pub fn focus_control(
+        &mut self,
+        size: UiSize,
+        id: WidgetId,
+    ) -> Result<bool, ApplicationUiError> {
+        let Some((size, mut next)) = self.prepare_control_input(size)? else {
+            return Ok(false);
+        };
+        let layout = self
+            .cached_layout()
+            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        let Some(response) = next.focus_response(layout, id) else {
+            return Ok(false);
+        };
+        self.dispatch_control(size, next, response)
+    }
+
+    /// Send Tab, Shift+Tab, Enter or Space from a virtual input device.
+    /// Pass physical surface dimensions after [`Self::update_input`].
+    ///
+    /// Returns true when a focus or activation response was dispatched. Returns
+    /// false under the same conditions as [`Self::focus_control`] or if a refresh
+    /// replaced the focus before activation. Tab may reveal a virtual list row.
+    ///
+    /// # Errors
+    ///
+    /// Propagates input, layout, text measurement and callback failures.
+    pub fn control_input(
+        &mut self,
+        size: UiSize,
+        key: KeyboardInput,
+    ) -> Result<bool, ApplicationUiError> {
+        let previous = self.input_state().and_then(UiInputState::focused);
+        let Some((size, mut next)) = self.prepare_control_input(size)? else {
+            return Ok(false);
+        };
+        // A refresh can move focus to a removed row's successor.
+        let activate = matches!(key, KeyboardInput::Enter | KeyboardInput::Space);
+        if activate && (previous.is_none() || next.focused() != previous) {
+            return Ok(false);
+        }
+        let layout = self
+            .cached_layout()
+            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        let mut response = handle_keyboard_input(&self.tree, layout, &mut next, key)
+            .map_err(ApplicationUiError::Layout)?;
+        let Some(id) = response.target() else {
+            return Ok(false);
+        };
+        // Component traversal can bring a clipped row into view by scrolling.
+        // Activation must always address a currently visible control.
+        if layout.visible_bounds(id).is_none() && change(&response) != Change::Scroll {
+            let Some(focus) =
+                visible_neighbor(layout, id, key).and_then(|id| next.focus_response(layout, id))
+            else {
+                return Ok(false);
+            };
+            response = focus;
+        }
+        self.dispatch_control(size, next, response)
+    }
+
+    fn prepare_control_input(
+        &mut self,
+        size: UiSize,
+    ) -> Result<Option<(UiSize, UiInputState)>, ApplicationUiError> {
+        if !self.is_active() || size.width == 0 || size.height == 0 {
+            return Ok(None);
+        }
+        let Some(input) = &mut self.input else {
+            return Ok(None);
+        };
+        if let Some(error) = input.pending_error.take() {
+            return Err(ApplicationUiError::Input(error));
+        }
+        if input.adapter.pending_len() != 0
+            || input.state.pressed().is_some()
+            || input.state.scroll_dragging().is_some()
+        {
+            return Ok(None);
+        }
+        let size = self.scale().logical_size(size)?;
+        self.layout_for(size)?;
+        if !self.is_active() || self.components_dirty() {
+            return Ok(None);
+        }
+        Ok(self.input_state().cloned().map(|state| (size, state)))
+    }
+
+    fn dispatch_control(
+        &mut self,
+        size: UiSize,
+        next: UiInputState,
+        response: UiResponse,
+    ) -> Result<bool, ApplicationUiError> {
+        let Some(input) = &mut self.input else {
+            return Ok(false);
+        };
+        let previous = std::mem::replace(&mut input.state, next);
+        if let Err(error) = self.dispatch_responses(&[response], size) {
+            // A rejected virtual list remount must retain the old focus and offset.
+            if let Some(input) = &mut self.input {
+                input.state = previous;
+            }
+            return Err(error);
+        }
+        if self.is_active() {
+            self.layout_for(size)?;
+        } else {
+            self.suspend_input();
+        }
+        Ok(true)
     }
 
     /// Move focus inside a keyed list on a [typed layer](Self::from_components).
