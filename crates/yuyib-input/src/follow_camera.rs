@@ -1,12 +1,13 @@
 //! Composed chase / first-person follow camera for playable characters.
 //!
 //! [`CharacterFollowCamera3d`] owns mouse-look ([`FreeCameraController3d`]) and a
-//! collision-aware boom ([`CollisionAwareThirdPersonCamera3d`]), then exposes one
-//! [`Camera3d`] for either third-person or eye-socket first-person rendering.
+//! collision-aware boom ([`CollisionAwareThirdPersonCamera3d`]). The default
+//! `render-3d` feature also exposes the selected view as a `Camera3d`.
 
 use winit::event::{DeviceEvent, WindowEvent};
 use yuyib_physics::TriangleMesh3d;
 use yuyib_platform::CursorControl;
+#[cfg(feature = "render-3d")]
 use yuyib_render_3d::Camera3d;
 
 use crate::{
@@ -50,7 +51,7 @@ impl CharacterFollowCamera3d {
     ) -> Result<Self, CharacterFollowCameraError3d> {
         let look = FreeCameraController3d::looking_at(look_config, chase_eye, eye_focus)
             .map_err(CharacterFollowCameraError3d::FreeLook)?;
-        let orbit = orbit_from_camera(look.camera())
+        let orbit = orbit_from_forward(look.forward())
             .ok_or(CharacterFollowCameraError3d::DegenerateLookDirection)?;
         let chase = CollisionAwareThirdPersonCamera3d::new(chase_config, eye_focus, orbit)
             .map_err(CharacterFollowCameraError3d::Chase)?;
@@ -91,6 +92,12 @@ impl CharacterFollowCamera3d {
     #[must_use]
     pub const fn look(&self) -> &FreeCameraController3d {
         &self.look
+    }
+
+    /// Current chase position, focus and collision policy, even without a renderer.
+    #[must_use]
+    pub const fn chase(&self) -> &CollisionAwareThirdPersonCamera3d {
+        &self.chase
     }
 
     /// Mutable access for Winit event routing.
@@ -139,7 +146,7 @@ impl CharacterFollowCamera3d {
         delta_seconds: f32,
         collision_mesh: &TriangleMesh3d,
     ) -> Result<ThirdPersonCameraUpdate3d, CharacterFollowCameraError3d> {
-        let orbit = orbit_from_camera(self.look.camera())
+        let orbit = orbit_from_forward(self.look.forward())
             .ok_or(CharacterFollowCameraError3d::DegenerateLookDirection)?;
         self.chase
             .update(eye_focus, orbit, delta_seconds, collision_mesh)
@@ -149,40 +156,17 @@ impl CharacterFollowCamera3d {
     /// Active render camera for the current mode.
     ///
     /// First-person places the eye at `eye_focus` and reuses free-look yaw/pitch.
+    #[cfg(feature = "render-3d")]
     #[must_use]
     pub fn camera(&self, eye_focus: [f32; 3]) -> Camera3d {
         match self.mode {
             CharacterCameraMode3d::ThirdPerson => self.chase.camera(),
-            CharacterCameraMode3d::FirstPerson => {
-                let look = self.look.camera();
-                let forward = [
-                    look.target[0] - look.position[0],
-                    look.target[1] - look.position[1],
-                    look.target[2] - look.position[2],
-                ];
-                Camera3d::new(
-                    eye_focus,
-                    [
-                        eye_focus[0] + forward[0],
-                        eye_focus[1] + forward[1],
-                        eye_focus[2] + forward[2],
-                    ],
-                    [0.0, 1.0, 0.0],
-                    look.vertical_fov_radians,
-                    look.near,
-                    look.far,
-                )
-            }
+            CharacterCameraMode3d::FirstPerson => self.look.camera_at(eye_focus),
         }
     }
 }
 
-fn orbit_from_camera(camera: Camera3d) -> Option<ThirdPersonOrbit3d> {
-    let forward = [
-        camera.target[0] - camera.position[0],
-        camera.target[1] - camera.position[1],
-        camera.target[2] - camera.position[2],
-    ];
+fn orbit_from_forward(forward: [f32; 3]) -> Option<ThirdPersonOrbit3d> {
     let length = forward[0]
         .mul_add(
             forward[0],
@@ -258,6 +242,29 @@ mod tests {
     }
 
     #[test]
+    fn distant_free_look_still_drives_chase_and_first_person() {
+        let eye = [0.0, 1.5, 0.0];
+        let mut rig = CharacterFollowCamera3d::looking_at(
+            FreeCameraConfig3d::default(),
+            ThirdPersonCameraConfig3d::default(),
+            [0.0, 1.5, 4.0],
+            eye,
+        )
+        .unwrap();
+        // A unit look vector is lost when added to a position this large.
+        rig.look_mut()
+            .set_position([0.0, 0.0, 33_554_432.0])
+            .unwrap();
+        rig.update_chase(eye, 0.0, &unit_floor()).unwrap();
+        assert!(rig.chase().position()[2] > 0.5);
+        #[cfg(feature = "render-3d")]
+        {
+            rig.set_mode(CharacterCameraMode3d::FirstPerson);
+            assert_eq!(rig.camera(eye).target, [0.0, 1.5, -1.0]);
+        }
+    }
+
+    #[test]
     fn toggle_hides_playermodel_in_first_person() {
         let mut camera = CharacterFollowCamera3d::looking_at(
             FreeCameraConfig3d::default(),
@@ -269,9 +276,12 @@ mod tests {
         assert!(camera.draws_playermodel());
         assert_eq!(camera.toggle_mode(), CharacterCameraMode3d::FirstPerson);
         assert!(!camera.draws_playermodel());
-        let eye = [0.0, 1.5, 0.0];
-        let first = camera.camera(eye);
-        assert_eq!(first.position, eye);
+        #[cfg(feature = "render-3d")]
+        {
+            let eye = [0.0, 1.5, 0.0];
+            let first = camera.camera(eye);
+            assert_eq!(first.position, eye);
+        }
     }
 
     #[test]
@@ -296,7 +306,12 @@ mod tests {
         camera
             .update_chase([0.0, 1.5, 0.0], 1.0 / 60.0, &mesh)
             .expect("chase update");
-        let view = camera.camera([0.0, 1.5, 0.0]);
-        assert!(view.position[2] > 0.5);
+        assert!(camera.chase().position()[2] > 0.5);
+        #[cfg(feature = "render-3d")]
+        {
+            let view = camera.camera([0.0, 1.5, 0.0]);
+            assert_eq!(view.position, camera.chase().position());
+            assert_eq!(view.target, camera.chase().focus());
+        }
     }
 }

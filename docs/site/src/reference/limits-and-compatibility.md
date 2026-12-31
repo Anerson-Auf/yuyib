@@ -40,7 +40,8 @@
 | Event-driven quest counters and snapshots | Да | Experimental |
 | Source 1 VMF reader and convex brush compiler | Да | Experimental |
 | Source 1 VMT metadata, VTF 7.2 RGBA/BGRA decode and local base-texture resolve | Да | Experimental |
-| Retained native UI, text shaping/raster data | Да | Experimental |
+| [Native UI](../guides/native-ui.md), компоненты, списки и ввод текста | Да | Experimental |
+| [UI Automation и буфер обмена](../guides/native-text-layout.md) | Да | Experimental, отдельные features |
 | Windows WebView2 local typed-bridge overlay | Да | Experimental |
 | Direct-light factor-only PBR 3D renderer | Да | Experimental |
 | glTF metallic/roughness textures and tangent-space normal maps | Да | Experimental |
@@ -160,9 +161,17 @@ caller владеет Tokio runtime и оборачивает operations в со
 
 ## Current input, motor and quest limits
 
-`yuyib-input` принимает только Winit physical keyboard events. On focus loss
-adapter releases mapped held keys and returns cancellation at the next selected
-game frame; it has no mouse/gamepad/text/IME/touch/rebinding persistence.
+`WinitKeyboardAdapter` обрабатывает физические клавиши. При потере фокуса
+он освобождает удерживаемые клавиши и сообщает об отмене на следующем
+игровом кадре. `InputProfile` хранит привязки клавиатуры, мыши и геймпада.
+`WinitUiAdapter` передаёт указатель, колесо и клавиши навигации дереву UI.
+Текст и IME обрабатывает [поле ввода](../guides/native-text-layout.md).
+
+В `yuyib-input` расчёт движения и камеры доступен без 3D-рендерера.
+`FreeCameraController3d::forward()` даёт направление из углов поворота,
+`CharacterFollowCamera3d::chase()` — состояние камеры за персонажем.
+Это сохраняет направление вдали от начала координат. Сами координаты
+камеры и объектов по-прежнему используют `f32`.
 
 `yuyib-character-3d` is a fixed-step kinematic prototype, not a rigid-body
 controller. `CharacterMotor3d` resolves only against an infinite ground plane;

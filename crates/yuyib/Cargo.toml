@@ -89,6 +89,7 @@ three-d = [
     "dep:yuyib-gltf",
     "dep:yuyib-image",
     "dep:yuyib-input",
+    "yuyib-input/render-3d",
     "dep:yuyib-model",
     "dep:yuyib-model-assets",
     "dep:yuyib-render-3d",
@@ -130,7 +131,7 @@ yuyib-character-2d = { path = "../yuyib-character-2d", version = "0.1.0", option
 yuyib-profile-3d = { path = "../yuyib-profile-3d", version = "0.1.0", optional = true }
 yuyib-profile-2d = { path = "../yuyib-profile-2d", version = "0.1.0", optional = true }
 yuyib-image = { path = "../yuyib-image", version = "0.1.0", optional = true }
-yuyib-input = { path = "../yuyib-input", version = "0.1.0", optional = true }
+yuyib-input = { path = "../yuyib-input", version = "0.1.0", optional = true, default-features = false }
 yuyib-gltf = { path = "../yuyib-gltf", version = "0.1.0", optional = true }
 yuyib-model = { path = "../yuyib-model", version = "0.1.0", optional = true }
 yuyib-model-assets = { path = "../yuyib-model-assets", version = "0.1.0", optional = true }

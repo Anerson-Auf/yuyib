@@ -420,12 +420,7 @@ impl PlayerCharacterControls3d {
     /// Projects held movement into world XZ using the free-look yaw (pitch ignored).
     #[must_use]
     pub fn movement_in_camera_space(&self, look: &FreeCameraController3d) -> Vec2 {
-        let view = look.camera();
-        let mut forward = [
-            view.target[0] - view.position[0],
-            0.0,
-            view.target[2] - view.position[2],
-        ];
+        let mut forward = look.forward();
         let length = forward[0].hypot(forward[2]);
         if length <= f32::EPSILON {
             return Vec2::ZERO;
@@ -532,6 +527,18 @@ mod tests {
         let axes = controls.movement_axes();
         assert!(axes.y > 0.0);
         assert_eq!(axes.x, 0.0);
+    }
+
+    #[test]
+    fn camera_relative_movement_is_independent_of_world_origin() {
+        let mut controls =
+            PlayerCharacterControls3d::new(PlayerCharacterControlConfig3d::default()).unwrap();
+        controls.handle_key_code(KeyCode::KeyW, ElementState::Pressed);
+        let mut look = FreeCameraController3d::new(FreeCameraConfig3d::default()).unwrap();
+        let expected = controls.movement_in_camera_space(&look);
+        assert_eq!(expected, Vec2::new(0.0, -1.0));
+        look.set_position([0.0, 0.0, 33_554_432.0]).unwrap();
+        assert_eq!(controls.movement_in_camera_space(&look), expected);
     }
 
     #[test]

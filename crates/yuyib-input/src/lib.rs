@@ -27,11 +27,13 @@
 //!
 //! # Свободная 3D-камера
 //!
-//! [`FreeCameraController3d`] связывает обычные `WASD`, подъём, ускорение и
-//! относительное движение мыши с [`Camera3d`], но не забирает у приложения
-//! окно или игровой цикл. Передайте ему оконные и device-события, затем раз в
+//! [`FreeCameraController3d`] обрабатывает `WASD`, подъём, ускорение и
+//! относительное движение мыши. Передайте ему оконные и device-события, затем раз в
 //! кадр вызовите `step`. Настройки, раскладка и низкоуровневые методы ввода
 //! остаются открытыми для игры с собственной системой действий.
+//! По умолчанию feature `render-3d` добавляет методы `camera()` для получения
+//! `yuyib_render_3d::Camera3d`. Без него остаются расчёт направления,
+//! перемещения и столкновений. Для UI достаточно отключить default features.
 //!
 //! [`CollisionAwareThirdPersonCamera3d`] — отдельный renderer-neutral chase
 //! controller. Он принимает абсолютный semantic orbit и gameplay target,
@@ -85,6 +87,7 @@ use yuyib_physics::{
     PhysicsConfigError, Ray3d, TriangleMesh3d, TriangleMeshQueryError, Vec3 as PhysicsVec3,
 };
 use yuyib_platform::CursorControl;
+#[cfg(feature = "render-3d")]
 use yuyib_render_3d::Camera3d;
 use yuyib_ui::{
     KeyboardInput, Point, PointerInput, UiError, UiInputState, UiLayout, UiResponse, UiTree,
@@ -1011,6 +1014,7 @@ impl CollisionAwareThirdPersonCamera3d {
     }
 
     /// Returns a renderer camera looking from the resolved position to focus.
+    #[cfg(feature = "render-3d")]
     #[must_use]
     pub const fn camera(&self) -> Camera3d {
         Camera3d::new(
@@ -1418,7 +1422,7 @@ pub struct FreeCameraConfig3d {
     pub lock_cursor: bool,
     /// Наибольший допустимый шаг кадра. Больший шаг ограничивается этим числом.
     pub max_delta_seconds: f32,
-    /// Вертикальный угол обзора создаваемой [`Camera3d`], в радианах.
+    /// Вертикальный угол обзора камеры в радианах.
     pub vertical_fov_radians: f32,
     /// Ближняя плоскость отсечения создаваемой камеры.
     pub near: f32,
@@ -1625,11 +1629,17 @@ impl FreeCameraController3d {
     }
 
     /// Возвращает готовую камеру рендерера.
+    #[cfg(feature = "render-3d")]
     #[must_use]
     pub fn camera(&self) -> Camera3d {
+        self.camera_at(self.position)
+    }
+
+    #[cfg(feature = "render-3d")]
+    fn camera_at(&self, position: [f32; 3]) -> Camera3d {
         Camera3d::new(
-            self.position,
-            add3(self.position, self.forward()),
+            position,
+            add3(position, self.forward()),
             [0.0, 1.0, 0.0],
             self.config.vertical_fov_radians,
             self.config.near,
@@ -1806,7 +1816,10 @@ impl FreeCameraController3d {
         }
     }
 
-    fn forward(&self) -> [f32; 3] {
+    /// Направление взгляда в мировых координатах. Вычисляется из углов
+    /// без потери точности при большом удалении от начала координат.
+    #[must_use]
+    pub fn forward(&self) -> [f32; 3] {
         let (yaw_sin, yaw_cos) = self.yaw.sin_cos();
         let (pitch_sin, pitch_cos) = self.pitch.sin_cos();
         [yaw_sin * pitch_cos, pitch_sin, -yaw_cos * pitch_cos]
@@ -1953,7 +1966,7 @@ mod tests {
         assert!(update.obstructed);
         assert!(update.ray_hit_triangle.is_some());
         assert!(camera.position()[2] < 2.0 - camera.config().probe_radius);
-        assert_eq!(camera.camera().target, [0.0, 1.5, 0.0]);
+        assert_eq!(camera.focus(), [0.0, 1.5, 0.0]);
         assert!(update.sphere_probe_steps <= camera.config().maximum_probe_steps);
     }
 
@@ -1972,7 +1985,7 @@ mod tests {
 
         assert!(update.minimum_distance_forced);
         assert!(update.actual_arm_length >= camera.config().minimum_distance);
-        assert_ne!(camera.camera().position, camera.camera().target);
+        assert_ne!(camera.position(), camera.focus());
     }
 
     #[test]
@@ -2098,6 +2111,8 @@ mod tests {
         camera.add_mouse_delta(40.0, 0.0);
         camera.step(0.0).expect("rotation step");
 
+        assert!(camera.forward()[0] > 0.0);
+        #[cfg(feature = "render-3d")]
         assert!(camera.camera().target[0] > 0.0);
     }
 

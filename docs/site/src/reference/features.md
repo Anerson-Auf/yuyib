@@ -67,6 +67,22 @@ capabilities.
 | `three-d` | `character_3d`, `game_3d`, `gltf`, `input`, `model`, `model_assets`, `render_3d`, `scene`, `shader` | assets/ECS/physics/render |
 | `source1` | `source1`, `source1_assets`, `source1_scene`, `vmf`, `vmf_model`, `vmt`, `vtf` | `three-d` |
 
+### Компоненты без 3D-сцены
+
+Для [панели в окне](../guides/native-components.md#панель-в-application)
+достаточно `default-features = false` и `features = ["ui"]` у `yuyib`.
+Этот набор использует WGPU и не подтягивает `yuyib-render-3d`,
+`yuyib-scene` или `yuyib-gltf`. Для проверки графа зависимостей выполните
+
+```text
+cargo tree --locked -p yuyib --no-default-features --features ui --edges normal,build
+```
+
+Для прямых пользователей `yuyib-input` feature `render-3d` включён по
+умолчанию. Если вы отключаете default features и используете методы
+`camera()` для получения `Camera3d`, добавьте `features = ["render-3d"]`.
+В `yuyib` это уже делает `three-d`.
+
 ## Проверить доступность type
 
 1. Найдите type в [карте подсистем](subsystems.md).
