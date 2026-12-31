@@ -37,7 +37,8 @@ pub struct TileNavGrid2d {
 }
 
 /// Ограничения на один снимок. Бюджет поиска задаётся отдельно при вызове
-/// [`TileNavGrid2d::find_path_bounded`] или [`TileNavGrid2d::find_path_for_circle`].
+/// [`TileNavGrid2d::find_path_bounded`], [`TileNavGrid2d::find_nearest_where`]
+/// или [`TileNavGrid2d::find_path_for_circle`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TileNavLimits2d {
     /// Максимальная площадь карты при построении или смене этажа.
