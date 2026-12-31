@@ -159,6 +159,15 @@ fn check() -> Result<()> {
         if !game.status.lit[i] || game.route.cell() != p {
             return Err("Unreachable beacon".into());
         }
+        if i == 0 {
+            // Exercise a new session, including previously explored cells.
+            let bytes = game.checkpoint()?;
+            if bytes.len() > model::MAX_SLOT_BYTES {
+                return Err("Checkpoint exceeds its byte limit".into());
+            }
+            game = Game::new(game.view, UiImages::default())?;
+            game.restore(&bytes)?;
+        }
     }
     println!(
         "3/3 beacons, {} steps, {} explored cells",

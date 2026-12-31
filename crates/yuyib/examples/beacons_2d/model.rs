@@ -17,6 +17,10 @@ use super::{
     terrain::{Cell, DRAWBRIDGE, GRID, LIGHTS, START, Tile, cells, center, index, island},
 };
 
+#[path = "model/checkpoint.rs"]
+mod checkpoint;
+pub use checkpoint::MAX_SLOT_BYTES;
+
 pub const MAP: WidgetId = WidgetId::new(10);
 pub const CHART: UiImageId = UiImageId::new(1);
 pub const STEP: Duration = Duration::from_millis(145);
@@ -81,6 +85,14 @@ pub struct Game {
 
 impl Game {
     pub fn new(view: RenderViewport, images: UiImages) -> Result<Self> {
+        let game = Self::island(view, images)?;
+        game.publish_chart()?;
+        Ok(game)
+    }
+
+    // Build in isolation. During a load the image registry still belongs
+    // to the live game until every saved field has been validated.
+    fn island(view: RenderViewport, images: UiImages) -> Result<Self> {
         let tiles: Vec<_> = cells().map(island).collect();
         let walls = TileCollision2d::new(GRID, tiles.iter().map(|t| t.solid()).collect())?;
         let nav = TileNavGrid2d::from_collision(GRID, &walls)?;
@@ -132,10 +144,14 @@ impl Game {
             fresh: false,
         };
         game.reveal(START)?;
-        let pixels: Vec<_> = cells().flat_map(|cell| game.pixel(cell)).collect();
-        game.images
-            .insert_rgba8(CHART, Size::new(GRID[0], GRID[1]), &pixels)?;
         Ok(game)
+    }
+
+    fn publish_chart(&self) -> Result<()> {
+        let pixels: Vec<_> = cells().flat_map(|cell| self.pixel(cell)).collect();
+        self.images
+            .insert_rgba8(CHART, Size::new(GRID[0], GRID[1]), &pixels)?;
+        Ok(())
     }
 
     fn reveal(&mut self, cell: Cell) -> Result<()> {
@@ -350,11 +366,11 @@ impl Game {
                 preview.won()
             },
         )?;
-        self.time += delta - frame.dropped;
+        self.time = self.time.saturating_add(delta - frame.dropped);
         let previous_lights = self.status.lit;
         self.chart_edits.clear();
         for cell in frame.entered {
-            self.steps += 1;
+            self.steps = self.steps.saturating_add(1);
             self.status.visit(cell);
             self.reveal(cell)?;
             self.collect_chart_changes();
