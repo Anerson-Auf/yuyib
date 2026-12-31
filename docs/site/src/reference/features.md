@@ -63,11 +63,16 @@ capabilities.
 | `ui` | `yuyib::input`, `ui`, `ui_render`, `ui_text`, `ui_text_render`, `app::ApplicationUi` | `app` |
 | `windows-accessibility` | [Windows UI Automation](../guides/native-text-layout.md#windows-ui-automation) для текстовых полей, кнопок и списков | `ui`, отдельно от `desktop-full` |
 | `windows-clipboard` | `NativeTextInput::use_windows_clipboard` для выбранного поля Windows | `ui`, отдельно от `desktop-full` |
+| `two-d-runtime` | 2D, пакеты карт, `TileFog2d`, `TileRoute2d` | assets/ECS/physics/render без исходных импортёров карт |
 | `two-d` | `two_d`, `game_2d`, `image`, `render_2d`, `render_texture` | assets/ECS/physics/render |
 | `three-d` | `character_3d`, `game_3d`, `gltf`, `input`, `model`, `model_assets`, `render_3d`, `scene`, `shader` | assets/ECS/physics/render |
 | `source1` | `source1`, `source1_assets`, `source1_scene`, `vmf`, `vmf_model`, `vmt`, `vtf` | `three-d` |
 
 ### Компоненты без 3D-сцены
+
+Для [2D-игры с мини-картой](../guides/beacons-2d.md) укажите
+`default-features = false` и `features = ["two-d-runtime", "ui"]`.
+Этот набор позволяет загрузить готовую карту и нарисовать HUD без 3D.
 
 Для [панели в окне](../guides/native-components.md#панель-в-application)
 достаточно `default-features = false` и `features = ["ui"]` у `yuyib`.

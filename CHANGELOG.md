@@ -9,6 +9,16 @@ minor. Подробный статус milestones — в
 
 ### Added
 
+- [«Дальний свет»](docs/site/src/guides/beacons-2d.md), игра без внешних
+  карт. `TileFog2d` запоминает открытые области, `TileRoute2d` ведёт героя
+  по ним, `Minimap` различает выбор цели и перемещение камеры.
+- [Подписи и изображения в Native UI](docs/site/src/guides/native-components.md#подписи-и-состояния-кнопок)
+  с выравниванием, многоточием, состояниями нажатия и частичной загрузкой
+  RGBA8. Для ручной компоновки слоёв добавлены `ApplicationUi::change_scale`
+  и `discard_pointer_input`.
+- `SpriteRenderer::upload_pixels_for_frame` принимает RGBA8 из памяти.
+  `Application::renderer_options` позволяет запросить формат поверхности
+  до создания графических конвейеров.
 - [Поиск по 100 000 слоёв в Windows](docs/site/src/guides/native-components.md#поиск-по-слоям-в-windows)
   с общей навигацией между полем и списком. В `yuyib` доступны
   `ApplicationUi::from_components` и отдельные features
@@ -21,6 +31,10 @@ minor. Подробный статус milestones — в
 
 ### Changed
 
+- `Game2dProfile::step_animations` теперь обновляет и анимированные регионы
+  карт. Уберите повторный `step_tile_map_animations_2d` в том же кадре.
+- Исчерпывающий `match` по `UiImageError` должен учитывать новый вариант
+  `InvalidRegion` для неверных границ обновления.
 - Сборка `yuyib` с одним `ui` больше не требует рендерер 3D и импорт glTF.
   При прямом использовании `yuyib-input` с отключёнными default features
   для методов `camera()` [включите `render-3d`](docs/site/src/reference/features.md#компоненты-без-3d-сцены).
@@ -30,6 +44,10 @@ minor. Подробный статус milestones — в
   editor/wiki docs.
 
 ### Fixed
+
+- На границах спрайтов при дробном масштабе исключена выборка соседних
+  текселей базового уровня атласа. Обработка больших интервалов
+  `TileRegionAnimation2d` ограничена одним циклом анимации.
 
 - Движение персонажа и направление камеры следования сохраняются при
   больших координатах контроллера обзора.

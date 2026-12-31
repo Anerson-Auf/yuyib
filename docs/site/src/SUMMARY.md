@@ -47,6 +47,7 @@
 
 - [От рисунка карты до 3D-сцены](guides/map-studio.md)
 - [High-level Game2dScene](guides/game-2d-scene.md)
+- [Исследование острова и мини-карта](guides/beacons-2d.md)
 - [Sprites и animation](guides/sprites-and-animation.md)
 - [Offline atlas manifest](guides/offline-sprite-atlas.md)
 - [ECS atlas](guides/ecs-sprite-atlas.md)

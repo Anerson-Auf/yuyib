@@ -47,6 +47,11 @@ residency.
 сохраняется transparent painter order; глобальный merge по texture намеренно
 не делается.
 
+`Game2dProfile::step_animations` продвигает и спрайты,
+и анимированные регионы карт. Если профиль уже обновил мир, пропустите
+ручной вызов `step_tile_map_animations_2d` для того же интервала.
+При самостоятельном цикле ECS этот вызов остаётся доступен.
+
 ## Import из Tiled / LDtk
 
 `yuyib-tiled` даёт `ImportedTiledMap` → bind texture → `TileMap2d` + objects.

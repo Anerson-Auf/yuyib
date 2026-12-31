@@ -48,6 +48,12 @@ Details: [Getting started](docs/site/src/getting-started.md) (Russian wiki).
 
 For 2D map authoring, build the standalone [TMX editor and mapcheck CLI](tools/maps/README.md) from `tools/maps`.
 
+Explore an island and light three beacons with a [native minimap and dynamic routes](docs/site/src/guides/beacons-2d.md). Append `-- --check` to complete the route without a window or GPU.
+
+```powershell
+cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d
+```
+
 On Windows, try [search and keyboard navigation across 100,000 layers](docs/site/src/guides/native-components.md#поиск-по-слоям-в-windows).
 
 ```powershell
@@ -143,6 +149,12 @@ fn main() -> Result<(), yuyib::app::ApplicationError> {
 Больше деталей: [Начало работы](docs/site/src/getting-started.md).
 
 Для подготовки 2D-карт доступны [редактор и mapcheck](tools/maps/README.md). Они работают с ограниченным профилем TMX и собираются отдельно в `tools/maps`.
+
+Исследуйте остров и зажгите три маяка в [«Дальнем свете»](docs/site/src/guides/beacons-2d.md). Добавьте `-- --check`, чтобы пройти маршрут без окна и GPU.
+
+```powershell
+cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d
+```
 
 На Windows попробуйте [поиск и навигацию с клавиатуры по 100 000 слоёв](docs/site/src/guides/native-components.md#поиск-по-слоям-в-windows).
 

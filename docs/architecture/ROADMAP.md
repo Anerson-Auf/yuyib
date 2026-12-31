@@ -1,6 +1,6 @@
 # Roadmap Yuyib до Engine MVP
 
-Проверки Native UI обновлены 2026-12-31, 2D, 3D и инструментов — 2026-12-30. Остальные разделы
+Проверки Native UI и 2D обновлены 2026-12-31, 3D и инструментов — 2026-12-30. Остальные разделы
 сохраняют оценку от 2026-08-02. Этот файл измеряет готовность продукта. ADR рядом
 описывают принятые решения, но наличие ADR или отдельного типа Rust не означает,
 что пользовательский milestone завершён.
@@ -28,7 +28,7 @@
 | Windows application | partial | multi-window, device-loss recovery, production diagnostics |
 | Game/ECS lifecycle | `PlayableLoop2d`, `ViewLayers<World>`, выборочные снимки уровней [2D](https://github.com/Anerson-Auf/yuyib/pull/16) и объектов [3D](https://github.com/Anerson-Auf/yuyib/pull/19) | Сохранение всего сеанса с состоянием симуляции |
 | Tasks/assets/importers | [Пакеты карт и атласов](https://github.com/Anerson-Auf/yuyib/pull/15), [загрузка моделей по камерам и зонам](https://github.com/Anerson-Auf/yuyib/pull/19) | Горячая перезагрузка в редакторе и поставка всех форматов без исходных импортёров |
-| 2D | Редактирование уровней, свет и тени, потоковая загрузка Tiled и LDtk, повторное использование индексов этажей и пересчёт маршрутов | Проверка времени кадра на целевых картах с массовыми правками |
+| 2D | Редактирование уровней, свет и тени, потоковая загрузка Tiled и LDtk, индексы этажей, [поле зрения и маршруты по мини-карте](../site/src/guides/beacons-2d.md) | Проверка времени кадра на целевых картах с массовыми правками |
 | 3D/glTF/animation | Загрузка готовых частей статической сцены без GLB, отчёт импорта из кэша, тени от текущей позы | Совместимость материалов и редактирование анимации |
 | 3D rendering | [Сравнение с эталоном и метки времени GPU](https://github.com/Anerson-Auf/yuyib/pull/18), [инстансинг и два каскада](https://github.com/Anerson-Auf/yuyib/pull/19) | Исходная уличная сцена, бюджет 1080p, TAA и GTAO |
 | Shader API | not as planned | high-level effects/material templates |
@@ -464,10 +464,15 @@ Rapier, управление сверху, камеру и ECS в фиксиро
      `WorldInteractionState`).
    - I. Tile region animation + TileNavGrid2d + gilrs adapter (**done**:
      Tiled `animation` → `TileRegionAnimation2d`; A* nav; feature `gamepad`).
+   - J. [Остров с тремя маяками](../site/src/guides/beacons-2d.md).
+     `TileFog2d` учитывает преграды и хранит разведанную область.
+     `TileRoute2d` обходит поднятый мост. `beacons_2d --check` проходит
+     уровень без окна. Тесты проверяют шесть порядков прохождения,
+     смену цели, паузу и повторный старт.
    - Следующие проверки охватывают доступность и звуковые шины.
   Rapier2D facade / `PlatformerController2d` / `Game2dProfile` smokes уже есть.
 
-Базовые сценарии Deep 2D охватывают пункты A–I.
+Базовые сценарии Deep 2D охватывают пункты A–J.
 `LevelFlow2d::update_obstacles` обновляет расстояния до общей цели на всех
 этажах. Локальные изменения затрагивают часть сетки. Если область велика,
 возможен полный пересчёт в пределах заданного бюджета. При отказе прежние
@@ -489,6 +494,7 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
 | Возможность | Воспроизводимая проверка | Что ещё проверить |
 | --- | --- | --- |
 | [Компоненты](../site/src/guides/native-components.md) | `native_components_window` для вкладок и меню, `native_layers` для поиска, сортировки и изменения размера | Проход по полю, фильтрам и списку с диктором |
+| [Игровая панель](../site/src/guides/beacons-2d.md) | `beacons_2d` проверяет мини-карту, отмену жестов, смену компоновки, дробный DPI и частичную загрузку изображения | Озвучивание клеток и игрового состояния с экранным диктором |
 | [Ввод текста](../site/src/guides/native-text-layout.md) | `native_text_input --headless` для графем и выделения, `native_ui_access --ime` для блокировки команд, [проверка глифов IME](../site/src/guides/native-components.md#поиск-с-ime) в `native_layers` | Кандидаты, подтверждение и отмена в системной IME |
 | Доступность списка | В скрытом окне `native_ui_access` проверяет номер строки, общее число строк и активацию по ключу. `native_layers --probe` меняет запрос через UI Automation | Озвучивание текущей строки, её номера и состояния флажка после изменения размеров |
 | Прокрутка и изображения | Вложенные области `ScrollView`, отсечение текста и прямоугольников, перенос ползунка, `ApplicationUi::extract_image_draw_list` | [Текстуры на GPU и инерция](https://github.com/Anerson-Auf/yuyib/pull/18) на разных DPI |
