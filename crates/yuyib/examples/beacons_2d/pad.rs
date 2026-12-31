@@ -2,7 +2,7 @@
 //! Commands enter the same retained tree as the keyboard and accessibility.
 use super::{
     Command, Demo, Game, Result,
-    model::{MAP, TIME},
+    model::{MAP, OrderKey, TIME},
     terrain::{Cell, DRAWBRIDGE},
 };
 use std::time::{Duration, Instant};
@@ -13,6 +13,9 @@ use yuyib::{
 };
 
 #[cfg(test)]
+#[path = "pad/itinerary.rs"]
+mod itinerary;
+#[cfg(test)]
 #[path = "pad/tests.rs"]
 mod tests;
 
@@ -21,9 +24,13 @@ const SCANNING: Duration = Duration::from_millis(125);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Intent {
-    Move { direction: Navigation, paused: bool },
+    Move {
+        direction: Navigation,
+        paused: bool,
+        clock: bool,
+    },
     Press(Key),
-    FramePath(Cell),
+    Route(Key, OrderKey),
     Confirm(Target),
     Disconnected,
 }
@@ -35,7 +42,7 @@ struct Target {
     widget: Option<WidgetId>,
     cell: Option<Cell>,
     daylight: Option<u32>,
-    route: Option<Cell>,
+    route: OrderKey,
     paused: bool,
     won: bool,
     raised: bool,
@@ -48,9 +55,7 @@ impl Target {
             widget,
             cell: (widget == Some(MAP)).then(|| game.map.cursor()),
             daylight: (widget == Some(TIME)).then(|| game.daylight.value()),
-            route: (widget == Some(WidgetId::new(9)))
-                .then_some(game.status.target)
-                .flatten(),
+            route: game.order_key(),
             paused: game.status.paused,
             won: game.status.won(),
             raised: game.status.raised,
@@ -62,10 +67,11 @@ fn button(key: Key, ui: &ApplicationUi, game: &Game) -> Option<Intent> {
     let playing = !game.status.paused && !game.status.won();
     match key {
         Key::South => Some(Intent::Confirm(Target::current(ui, game))),
-        Key::RightThumb => game.status.target.map(Intent::FramePath),
-        Key::North if !playing || game.moving() => None,
+        Key::RightThumb if game.status.target.is_none() => None,
+        Key::North if !playing => None,
         Key::West if !playing || game.route.cell() == DRAWBRIDGE => None,
         Key::East if game.status.won() => None,
+        Key::North | Key::East | Key::RightThumb => Some(Intent::Route(key, game.order_key())),
         _ => Some(Intent::Press(key)),
     }
 }
@@ -76,6 +82,7 @@ struct Sample {
     dpad: [i8; 2],
     pressed: Option<Intent>,
     paused: bool,
+    clock: bool,
 }
 
 impl Sample {
@@ -128,6 +135,7 @@ impl Sample {
             dpad,
             pressed,
             paused: game.status.paused,
+            clock: ui.input_state().and_then(|state| state.focused()) == Some(TIME),
         })
     }
 }
@@ -170,6 +178,7 @@ impl Sampler {
                 direction.map(|direction| Intent::Move {
                     direction,
                     paused: sample.paused,
+                    clock: sample.clock,
                 })
             })
         } else {
@@ -185,7 +194,9 @@ impl Sampler {
                 && (self.pending.is_none()
                     || matches!(
                         action,
-                        Intent::Disconnected | Intent::Press(Key::East | Key::Start)
+                        Intent::Disconnected
+                            | Intent::Press(Key::East | Key::Start)
+                            | Intent::Route(Key::East, _)
                     ))
             {
                 self.pending = Some(action);
@@ -263,9 +274,12 @@ impl Demo {
         // A direction belongs to the chart or to the pause menu that was
         // visible when sampled. Confirm also belongs to one exact target.
         match action {
-            Intent::Move { paused, .. } => paused == game.status.paused,
+            Intent::Move { paused, clock, .. } => {
+                let on_clock = self.ui.input_state().and_then(|s| s.focused()) == Some(TIME);
+                paused == game.status.paused && clock == on_clock
+            }
             Intent::Confirm(expected) => expected == Target::current(&self.ui, &game),
-            Intent::FramePath(goal) => game.status.target == Some(goal),
+            Intent::Route(_, order) => game.order_key() == order,
             Intent::Press(_) | Intent::Disconnected => true,
         }
     }
@@ -277,7 +291,7 @@ impl Demo {
                 game.pad_hints = false;
                 self.tips.clear();
             }
-            if game.moving() && self.pad_route == game.status.target {
+            if game.moving() && self.pad_route == game.session() {
                 game.command(Command::Pause);
             }
             self.pad_route = None;
@@ -287,6 +301,7 @@ impl Demo {
             return Ok(());
         }
         let status = self.game.borrow().status;
+        let session = self.game.borrow().session();
         let playing = !status.paused && !status.won();
         {
             let mut game = self.game.borrow_mut();
@@ -305,6 +320,7 @@ impl Demo {
             Intent::Move {
                 direction: direction @ (Navigation::Left | Navigation::Right),
                 paused: true,
+                clock: true,
             } if focused == Some(TIME) => {
                 // A keyboard or wheel change can arrive after the previous
                 // mount but before this queued direction. Start from the time
@@ -347,15 +363,17 @@ impl Demo {
                     self.ui.control_input(size, KeyboardInput::Enter)?;
                 }
             }
-            Intent::FramePath(_) => self.game.borrow_mut().command(Command::FramePath),
-            Intent::Press(key) => {
+            Intent::Route(key, _) | Intent::Press(key) => {
                 let command = match key {
+                    Key::RightThumb => Some(Command::FramePath),
                     Key::Start if status.won() => Some(Command::Replay),
                     Key::Start => Some(Command::Pause),
                     Key::East if status.paused => Some(Command::Pause),
+                    Key::East if status.appending => Some(Command::Append),
                     Key::East if self.game.borrow().moving() => Some(Command::Stop),
                     Key::East if !self.tips.dismiss() && playing => Some(Command::Pause),
                     Key::West if playing => Some(Command::Bridge),
+                    Key::North if playing && status.target.is_some() => Some(Command::Append),
                     Key::North if playing => Some(Command::Explore),
                     Key::Select => Some(Command::Overview),
                     Key::LeftThumb => Some(Command::Focus),
@@ -367,9 +385,9 @@ impl Demo {
             }
             Intent::Disconnected => unreachable!(),
         }
-        let after = self.game.borrow().status;
-        if after.target != status.target || (status.paused && !after.paused) {
-            self.pad_route = after.target;
+        let after = self.game.borrow();
+        if after.session() != session || (status.paused && !after.status.paused) {
+            self.pad_route = after.session();
         }
         self.tips.controller(show_tip);
         Ok(())

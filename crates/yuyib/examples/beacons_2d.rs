@@ -26,6 +26,10 @@ mod effects;
 mod hud;
 #[path = "beacons_2d/input.rs"]
 mod input;
+#[path = "beacons_2d/journey.rs"]
+mod journey;
+#[path = "beacons_2d/markers.rs"]
+mod markers;
 #[path = "beacons_2d/model.rs"]
 mod model;
 #[path = "beacons_2d/options.rs"]
@@ -80,7 +84,7 @@ struct Demo {
     #[cfg(feature = "gamepad-2d")]
     pad: Option<pad::Pad>,
     #[cfg(feature = "gamepad-2d")]
-    pad_route: Option<terrain::Cell>,
+    pad_route: Option<u64>,
     #[cfg(feature = "audio")]
     sound: Option<sound::Sound>,
     #[cfg(test)]
@@ -157,6 +161,14 @@ impl Demo {
                     || hud::Announcements::from_game(&game) != self.displayed.get();
             }
         }
+        // Deliver a queued chart release with the modifiers that belonged
+        // to it, even if Shift comes up before the next redraw.
+        if matches!(event, WindowEvent::ModifiersChanged(_))
+            && self.viewport_ready
+            && !self.flush_input()
+        {
+            return true;
+        }
         let buffered = self.ui.handle_window_event(event);
         // A Tab, click or activation may still be queued when the next
         // arrow arrives. Resolve it before asking which control owns the key.
@@ -230,7 +242,7 @@ impl Demo {
             game.pad_hints = hints;
             #[cfg(feature = "gamepad-2d")]
             {
-                self.pad_route = if hints { game.status.target } else { None };
+                self.pad_route = if hints { game.session() } else { None };
             }
             self.input = input::Input::default();
             self.ui.discard_pointer_input();
@@ -248,7 +260,7 @@ impl Demo {
             Duration::ZERO
         })?;
         #[cfg(feature = "gamepad-2d")]
-        if self.pad_route != game.status.target {
+        if self.pad_route != game.session() {
             self.pad_route = None;
         }
         #[cfg(feature = "audio")]
@@ -259,10 +271,10 @@ impl Demo {
             self.sound = None;
             self.slot.borrow_mut().notify(&mut game, "Звук недоступен");
         }
-        self.input.update_hover(&mut game);
+        self.input.update_hover(&mut game, &self.ui);
         let message = hud::Announcements::from_game(&game);
         let displayed = self.displayed.get();
-        if message.controls_changed(displayed) && self.input.held() {
+        if self.input.stale_press(message) {
             self.input.cancel_press(&mut game, &mut self.ui);
             self.tips.clear();
         }
@@ -294,7 +306,7 @@ impl Demo {
     fn draw(&mut self, frame: &mut RenderFrame<'_>) -> Result<UiPaintStats> {
         self.world.render(&self.game.borrow(), frame)?;
         Ok(match self.tips.visible() {
-            Some(tip) => self.ui.render_with_tooltip(frame, tip)?,
+            Some(tip) => self.ui.render_with_tooltip_lines(frame, tip)?,
             None => self.ui.render_to_frame(frame)?,
         })
     }
@@ -333,7 +345,7 @@ impl ApplicationUiLayer for Demo {
         // Inspect the destination *after* input. A button or an assistive
         // action can start motion while an on-demand window was asleep.
         let game = self.game.borrow();
-        Ok(game.moving()
+        Ok(game.travelling()
             || (self.focused && !self.occluded && !game.status.paused && game.fade.is_active()))
     }
 
@@ -368,6 +380,7 @@ fn check() -> Result<()> {
             game.restore(&bytes)?;
         }
     }
+    journey::check(&game)?;
     println!(
         "3/3 beacons, {} steps, {} explored cells",
         game.steps,

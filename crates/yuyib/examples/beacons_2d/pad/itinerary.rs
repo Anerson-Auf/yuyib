@@ -43,7 +43,8 @@ fn y_holds_a_partial_step_until_a_adds_a_beacon_and_undo_restores_the_route() {
     assert_ne!(position, before);
     press(&mut demo, Key::North);
     assert!(demo.game.borrow().status.appending);
-    assert!(!demo.game.borrow().moving());
+    assert!(demo.game.borrow().moving());
+    assert!(!demo.game.borrow().travelling());
     demo.update(size, STEP * 4).unwrap();
     assert_eq!(demo.game.borrow().route.position(), position);
 
@@ -52,6 +53,7 @@ fn y_holds_a_partial_step_until_a_adds_a_beacon_and_undo_restores_the_route() {
         let game = demo.game.borrow();
         assert!(!game.status.appending);
         assert!(game.moving());
+        assert!(game.travelling());
         assert_eq!(game.route.waypoints().len(), 2);
         assert_eq!(game.route.destination(), Some(LIGHTS[1]));
     }

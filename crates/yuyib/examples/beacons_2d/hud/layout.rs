@@ -37,6 +37,7 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
         .render();
     let view = viewport(size);
     let status = game.status;
+    let editing = game.moving();
     let count = status.lit.iter().filter(|&&b| b).count();
     let color = if status.won() || status.paused {
         GOLD
@@ -63,6 +64,8 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
             "A — выбор     Start — продолжить"
         } else if status.paused {
             "Esc — продолжить     F5 / F9 — слот"
+        } else if editing {
+            route_legend(game, x - 387)
         } else if game.pad_hints && view.width() >= 620 {
             "Стик — карта     A — выбрать     LB/RB — кнопки     Start — пауза"
         } else if game.pad_hints {
@@ -81,8 +84,11 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                 box_at(0, h - STRIP, x, STRIP),
                 Color::rgb(14, 35, 48),
             ))
-            .child(label(3, legend, box_at(18, h - 29, x - 180, 20), 14, MUTED))
             .child(bridge(status, box_at(x - 149, h - 35, 138, 30)));
+        if !legend.is_empty() {
+            let width = x - if editing { 387 } else { 180 };
+            root = root.child(label(3, legend, box_at(18, h - 29, width, 20), 14, MUTED));
+        }
         if art > 0 {
             root = root.child(
                 Widget::image(WidgetId::new(4), BANNER)
@@ -146,6 +152,9 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
         }
         let block = (buttons - targets - 10).min(144);
         root = destinations(root, game, box_at(left, targets, width, block));
+        if editing {
+            root = waypoints::tools(root, game, box_at(x - 361, h - 35, 204, 30));
+        }
         root = controls(root, game, box_at(left, buttons, width, 37));
     } else {
         let dock = dashboard(size);
@@ -160,10 +169,16 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
             let right = left + col + 10;
             let top = y + 35;
             let chart_height = dock - 85;
+            let tools_x = right + col - 166;
+            let message_width = if editing {
+                tools_x - left - 6
+            } else {
+                width - 80
+            };
             root = root
                 .child(access::live_notice(
                     game,
-                    box_at(left, y + 5, width - 80, 25),
+                    box_at(left, y + 5, message_width, 25),
                     15,
                     color,
                 ))
@@ -184,7 +199,12 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
             root = camera_controls(root, game, box_at(left, h - 78, col, 29))
                 .child(bridge(status, box_at(left, h - 42, col, 32)));
             root = destinations(root, game, box_at(right, top, col, chart_height + 4));
+            if editing {
+                root = waypoints::tools(root, game, box_at(tools_x, y + 4, 108, 27));
+            }
             root = controls(root, game, box_at(right, h - 42, col, 32));
+        } else if dock > 0 && editing {
+            root = waypoints::compact(root, game, box_at(0, y, w, dock));
         } else if dock > 0 {
             let button = (w / 2).clamp(96, 160);
             if w > button + 60 {
@@ -202,4 +222,19 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
         root = pause(root, game, view);
     }
     root
+}
+
+fn route_legend(game: &Game, width: u32) -> &'static str {
+    match (game.status.appending, game.pad_hints, width) {
+        (_, _, 0..=96) => "",
+        (true, true, 280..) => "A — добавить точку     B — отмена",
+        (true, false, 300..) => "Клик — добавить точку     Esc — отмена",
+        (true, true, _) => "B — отмена",
+        (true, false, _) => "Esc — отмена",
+        (false, true, 340..) => "Y — добавить     R3 — весь путь     B — стоп",
+        (false, true, _) => "Y — точка",
+        (false, false, 410..) => "Shift + клик — добавить     V — весь путь     Esc — стоп",
+        (false, false, 195..) => "Shift + клик — добавить",
+        (false, false, _) => "Q — точка",
+    }
 }

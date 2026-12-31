@@ -36,6 +36,10 @@ pub use layout::{SIZE, viewport};
 #[path = "hud/pause.rs"]
 mod pause;
 use pause::pause;
+#[path = "hud/pins.rs"]
+mod pins;
+#[path = "hud/waypoints.rs"]
+mod waypoints;
 
 const BANNER: UiImageId = UiImageId::new(2);
 const PANEL: Color = Color::rgb(11, 28, 43);
@@ -56,6 +60,8 @@ pub const EXPLORE: u64 = 36;
 pub const AUTO: u64 = 38;
 pub const COURSE: u64 = 39;
 pub const ISLAND: u64 = 40;
+pub const APPEND: u64 = 41;
+pub const UNDO: u64 = 42;
 
 fn box_at(x: u32, y: u32, w: u32, h: u32) -> Rect {
     Rect {
@@ -143,6 +149,8 @@ fn destinations(mut root: Element<Command>, game: &Game, area: Rect) -> Element<
             ("✓".to_owned(), PANEL, GOLD)
         } else if target == Some(LIGHTS[i]) {
             ("→".to_owned(), TARGET, MINT)
+        } else if game.route.waypoints().any(|goal| goal == LIGHTS[i]) {
+            ("•".to_owned(), TARGET, GOLD)
         } else {
             ((i + 1).to_string(), BUTTON, TEXT)
         };
@@ -204,6 +212,7 @@ fn controls(mut root: Element<Command>, game: &Game, rect: Rect) -> Element<Comm
         };
         root = root.child(if status.target.is_some() {
             action(32, "Стоп", Command::Stop, left, BUTTON, TEXT)
+                .with_accessible_label("Отменить весь путь")
         } else {
             let text = if width >= 68 {
                 "Разведка"
@@ -282,6 +291,7 @@ fn chart(game: &Game, bounds: Rect, focused: bool, canvas: &mut UiPaintCanvas) {
             }
         }
     }
+    pins::paint(game, map, canvas);
     let p = map.project(game.route.position()).unwrap();
     dot(canvas, p, 4, INK);
     dot(canvas, p, 3, MINT);

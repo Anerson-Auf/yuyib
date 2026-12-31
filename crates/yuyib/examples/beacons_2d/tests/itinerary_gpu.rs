@@ -105,7 +105,7 @@ fn island_gpu_itinerary_frames_the_queue_and_keeps_scaled_controls_separate() {
     }
     demo.update(tiny, Duration::ZERO).unwrap();
     demo.update(tiny, STEP).unwrap();
-    snapshot(&mut demo, &mut target, "itinerary-tiny", false);
+    snapshot(&mut demo, &mut target, "itinerary-tiny", true);
     let game = demo.game.borrow();
     assert!(game.status.appending);
     assert!(game.route.waypoints().eq([LIGHTS[0]]));

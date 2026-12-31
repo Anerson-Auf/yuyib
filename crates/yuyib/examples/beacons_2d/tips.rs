@@ -3,8 +3,8 @@
 use std::{fmt::Write, time::Instant};
 
 use super::{
-    hud::{BRIDGE, COURSE, EXPLORE, ISLAND, LOAD, PAUSE, REPLAY, SAVE, VISIT},
-    model::{Game, MAP},
+    hud::{APPEND, BRIDGE, COURSE, EXPLORE, ISLAND, LOAD, PAUSE, REPLAY, SAVE, UNDO, VISIT},
+    model::{Game, MAP, MAX_WAYPOINTS},
     terrain::{self, Cell, DRAWBRIDGE, LIGHTS, NAMES, Tile},
 };
 use yuyib::{
@@ -127,6 +127,9 @@ impl Tips {
                 );
             } else {
                 self.text.push_str(control(id, game));
+                if matches!(id.get(), 9 | COURSE) {
+                    travel_times(&mut self.text, game);
+                }
                 if id.get() == 9
                     && game.status.target.is_some()
                     && ui
@@ -139,6 +142,18 @@ impl Tips {
                     } else {
                         "\nВесь остров  ·  M"
                     });
+                }
+            }
+            if let Some(goal) = goal
+                && game.extending()
+            {
+                let count = game.route.waypoints().len();
+                if game.status.target == Some(goal) {
+                    self.text.push_str("\nЭто уже последняя точка");
+                } else if count == MAX_WAYPOINTS {
+                    self.text.push_str("\nВ пути уже четыре точки");
+                } else if game.preview_outcome().is_some() && game.preview_goal() == Some(goal) {
+                    let _ = write!(self.text, "\nТочка {} из {MAX_WAYPOINTS}", count + 1);
                 }
             }
             match game.preview_outcome() {
@@ -235,7 +250,8 @@ impl Tips {
         if !game.fog.is_explored(cell)
             || (!tower
                 && cell != DRAWBRIDGE
-                && (game.tiles[terrain::index(cell)].solid() || (game.moving() && game.following)))
+                && (game.tiles[terrain::index(cell)].solid()
+                    || (game.travelling() && game.following && !game.extending())))
         {
             return None;
         }
@@ -283,6 +299,31 @@ fn steps(count: usize) -> &'static str {
 }
 
 fn control(id: WidgetId, game: &Game) -> &'static str {
+    if id.get() == APPEND {
+        return match (game.status.appending, game.pad_hints) {
+            (true, true) => "Отменить выбор  ·  B",
+            (true, false) => "Отменить выбор  ·  Esc",
+            (false, true) => "Добавить точку  ·  Y",
+            (false, false) => "Добавить точку  ·  Q или Shift + клик",
+        };
+    }
+    if id.get() == UNDO {
+        return if game.pad_hints {
+            "Убрать последнюю точку  ·  A"
+        } else {
+            "Убрать последнюю точку  ·  Backspace"
+        };
+    }
+    if (VISIT..VISIT + 3).contains(&id.get()) && game.extending() {
+        return if game.pad_hints {
+            "Добавить маяк  ·  A"
+        } else {
+            "Добавить маяк к пути"
+        };
+    }
+    if id.get() == 32 && game.status.appending {
+        return "Отменить весь путь";
+    }
     if game.pad_hints {
         return match id.get() {
             8 => "Следовать за героем  ·  L3",
@@ -373,6 +414,25 @@ fn describe(out: &mut String, game: &Game, cell: Cell, chart: bool, keyboard: bo
             } else {
                 "  ·  Enter"
             });
+        }
+    }
+}
+
+fn travel_times(text: &mut String, game: &Game) {
+    if game.route.waypoints().len() < 2 {
+        return;
+    }
+    let narrow = game.view.width() as f32 / game.dpi < 260.;
+    for (i, (cell, eta)) in game.route.waypoint_arrivals().enumerate() {
+        let _ = write!(text, "\n{}. ", i + 1);
+        if !narrow && let Some(n) = LIGHTS.iter().position(|&p| p == cell) {
+            text.push_str(NAMES[n]);
+        } else {
+            let _ = write!(text, "{}, {}", cell[0] + 1, cell[1] + 1);
+        }
+        if let Some(time) = eta {
+            let t = time.as_nanos().div_ceil(100_000_000);
+            let _ = write!(text, "  ·  {},{} с", t / 10, t % 10);
         }
     }
 }

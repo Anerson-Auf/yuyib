@@ -4,15 +4,18 @@ use yuyib::prelude::MapEdgeIndicator2d;
 
 impl Game {
     pub(super) fn frame_path(&mut self) {
-        let Some(goal) = self.route.destination() else {
+        if self.route.destination().is_none() {
             return;
-        };
+        }
         let hero = self.route.position().map(|n| n as f32);
-        let [x, y] = center(goal);
-        // Keep the keeper's head and the top of a lighthouse in the shot.
-        let top = if LIGHTS.contains(&goal) { 2.28 } else { 0.48 };
-        let points = [hero, [hero[0], hero[1] - 1.18], [x, y - top]]
+        // Include each tower, not just the building at the end of the trip.
+        let tops = self.route.waypoints().map(|goal| {
+            let [x, y] = center(goal);
+            [x, y - if LIGHTS.contains(&goal) { 2.28 } else { 0.48 }]
+        });
+        let points = [hero, [hero[0], hero[1] - 1.18]]
             .into_iter()
+            .chain(tops)
             .chain(self.route.remaining().map(center));
         let short = self.view.width().min(self.view.height()) as f32;
         let pad = (30. * self.dpi).min(short * 0.16);
@@ -31,7 +34,7 @@ impl Game {
     }
 
     pub fn indicator(&self) -> Option<MapEdgeIndicator2d> {
-        let goal = self.route.destination()?;
+        let goal = self.route.waypoints().next()?;
         let margin = self.indicator_size() * 0.66;
         if self.status.paused
             || self.status.won()

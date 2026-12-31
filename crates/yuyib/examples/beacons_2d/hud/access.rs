@@ -10,6 +10,7 @@ use crate::{
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Announcements {
     status: Status,
+    order: crate::model::OrderKey,
     cursor: Cell,
     known: bool,
     pad: bool,
@@ -23,13 +24,18 @@ impl Announcements {
     pub fn controls_changed(self, previous: Self) -> bool {
         let a = self.status;
         let b = previous.status;
-        a.paused != b.paused || a.lit != b.lit || a.raised != b.raised || a.target != b.target
+        a.paused != b.paused
+            || a.lit != b.lit
+            || a.raised != b.raised
+            || a.target != b.target
+            || self.order != previous.order
     }
 
     pub fn from_game(game: &Game) -> Self {
         let cursor = game.map.cursor();
         Self {
             status: game.status,
+            order: game.order_key(),
             cursor,
             known: game.fog.is_explored(cursor),
             pad: game.pad_hints,
@@ -51,6 +57,14 @@ pub(super) fn chart_widget(game: &Game, area: Rect) -> Widget {
     } else if game.tiles[terrain::index(cell)].solid() || (cell == DRAWBRIDGE && game.status.raised)
     {
         "Сюда не пройти"
+    } else if game.extending() && game.status.target == Some(cell) {
+        "Это уже последняя точка"
+    } else if game.extending() && game.route.waypoints().len() >= crate::model::MAX_WAYPOINTS {
+        "В пути уже четыре точки"
+    } else if game.extending() && game.pad_hints {
+        "Стик для выбора, A для добавления точки"
+    } else if game.extending() {
+        "Стрелки для выбора, Enter для добавления точки"
     } else if game.pad_hints {
         "Стик для выбора, A для пути"
     } else {
@@ -73,6 +87,12 @@ pub(super) fn target_name(game: &Game, i: usize) -> String {
         format!("{name}. Маяк горит")
     } else if game.status.target == Some(LIGHTS[i]) {
         format!("{name}. Текущая цель")
+    } else if game.extending() && game.route.waypoints().len() >= crate::model::MAX_WAYPOINTS {
+        format!("{name}. В пути уже четыре точки")
+    } else if let Some(position) = game.route.waypoints().position(|p| p == LIGHTS[i]) {
+        format!("{name}. Точка {} на пути", position + 1)
+    } else if game.extending() {
+        format!("{name}. Добавить точку маршрута")
     } else if game.pad_hints {
         format!("{name}. Идти к маяку, кнопка A")
     } else {
@@ -93,6 +113,31 @@ pub(super) fn live_notice(game: &Game, rect: Rect, size: u16, color: Color) -> W
         }
         None => String::new(),
     };
-    let spoken = format!("{text}.{target} Зажжено маяков {count} из 3.");
-    label(6, text, rect, size, color).with_accessible_label(spoken)
+    let mut spoken = format!("{text}.{target} Зажжено маяков {count} из 3.");
+    let len = game.route.waypoints().len();
+    if len > 1 {
+        use std::fmt::Write;
+        let _ = write!(spoken, " В пути {len} из {}.", crate::model::MAX_WAYPOINTS);
+        for (i, cell) in game.route.waypoints().enumerate() {
+            let _ = write!(spoken, " Точка {} — ", i + 1);
+            if let Some(n) = LIGHTS.iter().position(|&p| p == cell) {
+                let _ = write!(spoken, "{}.", NAMES[n]);
+            } else {
+                let _ = write!(spoken, "столбец {}, строка {}.", cell[0] + 1, cell[1] + 1);
+            }
+        }
+    }
+    let display = if rect.size.width < 190 {
+        match text.as_str() {
+            "Выберите следующую точку" => "Куда дальше?",
+            "Точка добавлена" => "Добавлено",
+            "В пути уже четыре точки" => "Лимит точек",
+            "Это уже последняя точка" => "Уже в пути",
+            "Сначала разведайте путь" => "Нужна разведка",
+            other => other,
+        }
+    } else {
+        &text
+    };
+    label(6, display, rect, size, color).with_accessible_label(spoken)
 }

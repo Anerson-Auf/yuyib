@@ -7,10 +7,12 @@ use yuyib::{
     render::{RenderDeviceId, RenderFrame, wgpu::TextureFormat},
     render_2d::{GpuSpriteTexture, SpriteDraw, SpriteRenderer},
     two_d::{PixelPoint, Texture, TextureColorSpace, TextureHandle, TextureRegion, TextureSize},
+    ui::{Point, Rect, Size},
 };
 
 use super::{
     Result, art,
+    markers::MarkerLayout,
     model::Game,
     terrain::{Cell, DRAWBRIDGE, GRID, LIGHTS, Tile, cells, center, index, seed},
 };
@@ -222,7 +224,7 @@ impl World {
             self.draws.push(cursor);
         }
         let [x, y] = game.route.position().map(|v| v as f32);
-        let pose = if game.moving() {
+        let pose = if game.travelling() {
             1 + (game.time.as_millis() / 115 % 2) as u32
         } else {
             0
@@ -246,6 +248,32 @@ impl World {
             [x, y - 0.45 - offset],
             [1.44 * facing, 1.44],
         ));
+
+        // A return stop can coincide with the current cell. Keep its
+        // number legible above the keeper and lantern glow.
+        if game.route.waypoints().len() > 1 {
+            let surface = [game.view.width(), game.view.height()];
+            let edge = (21. * game.dpi).round().clamp(16., 56.) as u32;
+            let mut pins = MarkerLayout::new(
+                Rect {
+                    origin: Point::default(),
+                    size: Size::new(surface[0], surface[1]),
+                },
+                edge,
+            );
+            let span = edge as f32 / camera.pixels_per_unit;
+            for (i, goal) in game.route.waypoints().enumerate() {
+                let point = camera.world_to_screen(center(goal), surface)?;
+                let lift = if LIGHTS.contains(&goal) { 2.24 } else { 0.26 };
+                if let Some(pin) = pins.place_world(point, camera.pixels_per_unit * lift) {
+                    let middle = |p: i32| p as f32 + 0.5 * edge as f32;
+                    let at = camera
+                        .screen_to_world([middle(pin.origin.x), middle(pin.origin.y)], surface)?;
+                    self.draws
+                        .push(sprite(art::WAYPOINT + i as u32, at, [span; 2]));
+                }
+            }
+        }
 
         // Draw last in the unlit marker run. Keep both the click target
         // and the symbol the same physical size at every camera zoom.

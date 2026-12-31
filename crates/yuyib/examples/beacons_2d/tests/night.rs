@@ -75,6 +75,10 @@ fn pause_reflows_at_the_slider_and_save_thresholds() {
     demo.game.borrow_mut().command(Command::Pause);
     for [w, h] in [
         [1, 1],
+        [203, 300],
+        [204, 271],
+        [204, 272],
+        [214, 320],
         [269, 300],
         [270, 200],
         [270, 201],
@@ -92,7 +96,7 @@ fn pause_reflows_at_the_slider_and_save_thresholds() {
         demo.update(size, Duration::ZERO).unwrap();
         let layout = demo.ui.cached_layout().unwrap();
         let view = demo.game.borrow().view;
-        let enough = w >= 270 && view.height() >= 159;
+        let enough = (w >= 270 && view.height() >= 159) || (w >= 204 && view.height() >= 230);
         let save = enough && view.height() >= 214;
         let rect = layout.visible_bounds(TIME);
         assert_eq!(rect.is_some(), enough);
@@ -214,6 +218,8 @@ fn island_gpu_lights_pause_and_return_to_noon_on_one_device() {
     mouse(&mut demo, ElementState::Released);
     demo.update(size, Duration::ZERO).unwrap();
     for (name, w, h, scale, step) in [
+        ("clock-pocket", 204, 272, 1., 0),
+        ("clock-phone", 321, 480, 1.5, 96),
         ("clock-tiny", 270, 159, 1., 48),
         ("clock-min", 270, 201, 1., 20),
         ("clock-low", 284, 344, 1., 0),

@@ -4,6 +4,12 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
+#[path = "checkpoint/limits.rs"]
+mod limits;
+#[cfg(test)]
+#[path = "checkpoint/prefix.rs"]
+mod prefix;
+#[cfg(test)]
 #[path = "checkpoint/tests.rs"]
 mod tests;
 #[cfg(test)]
@@ -158,7 +164,8 @@ impl Game {
         let distance = saved.cell[0].abs_diff(START[0]) + saved.cell[1].abs_diff(START[1]);
         let minimum = STEP.as_nanos() * saved.steps as u128 + saved.elapsed.as_nanos();
         if saved.steps < distance as usize
-            || !(saved.steps - distance as usize).is_multiple_of(2)
+            // After saturation, a valid move still changes the cell parity.
+            || (saved.steps != usize::MAX && !(saved.steps - distance as usize).is_multiple_of(2))
             || saved.time.as_nanos() < minimum
             || LIGHTS
                 .into_iter()

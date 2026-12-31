@@ -1,8 +1,12 @@
 use super::*;
+#[path = "arrival_tip.rs"]
+mod arrival_tip;
 #[path = "boundary.rs"]
 mod boundary;
 #[path = "clock_wheel.rs"]
 mod clock_wheel;
+#[path = "compact_picker.rs"]
+mod compact_picker;
 #[path = "concealed.rs"]
 mod concealed;
 #[path = "course.rs"]
@@ -13,10 +17,14 @@ mod framing;
 mod gesture;
 #[path = "hints.rs"]
 mod hints;
+#[path = "itinerary_gpu.rs"]
+mod itinerary_gpu;
 #[path = "lit_route.rs"]
 mod lit_route;
 #[path = "night.rs"]
 mod night;
+#[path = "order_gesture.rs"]
+mod order_gesture;
 #[path = "pause_layout.rs"]
 mod pause_layout;
 use yuyib::{

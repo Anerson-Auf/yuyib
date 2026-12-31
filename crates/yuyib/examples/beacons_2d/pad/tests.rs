@@ -41,6 +41,7 @@ fn idle_polls_never_render_and_disconnect_cancels_pending_motion() {
         Some(Intent::Move {
             direction: Navigation::Right,
             paused: false,
+            clock: false,
         })
     );
     assert!(!device.poll(at + CONNECTED, input).redraw);
@@ -95,7 +96,15 @@ fn press(demo: &mut Demo, key: Key) {
 #[cfg(windows)]
 fn steer(demo: &mut Demo, direction: Navigation) {
     let paused = demo.game.borrow().status.paused;
-    deliver(demo, Intent::Move { direction, paused });
+    let clock = demo.ui.input_state().and_then(|state| state.focused()) == Some(TIME);
+    deliver(
+        demo,
+        Intent::Move {
+            direction,
+            paused,
+            clock,
+        },
+    );
 }
 
 #[cfg(windows)]
@@ -122,6 +131,7 @@ fn time_uses_horizontal_dpad_and_stick_but_vertical_and_bumpers_traverse_control
                 stick,
                 dpad,
                 paused: true,
+                clock: true,
                 ..Sample::default()
             })
         });
@@ -163,6 +173,7 @@ fn time_confirm_tracks_only_the_focused_slider_and_motion_cannot_cross_pause() {
         Intent::Move {
             direction: Navigation::Left,
             paused: false,
+            clock: false,
         },
     );
     assert_eq!(demo.game.borrow().daylight.value(), 48);
@@ -185,6 +196,7 @@ fn time_confirm_tracks_only_the_focused_slider_and_motion_cannot_cross_pause() {
         Intent::Move {
             direction: Navigation::Right,
             paused: true,
+            clock: false,
         },
     );
     assert_eq!(demo.game.borrow().map.cursor(), cursor);
@@ -444,6 +456,7 @@ fn refused_actions_leave_menu_navigation_available() {
         Some(Intent::Move {
             direction: Navigation::Down,
             paused: true,
+            clock: false,
         })
     );
 }
@@ -536,4 +549,23 @@ fn old_stick_press_cannot_frame_a_new_trip_chosen_after_polling() {
     assert!(game.following);
     assert_eq!(game.camera, home);
     assert_eq!(game.status.target, Some(LIGHTS[1]));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_delayed_direction_cannot_enter_or_leave_the_clock_on_new_focus() {
+    let mut demo = paused_time();
+    let pending = |clock| Intent::Move {
+        direction: Navigation::Right,
+        paused: true,
+        clock,
+    };
+    deliver(&mut demo, pending(false));
+    assert_eq!(demo.game.borrow().daylight.value(), 48);
+    assert_eq!(demo.ui.input_state().unwrap().focused(), Some(TIME));
+    let pause = WidgetId::new(hud::PAUSE);
+    assert!(demo.ui.focus_control(hud::SIZE, pause).unwrap());
+    deliver(&mut demo, pending(true));
+    assert_eq!(demo.ui.input_state().unwrap().focused(), Some(pause));
+    assert_eq!(demo.game.borrow().daylight.value(), 48);
 }

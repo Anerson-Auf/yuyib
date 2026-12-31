@@ -21,6 +21,9 @@ use super::{
 mod camera;
 #[path = "model/checkpoint.rs"]
 mod checkpoint;
+#[path = "model/itinerary.rs"]
+mod itinerary;
+pub use itinerary::{OrderKey, Stops};
 #[path = "model/preview.rs"]
 mod preview;
 #[path = "model/sky.rs"]
@@ -33,6 +36,7 @@ pub const MAP: WidgetId = WidgetId::new(10);
 pub const TIME: WidgetId = WidgetId::new(37);
 pub const CHART: UiImageId = UiImageId::new(1);
 pub const STEP: Duration = Duration::from_millis(145);
+pub const MAX_WAYPOINTS: usize = 4;
 fn home_zoom(view: RenderViewport) -> f32 {
     let aspect = view.width() as f32 / view.height() as f32;
     let relative = aspect / (GRID[0] as f32 / GRID[1] as f32);
@@ -50,6 +54,8 @@ pub enum Command {
     Checkpoint(SlotAction),
     Automatic(bool),
     Visit(usize),
+    Append,
+    Undo,
     Explore,
     Focus,
     Overview,
@@ -64,6 +70,7 @@ pub enum Command {
 pub struct Status {
     pub lit: [bool; 3],
     pub paused: bool,
+    pub appending: bool,
     pub raised: bool,
     pub message: &'static str,
     pub feedback: Option<&'static str>,
@@ -104,6 +111,8 @@ pub struct Game {
     pub following: bool,
     /// Reflect the active device without storing it in a checkpoint.
     pub pad_hints: bool,
+    pub shift: bool,
+    session: u64,
     pub status: Status,
     pub steps: usize,
     pub time: Duration,
@@ -172,11 +181,14 @@ impl Game {
             indicator_hot: false,
             following: true,
             pad_hints: false,
+            shift: false,
+            session: 0,
             hover: None,
             status: Status {
                 feedback: None,
                 lit: [false; 3],
                 paused: false,
+                appending: false,
                 raised: false,
                 message: "Зажгите три маяка",
                 target: None,
@@ -278,6 +290,8 @@ impl Game {
             }
             Command::FramePath => self.frame_path(),
             Command::Visit(i) => self.travel(LIGHTS[i]),
+            Command::Append => self.toggle_append(),
+            Command::Undo => self.undo_last(),
             Command::Explore => self.explore(),
             Command::Bridge if !self.status.paused && !self.status.won() => self.toggle_bridge(),
             Command::Replay if self.status.won() => {
@@ -289,6 +303,10 @@ impl Game {
                 self.clock = clock;
             }
             Command::Pause if !self.status.won() => {
+                if self.status.appending {
+                    self.status.appending = false;
+                    self.status.message = "В пути";
+                }
                 self.status.paused = !self.status.paused;
                 self.fresh = true;
                 self.map.cancel_pointer();
@@ -297,6 +315,7 @@ impl Game {
             }
             Command::Stop if !self.status.won() && !self.status.paused => {
                 self.route.cancel();
+                self.status.appending = false;
                 self.status.target = None;
                 self.status.message = "Путь отменён";
                 self.track();
@@ -322,17 +341,25 @@ impl Game {
         }
         // A known topology change warrants an immediate preview. Ordinary
         // motion only rechecks the cell being entered.
-        if let Some(goal) = self.route.destination() {
+        if self.route.destination().is_some() {
+            let stops = self.stops();
             let before = self.route.remaining().len();
             let plan = self
                 .route
-                .move_to_where(&self.nav, goal, |p| self.fog.is_explored(p))
+                .move_via_where(&self.nav, stops.as_slice(), |p| self.fog.is_explored(p))
                 .expect("same chart");
             match plan.outcome {
+                TileRouteOutcome2d::Ready(0) => {
+                    // Dropping an obstructed partial step can complete a
+                    // pending return to the last reached cell immediately.
+                    self.status.appending = false;
+                    self.status.message = "На месте";
+                }
                 TileRouteOutcome2d::Ready(n) if n != before => self.status.message = "Путь изменён",
                 TileRouteOutcome2d::Ready(_) => {}
                 _ => {
                     self.route.cancel();
+                    self.status.appending = false;
                     self.status.message = "Путь перекрыт";
                 }
             }
@@ -350,25 +377,21 @@ impl Game {
             self.status.message = "Сначала разведайте путь";
             return;
         }
-        let result = self
-            .route
-            .move_to_where(&self.nav, goal, |cell| self.fog.is_explored(cell))
-            .expect("charted goal on the same island");
-        self.status.message = match result.outcome {
-            TileRouteOutcome2d::Ready(n) => {
-                self.follow_target(goal);
-                if n == 0 {
-                    "Вы уже здесь"
+        match self.request_stops(goal) {
+            Ok(stops) => {
+                let message = if self.extending() {
+                    "Точка добавлена"
                 } else {
                     "В пути"
-                }
+                };
+                self.set_course(stops, message);
             }
-            TileRouteOutcome2d::Unreachable => "Сюда не пройти",
-            TileRouteOutcome2d::BudgetExhausted => "Выберите цель поближе",
-        };
+            Err(message) => self.status.message = message,
+        }
     }
 
     fn follow_target(&mut self, goal: Cell) {
+        self.session = self.session.wrapping_add(1);
         // A new trip must discard the time spent idle. Repeating an order
         // or choosing a detour mid-step must not freeze the current frame.
         self.fresh |= self.status.target.is_none() && self.route.destination().is_some();
@@ -387,7 +410,7 @@ impl Game {
         if std::mem::take(&mut self.fresh) || self.status.paused {
             return Ok(());
         }
-        if !self.moving() {
+        if !self.travelling() {
             if self.fade.is_active() {
                 self.advance_transitions(delta);
                 self.flush_chart()?;

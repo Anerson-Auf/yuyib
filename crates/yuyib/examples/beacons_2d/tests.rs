@@ -233,9 +233,14 @@ pub(crate) mod surface;
 
 #[path = "tests/daylight.rs"]
 mod daylight;
+#[path = "tests/itinerary.rs"]
+mod itinerary;
 #[path = "tests/preview.rs"]
 mod preview;
 #[path = "tests/timing.rs"]
 mod timing;
 #[path = "tests/visibility.rs"]
 mod visibility;
+#[cfg(windows)]
+#[path = "tests/waypoints.rs"]
+mod waypoints;

@@ -1,19 +1,20 @@
 //! A hint is local to this game, never serialized or uploaded as terrain.
 //! Preview and command share the terminal rule used by the simulation.
 
-use super::{Cell, Game, STEP, TileRouteOutcome2d, TileVisibility2d};
+use super::{Cell, Game, STEP, Stops, TileRouteOutcome2d, TileVisibility2d};
 use std::time::Duration;
 use yuyib::prelude::TileNavOutcome2d;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Aim {
-    Travel(Cell),
+    Travel(Stops),
     Explore,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Query {
     aim: Aim,
+    prefix: Option<u64>,
     from: Cell,
     underway: Option<Cell>,
     raised: bool,
@@ -41,7 +42,11 @@ impl Game {
             self.hint = None;
             return false;
         };
-        self.forecast(Aim::Travel(goal))
+        let Ok(goals) = self.request_stops(goal) else {
+            self.hint = None;
+            return false;
+        };
+        self.forecast(Aim::Travel(goals))
     }
 
     pub fn suggest_exploration(&mut self) -> bool {
@@ -86,6 +91,7 @@ impl Game {
     fn forecast(&mut self, aim: Aim) -> bool {
         let key = Query {
             aim,
+            prefix: self.extending().then_some(self.session),
             from: self.route.cell(),
             underway: if self.route.segment_elapsed().is_zero() {
                 None
@@ -107,11 +113,19 @@ impl Game {
             status.won()
         };
         let (outcome, path, from_start) = match aim {
-            Aim::Travel(goal) => {
-                let mut plan = self
-                    .route
-                    .preview_where(&self.nav, goal, |cell| self.fog.is_explored(cell))
-                    .expect("known destination on this island");
+            Aim::Travel(goals) => {
+                let goals = goals.as_slice();
+                let allowed = |cell| self.fog.is_explored(cell);
+                let result = if let [goal] = goals {
+                    self.route.preview_where(&self.nav, *goal, allowed)
+                } else {
+                    self.route
+                        .preview_append_where(&self.nav, goals[goals.len() - 1], allowed)
+                };
+                let Ok(mut plan) = result else {
+                    self.hint = None;
+                    return false;
+                };
                 plan.truncate_at_first(stop_at);
                 let duration = plan
                     .remaining_duration()

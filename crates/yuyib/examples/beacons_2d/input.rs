@@ -2,8 +2,9 @@
 //! The chart handles capture and focus separately through ApplicationUi.
 
 use super::{
+    hud::Announcements,
     model::{Command, Game, MAP, SlotAction, TIME},
-    terrain::{Cell, GRID},
+    terrain::GRID,
 };
 use yuyib::{
     app::ApplicationUi,
@@ -11,13 +12,22 @@ use yuyib::{
         event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
         keyboard::{KeyCode, PhysicalKey},
     },
-    ui::{WidgetId, components::Navigation},
+    ui::{Point, WidgetId, components::Navigation},
 };
+
+// On the smallest screens the picker temporarily overlays the scene.
+// Hit-test its frame as well, so even the gutter never pans or orders a
+// second destination underneath a chart action.
+fn over_picker(ui: &ApplicationUi, [x, y]: [f64; 2]) -> bool {
+    let logical = |v: f64| (v / ui.scale().factor()).round() as i32;
+    ui.cached_layout()
+        .and_then(|layout| layout.visible_bounds(WidgetId::new(44)))
+        .is_some_and(|rect| rect.contains(Point::new(logical(x), logical(y))))
+}
 
 #[derive(Clone, Copy)]
 struct WorldPress {
     point: [f64; 2],
-    destination: Option<Cell>,
     on_indicator: bool,
 }
 
@@ -26,16 +36,26 @@ pub struct Input {
     cursor: Option<[f64; 2]>,
     down: Option<WorldPress>,
     dragging: bool,
-    held: bool,
+    press: Option<Announcements>,
 }
 
 impl Input {
     pub fn held(&self) -> bool {
-        self.held
+        self.press.is_some()
     }
 
-    pub fn update_hover(&self, game: &mut Game) {
-        let pointer = !self.dragging && !game.status.paused && !game.pad_hints;
+    // The last rendered HUD may predate a fresh Shift+click. Bind both
+    // world and chart gestures to the exact state at press time instead.
+    pub fn stale_press(&self, current: Announcements) -> bool {
+        self.press
+            .is_some_and(|before| current.controls_changed(before))
+    }
+
+    pub fn update_hover(&self, game: &mut Game, ui: &ApplicationUi) {
+        let pointer = !self.dragging
+            && !game.status.paused
+            && !game.pad_hints
+            && !self.cursor.is_some_and(|cursor| over_picker(ui, cursor));
         game.indicator_hot = pointer && self.cursor.is_some_and(|p| game.indicator_at(p));
         game.hover = if !pointer || game.indicator_hot {
             None
@@ -56,7 +76,7 @@ impl Input {
     // The press may still be waiting for the UI's next frame. In either
     // case Escape consumes only the gesture, leaving an active route intact.
     pub fn cancel_press(&mut self, game: &mut Game, ui: &mut ApplicationUi) -> bool {
-        if !self.held {
+        if !self.held() {
             return false;
         }
         let cursor = self.cursor;
@@ -83,14 +103,30 @@ impl Input {
                 self.clear(game);
                 let suspended = matches!(event, Focused(false) | Occluded(true))
                     || matches!(event, Resized(size) if size.width == 0 || size.height == 0);
-                if suspended && game.moving() {
-                    game.command(Command::Pause);
+                if suspended {
+                    game.shift = false;
+                    if game.moving() {
+                        game.command(Command::Pause);
+                    }
                 }
+            }
+            ModifiersChanged(keys) => {
+                let shift = keys.state().shift_key();
+                if shift == game.shift {
+                    return false;
+                }
+                let before = game.extending();
+                game.shift = shift;
+                let changed = game.extending() != before;
+                if changed && self.held() && !self.dragging {
+                    self.cancel_press(game, ui);
+                }
+                return changed;
             }
             CursorMoved { position, .. } => {
                 let p = [position.x, position.y];
                 if let Some(press) = self.down
-                    && press.destination == game.route.destination()
+                    && (self.dragging || !self.stale_press(Announcements::from_game(game)))
                     && (self.dragging
                         || (p[0] - press.point[0])
                             .abs()
@@ -113,8 +149,8 @@ impl Input {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.held = *state == ElementState::Pressed;
-                if self.held {
+                if *state == ElementState::Pressed {
+                    self.press = Some(Announcements::from_game(game));
                     self.dragging = false;
                     self.down = self
                         .cursor
@@ -122,23 +158,29 @@ impl Input {
                             viewport_ready
                                 && !game.status.paused
                                 && game.view.local_position(x, y).is_some()
+                                && !over_picker(ui, [x, y])
                         })
                         .map(|point| WorldPress {
                             point,
-                            destination: game.route.destination(),
                             on_indicator: game.indicator_at(point),
                         });
                 } else {
+                    // A release can be in the adapter queue with no redraw
+                    // since the old order was replaced. Drop it before dispatch.
+                    if self.stale_press(Announcements::from_game(game)) {
+                        return self.cancel_press(game, ui);
+                    }
+                    self.press = None;
                     if let Some(press) = self.down.take()
                         && !self.dragging
                         && !game.status.paused
-                        && game.route.destination() == press.destination
                     {
                         if press.on_indicator {
                             // A moving arrow may slide under the pointer. Never
                             // turn its press into a new destination on release.
                             game.command(Command::FramePath);
                         } else if let Some(p) = self.cursor
+                            && !over_picker(ui, p)
                             && !game.indicator_at(p)
                             && let Some(cell) = game.pick(p)
                         {
@@ -170,7 +212,7 @@ impl Input {
                 return game.daylight.value() != previous;
             }
             MouseWheel { delta, .. } if viewport_ready && !game.status.paused => {
-                let Some(p) = self.cursor else {
+                let Some(p) = self.cursor.filter(|&p| !over_picker(ui, p)) else {
                     return false;
                 };
                 let steps = match delta {
@@ -255,10 +297,13 @@ impl Input {
             KeyB => Command::Bridge,
             KeyC => Command::Automatic(!game.automatic()),
             KeyE => Command::Explore,
+            KeyQ => Command::Append,
+            Backspace => Command::Undo,
             KeyP => Command::Pause,
             F5 => Command::Checkpoint(SlotAction::Save),
             F9 => Command::Checkpoint(SlotAction::Load),
             KeyR => Command::Replay,
+            Escape if game.status.appending => Command::Append,
             Escape if game.moving() => Command::Stop,
             Escape => Command::Pause,
             _ => return,
