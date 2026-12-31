@@ -17,7 +17,7 @@ pub use components::ComponentRefresh;
 #[cfg(feature = "ui")]
 mod ui_layer;
 #[cfg(feature = "ui")]
-pub use ui_layer::ApplicationUiLayer;
+pub use ui_layer::{ApplicationUiLayer, UiPoll};
 
 #[cfg(feature = "ui")]
 use std::cell::Cell;
@@ -40,7 +40,7 @@ use yuyib_platform::{
         application::ApplicationHandler,
         error::{EventLoopError, OsError},
         event::{DeviceEvent, DeviceId, WindowEvent},
-        event_loop::{ActiveEventLoop, EventLoop},
+        event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
         window::WindowId,
     },
 };
@@ -3311,11 +3311,21 @@ impl ApplicationHandler for ApplicationHost {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let due = self.application.redraw_timer.as_ref().is_some_and(|timer| {
-            let (mode, due) = timer.prepare_wait(std::time::Instant::now());
-            event_loop.set_control_flow(mode);
-            due
-        });
+        let now = std::time::Instant::now();
+        let wake = self
+            .application
+            .redraw_timer
+            .as_ref()
+            .map_or((ControlFlow::Wait, false), |timer| timer.prepare_wait(now));
+        #[cfg(feature = "ui")]
+        let wake = match &mut self.application.ui {
+            Some(layer) if self.window.is_some() && self.failure.is_none() => {
+                layer.poll_input(now).schedule(now, wake)
+            }
+            _ => wake,
+        };
+        let (mode, due) = wake;
+        event_loop.set_control_flow(mode);
         if (due || self.application.render_loop == RenderLoop::Continuous)
             && let Some(window) = &self.window
         {
