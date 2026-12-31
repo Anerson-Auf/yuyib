@@ -2795,6 +2795,8 @@ impl Default for Application {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ApplicationError {
+    /// A startup policy was rejected before the native event loop started.
+    Configuration(Box<dyn Error + Send + Sync>),
     /// Winit failed to initialise or drive the native event loop.
     EventLoop(EventLoopError),
     /// The native window could not be created.
@@ -2825,6 +2827,9 @@ pub enum ApplicationError {
 impl fmt::Display for ApplicationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Configuration(error) => {
+                write!(formatter, "invalid application configuration: {error}")
+            }
             Self::EventLoop(error) => write!(formatter, "native event-loop failure: {error}"),
             Self::Window(error) => write!(formatter, "native window creation failed: {error}"),
             Self::Renderer(error) => write!(formatter, "renderer initialisation failed: {error}"),
@@ -2848,6 +2853,7 @@ impl fmt::Display for ApplicationError {
 impl Error for ApplicationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Configuration(error) => Some(error.as_ref()),
             Self::EventLoop(error) => Some(error),
             Self::Window(error) => Some(error),
             Self::Renderer(error) => Some(error),
