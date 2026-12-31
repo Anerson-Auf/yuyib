@@ -67,9 +67,10 @@ impl MapCamera2d {
             scale = if limit < scale {
                 limit
             } else {
-                // A centred span needs space on both sides for the measured
-                // error. The extra epsilon moves off a rounded zoom boundary.
-                base * f64::from(next.zoom) / (1.0 + 2.0 * overflow + f64::from(f32::EPSILON))
+                // Allow for the measured error on both sides. Step down by
+                // at least one representable zoom, even at an exclusive edge.
+                let corrected = f64::from(next.zoom) / (1.0 + 2.0 * overflow);
+                base * corrected.min(f64::from(next.zoom.next_down()))
             };
         }
 
