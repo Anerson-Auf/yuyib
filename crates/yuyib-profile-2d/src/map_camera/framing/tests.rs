@@ -127,8 +127,12 @@ fn centred_map_gutters_can_satisfy_edge_padding_after_zooming_out() {
     let view = RenderViewport::new(0, 0, 100, 100).unwrap();
     let point = [10.0, 0.0];
     let padding = [20.0, 5.0, 0.0, 0.0];
+    // The analytical limit rounds the projected X just below 20 pixels.
+    // Its immediate f32 predecessor is the tightest usable zoom.
+    assert!(map.focus_at(view, [50.0; 2], 1.5));
+    assert!(screen(map, view, point)[0] < padding[0]);
     assert!(map.frame_points(view, [point], padding).unwrap());
-    assert!((map.zoom() - 1.5).abs() < f32::EPSILON);
+    assert_eq!(map.zoom().to_bits(), 1.5_f32.next_down().to_bits());
     inside(map, view, point, padding);
 }
 

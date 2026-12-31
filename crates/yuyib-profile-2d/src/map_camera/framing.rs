@@ -67,9 +67,10 @@ impl MapCamera2d {
             scale = if limit < scale {
                 limit
             } else {
-                // A centred span needs space on both sides for the measured
-                // error. The extra epsilon moves off a rounded zoom boundary.
-                base * f64::from(next.zoom) / (1.0 + 2.0 * overflow + f64::from(f32::EPSILON))
+                // Allow for the measured error on both sides. Step down by
+                // at least one representable zoom, even at an exclusive edge.
+                let corrected = f64::from(next.zoom) / (1.0 + 2.0 * overflow);
+                base * corrected.min(f64::from(next.zoom.next_down()))
             };
         }
 
@@ -94,15 +95,7 @@ impl Frame {
         padding: [f32; 4],
     ) -> Result<Self, SpriteRenderError> {
         let pixels = [view.width(), view.height()].map(f64::from);
-        let [left, top, right, bottom] = padding.map(f64::from);
-        let start = [left, top];
-        let end = [pixels[0] - right, pixels[1] - bottom];
-        if padding.iter().any(|v| !v.is_finite() || *v < 0.0)
-            || start[0] >= end[0]
-            || start[1] >= end[1]
-        {
-            return Err(SpriteRenderError::InvalidCamera("invalid frame padding"));
-        }
+        let [start, end] = super::padded_area(pixels, padding)?;
         let mut min = map.bounds.max();
         let mut max = map.bounds.min();
         for point in points {

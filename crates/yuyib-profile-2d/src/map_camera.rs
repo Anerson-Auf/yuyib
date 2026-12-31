@@ -5,6 +5,30 @@ use yuyib_render::RenderViewport;
 use yuyib_render_2d::{Camera2d, SpriteRenderError};
 
 mod framing;
+mod indicator;
+
+/// Arrow anchor and orientation for an off-screen map target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapEdgeIndicator2d {
+    /// Absolute physical pixels in the same space as [`MapCamera2d::world_at`].
+    /// Use [`RenderViewport::local_position`] for viewport-local drawing.
+    pub position: [f64; 2],
+    /// Unit vector towards the target in screen space, positive right and down.
+    pub direction: [f64; 2],
+}
+
+fn padded_area(pixels: [f64; 2], padding: [f32; 4]) -> Result<[[f64; 2]; 2], SpriteRenderError> {
+    let [left, top, right, bottom] = padding.map(f64::from);
+    let start = [left, top];
+    let end = [pixels[0] - right, pixels[1] - bottom];
+    if padding.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || start[0] >= end[0]
+        || start[1] >= end[1]
+    {
+        return Err(SpriteRenderError::InvalidCamera("invalid frame padding"));
+    }
+    Ok([start, end])
+}
 
 /// Fit a bounded map, zoom about the pointer and drag the map in screen pixels.
 ///
