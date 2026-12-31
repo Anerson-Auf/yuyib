@@ -190,3 +190,6 @@ fn repeated_input_does_not_starve_steps_and_focus_changes_arrow_semantics() {
 #[cfg(windows)]
 #[path = "tests/surface.rs"]
 mod surface;
+
+#[path = "tests/preview.rs"]
+mod preview;

@@ -181,6 +181,7 @@ impl Input {
             KeyF => Command::Focus,
             KeyM => Command::Overview,
             KeyB => Command::Bridge,
+            KeyE => Command::Explore,
             KeyP => Command::Pause,
             F5 => Command::Checkpoint(SlotAction::Save),
             F9 => Command::Checkpoint(SlotAction::Load),

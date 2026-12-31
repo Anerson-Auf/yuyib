@@ -19,6 +19,8 @@ use super::{
 
 #[path = "model/checkpoint.rs"]
 mod checkpoint;
+#[path = "model/preview.rs"]
+mod preview;
 pub use checkpoint::MAX_SLOT_BYTES;
 
 pub const MAP: WidgetId = WidgetId::new(10);
@@ -40,6 +42,7 @@ pub enum SlotAction {
 pub enum Command {
     Checkpoint(SlotAction),
     Visit(usize),
+    Explore,
     Focus,
     Overview,
     Bridge,
@@ -87,6 +90,7 @@ pub struct Game {
     pub steps: usize,
     pub time: Duration,
     pub request: Option<SlotAction>,
+    hint: Option<preview::Hint>,
     nav: TileNavGrid2d,
     chart_edits: Vec<(Point, [u8; 4])>,
     fresh: bool,
@@ -152,6 +156,7 @@ impl Game {
             steps: 0,
             time: Duration::ZERO,
             request: None,
+            hint: None,
             fresh: false,
         };
         game.reveal(START)?;
@@ -273,6 +278,7 @@ impl Game {
                 self.following = false;
             }
             Command::Visit(i) => self.travel(LIGHTS[i]),
+            Command::Explore => self.explore(),
             Command::Bridge if !self.status.paused && !self.status.won() => self.toggle_bridge(),
             Command::Replay if self.status.won() => {
                 *self = Self::new(self.view, self.images.clone()).expect("same island and chart");
@@ -343,11 +349,7 @@ impl Game {
             .expect("charted goal on the same island");
         self.status.message = match result.outcome {
             TileRouteOutcome2d::Ready(n) => {
-                self.status.target = self.route.destination();
-                self.map.set_cursor(goal);
-                self.following = true;
-                self.track();
-                self.fresh = true;
+                self.follow_target(goal);
                 if n == 0 {
                     "Вы уже здесь"
                 } else {
@@ -357,6 +359,14 @@ impl Game {
             TileRouteOutcome2d::Unreachable => "Сюда не пройти",
             TileRouteOutcome2d::BudgetExhausted => "Выберите цель поближе",
         };
+    }
+
+    fn follow_target(&mut self, goal: Cell) {
+        self.status.target = self.route.destination();
+        self.map.set_cursor(goal);
+        self.following = true;
+        self.track();
+        self.fresh = true;
     }
 
     pub fn moving(&self) -> bool {
