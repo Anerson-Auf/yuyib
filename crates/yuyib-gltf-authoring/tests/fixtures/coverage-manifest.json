@@ -279,6 +279,22 @@
       "target_milestone": null
     },
     {
+      "id": "yuyib.native-components",
+      "title": "Native UI components and virtual lists",
+      "surfaces": [
+        "code_only"
+      ],
+      "owner": "yuyib.app",
+      "documentation": "docs/site/src/guides/native-components.md",
+      "source": {
+        "file": "crates/yuyib-app/src/components.rs",
+        "line": null,
+        "column": null
+      },
+      "unavailable_reason": null,
+      "target_milestone": null
+    },
+    {
       "id": "yuyib.parent3d",
       "title": "Parent3d relationship",
       "surfaces": [
@@ -352,6 +368,38 @@
       "documentation": "crates/yuyib-game-3d/src/lib.rs",
       "source": {
         "file": "crates/yuyib-game-3d/src/lib.rs",
+        "line": null,
+        "column": null
+      },
+      "unavailable_reason": null,
+      "target_milestone": null
+    },
+    {
+      "id": "yuyib.windows-accessibility",
+      "title": "Windows UI Automation",
+      "surfaces": [
+        "code_only"
+      ],
+      "owner": "yuyib.app",
+      "documentation": "docs/site/src/guides/native-text-layout.md",
+      "source": {
+        "file": "crates/yuyib-app/src/text_input/windows.rs",
+        "line": null,
+        "column": null
+      },
+      "unavailable_reason": null,
+      "target_milestone": null
+    },
+    {
+      "id": "yuyib.windows-clipboard",
+      "title": "Windows text clipboard",
+      "surfaces": [
+        "code_only"
+      ],
+      "owner": "yuyib.app",
+      "documentation": "docs/site/src/guides/native-text-layout.md",
+      "source": {
+        "file": "crates/yuyib-app/src/text_input/clipboard/windows.rs",
         "line": null,
         "column": null
       },

@@ -139,6 +139,24 @@ Human-readable documentation и Editor palette генерируются из т�
 утверждение, что code-navigation UI уже реализован. До его появления operational
 status остаётся `Unavailable` в machine report.
 
+### Панель приложения и Windows
+
+Три записи `CodeOnly` принадлежат `yuyib.app`. Код приложения задаёт модель
+панели, обработку команд и доступ к системным службам. Эти параметры
+не сохраняются в сцене и не участвуют в Apply Play.
+
+| Запись | Код и руководство | Как включить |
+|---|---|---|
+| `yuyib.native-components` | [ApplicationUi](../../crates/yuyib-app/src/components.rs), [компоненты](../site/src/guides/native-components.md) | `ui` и `ApplicationUi::from_components` |
+| `yuyib.windows-accessibility` | [WindowsTextAccess](../../crates/yuyib-app/src/text_input/windows.rs), [доступность](../site/src/guides/native-text-layout.md#windows-ui-automation) | `windows-accessibility` и один провайдер на окно |
+| `yuyib.windows-clipboard` | [NativeTextInput](../../crates/yuyib-app/src/text_input/clipboard/windows.rs), [буфер обмена](../site/src/guides/native-text-layout.md#буфер-обмена) | `windows-clipboard` и `use_windows_clipboard()` на выбранном поле |
+
+[Пример поиска](../../crates/yuyib-app/examples/native_layers.rs) показывает
+все три пути. Тест `native_ui` в `yuyib` проверяет минимальную конфигурацию,
+а `native_layers --probe` отправляет запросы через UI Automation в собственное
+скрытое окно. Ошибки ввода возвращаются через `TextInputResponse`,
+отклонённые действия провайдера доступны в `WindowsTextAccess::on_rejected`.
+
 ### Диалоги из JSON
 
 В реестре `yuyib.dialogue-json` имеет статус `CodeOnly`.

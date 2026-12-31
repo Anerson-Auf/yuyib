@@ -23,6 +23,9 @@ use yuyib_authoring::{
 
 mod ids {
     pub const APPLICATION: &str = "yuyib.application";
+    pub const NATIVE_COMPONENTS: &str = "yuyib.native-components";
+    pub const WINDOWS_ACCESSIBILITY: &str = "yuyib.windows-accessibility";
+    pub const WINDOWS_CLIPBOARD: &str = "yuyib.windows-clipboard";
     pub const GAME_LIFECYCLE: &str = "yuyib.game-lifecycle";
     pub const GAME_2D_SCENE: &str = "yuyib.game-2d-scene";
     pub const GAME_3D_SCENE: &str = "yuyib.game-3d-scene";
@@ -84,6 +87,30 @@ fn register_capabilities(registry: &mut AuthoringRegistry) -> Result<(), Registr
             "yuyib.app",
             "crates/yuyib-app/src/lib.rs",
         ),
+        capability(
+            ids::NATIVE_COMPONENTS,
+            "Native UI components and virtual lists",
+            CoverageStatus::CodeOnly,
+            "yuyib.app",
+            "crates/yuyib-app/src/components.rs",
+        )
+        .with_documentation("docs/site/src/guides/native-components.md"),
+        capability(
+            ids::WINDOWS_ACCESSIBILITY,
+            "Windows UI Automation",
+            CoverageStatus::CodeOnly,
+            "yuyib.app",
+            "crates/yuyib-app/src/text_input/windows.rs",
+        )
+        .with_documentation("docs/site/src/guides/native-text-layout.md"),
+        capability(
+            ids::WINDOWS_CLIPBOARD,
+            "Windows text clipboard",
+            CoverageStatus::CodeOnly,
+            "yuyib.app",
+            "crates/yuyib-app/src/text_input/clipboard/windows.rs",
+        )
+        .with_documentation("docs/site/src/guides/native-text-layout.md"),
         capability(
             ids::GAME_LIFECYCLE,
             "Game lifecycle and schedules",
@@ -715,6 +742,40 @@ mod tests {
             registry.validate_coverage_gate(),
             Err(yuyib_authoring::CoverageGateError::MissingPreviewAdapter { .. })
         ));
+    }
+
+    #[test]
+    fn native_ui_points_to_the_host_code_and_guides() {
+        let mut registry = AuthoringRegistry::new();
+        register_foundation(&mut registry).expect("foundation registration");
+        for (id, source, guide) in [
+            (ids::NATIVE_COMPONENTS, "components.rs", "native-components"),
+            (
+                ids::WINDOWS_ACCESSIBILITY,
+                "text_input/windows.rs",
+                "native-text-layout",
+            ),
+            (
+                ids::WINDOWS_CLIPBOARD,
+                "text_input/clipboard/windows.rs",
+                "native-text-layout",
+            ),
+        ] {
+            let entry = registry.capability(&capability_id(id)).expect(id);
+            assert_eq!(
+                entry.surfaces(),
+                &std::collections::BTreeSet::from([CoverageStatus::CodeOnly])
+            );
+            assert_eq!(entry.owner(), &plugin_id("yuyib.app"));
+            assert_eq!(
+                entry.source().expect(id).file,
+                format!("crates/yuyib-app/src/{source}")
+            );
+            assert_eq!(
+                entry.documentation().expect(id),
+                format!("docs/site/src/guides/{guide}.md")
+            );
+        }
     }
 
     #[test]

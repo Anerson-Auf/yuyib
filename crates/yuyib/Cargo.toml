@@ -50,6 +50,7 @@ game = ["dep:yuyib-game", "app", "ecs"]
 
 ui = [
     "app",
+    "dep:yuyib-input",
     "dep:yuyib-ui",
     "dep:yuyib-ui-render",
     "dep:yuyib-ui-text",
@@ -57,6 +58,10 @@ ui = [
     "yuyib-app/ui-text",
     "yuyib-game?/ui-text",
 ]
+## Opt in to a UI Automation provider on the application's own HWND.
+windows-accessibility = ["ui", "yuyib-app/windows-accessibility"]
+## Makes the Windows clipboard available to explicitly configured fields.
+windows-clipboard = ["ui", "yuyib-app/windows-clipboard"]
 two-d = ["two-d-runtime", "yuyib-profile-2d/world-maps", "yuyib-tiled/source-import"]
 ## 2D layers and YPACKs without Tiled or LDtk source importers.
 two-d-runtime = [
