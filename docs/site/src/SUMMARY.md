@@ -31,10 +31,12 @@
 
 - [Native Application](guides/application.md)
 - [Один мир и несколько камер 2D и 3D](guides/scene-views.md)
+- [Загрузка текстур в SceneView2d](guides/scene-2d-uploads.md)
 - [Native UI foundation](guides/native-ui.md)
 - [Компоненты и виртуальные списки](guides/native-components.md)
 - [Подсказки поверх Native UI и мира](guides/native-tooltips.md)
 - [Ввод и выделение текста](guides/native-text-layout.md)
+- [Текстовое поле поверх Native UI](guides/native-text-overlay.md)
 - [WebView: Windows Phase 1](guides/webview-windows.md)
 
 # Game и ECS
@@ -92,6 +94,7 @@
 - [Загрузка без остановки окна](guides/asset-loading.md)
 - [Свой importer plugin](guides/custom-importers.md)
 - [Диалоги из JSON](guides/dialogue-assets.md)
+- [Редактор графа диалогов](guides/dialogue-board.md)
 
 # Physics и gameplay
 

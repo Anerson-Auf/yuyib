@@ -63,6 +63,12 @@ On Windows, try [search and keyboard navigation across 100,000 layers](docs/site
 cargo run --locked -p yuyib-app --features windows-accessibility --example native_layers
 ```
 
+Write dialogue and play through branches in the [native graph editor](docs/site/src/guides/dialogue-board.md). The example includes a short story in Russian. Press `F5` to play and `Backspace` to undo a choice and its effects. Add `-- --check` to exercise the story without opening a window.
+
+```powershell
+cargo run --locked -p yuyib --no-default-features --features dialogue-json,ui --example dialogue_board
+```
+
 ## Documentation
 
 | Document | Purpose |
@@ -170,6 +176,12 @@ cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --
 
 ```powershell
 cargo run --locked -p yuyib-app --features windows-accessibility --example native_layers
+```
+
+Откройте [граф диалога](docs/site/src/guides/dialogue-board.md), чтобы изменить реплику и пройти новую ветку. Нажмите `F5` для прохождения. `Backspace` отменяет ответ и его последствия. Для проверки истории без окна добавьте `-- --check`.
+
+```powershell
+cargo run --locked -p yuyib --no-default-features --features dialogue-json,ui --example dialogue_board
 ```
 
 ## Документация

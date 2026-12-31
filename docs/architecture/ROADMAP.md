@@ -514,7 +514,10 @@ Rapier, управление сверху, камеру и ECS в фиксиро
 создания `DialogueGraph`. Пример `dialogue_asset` передаёт состояние
 `DialogueSession` и `StoryFlags` в `dialogue_overlay_tree`, обновляет
 `ApplicationUi::replace_tree` и проверяет действия. Сигналы `QuestBook`
-проверяются отдельно. Визуальный редактор графа остаётся открытой задачей.
+проверяются отдельно. [Редактор графа](../site/src/guides/dialogue-board.md)
+запускается как `dialogue_board`. В нём можно редактировать реплики и правила,
+проверять выбор в отдельной сессии, отменять правки и экспортировать копию.
+Дальше нужно связать редактор с проектными файлами и отладчиком заданий.
 
 End-game / later (не в текущем HL-базисе): particles/FX, weapon attach sockets,
 dash/attack timelines beyond simple once→idle, blend trees / crossfades.
