@@ -6,11 +6,15 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 #[path = "checkpoint/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "checkpoint/waypoints.rs"]
+mod waypoints;
 
 pub const MAX_SLOT_BYTES: usize = 16 * 1024;
-// YBCN, format v1, island revision 1. Revise this if the paths, bridges,
+// Both formats use island revision 1. Revise it if the paths, bridges,
 // sight rules, timing or beacon order change.
-const HEADER: &[u8; 8] = b"YBCN\x01\x00\x01\x00";
+const HEADER_V1: &[u8; 8] = b"YBCN\x01\x00\x01\x00";
+const HEADER_V2: &[u8; 8] = b"YBCN\x02\x00\x01\x00";
 const MAX_FOG_BYTES: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -25,6 +29,23 @@ struct Checkpoint {
     steps: usize,
     time: Duration,
     explored: Vec<u8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_waypoints"
+    )]
+    waypoints: Option<Vec<Cell>>,
+}
+
+// Only an absent field means v1. Explicit null and empty arrays are invalid.
+fn read_waypoints<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<Vec<Cell>>, D::Error> {
+    let goals = Vec::<Cell>::deserialize(input)?;
+    if !(2..=MAX_WAYPOINTS).contains(&goals.len()) {
+        return Err(serde::de::Error::custom("неверное число целей маршрута"));
+    }
+    Ok(Some(goals))
 }
 
 // FNV-1a, like the YFOG terrain block. Detects accidental damage only.
@@ -39,7 +60,12 @@ fn checksum(bytes: &[u8]) -> [u8; 8] {
 
 impl Checkpoint {
     fn encode(&self) -> Result<Vec<u8>> {
-        let mut bytes = HEADER.to_vec();
+        let header = if self.waypoints.is_some() {
+            HEADER_V2
+        } else {
+            HEADER_V1
+        };
+        let mut bytes = header.to_vec();
         serde_json::to_writer(&mut bytes, self)?;
         bytes.extend_from_slice(&checksum(&bytes));
         if bytes.len() > MAX_SLOT_BYTES {
@@ -49,9 +75,10 @@ impl Checkpoint {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
+        let v2 = bytes.starts_with(HEADER_V2);
         if bytes.len() > MAX_SLOT_BYTES
-            || bytes.len() < HEADER.len() + 8
-            || !bytes.starts_with(HEADER)
+            || bytes.len() < HEADER_V1.len() + 8
+            || !(v2 || bytes.starts_with(HEADER_V1))
         {
             return Err("неподходящий формат или версия острова".into());
         }
@@ -59,15 +86,24 @@ impl Checkpoint {
         if checksum(body) != expected {
             return Err("повреждённое сохранение".into());
         }
-        Ok(serde_json::from_slice(&body[HEADER.len()..])?)
+        let saved: Self = serde_json::from_slice(&body[HEADER_V1.len()..])?;
+        if saved.waypoints.is_some() != v2 {
+            return Err("маршрут не соответствует версии сохранения".into());
+        }
+        Ok(saved)
     }
 }
 
 impl Game {
     pub fn checkpoint(&self) -> Result<Vec<u8>> {
+        let route = self.route.remaining();
+        let goals = self.route.waypoints();
+        if route.len() > self.tiles.len() || goals.len() > MAX_WAYPOINTS {
+            return Err("слишком длинный маршрут".into());
+        }
         Checkpoint {
             cell: self.route.cell(),
-            route: self.route.remaining().collect(),
+            route: route.collect(),
             elapsed: self.route.segment_elapsed(),
             lit: self.status.lit,
             raised: self.status.raised,
@@ -75,6 +111,7 @@ impl Game {
             steps: self.steps,
             time: self.time,
             explored: self.fog.save_exploration(MAX_FOG_BYTES)?,
+            waypoints: (goals.len() > 1).then(|| goals.collect()),
         }
         .encode()
     }
@@ -82,6 +119,9 @@ impl Game {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let saved = Checkpoint::decode(bytes)?;
         let mut next = Self::island(self.view, self.images.clone())?;
+        if saved.route.len() > next.tiles.len() {
+            return Err("слишком длинный маршрут".into());
+        }
         let mut fog = TileFog2d::new(GRID, Default::default())?;
         fog.restore_exploration(&saved.explored, MAX_FOG_BYTES)?;
         if cells().any(|c| next.fog.is_explored(c) && !fog.is_explored(c)) {
@@ -99,10 +139,14 @@ impl Game {
                 ..Default::default()
             },
         )?;
-        next.route
-            .resume_where(&next.nav, &saved.route, saved.elapsed, |p| {
-                next.fog.is_explored(p)
-            })?;
+        let explored = |p| next.fog.is_explored(p);
+        if let Some(goals) = &saved.waypoints {
+            next.route
+                .resume_via_where(&next.nav, &saved.route, saved.elapsed, goals, explored)?;
+        } else {
+            next.route
+                .resume_where(&next.nav, &saved.route, saved.elapsed, explored)?;
+        }
         next.status.lit = saved.lit;
         next.status.paused = saved.paused;
         next.status.target = next.route.destination();
@@ -116,7 +160,6 @@ impl Game {
         if saved.steps < distance as usize
             || !(saved.steps - distance as usize).is_multiple_of(2)
             || saved.time.as_nanos() < minimum
-            || saved.route.len() > next.tiles.len()
             || LIGHTS
                 .into_iter()
                 .zip(saved.lit)
