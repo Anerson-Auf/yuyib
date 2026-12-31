@@ -3,7 +3,7 @@ use super::Result;
 use std::{ffi::OsString, path::PathBuf};
 
 const USAGE: &str =
-    "beacons_2d [--slot <файл>] [--time HH:MM] [--gamepad] [--sound] | --check | --probe";
+    "beacons_2d [--slot <файл>] [--time HH:MM] [--cycle] [--gamepad] [--sound] | --check | --probe";
 const TIME_FORMAT: &str =
     "Для --time укажите ЧЧ:ММ от 00:00 до 24:00 с шагом 15 минут, например 18:45";
 
@@ -12,6 +12,8 @@ pub struct Play {
     pub slot: Option<PathBuf>,
     /// Quarter-hours since midnight, including 96 for 24:00.
     pub time_step: Option<u32>,
+    /// Advance the clock while moving.
+    pub cycle: bool,
     pub gamepad: bool,
     pub sound: bool,
 }
@@ -66,6 +68,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Launch> {
                     .ok_or(TIME_FORMAT)?;
                 options.time_step = Some(step);
             }
+            Some("--cycle") if !options.cycle => options.cycle = true,
             Some("--gamepad") if !options.gamepad => {
                 if !cfg!(feature = "gamepad-2d") {
                     return Err("Для --gamepad включите feature gamepad-2d".into());
@@ -97,7 +100,7 @@ mod tests {
         let Launch::Play(game) = mode(&[]).unwrap() else {
             panic!("play")
         };
-        assert!(!game.gamepad && !game.sound && game.slot.is_none());
+        assert!(!game.gamepad && !game.sound && !game.cycle && game.slot.is_none());
         assert_eq!(game.time_step, None);
         assert!(matches!(mode(&["--check"]), Ok(Launch::Check)));
         assert_eq!(
@@ -120,6 +123,28 @@ mod tests {
         }
         assert_eq!(mode(&["--gamepad"]).is_ok(), cfg!(feature = "gamepad-2d"));
         assert_eq!(mode(&["--sound"]).is_ok(), cfg!(feature = "audio"));
+    }
+
+    #[test]
+    fn cycle_is_an_independent_play_flag() {
+        let Launch::Play(game) = mode(&["--cycle"]).unwrap() else {
+            panic!("play")
+        };
+        assert!(game.cycle);
+        assert_eq!(game.time_step, None);
+        let Launch::Play(game) = mode(&["--time", "24:00", "--cycle", "--slot", "a"]).unwrap()
+        else {
+            panic!("play")
+        };
+        assert!(game.cycle);
+        assert_eq!(game.time_step, Some(96));
+        assert_eq!(game.slot, Some(PathBuf::from("a")));
+        assert!(mode(&["--cycle", "true"]).is_err());
+        assert!(mode(&["--cycle", "--time", "12:00", "--cycle"]).is_err());
+        for flag in ["--check", "--probe"] {
+            assert!(mode(&["--cycle", flag]).is_err());
+            assert!(mode(&[flag, "--cycle"]).is_err());
+        }
     }
 
     #[test]
@@ -190,12 +215,20 @@ mod tests {
     #[cfg(all(feature = "gamepad-2d", feature = "audio"))]
     #[test]
     fn devices_combine_with_unicode_slots() {
-        let Launch::Play(game) =
-            mode(&["--sound", "--slot", "Моя бухта.ybcn", "--gamepad"]).unwrap()
-        else {
+        let Launch::Play(game) = mode(&[
+            "--sound",
+            "--cycle",
+            "--time",
+            "18:45",
+            "--slot",
+            "Моя бухта.ybcn",
+            "--gamepad",
+        ])
+        .unwrap() else {
             panic!("play")
         };
-        assert!(game.gamepad && game.sound);
+        assert!(game.gamepad && game.sound && game.cycle);
+        assert_eq!(game.time_step, Some(75));
         assert_eq!(game.slot, Some(PathBuf::from("Моя бухта.ybcn")));
     }
 }
