@@ -34,6 +34,7 @@ fn explored_detour_matches_one_search_and_the_installed_route() {
     assert_eq!(route.move_to_where(&nav, goal, known).unwrap(), hint.plan);
     assert_eq!(checks.get(), one_search);
     assert!(route.remaining().eq(hint.remaining()));
+    assert_eq!(hint.into_cells(), cells[1..]);
 }
 
 #[test]

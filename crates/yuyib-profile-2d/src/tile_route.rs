@@ -89,6 +89,13 @@ pub struct TileRoutePreview2d {
 }
 
 impl TileRoutePreview2d {
+    /// Takes the predicted cells in travel order, reusing the search allocation.
+    /// Useful when a UI needs to shorten the preview at an in-game trigger.
+    #[must_use]
+    pub fn into_cells(self) -> Vec<[u32; 2]> {
+        self.remaining.into()
+    }
+
     /// Cells the traveller would enter, in order, including the endpoint
     /// of any retained partial step. For `Ready(n)` there are exactly `n`
     /// cells. Both unsuccessful outcomes yield an empty iterator.
