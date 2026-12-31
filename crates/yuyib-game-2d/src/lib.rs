@@ -1055,7 +1055,11 @@ pub struct TileRegionAnimation2d {
     /// Region index stored in the tile grid (usually the first frame).
     pub base_region: u32,
     frames: Vec<TileAnimFrame2d>,
-    elapsed: Duration,
+    // None means even u128 nanoseconds cannot cover the full cycle.
+    // In that case no single Duration can contain a complete cycle.
+    cycle_ns: Option<u128>,
+    index: usize,
+    elapsed_ns: u128,
 }
 
 impl TileRegionAnimation2d {
@@ -1075,10 +1079,15 @@ impl TileRegionAnimation2d {
         if frames.iter().any(|frame| frame.duration.is_zero()) {
             return Err(TileMapError::ZeroTileAnimDuration);
         }
+        let cycle_ns = frames.iter().try_fold(0_u128, |sum, frame| {
+            sum.checked_add(frame.duration.as_nanos())
+        });
         Ok(Self {
             base_region,
             frames,
-            elapsed: Duration::ZERO,
+            cycle_ns,
+            index: 0,
+            elapsed_ns: 0,
         })
     }
 
@@ -1088,32 +1097,20 @@ impl TileRegionAnimation2d {
         &self.frames
     }
 
-    /// Advances the cycle by `delta` (wraps).
+    /// Advances at most one cycle's worth of frames, even after a long pause.
     pub fn advance(&mut self, delta: Duration) {
-        let total = self
-            .frames
-            .iter()
-            .fold(Duration::ZERO, |acc, frame| acc.saturating_add(frame.duration));
-        if total.is_zero() {
-            return;
-        }
-        self.elapsed = self.elapsed.saturating_add(delta);
-        while self.elapsed >= total {
-            self.elapsed -= total;
+        let ns = delta.as_nanos();
+        self.elapsed_ns += self.cycle_ns.map_or(ns, |cycle| ns % cycle);
+        while self.elapsed_ns >= self.frames[self.index].duration.as_nanos() {
+            self.elapsed_ns -= self.frames[self.index].duration.as_nanos();
+            self.index = (self.index + 1) % self.frames.len();
         }
     }
 
-    /// Region index for the current elapsed time.
+    /// Constant-time lookup shared by every tile using this timeline.
     #[must_use]
     pub fn current_region_index(&self) -> usize {
-        let mut cursor = self.elapsed;
-        for frame in &self.frames {
-            if cursor < frame.duration {
-                return usize::try_from(frame.region_index).unwrap_or(0);
-            }
-            cursor = cursor.saturating_sub(frame.duration);
-        }
-        usize::try_from(self.frames[0].region_index).unwrap_or(0)
+        usize::try_from(self.frames[self.index].region_index).unwrap_or(0)
     }
 }
 
@@ -2594,6 +2591,40 @@ mod tests {
         // draw_origin.x = 15*(1-0.5)=7.5 → tile centre x = 12.5
         assert!((extracted.draws()[0].position[0] - 12.5).abs() < 1e-4);
         assert!((extracted.draws()[0].position[1] - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn region_tile_animation_large_deltas_keep_exact_phase() {
+        let frame = |region_index, duration| TileAnimFrame2d { region_index, duration };
+        let mut anim = TileRegionAnimation2d::new(
+            0,
+            vec![
+                frame(3, Duration::from_nanos(2)),
+                frame(5, Duration::from_nanos(3)),
+                frame(7, Duration::from_nanos(6)),
+            ],
+        )
+        .unwrap();
+        let mut phase = 0_u128;
+        for delta in [Duration::MAX, Duration::from_nanos(1), Duration::from_secs(8)] {
+            anim.advance(delta);
+            phase = (phase + delta.as_nanos()) % 11;
+            for _ in 0..11 {
+                let expected = [3, 3, 5, 5, 5, 7, 7, 7, 7, 7, 7];
+                assert_eq!(anim.current_region_index(), expected[phase as usize]);
+                anim.advance(Duration::from_nanos(1));
+                phase = (phase + 1) % 11;
+            }
+        }
+        let mut long = TileRegionAnimation2d::new(
+            0,
+            vec![frame(1, Duration::MAX), frame(2, Duration::MAX)],
+        )
+        .unwrap();
+        long.advance(Duration::MAX);
+        assert_eq!(long.current_region_index(), 2);
+        long.advance(Duration::MAX);
+        assert_eq!(long.current_region_index(), 1);
     }
 
     #[test]

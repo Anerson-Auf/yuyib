@@ -67,7 +67,7 @@ use yuyib_2d::TextureHandle;
 use yuyib_ecs::prelude::World;
 use yuyib_game_2d::{
     Game2dScene, Game2dSceneConfig, Game2dSceneError, Game2dSceneStats, TextureQueueError2d,
-    step_sprite_animators_2d,
+    step_sprite_animators_2d, step_tile_map_animations_2d,
 };
 use yuyib_image::DecodedImage;
 use yuyib_render::RenderFrame;
@@ -125,12 +125,16 @@ impl Game2dProfile {
             .map_err(Game2dProfileError::TextureQueue)
     }
 
-    /// Advances sprite animations in the owned world by `delta`.
+    /// Advances sprites and tile animations in the owned world by `delta`.
     ///
     /// Drives opt-in [`yuyib_game_2d::SpriteAnimator2d`] state machines when
     /// present, then steps every [`yuyib_game_2d::AnimatedSprite2d`].
+    /// Includes standalone maps and only the active map of each level
+    /// collection. Do not separately call [`step_tile_map_animations_2d`]
+    /// in the same simulation step.
     pub fn step_animations(&mut self, delta: Duration) {
         step_sprite_animators_2d(&mut self.world, delta);
+        step_tile_map_animations_2d(&mut self.world, delta);
     }
 
     /// Renders the owned world through [`Game2dScene`].
@@ -172,6 +176,35 @@ impl Error for Game2dProfileError {}
 mod tests {
     use super::Game2dProfile;
     use yuyib_game_2d::Game2dSceneConfig;
+
+    #[cfg(feature = "packed-maps")]
+    #[test]
+    fn profile_advances_tile_timelines_once_per_step() {
+        use std::time::Duration;
+        use yuyib_2d::{PixelPoint, Texture, TextureRegion, TextureSize};
+        use yuyib_assets::Assets;
+        use yuyib_game_2d::{TileAnimFrame2d, TileMap2d, TileRegionAnimation2d};
+
+        let mut profile = Game2dProfile::new(Game2dSceneConfig::default());
+        let size = TextureSize::new(1, 1).unwrap();
+        let mut textures = Assets::new();
+        let handle = textures.insert(Texture::new(size));
+        let region = TextureRegion::new(handle, size, PixelPoint::default(), size).unwrap();
+        let duration = Duration::from_millis(100);
+        let frames = [0, 1]
+            .map(|region_index| TileAnimFrame2d { region_index, duration })
+            .to_vec();
+        let map = TileMap2d::new([1, 1], [1.0; 2], vec![region; 2], vec![Some(0)])
+            .unwrap()
+            .with_region_animations(vec![TileRegionAnimation2d::new(0, frames).unwrap()])
+            .unwrap();
+        let entity = profile.world_mut().spawn(map).id();
+        for expected in [1, 0] {
+            profile.step_animations(duration);
+            let map = profile.world().get::<TileMap2d>(entity).unwrap();
+            assert_eq!(map.region_animations()[0].current_region_index(), expected);
+        }
+    }
 
     #[test]
     fn profile_constructs() {
