@@ -95,6 +95,11 @@ fn cones_keep_culling_indices_and_filter_only_the_directional_slot() {
         assert!((actual - expected).abs() < 1.0e-6);
     }
     assert_eq!(radial.data.scene.cone_slots, 0);
+    // Both have a 32-byte header, three visible lights and one mask.
+    // The mixed pass drops one wall and writes through the second cone slot.
+    assert_eq!(radial.upload_bytes(), 192);
+    assert_eq!(snapshot.upload_bytes(), 208);
+    assert_eq!(snapshot.stats().uploaded_bytes, 0);
     input.budget.max_shadow_pairs = 1;
     assert!(matches!(
         input.prepare_with_cones(camera, view, &cones),
@@ -269,6 +274,8 @@ fn offscreen_light_cones_preserve_falloff_shadows_and_radial_lights() {
             let stats = renderer.draw_snapshot(frame, &snapshot).unwrap();
             assert_eq!((stats.visible_lights, stats.shadow_pairs), (2, 2));
             assert_eq!(stats.uploaded_bytes, 32 + 2 * 32 + 2 * 16 + 4 * 16 + 2 * 16);
+            assert_eq!(stats.uploaded_bytes, snapshot.upload_bytes());
+            assert_eq!(snapshot.stats().uploaded_bytes, 0);
         })
         .unwrap();
     expect_pixel(&capture, 20, 20, [255, 0, 255, 255]);
