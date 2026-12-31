@@ -19,6 +19,44 @@ fn target(id: WidgetId, steps: u32, start: u32) -> TestSlider {
 }
 
 #[test]
+fn only_the_confirmed_mounted_value_inherits_the_fraction() {
+    let first = target(ID, 100, 50);
+    let range = first.tree.root().children()[0].slider_range().unwrap();
+    for (id, steps, published, expected) in [
+        (ID, 100, 51, 52), // accepted
+        (ID, 100, 50, 50), // rejected or still showing the old snapshot
+        (ID, 100, 60, 60), // changed by another input
+        (ID, 120, 51, 51), // same value, different maximum
+        (WidgetId::new(13), 100, 51, 51),
+    ] {
+        let mut wheel = SliderWheel::default();
+        assert_eq!(wheel.value_for(ID, range, &first.state, 1.75), Some(51));
+        let next = target(id, steps, published);
+        let mounted = next.tree.root().children()[0].slider_range().unwrap();
+        assert_eq!(
+            wheel.value_for(id, mounted, &next.state, 0.25),
+            Some(expected),
+            "{id:?} {mounted:?}"
+        );
+    }
+}
+
+#[test]
+fn mounted_wheel_distinguishes_parent_scroll_from_a_consumed_no_op() {
+    let mut t = target(ID, 100, 100);
+    let range = t.tree.root().children()[0].slider_range().unwrap();
+    let mut wheel = SliderWheel::default();
+    assert_eq!(wheel.value_for(ID, range, &t.state, 1.5), Some(100));
+    assert_eq!(wheel.value_for(ID, range, &t.state, -0.75), Some(100));
+    assert!(t.mouse(Move(Point::new(-1, 0))).is_empty());
+    assert_eq!(wheel.value_for(ID, range, &t.state, -0.25), None);
+    assert!(t.mouse(Move(OVER)).is_empty());
+    assert_eq!(wheel.value_for(ID, range, &t.state, -0.25), Some(100));
+    assert_eq!(wheel.value_for(ID, range, &t.state, -0.75), Some(99));
+    assert_eq!(t.slider.value(), 100);
+}
+
+#[test]
 fn consumes_fractions_in_both_directions_without_carrying_across_reversals() {
     let mut t = target(ID, 100, 50);
     let mut wheel = SliderWheel::default();
