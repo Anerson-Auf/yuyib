@@ -50,6 +50,49 @@ fn any_order_lights_every_beacon_and_replay_starts_with_a_clean_chart() {
 }
 
 #[test]
+fn reaching_the_last_beacon_stops_on_its_cell_even_during_a_long_frame() {
+    for batch in [1, 4] {
+        let mut game = game();
+        for goal in [LIGHTS[0], LIGHTS[1], [29, 21]] {
+            game.travel(goal);
+            finish(&mut game);
+        }
+        assert_eq!(game.status.lit, [true, true, false]);
+        let before = game.steps;
+        let before_time = game.time;
+        game.travel([25, 21]);
+        game.tick(Duration::ZERO).unwrap();
+        game.tick(STEP * batch).unwrap();
+        assert!(game.status.won());
+        assert_eq!(game.route.cell(), LIGHTS[2]);
+        assert_eq!(game.steps, before + 1);
+        assert_eq!(game.time, before_time + STEP);
+        assert_eq!(game.route.destination(), None);
+    }
+}
+
+#[test]
+fn batched_chart_matches_a_full_repaint_after_every_catch_up_frame() {
+    let mut game = game();
+    for goal in LIGHTS {
+        game.travel(goal);
+        let frames = game.route.remaining().len().div_ceil(4);
+        for _ in 0..=frames {
+            game.tick(STEP * 4).unwrap();
+            let reference: Vec<_> = terrain::cells()
+                .map(|p| (Point::new(p[0] as i32, p[1] as i32), game.pixel(p)))
+                .collect();
+            assert_eq!(
+                game.images.patch_pixels_rgba8(model::CHART, &reference),
+                Ok(0)
+            );
+        }
+        assert_eq!(game.route.cell(), goal);
+    }
+    assert!(game.status.won());
+}
+
+#[test]
 fn raising_the_bridge_preserves_a_valid_partial_step_and_replans_a_detour() {
     let mut game = game();
     let goal = [27, 14];

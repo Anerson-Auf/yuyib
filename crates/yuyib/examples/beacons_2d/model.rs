@@ -8,7 +8,7 @@ use yuyib::{
         TileVision2d, WorldBounds2d,
     },
     render::RenderViewport,
-    ui::{Point, Rect, Size, UiCustomEvent, UiImageId, WidgetId},
+    ui::{Point, Size, UiCustomEvent, UiImageId, WidgetId},
     ui_render::UiImages,
 };
 
@@ -47,6 +47,15 @@ pub struct Status {
 }
 
 impl Status {
+    fn visit(&mut self, cell: Cell) {
+        if let Some(i) = LIGHTS.iter().position(|&p| p == cell)
+            && !self.lit[i]
+        {
+            self.lit[i] = true;
+            self.message = "Маяк зажжён";
+        }
+    }
+
     pub fn won(self) -> bool {
         self.lit == [true; 3]
     }
@@ -66,6 +75,7 @@ pub struct Game {
     pub steps: usize,
     pub time: Duration,
     nav: TileNavGrid2d,
+    chart_edits: Vec<(Point, [u8; 4])>,
     fresh: bool,
 }
 
@@ -101,6 +111,7 @@ impl Game {
         let mut game = Self {
             tiles,
             nav,
+            chart_edits: Vec::new(),
             route,
             fog,
             map,
@@ -141,7 +152,7 @@ impl Game {
         Ok(())
     }
 
-    fn pixel(&self, cell: Cell) -> [u8; 4] {
+    pub(super) fn pixel(&self, cell: Cell) -> [u8; 4] {
         let visibility = self.fog.visibility(cell);
         let [r, g, b]: [u8; 3] = match self.tiles[index(cell)] {
             Tile::Sea => [29, 100, 129],
@@ -158,26 +169,11 @@ impl Game {
         }
     }
 
-    fn update_chart(&self) -> Result<()> {
-        let [mut left, mut top] = GRID;
-        let (mut right, mut bottom) = (0, 0);
-        for ([x, y], _) in self.fog.changes() {
-            left = left.min(x);
-            top = top.min(y);
-            right = right.max(x + 1);
-            bottom = bottom.max(y + 1);
+    fn collect_chart_changes(&mut self) {
+        for (cell, _) in self.fog.changes() {
+            let at = Point::new(cell[0] as i32, cell[1] as i32);
+            self.chart_edits.push((at, self.pixel(cell)));
         }
-        if left < right {
-            let rect = Rect {
-                origin: Point::new(left as i32, top as i32),
-                size: Size::new(right - left, bottom - top),
-            };
-            let pixels: Vec<_> = (top..bottom)
-                .flat_map(|y| (left..right).flat_map(move |x| self.pixel([x, y])))
-                .collect();
-            self.images.patch_rgba8(CHART, rect, &pixels)?;
-        }
-        Ok(())
     }
 
     pub fn resize(&mut self, view: RenderViewport) {
@@ -342,25 +338,34 @@ impl Game {
         if std::mem::take(&mut self.fresh) || !self.moving() {
             return Ok(());
         }
-        let frame = self
-            .route
-            .advance_where(&self.nav, delta, |cell| self.fog.is_explored(cell))?;
+        // Predict the stopping cell without applying a later beacon's
+        // vision to earlier steps of the same frame.
+        let mut preview = self.status;
+        let frame = self.route.advance_until(
+            &self.nav,
+            delta,
+            |cell| self.fog.is_explored(cell),
+            |cell| {
+                preview.visit(cell);
+                preview.won()
+            },
+        )?;
         self.time += delta - frame.dropped;
         let previous_lights = self.status.lit;
+        self.chart_edits.clear();
         for cell in frame.entered {
             self.steps += 1;
-            if let Some(i) = LIGHTS.iter().position(|&p| p == cell)
-                && !self.status.lit[i]
-            {
-                self.status.lit[i] = true;
-                self.status.message = "Маяк зажжён";
-            }
+            self.status.visit(cell);
             self.reveal(cell)?;
-            self.update_chart()?;
+            self.collect_chart_changes();
+        }
+        // Keep every intermediate discovery. Multiple simulation steps
+        // still publish only one image revision for the frame.
+        if !self.chart_edits.is_empty() {
+            self.images.patch_pixels_rgba8(CHART, &self.chart_edits)?;
         }
         self.track();
         if self.status.won() {
-            self.route.cancel();
             self.status.message = "Все маяки горят!";
             self.command(Command::Overview);
         } else if frame.arrived && previous_lights == self.status.lit {
