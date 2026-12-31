@@ -1,0 +1,105 @@
+# Подсказки поверх Native UI и мира
+
+Храните один `Tooltip` для активного слоя. Привяжите текст к стабильному
+`WidgetId`. Объекту мира можно назначить ключ вроде `map.child("beacon-7")`.
+Подсказка не добавляет виджет в дерево. Клики, перетаскивание и Tab
+продолжают работать с элементами под ней.
+
+## Ввод и пробуждение
+
+После обычной обработки события передайте **одну** цель. При движении мыши
+берите `input.hovered()`, а после Tab, Shift+Tab или стрелок — `input.focused()`.
+Клик тоже может менять фокус. Если передавать обе цели подряд, клик обойдёт
+задержку. Для контрола без подсказки передавайте `None`. Для объектов мира
+используйте результат своего hit test, когда указатель вне UI.
+
+```rust
+use std::time::Instant;
+use yuyib_ui::{WidgetId, components::Tooltip};
+
+enum Event {
+    Pointer(Option<WidgetId>),
+    Keyboard(Option<WidgetId>),
+    Escape,
+    Leave,
+    Wake,
+}
+
+fn update(tip: &mut Tooltip, event: Event, now: Instant) -> (bool, Option<Instant>) {
+    let before = tip.visible();
+    match event {
+        Event::Pointer(id) => tip.hover(id, now),
+        Event::Keyboard(id) => tip.focus(id),
+        Event::Escape => tip.dismiss(),
+        Event::Leave => tip.clear(),
+        Event::Wake => tip.advance(now),
+    };
+    let wake = tip.remaining(now).and_then(|delay| now.checked_add(delay));
+    (before != tip.visible(), wake)
+}
+```
+
+Создайте `Tooltip::default()` с задержкой 500 мс или передайте свой
+`Duration` в `Tooltip::new`. Фокус с клавиатуры показывает текст сразу.
+При Escape вызывайте `dismiss` даже во время ожидания. Повторный ввод на
+том же ID не вернёт текст до выхода или смены цели. При потере фокуса окна,
+выходе курсора, закрытии слоя или удалении цели передайте `Event::Leave`.
+
+Первый результат `update` означает, что подсказку нужно перерисовать.
+Вторым замените её прежний срок пробуждения. В Winit выберите ближайший
+срок среди всех источников для `ControlFlow::WaitUntil`, а при отсутствии
+сроков используйте `Wait`. При пробуждении передайте `Event::Wake` с текущим
+`Instant`. Ранний вызов вернёт уточнённый срок, поздний покажет текст один
+раз. Непрерывная перерисовка для ожидания не нужна.
+
+## Геометрия и рисование
+
+Используйте один логический viewport для ввода, раскладки и рисования.
+При дробном DPI задайте тот же масштаб в `UiDpiPolicy::LogicalPixels` и
+`UiScale`. Получите viewport через `scale.logical_size(physical_size)?`.
+Для [контролов](native-components.md) передайте в `anchor_for` замыкание
+`|id| layout.visible_bounds(id)`. Для объекта мира верните его текущую
+проекцию в логических координатах окна. Для точечного якоря подойдёт
+прямоугольник размером 1×1.
+
+```rust
+use yuyib_ui::{Color, Rect, Size, WidgetId, components::{Tooltip, TooltipPlacement}};
+use yuyib_ui_render::{UiPaintList, UiRectangle, UiRenderError};
+
+fn add_background(
+    list: &mut UiPaintList,
+    tip: &Tooltip,
+    viewport: Size,
+    anchor_for: impl FnOnce(WidgetId) -> Option<Rect>,
+    measure: impl FnOnce(WidgetId, Size) -> Size,
+) -> Result<Option<(WidgetId, Rect)>, UiRenderError> {
+    let policy = TooltipPlacement::default();
+    let limit = policy.max_size(viewport);
+    if limit.width == 0 || limit.height == 0 {
+        return Ok(None);
+    }
+    let Some(id) = tip.visible() else { return Ok(None) };
+    let Some(anchor) = anchor_for(id) else { return Ok(None) };
+    let Some(bounds) = policy.place(anchor, measure(id, limit), viewport) else {
+        return Ok(None);
+    };
+    list.push_overlay(UiRectangle {
+        widget: id,
+        bounds,
+        color: Color::rgb(27, 33, 46),
+        clip: None,
+    })?;
+    Ok(Some((id, bounds)))
+}
+```
+
+Вызовите `add_background` при подготовке свежего списка рисования активного
+слоя. В `measure` учитывайте внутренние отступы и перенос длинного текста.
+По умолчанию до края окна остаётся 8 логических пикселей, до якоря — 4.
+При нехватке места `place` меняет сторону и ограничивает размер.
+
+После вывода списка нарисуйте подпись для возвращённого ID с обрезкой
+по `bounds`. Для текстового прохода в физических пикселях используйте
+`scale.physical_rect(bounds)?` один раз. При движении камеры, прокрутке
+или смене DPI пересчитайте якорь. Если текущая цель `tip.target()`
+исчезла, сбросьте её через `clear()`.
