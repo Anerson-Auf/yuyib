@@ -15,7 +15,7 @@ mod tests;
 pub struct TileRouteConfig2d {
     /// Time between adjacent cell centres. Must be positive.
     pub step: Duration,
-    /// Maximum A* queue pops per request or automatic replan.
+    /// Maximum A* queue pops per preview, request or automatic replan.
     /// Also bounds the number of queued steps accepted on resume.
     pub max_nodes: usize,
     /// Maximum completed steps per advance. Excess frame time is dropped.
@@ -58,10 +58,10 @@ impl fmt::Display for TileRouteError2d {
 
 impl Error for TileRouteError2d {}
 
-/// Result of planning. Only a successful request replaces a running route.
+/// Result of planning. Only a successful move request replaces a running route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TileRouteOutcome2d {
-    /// Accepted. Zero means the traveller is already there.
+    /// Number of steps in the planned route. Zero means the traveller is already there.
     Ready(usize),
     /// Blocked endpoint or no route satisfying the current movement rule.
     Unreachable,
@@ -72,10 +72,29 @@ pub enum TileRouteOutcome2d {
 /// Route request outcome and work done by A*.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TileRoutePlan2d {
-    /// Whether a new route was installed and how many steps it contains.
+    /// Whether a route was found and how many steps it contains.
     pub outcome: TileRouteOutcome2d,
     /// Work spent planning, including unsuccessful searches.
     pub stats: TileNavStats2d,
+}
+
+/// An owned snapshot of one route request. Later movement or changes to
+/// the grid do not update this snapshot. Refresh it when inputs change.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TileRoutePreview2d {
+    /// Outcome and search work, including unsuccessful attempts.
+    pub plan: TileRoutePlan2d,
+    remaining: VecDeque<[u32; 2]>,
+    elapsed: Duration,
+}
+
+impl TileRoutePreview2d {
+    /// Cells the traveller would enter, in order, including the endpoint
+    /// of any retained partial step. For `Ready(n)` there are exactly `n`
+    /// cells. Both unsuccessful outcomes yield an empty iterator.
+    pub fn remaining(&self) -> impl ExactSizeIterator<Item = [u32; 2]> + DoubleEndedIterator + '_ {
+        self.remaining.iter().copied()
+    }
 }
 
 /// Results of one frame. Use every entry in [`Self::entered`] for triggers,
@@ -204,6 +223,66 @@ impl TileRoute2d {
         goal: [u32; 2],
         allowed: impl Fn([u32; 2]) -> bool,
     ) -> Result<TileRoutePlan2d, TileRouteError2d> {
+        let preview = self.preview_where(nav, goal, allowed)?;
+        if matches!(preview.plan.outcome, TileRouteOutcome2d::Ready(_)) {
+            self.remaining = preview.remaining;
+            self.elapsed = preview.elapsed;
+        }
+        Ok(preview.plan)
+    }
+
+    /// Predicts [`Self::move_to`] without changing the route, destination or
+    /// fractional progress. Uses the same node budget and at most one search.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TileRouteError2d::WrongGrid`] for a different floor or grid
+    /// size and [`TileRouteError2d::Outside`] for an out-of-bounds destination.
+    pub fn preview(
+        &self,
+        nav: &TileNavGrid2d,
+        goal: [u32; 2],
+    ) -> Result<TileRoutePreview2d, TileRouteError2d> {
+        self.preview_where(nav, goal, |_| true)
+    }
+
+    /// Predicts [`Self::move_to_where`] without changing the route. Use a stable
+    /// rule such as `|cell| fog.is_explored(cell)`. A partial step is retained
+    /// only if both endpoints remain walkable and allowed. Otherwise the search
+    /// starts at the last reached centre. A failed search yields no preview cells.
+    ///
+    /// With unchanged inputs, the move request produces the same plan, search
+    /// counters and, on success, sequence of cells. Each call plans independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::preview`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use yuyib_game_2d::{TileCollision2d, TileNavGrid2d};
+    /// use yuyib_profile_2d::{TileRoute2d, TileRouteOutcome2d};
+    ///
+    /// let tiles = TileCollision2d::new([3, 2], vec![false; 6])?;
+    /// let nav = TileNavGrid2d::from_collision([3, 2], &tiles)?;
+    /// let mut route = TileRoute2d::new(&nav, [0, 0], Default::default())?;
+    /// let known = |cell| cell != [1, 0];
+    /// let hint = route.preview_where(&nav, [2, 0], known)?;
+    /// assert_eq!(hint.plan.outcome, TileRouteOutcome2d::Ready(4));
+    /// assert_eq!(route.destination(), None);
+    /// assert_eq!(route.move_to_where(&nav, [2, 0], known)?, hint.plan);
+    /// assert!(route.remaining().eq(hint.remaining()));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn preview_where(
+        &self,
+        nav: &TileNavGrid2d,
+        goal: [u32; 2],
+        allowed: impl Fn([u32; 2]) -> bool,
+    ) -> Result<TileRoutePreview2d, TileRouteError2d> {
         self.validate(nav)?;
         let in_flight = self.remaining.front().copied().filter(|&next| {
             !self.elapsed.is_zero()
@@ -220,21 +299,29 @@ impl TileRoute2d {
                 allowed,
             )
             .map_err(|_| TileRouteError2d::Outside)?;
+        let mut remaining = VecDeque::new();
+        let mut elapsed = Duration::ZERO;
         let outcome = match result.outcome {
             TileNavOutcome2d::Found(path) => {
-                self.remaining = path.into();
-                if in_flight.is_none() {
-                    self.remaining.pop_front();
-                    self.elapsed = Duration::ZERO;
+                // A* includes its origin. Only a retained step still needs to enter it.
+                remaining = path.into();
+                if in_flight.is_some() {
+                    elapsed = self.elapsed;
+                } else {
+                    remaining.pop_front();
                 }
-                TileRouteOutcome2d::Ready(self.remaining.len())
+                TileRouteOutcome2d::Ready(remaining.len())
             }
             TileNavOutcome2d::Unreachable => TileRouteOutcome2d::Unreachable,
             TileNavOutcome2d::BudgetExhausted => TileRouteOutcome2d::BudgetExhausted,
         };
-        Ok(TileRoutePlan2d {
-            outcome,
-            stats: result.stats,
+        Ok(TileRoutePreview2d {
+            plan: TileRoutePlan2d {
+                outcome,
+                stats: result.stats,
+            },
+            remaining,
+            elapsed,
         })
     }
 
