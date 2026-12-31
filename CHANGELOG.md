@@ -9,6 +9,10 @@ minor. Подробный статус milestones — в
 
 ### Added
 
+- [Поиск по 100 000 слоёв в Windows](docs/site/src/guides/native-components.md#поиск-по-слоям-в-windows)
+  с общей навигацией между полем и списком. В `yuyib` доступны
+  `ApplicationUi::from_components` и отдельные features
+  `windows-accessibility` и `windows-clipboard`.
 - [Yuyib Maps](tools/maps/README.md) для редактирования карт TMX, проверки, сравнения версий и подготовки ZIP. Совместимость проверяется через `yuyib-tiled`.
 - Корневые GitHub-материалы: `README`, `CONTRIBUTING`, `KNOWN_ISSUES`, dual
   license (`LICENSE-MIT` / `LICENSE-APACHE`).
@@ -21,6 +25,11 @@ minor. Подробный статус milestones — в
   cook) с закрытыми M1–M3 milestones.
 - Сжаты session-notes в roadmap; убраны agent-handoff формулировки из
   editor/wiki docs.
+
+### Fixed
+
+- Окно WGPU можно закрыть до первой отрисовки. После восстановления окна
+  текстовое поле пересоздаёт ресурсы при смене устройства или формата кадра.
 
 ## [0.1.0] — 2026-08-02
 

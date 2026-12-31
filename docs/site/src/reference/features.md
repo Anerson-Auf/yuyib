@@ -60,7 +60,9 @@ capabilities.
 | `render` | `yuyib::render` | `platform`, WGPU |
 | `app` | `yuyib::app` | `core`, `platform`, `render` |
 | `game` | `yuyib::game` | `app`, `ecs` |
-| `ui` | `yuyib::ui`, `ui_render`, `ui_text`, `ui_text_render` | `app` |
+| `ui` | `yuyib::input`, `ui`, `ui_render`, `ui_text`, `ui_text_render`, `app::ApplicationUi` | `app` |
+| `windows-accessibility` | [Windows UI Automation](../guides/native-text-layout.md#windows-ui-automation) для текстовых полей, кнопок и списков | `ui`, отдельно от `desktop-full` |
+| `windows-clipboard` | `NativeTextInput::use_windows_clipboard` для выбранного поля Windows | `ui`, отдельно от `desktop-full` |
 | `two-d` | `two_d`, `game_2d`, `image`, `render_2d`, `render_texture` | assets/ECS/physics/render |
 | `three-d` | `character_3d`, `game_3d`, `gltf`, `input`, `model`, `model_assets`, `render_3d`, `scene`, `shader` | assets/ECS/physics/render |
 | `source1` | `source1`, `source1_assets`, `source1_scene`, `vmf`, `vmf_model`, `vmt`, `vtf` | `three-d` |

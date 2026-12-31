@@ -6,7 +6,7 @@
 Для другого шрифта передайте путь к файлу после `--headless`.
 
 ```sh
-cargo +1.101.0 run --locked -p yuyib-app --features ui-text --example native_text_input -j 2 -- --headless
+cargo run --locked -p yuyib-app --features ui-text --example native_text_input -j 2 -- --headless
 ```
 
 С `--headless` пример воспроизводит события и проверяет пиксели пяти
@@ -30,12 +30,65 @@ cargo +1.101.0 run --locked -p yuyib-app --features ui-text --example native_tex
 мыши и область подсказки IME заданы в физических пикселях клиентской области.
 Для вставки из своего буфера используйте `NativeTextInput::replace_selection`.
 
+## Буфер обмена
+
+По умолчанию у поля нет подключённого буфера. В Windows включите
+`windows-clipboard` у `yuyib` или `yuyib-app` и вызовите
+`field.use_windows_clipboard()` на каждом нужном поле. Чтение и запись
+простого текста происходят только по команде копирования, вырезания
+или вставки. Лимит поля учитывает расширение переводов строк до CRLF.
+Верхняя граница системного адаптера равна 1 МиБ.
+
+`field.set_clipboard_export_allowed(false)` оставляет только вставку.
+Отключить буфер можно через `field.set_clipboard(None)`. Для обмена
+внутри приложения передайте полям один `Arc<MemoryClipboard>`.
+Ошибки возвращаются через `TextInputResponse::ClipboardRejected`.
+
 ## Windows UI Automation
 
-В Windows запустите системную проверку из корня проекта.
+Включите `windows-accessibility` у `yuyib` или `yuyib-app`.
+Для одного поля используйте `Application::run_with_accessible_text_input`.
+Для нескольких зарегистрируйте их в `NativeTextGroup` и вызовите
+`run_with_accessible_text_group`. Для одних кнопок достаточно
+`run_with_accessible_ui`. Все элементы одного окна используют общий
+провайдер. UI Automation видит в том числе предварительный текст IME.
+Не подключайте этот режим к полям с секретными данными.
+
+Передайте `WindowsTextAccess::new("Сцена").with_ui_controls()`, чтобы
+включить кнопки, флажки и переключатели рядом с полями. В группе Tab
+обходит доступные поля в порядке регистрации, затем видимые элементы
+панели. Смена владельца ввода отменяет незавершённую композицию.
+Пока есть предварительный текст, команды UI Automation на панели
+отключены. `Invoke` и `Toggle` сами по себе сохраняют фокус и выделение поля.
+
+Для [списка с ключами](native-components.md#сохранение-позиции-по-ключу)
+используйте `with_list_label(list_id, "Слои")`. Этот вызов также включает
+остальные элементы панели. Клиент получает полное число записей и позицию
+видимой строки с единицы. Внутренние индексы Rust начинаются с нуля.
+Идентификатор `ApplicationUi::automation_id(id)` зависит от ключа.
+После удаления строки запрос к её прежнему объекту отклоняется.
+
+```text
+cargo run --locked -p yuyib-app --features windows-accessibility --example native_ui_access
+cargo run --locked -p yuyib-app --features windows-accessibility --example native_ui_access -- --text
+cargo run --locked -p yuyib-app --features windows-accessibility --example native_ui_access -- --ime
+```
+
+Эти три проверки используют скрытое окно приложения. Первые две проверяют
+изменение размера, фильтрацию, перестановку и активацию строки. Режим
+`--ime` задаёт предварительный текст программно. Для ручной проверки
+запустите [поиск по слоям](native-components.md#поиск-по-слоям-в-windows)
+в видимом окне. Проверьте с системной IME положение окна кандидатов,
+подтверждение и отмену ввода. С экранным диктором пройдите поле и список
+в обе стороны, проверьте названия, отметку избранного и номер строки
+после изменения размера окна.
+
+### Собственный цикл Winit
+
+Для проверки низкоуровневого адаптера выполните команду из корня проекта.
 
 ```sh
-cargo +1.101.0 run --locked -p yuyib-ui-text --features windows-accessibility --example windows_text_access -j 2
+cargo run --locked -p yuyib-ui-text --features windows-accessibility --example windows_text_access -j 2
 ```
 
 Пример создаёт скрытое окно Winit. Отдельный клиент Windows PowerShell
@@ -100,8 +153,11 @@ UTF-16. `select_utf16` отклоняет позицию внутри сурро
 а `ValuePattern.SetValue` заменяет значение целиком. Замена только выделенной
 части доступна через API AccessKit.
 
-Адаптер обслуживает одно поле и одно выделение. Фокус окна остаётся
-под управлением приложения. `Application::run_with_text_input` сам
+В приведённом обработчике одно поле с одним выделением. Для смешанного
+окна собирайте `WindowSnapshot` и разбирайте `next_window_request()`.
+Добавляйте поля перед контролами, а `push_list_row` вызывайте после
+`push_list` в порядке возрастания индекса. Фокус окна остаётся под
+управлением приложения. `Application::run_with_text_input` сам
 не устанавливает провайдер UI Automation. Каретка доступна через
 вырожденное выделение `GetSelection`. В этой версии нет `GetCaretRange`,
 `GetVisibleRanges`, `FindText` и отдельных событий `TextEditPattern`

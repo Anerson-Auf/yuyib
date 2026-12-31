@@ -97,7 +97,9 @@ points и намеренно не является полным API.
 | Module | Когда использовать | Guide | Полный API |
 |---|---|---|---|
 | `yuyib::ui` | retained widget tree, layout and input | [Native UI](../guides/native-ui.md) | [`yuyib_ui`](../api/yuyib_ui/index.html) |
-| `yuyib::ui_render` | UI rectangle rendering | [Native UI](../guides/native-ui.md) | [`yuyib_ui_render`](../api/yuyib_ui_render/index.html) |
+| `yuyib::app::ApplicationUi` | Команды, ввод, фокус и списки по ключу | [Нативные компоненты](../guides/native-components.md#панель-в-application) | [`yuyib_app`](../api/yuyib_app/index.html) |
+| `NativeTextInput`, `NativeTextGroup`, `WindowsTextAccess` | Поля ввода, IME и UI Automation в окне Windows | [Ввод текста](../guides/native-text-layout.md) | [`yuyib_app`](../api/yuyib_app/index.html) |
+| `yuyib::ui_render` | Прямоугольники, изображения и отсечение | [Native UI](../guides/native-ui.md) | [`yuyib_ui_render`](../api/yuyib_ui_render/index.html) |
 | `yuyib::ui_text` | bounded shaping and measurement | [Native UI](../guides/native-ui.md) | [`yuyib_ui_text`](../api/yuyib_ui_text/index.html) |
 | `yuyib::ui_text_render` | glyph rasterization/atlas/rendering | [Native UI](../guides/native-ui.md) | [`yuyib_ui_text_render`](../api/yuyib_ui_text_render/index.html) |
 | `yuyib::webview` | optional local WebView2 surface | [WebView](../guides/webview-windows.md) | [`yuyib_webview`](../api/yuyib_webview/index.html) |

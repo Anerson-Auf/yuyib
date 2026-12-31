@@ -1,6 +1,6 @@
 # Roadmap Yuyib до Engine MVP
 
-Проверки 2D, 3D и инструментов обновлены 2026-12-30. Остальные разделы
+Проверки Native UI обновлены 2026-12-31, 2D, 3D и инструментов — 2026-12-30. Остальные разделы
 сохраняют оценку от 2026-08-02. Этот файл измеряет готовность продукта. ADR рядом
 описывают принятые решения, но наличие ADR или отдельного типа Rust не означает,
 что пользовательский milestone завершён.
@@ -20,9 +20,8 @@
 
 ## Текущее состояние
 
-Для изменений из отдельных PR указаны ссылки и примеры проверок.
-Пока PR открыт, соответствующий пример доступен в его ветке. Общий
-сценарий ниже проверяется после объединения этих веток в локальной сборке.
+Изменения из PR №15–20 вошли в `main`. Ссылки на PR сохраняют историю
+решений. Примеры ниже запускаются из корня репозитория.
 
 | Область | Состояние | Главный остаток |
 |---|---|---|
@@ -36,7 +35,7 @@
 | Physics | [Кэш тайлов и запросы фигур 2D](https://github.com/Anerson-Auf/yuyib/pull/16), [наклонные опоры и обмен импульсами в Rapier 3D](https://github.com/Anerson-Auf/yuyib/pull/19) | Настройка параметров физики в редакторе |
 | Navigation | [Общая цель для нескольких этажей](../site/src/guides/levels-2d.md#один-выход-для-многих-объектов), [проверка зазора для круга](https://github.com/Anerson-Auf/yuyib/pull/16) | Навигация по произвольным поверхностям |
 | Gameplay | Интерактивные объекты, задания, [ветвление из JSON](../site/src/guides/dialogue-assets.md) | Сохранение активного сеанса, проверка действий на сервере |
-| Native UI | Компоненты, [виртуализация по ключу](https://github.com/Anerson-Auf/yuyib/pull/18), [текст, UI Automation и буфер обмена](https://github.com/Anerson-Auf/yuyib/pull/17) | Полный проход с диктором и системной IME |
+| Native UI | [Поиск по 100 000 слоёв](../site/src/guides/native-components.md#поиск-по-слоям-в-windows), общий фокус поля и списка, [UI Automation](../site/src/guides/native-text-layout.md#windows-ui-automation) | Полный проход с диктором и системной IME |
 | WebView | partial | facade decision, focus/accessibility/composition |
 | Audio | [Источники, слушатель и шины в памяти](https://github.com/Anerson-Auf/yuyib/pull/18) | Потоковое воспроизведение и смена физического устройства |
 | Networking | early partial | TLS/auth, replication, prediction and observability |
@@ -424,9 +423,10 @@ Rapier, управление сверху, камеру и ECS в фиксиро
 
 ## Ближайший порядок работ
 
-1. M6. Проверить ввод и перемещение фокуса в окне Windows, в том числе
-   с системной IME и экранным диктором. Для длинного списка проверить
-   сохранение фокуса и позиции после изменения размеров.
+1. M6. Завершить [ручную проверку](../site/src/guides/native-text-layout.md#windows-ui-automation)
+   с системной IME и экранным диктором в окне `native_layers`.
+   Автоматические проверки охватывают смену фокуса, поиск, перестановку
+   и сохранение позиции по ключу при изменении размера окна.
 2. **High-Level composition (M5.2)** — engine-owned playable loop, не helpers в
    `examples/support`:
    - `AnimatedCharacter3d` / `AnimatedCharacterLoad3d` (**done**, smoke
@@ -488,9 +488,16 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
 
 | Возможность | Воспроизводимая проверка | Что ещё проверить |
 | --- | --- | --- |
-| [Компоненты](../site/src/guides/native-components.md) | `native_components_window`, вкладки, меню, 100 000 образцов в виртуальном списке | Навигация при изменении данных в приложении |
-| [Ввод текста](../site/src/guides/native-text-layout.md) | `native_text_input --headless`, выделение, графемы, композиция IME и пиксели | Системная IME, [доступность поля](https://github.com/Anerson-Auf/yuyib/pull/17) и экранный диктор |
+| [Компоненты](../site/src/guides/native-components.md) | `native_components_window` для вкладок и меню, `native_layers` для поиска, сортировки и изменения размера | Проход по полю, фильтрам и списку с диктором |
+| [Ввод текста](../site/src/guides/native-text-layout.md) | `native_text_input --headless` для графем и выделения, `native_ui_access --ime` для программной композиции и блокировки команд | Кандидаты, подтверждение и отмена в системной IME |
+| Доступность списка | В скрытом окне `native_ui_access` проверяет номер строки, общее число строк и активацию по ключу. `native_layers --probe` меняет запрос через UI Automation | Озвучивание текущей строки, её номера и состояния флажка после изменения размеров |
 | Прокрутка и изображения | Вложенные области `ScrollView`, отсечение текста и прямоугольников, перенос ползунка, `ApplicationUi::extract_image_draw_list` | [Текстуры на GPU и инерция](https://github.com/Anerson-Auf/yuyib/pull/18) на разных DPI |
+
+`ApplicationUi::from_components` применяет команды по порядку. Вторая
+команда в кадре использует уже обновлённую раскладку. На списке из
+100 000 записей тесты проверяют ограниченное число смонтированных
+элементов, сохранение фокуса и откат при ошибке сборки. Обход всей
+коллекции остаётся только при перестроении индекса данных.
 
 В [PR №17](https://github.com/Anerson-Auf/yuyib/pull/17) примеры
 `input_profile` и `keyboard_routing` проверяют сохранение раскладки и приоритеты
