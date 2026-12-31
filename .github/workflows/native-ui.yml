@@ -60,7 +60,8 @@ jobs:
 
       # A GPU, a live screen reader and OS clipboard access are not required.
       - name: Components without the text renderer
-        run: cargo test --locked -p yuyib-app --lib --features ui -- components::tests::
+        run: >
+          cargo test --locked -p yuyib-app --lib --features ui -- components::tests::
       - name: Public UI without the desktop preset
         run: cargo test --locked -p yuyib --no-default-features --features ui --test native_ui
       - name: Windows opt-ins without the desktop preset
