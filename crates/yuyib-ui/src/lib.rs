@@ -20,6 +20,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fmt,
     hash::{Hash, Hasher},
+    num::NonZeroU32,
 };
 
 /// Stable widget identifier derived from application-owned source keys.
@@ -479,6 +480,51 @@ impl WidgetKind {
     }
 }
 
+/// A discrete slider's current value and inclusive range for platform adapters.
+/// The minimum is zero and the small increment is one. The range is available
+/// even when the widget is disabled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UiSliderRange {
+    value: u32,
+    steps: NonZeroU32,
+}
+
+impl UiSliderRange {
+    /// Returns `None` if there are no intervals or the value exceeds the maximum.
+    #[must_use]
+    pub const fn new(value: u32, steps: u32) -> Option<Self> {
+        match NonZeroU32::new(steps) {
+            Some(steps) if value <= steps.get() => Some(Self { value, steps }),
+            _ => None,
+        }
+    }
+
+    /// Current integer position in `0..=steps`.
+    #[must_use]
+    pub const fn value(self) -> u32 {
+        self.value
+    }
+
+    /// Number of intervals, also the maximum position.
+    #[must_use]
+    pub const fn steps(self) -> u32 {
+        self.steps.get()
+    }
+
+    /// Large increment used by Page Up and Page Down.
+    #[must_use]
+    pub const fn jump(self) -> u32 {
+        self.steps().div_ceil(10)
+    }
+
+    fn set_clamped(&mut self, value: u32) -> bool {
+        let value = value.min(self.steps());
+        let changed = self.value != value;
+        self.value = value;
+        changed
+    }
+}
+
 /// One retained widget node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Widget {
@@ -489,6 +535,7 @@ pub struct Widget {
     style: WidgetStyle,
     caption: CaptionStyle,
     accessible_label: Option<Box<str>>,
+    slider_range: Option<UiSliderRange>,
     children: Vec<Widget>,
 }
 
@@ -504,6 +551,7 @@ impl Widget {
             style: WidgetStyle::default(),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -524,6 +572,7 @@ impl Widget {
             style: WidgetStyle::default(),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -541,6 +590,7 @@ impl Widget {
                 .with_min_size(Size::new(0, 20)),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -560,6 +610,7 @@ impl Widget {
                 .with_min_size(Size::new(80, 32)),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -577,6 +628,7 @@ impl Widget {
                 .with_min_size(Size::new(0, 2)),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -592,6 +644,7 @@ impl Widget {
             style: WidgetStyle::default().with_min_size(Size::new(8, 8)),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -609,6 +662,7 @@ impl Widget {
                 .with_min_size(Size::new(0, 26)),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -626,6 +680,7 @@ impl Widget {
                 .with_min_size(Size::new(0, 26)),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -645,6 +700,7 @@ impl Widget {
             style: WidgetStyle::default().with_min_size(Size::new(24, 24)),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -660,6 +716,7 @@ impl Widget {
             style: WidgetStyle::default(),
             caption: CaptionStyle::default(),
             accessible_label: None,
+            slider_range: None,
             children: Vec::new(),
         }
     }
@@ -707,8 +764,9 @@ impl Widget {
     /// [`Self::text`], layout or input. For example, name a `+` button
     /// "Zoom in" or describe the selected cell of a custom map.
     ///
-    /// The Windows adapter exposes named custom leaves as buttons and
-    /// named labels outside accessible lists as polite status messages.
+    /// The Windows adapter exposes named custom leaves without a
+    /// [slider range](Self::slider_range) as buttons and named labels
+    /// outside accessible lists as polite status messages.
     /// Published names must be nonblank, NUL-free and fit the adapter's
     /// UTF-8 byte limit.
     #[must_use]
@@ -722,6 +780,23 @@ impl Widget {
     #[must_use]
     pub fn accessible_label(&self) -> Option<&str> {
         self.accessible_label.as_deref()
+    }
+
+    /// Publishes a slider snapshot on a [custom widget](Self::custom).
+    /// Other widget kinds ignore it. Assign the control's name separately
+    /// with [`Self::with_accessible_label`].
+    #[must_use]
+    pub const fn with_slider_range(mut self, range: UiSliderRange) -> Self {
+        if self.is_custom() {
+            self.slider_range = Some(range);
+        }
+        self
+    }
+
+    /// Returns the slider snapshot supplied by the last mount.
+    #[must_use]
+    pub const fn slider_range(&self) -> Option<UiSliderRange> {
+        self.slider_range
     }
 
     /// Appends children.
@@ -1390,6 +1465,7 @@ impl UiCustomEvent {
 #[derive(Default)]
 pub struct UiBehaviorRegistry {
     handlers: BTreeMap<WidgetId, Vec<UiCustomEventHandler>>,
+    slider_handlers: BTreeMap<WidgetId, Box<dyn FnMut(u32)>>,
 }
 
 type UiCustomEventHandler = Box<dyn FnMut(UiCustomEvent)>;
@@ -1488,6 +1564,46 @@ impl UiBehaviorRegistry {
                 handler(id);
             }
         })
+    }
+
+    /// Registers the owner of absolute value requests for this slider.
+    /// A later registration for the same ID replaces the previous handler.
+    /// Pointer and activation events still use [`Self::on_event`].
+    pub fn on_slider_value(
+        &mut self,
+        id: WidgetId,
+        handler: impl FnMut(u32) + 'static,
+    ) -> &mut Self {
+        self.slider_handlers.insert(id, Box::new(handler));
+        self
+    }
+
+    /// Whether this ID accepts absolute slider value requests.
+    #[must_use]
+    pub fn has_slider_handler(&self, id: WidgetId) -> bool {
+        self.slider_handlers.contains_key(&id)
+    }
+
+    /// Delivers an in-range request to its owner once. Returns false if the
+    /// ID is unregistered or the value exceeds the supplied maximum.
+    ///
+    /// The host checks that the widget is current and enabled, supplies its
+    /// [range](Widget::slider_range), and republishes any changed model value.
+    /// This does not synthesize a click or an activation.
+    pub fn dispatch_slider_value(
+        &mut self,
+        id: WidgetId,
+        range: UiSliderRange,
+        value: u32,
+    ) -> bool {
+        if value > range.steps() {
+            return false;
+        }
+        let Some(handler) = self.slider_handlers.get_mut(&id) else {
+            return false;
+        };
+        handler(value);
+        true
     }
 
     /// Dispatches detailed custom transitions in a UI response.

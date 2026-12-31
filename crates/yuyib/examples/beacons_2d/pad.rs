@@ -2,7 +2,7 @@
 //! Commands enter the same retained tree as the keyboard and accessibility.
 use super::{
     Command, Demo, Game, Result,
-    model::MAP,
+    model::{MAP, TIME},
     terrain::{Cell, DRAWBRIDGE},
 };
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ const SCANNING: Duration = Duration::from_millis(125);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Intent {
-    Move(Navigation),
+    Move { direction: Navigation, paused: bool },
     Press(Key),
     Confirm(Target),
     Disconnected,
@@ -33,6 +33,7 @@ enum Intent {
 struct Target {
     widget: Option<WidgetId>,
     cell: Option<Cell>,
+    daylight: Option<u32>,
     paused: bool,
     won: bool,
     raised: bool,
@@ -44,6 +45,7 @@ impl Target {
         Self {
             widget,
             cell: (widget == Some(MAP)).then(|| game.map.cursor()),
+            daylight: (widget == Some(TIME)).then(|| game.daylight.value()),
             paused: game.status.paused,
             won: game.status.won(),
             raised: game.status.raised,
@@ -67,6 +69,7 @@ struct Sample {
     stick: [f32; 2],
     dpad: [i8; 2],
     pressed: Option<Intent>,
+    paused: bool,
 }
 
 impl Sample {
@@ -82,7 +85,9 @@ impl Sample {
             device.reset_controls();
             return None;
         }
-        if drain {
+        // A release can be flushed between sampling and the next frame.
+        // Do not queue a controller edge from inside a pointer gesture.
+        if drain || game.daylight.dragging() {
             device.reset_controls();
         }
         if !device.has_gamepad() {
@@ -115,6 +120,7 @@ impl Sample {
             stick: device.left_stick_axis(),
             dpad,
             pressed,
+            paused: game.status.paused,
         })
     }
 }
@@ -153,7 +159,12 @@ impl Sampler {
         let connected = result.is_some();
         let intent = if let Some(sample) = result {
             let direction = self.motion.update(sample.stick, sample.dpad, elapsed);
-            sample.pressed.or_else(|| direction.map(Intent::Move))
+            sample.pressed.or_else(|| {
+                direction.map(|direction| Intent::Move {
+                    direction,
+                    paused: sample.paused,
+                })
+            })
         } else {
             self.motion.reset();
             self.connected.then_some(Intent::Disconnected)
@@ -237,6 +248,20 @@ impl Demo {
         Ok(())
     }
 
+    fn pad_action_current(&self, action: Intent) -> bool {
+        let game = self.game.borrow();
+        if !self.pad_active() || self.input.held() || game.daylight.dragging() {
+            return false;
+        }
+        // A direction belongs to the chart or to the pause menu that was
+        // visible when sampled. Confirm also belongs to one exact target.
+        match action {
+            Intent::Move { paused, .. } => paused == game.status.paused,
+            Intent::Confirm(expected) => expected == Target::current(&self.ui, &game),
+            Intent::Press(_) | Intent::Disconnected => true,
+        }
+    }
+
     fn pad_action(&mut self, action: Intent, size: Size) -> Result<()> {
         if action == Intent::Disconnected {
             let mut game = self.game.borrow_mut();
@@ -250,12 +275,7 @@ impl Demo {
             self.pad_route = None;
             return Ok(());
         }
-        if !self.pad_active() || self.input.held() {
-            return Ok(());
-        }
-        if let Intent::Confirm(expected) = action
-            && expected != Target::current(&self.ui, &self.game.borrow())
-        {
+        if !self.pad_action_current(action) {
             return Ok(());
         }
         let status = self.game.borrow().status;
@@ -266,26 +286,41 @@ impl Demo {
             game.pad_hints = true;
         }
         let focused = self.ui.input_state().and_then(|s| s.focused());
+        let visible = |id| {
+            self.ui
+                .cached_layout()
+                .and_then(|l| l.visible_bounds(id))
+                .is_some()
+        };
+        let on_time =
+            focused == Some(TIME) && visible(TIME) && self.game.borrow().daylight.enabled();
         let mut show_tip = false;
         match action {
-            Intent::Move(direction)
-                if playing
-                    && self
-                        .ui
-                        .cached_layout()
-                        .and_then(|l| l.visible_bounds(MAP))
-                        .is_some() =>
-            {
+            Intent::Move {
+                direction: direction @ (Navigation::Left | Navigation::Right),
+                paused: true,
+            } if on_time => {
+                // Consume both directions even at the ends. Up/Down and the
+                // bumpers remain available to leave the slider.
+                if self.game.borrow_mut().daylight.navigate(direction) {
+                    self.ui.component_refresh().expect("typed HUD").request();
+                }
+                show_tip = true;
+            }
+            Intent::Move { direction, .. } if playing && visible(MAP) => {
                 if focused == Some(MAP) || self.ui.focus_control(size, MAP)? {
                     self.game.borrow_mut().map.navigate(direction);
                     show_tip = true;
                 }
             }
-            Intent::Press(Key::LeftTrigger | Key::RightTrigger) | Intent::Move(_) => {
+            Intent::Press(Key::LeftTrigger | Key::RightTrigger) | Intent::Move { .. } => {
                 let previous = matches!(
                     action,
                     Intent::Press(Key::LeftTrigger)
-                        | Intent::Move(Navigation::Left | Navigation::Up)
+                        | Intent::Move {
+                            direction: Navigation::Left | Navigation::Up,
+                            ..
+                        }
                 );
                 let key = if previous {
                     KeyboardInput::ShiftTab
