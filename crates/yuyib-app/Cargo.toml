@@ -33,6 +33,10 @@ required-features = ["ui-text"]
 name = "native_text_access"
 required-features = ["windows-accessibility"]
 
+[[example]]
+name = "native_layers"
+required-features = ["windows-accessibility"]
+
 [lints]
 workspace = true
 

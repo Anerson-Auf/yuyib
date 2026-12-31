@@ -88,6 +88,7 @@ impl NativeTextInput {
 
     /// Draws the field background, clipped selection, preedit underline, glyphs
     /// and caret on a frame owned by the application. Font loading is done at creation.
+    /// Changing the GPU device or format recreates only the GPU resources.
     ///
     /// # Errors
     /// Returns CPU atlas, rectangle pass or glyph rendering failures.
@@ -96,6 +97,14 @@ impl NativeTextInput {
         let backgrounds = self.backgrounds();
         let origin = self.origin();
         let caret = self.caret().map(caret_rect);
+        if self
+            .rectangles
+            .as_ref()
+            .is_some_and(|renderer| !renderer.matches_frame(frame))
+        {
+            self.rectangles = None;
+            self.text.reset_gpu();
+        }
         let renderer = self
             .rectangles
             .get_or_insert_with(|| UiRenderer::new_for_frame(frame));
