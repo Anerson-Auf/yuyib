@@ -91,7 +91,8 @@ jobs:
           cargo test --locked -p yuyib-input --no-default-features --lib --features gamepad
           -- gamepad:: gamepad_navigation:: gilrs
       - name: Listener, sources and pausing bus groups in memory
-        run: cargo test --locked -p yuyib-audio --lib -- mixer::
+        run: >
+          cargo test --locked -p yuyib-audio --lib -- mixer::
       - name: Components without the text renderer
         run: >
           cargo test --locked -p yuyib-app --lib --features ui -- components::tests:: control_navigation::
