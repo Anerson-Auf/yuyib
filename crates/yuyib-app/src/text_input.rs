@@ -21,6 +21,7 @@ use super::{ApplicationUiText, NativeUiTextConfig, NativeUiTextInitError, to_f32
 mod accessibility;
 mod clipboard;
 mod host;
+pub use host::NativeTextOverlay;
 #[cfg(all(windows, feature = "windows-accessibility"))]
 pub use host::{NativeTextGroup, TextFieldState, TextGroupError};
 mod paint;

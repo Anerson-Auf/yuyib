@@ -27,6 +27,8 @@ use crate::{
 mod controls;
 pub(super) use controls::{EditorStops, validate_controls};
 pub(in crate::text_input) mod group;
+mod overlay;
+pub(super) use overlay::OverlayAccess;
 #[cfg(test)]
 mod tests;
 
@@ -333,6 +335,11 @@ impl<S: TextSurface> TextHost<S> {
     }
 
     pub(super) fn dispatch_access(&mut self, events: &ActiveEventLoop) {
+        // A shared session may also change between a redraw and a queued
+        // assistive action. Retire the old publication before dequeueing it.
+        if self.surface.layer_changed(self.clip) {
+            self.sync_field(events);
+        }
         self.refresh_controls(events);
         if events.exiting() {
             return;

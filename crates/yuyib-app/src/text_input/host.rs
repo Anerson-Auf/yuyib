@@ -20,6 +20,8 @@ use crate::{
 mod access;
 #[cfg(all(windows, feature = "windows-accessibility"))]
 pub use access::group::{NativeTextGroup, TextFieldState, TextGroupError};
+mod overlay;
+pub use overlay::NativeTextOverlay;
 
 impl Application {
     /// Runs one field in the application's existing event and presentation lifecycle.
@@ -254,6 +256,12 @@ fn client_clip(size: PhysicalSize<u32>) -> Rect {
 }
 
 trait TextSurface {
+    // A layer-owned editor can open, move or close in update_ui, after routing.
+    const LAYER_OWNED: bool = false;
+    fn layer_changed(&self, _clip: Rect) -> bool {
+        false
+    }
+
     fn resize(&mut self, clip: Rect, scale: f64);
     // Returns (needs redraw and a new snapshot, consumed by the editors).
     fn route(
@@ -534,7 +542,8 @@ impl<S: TextSurface> ApplicationHandler for TextHost<S> {
             self.redraw();
         }
         let scale_changed = matches!(event, WindowEvent::ScaleFactorChanged { .. });
-        if !scale_changed
+        if !S::LAYER_OWNED
+            && !scale_changed
             && (updated
                 || matches!(
                     event,
@@ -548,7 +557,7 @@ impl<S: TextSurface> ApplicationHandler for TextHost<S> {
         }
         // ApplicationUi first applies the Winit DPI policy. Publish editors
         // and retained controls together using that same scale.
-        if scale_changed && !events.exiting() {
+        if !events.exiting() && (scale_changed || self.surface.layer_changed(self.clip)) {
             self.sync_field(events);
         }
         #[cfg(all(windows, feature = "windows-accessibility"))]

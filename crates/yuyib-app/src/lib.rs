@@ -101,7 +101,7 @@ mod tooltip;
 #[cfg(all(windows, feature = "windows-accessibility"))]
 pub use text_input::{NativeTextGroup, TextFieldState, TextGroupError};
 #[cfg(feature = "ui-text")]
-pub use text_input::{NativeTextInput, TextInputResponse};
+pub use text_input::{NativeTextInput, NativeTextOverlay, TextInputResponse};
 #[cfg(feature = "ui-text")]
 pub use tooltip::NativeUiTooltip;
 #[cfg(all(windows, feature = "windows-accessibility"))]
