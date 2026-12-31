@@ -111,9 +111,16 @@ loop.
 
 ## Fixed update config
 
-`FixedUpdateConfig` задаёт timestep, max steps per frame и max accepted frame
-delta. Неверный config → typed error при построении, не silent clamp без
-диагностики.
+`FixedUpdateConfig` задаёт длительность тика, бюджет тиков на кадр и верхнюю
+границу времени кадра. `new` и `validate` возвращают `FixedUpdateConfigError`.
+Если задать поля вручную, `Game::run` проверит итоговые значения до вызова
+`on_start`, запуска систем и создания окна. В случае ошибки вернётся
+`ApplicationError::Configuration` с исходной причиной.
+
+`FixedUpdateStats::dropped_time` сообщает о двух ситуациях. Движок мог
+ограничить входную дельту по `max_frame_delta` или отбросить накопленные
+тики сверх `max_steps_per_frame`. Доля незавершённого тика сохраняется для
+интерполяции.
 
 ## Limits & Caveats
 

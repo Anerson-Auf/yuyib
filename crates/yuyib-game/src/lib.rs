@@ -151,7 +151,8 @@ pub struct FixedTime {
 pub struct FixedUpdateStats {
     /// Fixed ticks executed during the latest presentation frame.
     pub steps: u32,
-    /// Whether excess accumulated time was dropped to keep the frame bounded.
+    /// True if the incoming delta was capped or whole ticks were discarded
+    /// after exhausting the step budget. Fractional time is retained.
     pub dropped_time: bool,
     /// Fractional progress from the last fixed tick towards the next one.
     pub interpolation_alpha: f32,
@@ -234,7 +235,12 @@ impl GameRuntimeState {
             fixed_elapsed,
         } = self;
 
-        *accumulator = accumulator.saturating_add(frame.delta.min(fixed_update.max_frame_delta));
+        let accepted = frame.delta.min(fixed_update.max_frame_delta);
+        let mut dropped_time = accepted < frame.delta;
+        *accumulator = accumulator.checked_add(accepted).unwrap_or_else(|| {
+            dropped_time = true;
+            Duration::MAX
+        });
         let mut steps = 0;
         while *accumulator >= fixed_update.timestep && steps < fixed_update.max_steps_per_frame {
             world.insert_resource(FixedTime {
@@ -249,10 +255,14 @@ impl GameRuntimeState {
             steps += 1;
         }
 
-        let dropped_time = *accumulator >= fixed_update.timestep;
-        if dropped_time {
+        if *accumulator >= fixed_update.timestep {
+            dropped_time = true;
             let remainder = accumulator.as_nanos() % fixed_update.timestep.as_nanos();
-            *accumulator = Duration::from_nanos(u64::try_from(remainder).unwrap_or(u64::MAX));
+            // The remainder fits a Duration but can exceed u64 nanoseconds.
+            *accumulator = Duration::new(
+                (remainder / 1_000_000_000) as u64,
+                (remainder % 1_000_000_000) as u32,
+            );
         }
         let interpolation_alpha = accumulator.as_secs_f32() / fixed_update.timestep.as_secs_f32();
         let stats = FixedUpdateStats {
@@ -653,6 +663,33 @@ mod tests {
             );
             assert!(error.to_string().contains(&expected.to_string()));
         }
+    }
+
+    #[test]
+    fn fixed_update_reports_clipping_even_when_the_tick_budget_is_sufficient() {
+        let mut state = GameRuntimeState {
+            world: World::new(),
+            fixed_update_schedule: Schedule::default(),
+            update_schedule: Schedule::default(),
+            fixed_update: FixedUpdateConfig::new(
+                Duration::from_millis(10), 3, Duration::from_millis(15),
+            ).unwrap(),
+            accumulator: Duration::ZERO,
+            fixed_tick: 0,
+            fixed_elapsed: Duration::ZERO,
+        };
+        let frame = |index, ms| FrameInfo {
+            index, delta: Duration::from_millis(ms), elapsed: Duration::from_millis(ms),
+        };
+        let clipped=state.advance(frame(0, 16));
+        assert!(clipped.dropped_time);
+        assert_eq!(clipped.steps, 1);
+        assert!((clipped.interpolation_alpha - 0.5).abs() < f32::EPSILON);
+        let exact=state.advance(frame(1, 15));
+        assert!(!exact.dropped_time);
+        assert_eq!(exact.steps, 2);
+        assert_eq!(state.accumulator, Duration::ZERO);
+        assert_eq!(*state.world.resource::<super::FixedUpdateStats>(),exact);
     }
 
     #[test]
