@@ -131,8 +131,48 @@ impl PlayableLoop2d {
     }
 
     /// Forwards window keyboard events into held WASD / arrow axes.
+    /// Focus loss clears keyboard movement. Repeats and synthetic presses
+    /// cannot restart movement after a reset.
     pub fn handle_window_event(&mut self, event: &WindowEvent) {
-        self.input.handle(event);
+        match event {
+            WindowEvent::Focused(false) => self.clear_keyboard_move_input(),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if event.state.is_pressed() && (event.repeat || *is_synthetic) {
+                    return;
+                }
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    self.handle_key_code(key, event.state);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Routes a physical key transition from a host that already filters
+    /// repeats and synthetic presses, e.g. when handling pause shortcuts.
+    pub fn handle_key_code(&mut self, key: KeyCode, state: ElementState) {
+        let held = match key {
+            KeyCode::KeyA => &mut self.input.left.letter,
+            KeyCode::ArrowLeft => &mut self.input.left.arrow,
+            KeyCode::KeyD => &mut self.input.right.letter,
+            KeyCode::ArrowRight => &mut self.input.right.arrow,
+            KeyCode::KeyW => &mut self.input.up.letter,
+            KeyCode::ArrowUp => &mut self.input.up.arrow,
+            KeyCode::KeyS => &mut self.input.down.letter,
+            KeyCode::ArrowDown => &mut self.input.down.arrow,
+            _ => return,
+        };
+        *held = state.is_pressed();
+    }
+
+    /// Releases all keyboard movement before the host suspends input.
+    /// The host-injected move axis is unchanged.
+    pub fn clear_keyboard_move_input(&mut self) {
+        self.input = HeldMoveInput2d::default();
     }
 
     /// Injects a host-filtered move axis (gamepad stick, touch pad, network).
@@ -250,41 +290,24 @@ fn max_abs(a: f32, b: f32) -> f32 {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct HeldMoveInput2d {
-    horizontal: HeldAxis2d,
-    vertical: HeldAxis2d,
+    left: HeldDirection2d,
+    right: HeldDirection2d,
+    up: HeldDirection2d,
+    down: HeldDirection2d,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct HeldAxis2d {
-    negative: bool,
-    positive: bool,
+struct HeldDirection2d {
+    letter: bool,
+    arrow: bool,
 }
 
 impl HeldMoveInput2d {
-    fn handle(&mut self, event: &WindowEvent) {
-        match event {
-            WindowEvent::Focused(false) => *self = Self::default(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                let PhysicalKey::Code(key) = event.physical_key else {
-                    return;
-                };
-                let held = event.state == ElementState::Pressed;
-                match key {
-                    KeyCode::KeyA | KeyCode::ArrowLeft => self.horizontal.negative = held,
-                    KeyCode::KeyD | KeyCode::ArrowRight => self.horizontal.positive = held,
-                    KeyCode::KeyW | KeyCode::ArrowUp => self.vertical.negative = held,
-                    KeyCode::KeyS | KeyCode::ArrowDown => self.vertical.positive = held,
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn movement(self) -> SpriteMoveInput2d {
+        let active = |d: HeldDirection2d| i8::from(d.letter || d.arrow);
         SpriteMoveInput2d::new([
-            f32::from(i8::from(self.horizontal.positive) - i8::from(self.horizontal.negative)),
-            f32::from(i8::from(self.vertical.positive) - i8::from(self.vertical.negative)),
+            f32::from(active(self.right) - active(self.left)),
+            f32::from(active(self.down) - active(self.up)),
         ])
         .expect("boolean axes always produce finite SpriteMoveInput2d")
     }
@@ -336,8 +359,37 @@ impl From<KinematicSpriteControllerError2d> for PlayableLoopError2d {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_move_input;
-    use yuyib_game_2d::SpriteMoveInput2d;
+    use super::*;
+
+    #[test]
+    fn pause_input_tracks_each_physical_binding_until_release_or_reset() {
+        use ElementState::{Pressed, Released};
+        use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, KeyA, KeyD, KeyS, KeyW};
+
+        let mut world = World::new();
+        let actor = world.spawn_empty().id();
+        let mut playable = PlayableLoop2d::new(PlayableLoopDesc2d::new(actor, 1).unwrap());
+        for (letter, arrow, axis) in [
+            (KeyW, ArrowUp, [0., -1.]),
+            (KeyS, ArrowDown, [0., 1.]),
+            (KeyA, ArrowLeft, [-1., 0.]),
+            (KeyD, ArrowRight, [1., 0.]),
+        ] {
+            let expected = SpriteMoveInput2d::new(axis).unwrap();
+            for (released, held) in [(letter, arrow), (arrow, letter)] {
+                playable.handle_key_code(letter, Pressed);
+                playable.handle_key_code(arrow, Pressed);
+                playable.handle_key_code(released, Released);
+                assert_eq!(playable.movement(), expected);
+                playable.handle_key_code(held, Released);
+                assert_eq!(playable.movement(), SpriteMoveInput2d::idle());
+            }
+            playable.handle_key_code(letter, Pressed);
+            playable.handle_key_code(arrow, Pressed);
+            playable.clear_keyboard_move_input();
+            assert_eq!(playable.movement(), SpriteMoveInput2d::idle());
+        }
+    }
 
     #[test]
     fn external_axis_wins_on_larger_abs() {
