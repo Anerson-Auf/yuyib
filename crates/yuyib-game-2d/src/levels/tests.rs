@@ -455,3 +455,110 @@ fn imported_flips_and_animation_survive_edit_and_undo() {
     assert_eq!(draws.draws()[0].region.origin().x, 8);
     assert!(draws.draws()[0].size[0] < 0.0);
 }
+
+#[test]
+fn row_strokes_and_mixed_overwrites_match_the_same_ordered_history() {
+    let flip = TileFlip2d::from_tiled_gid_flags(0x6000_0000);
+    for reverse in [false, true] {
+        let mut levels = selected([67, 33], TileEditLimits2d::default());
+        let mut edit = levels.edit().unwrap();
+        if reverse {
+            edit.paint([66, 32], WALL).unwrap();
+        }
+        edit.fill_rect([2, 0, 65, 33], FLOOR).unwrap();
+        // Revisit old entries without changing the state used for undo.
+        edit.set_flip([3, 0], flip).unwrap();
+        edit.paint([3, 0], WALL).unwrap();
+        edit.paint([57, 14], EMPTY).unwrap();
+        edit.paint([66, 32], EMPTY).unwrap();
+        assert_eq!(edit.flip([3, 0]), Some(flip));
+        assert_eq!(edit.cell([57, 14]), Some(EMPTY));
+        let changes = edit.commit().unwrap();
+        let actual: Vec<_> = changes.oriented_cells().collect();
+        let mut expected = Vec::new();
+        for y in 0..33 {
+            for x in 2..67 {
+                let cell = [x, y];
+                if cell == [57, 14] || cell == [66, 32] {
+                    continue;
+                }
+                let special = cell == [3, 0];
+                expected.push((
+                    TileCellChange2d {
+                        cell,
+                        before: EMPTY,
+                        after: if special { WALL } else { FLOOR },
+                    },
+                    TileFlip2d::NONE,
+                    if special { flip } else { TileFlip2d::NONE },
+                ));
+            }
+        }
+        assert_eq!(actual, expected);
+        levels.undo().unwrap().unwrap();
+        assert_eq!(levels.active().unwrap().cell([3, 0]), Some(EMPTY));
+        assert_eq!(
+            levels.active().unwrap().flip([3, 0]),
+            Some(TileFlip2d::NONE)
+        );
+        assert!(levels.redo().unwrap().unwrap().oriented_cells().eq(actual));
+    }
+}
+
+#[test]
+fn brush_transition_to_an_index_keeps_draft_reads_and_flip_only_changes() {
+    const W: usize = 19;
+    const H: usize = 12;
+    let mut levels = selected([W as u32, H as u32], Default::default());
+    let mut cells = [(EMPTY, TileFlip2d::NONE); W * H];
+    let mut rng = 43_u32;
+    let mut next = || {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        rng
+    };
+    for _ in 0..30 {
+        let before = cells;
+        let mut draft = levels.edit().unwrap();
+        draft.fill_rect([2, 2, 13, 8], FLOOR).unwrap();
+        for y in 2..10 {
+            for x in 2..15 {
+                cells[y * W + x].0 = FLOOR;
+            }
+        }
+        for _ in 0..180 {
+            let i = next() as usize % cells.len();
+            let p = [(i % W) as u32, (i / W) as u32];
+            assert_eq!(draft.cell(p), Some(cells[i].0));
+            assert_eq!(draft.flip(p), Some(cells[i].1));
+            if next().is_multiple_of(3) {
+                cells[i].1 = TileFlip2d::from_tiled_gid_flags(next());
+                draft.set_flip(p, cells[i].1).unwrap();
+            } else {
+                cells[i].0 = [FLOOR, BLOCK, WALL, EMPTY][next() as usize % 4];
+                draft.paint(p, cells[i].0).unwrap();
+            }
+        }
+        let history = draft.commit().unwrap();
+        let mut actual = history.oriented_cells();
+        for (i, &(after, b)) in cells.iter().enumerate() {
+            if before[i] == cells[i] {
+                continue;
+            }
+            let p = [(i % W) as u32, (i / W) as u32];
+            let (old, a) = before[i];
+            assert_eq!(
+                actual.next(),
+                Some((
+                    TileCellChange2d {
+                        cell: p,
+                        before: old,
+                        after
+                    },
+                    a,
+                    b
+                ))
+            );
+        }
+        assert_eq!(actual.next(), None);
+    }
+}

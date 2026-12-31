@@ -1,12 +1,15 @@
 //! Транзакция хранит только новые значения посещённых клеток.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     sync::Arc,
 };
 
 use super::{Cell, Change, LoadedLevel, TileLevels2d};
 use crate::{TileChunkConfig2d, TileFlip2d, TileStamp2d, composer::rect_end};
+
+mod draft;
+use draft::Draft;
 
 /// Бюджет одной правки и общей истории отмены и повтора каждого уровня.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -232,7 +235,7 @@ impl TileLevels2d {
         Ok(TileEdit2d {
             limits: self.limits,
             target: self.selected_mut()?,
-            pending: BTreeMap::new(),
+            pending: Draft::Rows(Vec::new()),
             failure: None,
         })
     }
@@ -274,8 +277,7 @@ impl TileLevels2d {
 pub struct TileEdit2d<'a> {
     target: &'a mut LoadedLevel,
     limits: TileEditLimits2d,
-    // Ключ [строка, столбец] задаёт порядок результатов без сортировки всей карты.
-    pending: BTreeMap<[u32; 2], Cell>,
+    pending: Draft,
     failure: Option<TileEditError2d>,
 }
 
@@ -286,21 +288,11 @@ impl TileEdit2d<'_> {
         self.state(cell).map(|state| state.stamp)
     }
 
-    fn state(&self, [x, y]: [u32; 2]) -> Option<Cell> {
-        self.pending.get(&[y, x]).copied().or_else(|| {
+    fn state(&self, cell: [u32; 2]) -> Option<Cell> {
+        self.pending.get(cell).or_else(|| {
             let level = &self.target.level;
-            Some(level.state(level.index_of([x, y])?))
+            Some(level.state(level.index_of(cell)?))
         })
-    }
-
-    fn put_stamp(&mut self, [x, y]: [u32; 2], value: TileStamp2d) {
-        self.pending
-            .entry([y, x])
-            .or_insert_with(|| Cell {
-                stamp: value,
-                flip: self.target.level.flip([x, y]).expect("validated cell"),
-            })
-            .stamp = value;
     }
 
     /// Текущая ориентация с учётом черновика.
@@ -317,9 +309,8 @@ impl TileEdit2d<'_> {
     pub fn set_flip(&mut self, [x, y]: [u32; 2], flip: TileFlip2d) -> Result<(), TileEditError2d> {
         self.stage(|edit| {
             edit.charge(1)?;
-            let mut state = edit.state([x, y]).ok_or(TileEditError2d::OutOfBounds)?;
-            state.flip = flip;
-            edit.pending.insert([y, x], state);
+            let old = edit.state([x, y]).ok_or(TileEditError2d::OutOfBounds)?;
+            edit.pending.put([x, y], old, Cell { flip, ..old });
             Ok(())
         })
     }
@@ -384,7 +375,8 @@ impl TileEdit2d<'_> {
                 .cell;
             edit.charge(1)?;
             edit.validate(value)?;
-            edit.put_stamp([x, y], value);
+            let old = edit.state([x, y]).ok_or(TileEditError2d::OutOfBounds)?;
+            edit.pending.stamp([x, y], old, value);
             Ok(())
         })
     }
@@ -421,12 +413,10 @@ impl TileEdit2d<'_> {
             edit.charge(width as usize * height as usize)?;
             for row in y..end_y {
                 for col in x..end_x {
-                    let old = edit.cell([col, row]).ok_or(TileEditError2d::OutOfBounds)?;
-                    if let Some(value) = brush(col, row, old) {
+                    let old = edit.state([col, row]).ok_or(TileEditError2d::OutOfBounds)?;
+                    if let Some(value) = brush(col, row, old.stamp) {
                         edit.validate(value)?;
-                        if old != value {
-                            edit.put_stamp([col, row], value);
-                        }
+                        edit.pending.stamp([col, row], old, value);
                     }
                 }
             }
@@ -446,13 +436,13 @@ impl TileEdit2d<'_> {
         value: TileStamp2d,
     ) -> Result<(), TileEditError2d> {
         self.stage(|edit| {
-            let source = edit.cell(seed).ok_or(TileEditError2d::OutOfBounds)?;
+            let source = edit.state(seed).ok_or(TileEditError2d::OutOfBounds)?;
             edit.validate(value)?;
             edit.charge(1)?;
-            if value == source {
+            if value == source.stamp {
                 return Ok(());
             }
-            edit.put_stamp(seed, value);
+            edit.pending.stamp(seed, source, value);
             let mut frontier = vec![seed];
             while let Some([x, y]) = frontier.pop() {
                 // Максимальный допустимый индекс меньше u32::MAX. Отрицательные
@@ -463,9 +453,11 @@ impl TileEdit2d<'_> {
                     [x, y.wrapping_sub(1)],
                     [x, y + 1],
                 ] {
-                    if edit.cell([col, row]) == Some(source) {
+                    if let Some(old) = edit.state([col, row])
+                        && old.stamp == source.stamp
+                    {
                         edit.charge(1)?;
-                        edit.put_stamp([col, row], value);
+                        edit.pending.stamp([col, row], old, value);
                         frontier.push([col, row]);
                     }
                 }
@@ -485,20 +477,7 @@ impl TileEdit2d<'_> {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        let changes = self
-            .pending
-            .into_iter()
-            .filter_map(|([y, x], after)| {
-                let cell = [x, y];
-                let level = &self.target.level;
-                let before = level.state(level.index_of(cell).expect("validated cell"));
-                (before != after).then_some(Change {
-                    cell,
-                    before,
-                    after,
-                })
-            })
-            .collect();
+        let changes = self.pending.finish(&self.target.level);
         self.target.record(changes, self.limits)
     }
 }
