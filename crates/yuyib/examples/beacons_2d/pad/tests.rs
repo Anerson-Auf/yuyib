@@ -36,7 +36,13 @@ fn idle_polls_never_render_and_disconnect_cancels_pending_motion() {
         })
     };
     assert!(device.poll(at, input).redraw);
-    assert_eq!(device.pending, Some(Intent::Move(Navigation::Right)));
+    assert_eq!(
+        device.pending,
+        Some(Intent::Move {
+            direction: Navigation::Right,
+            paused: false,
+        })
+    );
     assert!(!device.poll(at + CONNECTED, input).redraw);
     assert!(device.poll(at + CONNECTED * 2, |_| None).redraw);
     assert_eq!(device.pending.take(), Some(Intent::Disconnected));
@@ -87,12 +93,154 @@ fn press(demo: &mut Demo, key: Key) {
 }
 
 #[cfg(windows)]
+fn steer(demo: &mut Demo, direction: Navigation) {
+    let paused = demo.game.borrow().status.paused;
+    deliver(demo, Intent::Move { direction, paused });
+}
+
+#[cfg(windows)]
+fn paused_time() -> Demo {
+    let mut demo = Demo::new(hud::SIZE).unwrap();
+    demo.update(hud::SIZE, Duration::ZERO).unwrap();
+    press(&mut demo, Key::Start);
+    assert!(demo.ui.focus_control(hud::SIZE, TIME).unwrap());
+    demo
+}
+
+#[cfg(windows)]
+#[test]
+fn time_uses_horizontal_dpad_and_stick_but_vertical_and_bumpers_traverse_controls() {
+    let mut demo = paused_time();
+    let mut sampler = Sampler::default();
+    let now = Instant::now();
+    for (at, stick, dpad, expected) in [
+        (now, [0., 0.], [1, 0], 49),
+        (now + CONNECTED, [-1., 0.], [0, 0], 48),
+    ] {
+        let poll = sampler.poll(at, |_| {
+            Some(Sample {
+                stick,
+                dpad,
+                paused: true,
+                ..Sample::default()
+            })
+        });
+        assert!(poll.redraw);
+        deliver(&mut demo, sampler.pending.take().unwrap());
+        assert_eq!(demo.game.borrow().daylight.value(), expected);
+        assert_eq!(demo.ui.input_state().unwrap().focused(), Some(TIME));
+    }
+    demo.game.borrow_mut().daylight.set_value(96);
+    steer(&mut demo, Navigation::Right);
+    assert_eq!(demo.ui.input_state().unwrap().focused(), Some(TIME));
+    steer(&mut demo, Navigation::Up);
+    assert_ne!(demo.ui.input_state().unwrap().focused(), Some(TIME));
+    steer(&mut demo, Navigation::Down);
+    assert_eq!(demo.ui.input_state().unwrap().focused(), Some(TIME));
+    press(&mut demo, Key::RightTrigger);
+    assert_ne!(demo.ui.input_state().unwrap().focused(), Some(TIME));
+    press(&mut demo, Key::LeftTrigger);
+    assert_eq!(demo.ui.input_state().unwrap().focused(), Some(TIME));
+    assert_eq!(demo.game.borrow().daylight.value(), 96);
+}
+
+#[cfg(windows)]
+#[test]
+fn time_confirm_tracks_only_the_focused_slider_and_motion_cannot_cross_pause() {
+    let mut demo = paused_time();
+    deliver(
+        &mut demo,
+        Intent::Move {
+            direction: Navigation::Left,
+            paused: false,
+        },
+    );
+    assert_eq!(demo.game.borrow().daylight.value(), 48);
+    let stale = button(Key::South, &demo.ui, &demo.game.borrow()).unwrap();
+    demo.game.borrow_mut().daylight.navigate(Navigation::Right);
+    deliver(&mut demo, stale);
+    assert_eq!(demo.game.borrow().daylight.value(), 49);
+    press(&mut demo, Key::South);
+    assert_ne!(demo.game.borrow().daylight.value(), 49);
+
+    let pause = WidgetId::new(hud::PAUSE);
+    assert!(demo.ui.focus_control(hud::SIZE, pause).unwrap());
+    let resume = button(Key::South, &demo.ui, &demo.game.borrow()).unwrap();
+    assert!(demo.game.borrow_mut().daylight.set_value(49));
+    deliver(&mut demo, resume);
+    assert!(!demo.game.borrow().status.paused);
+    let cursor = demo.game.borrow().map.cursor();
+    deliver(
+        &mut demo,
+        Intent::Move {
+            direction: Navigation::Right,
+            paused: true,
+        },
+    );
+    assert_eq!(demo.game.borrow().map.cursor(), cursor);
+}
+
+#[cfg(windows)]
+#[test]
+fn time_drag_blocks_controller_and_a_hidden_slider_releases_navigation() {
+    use yuyib::platform::winit::{
+        dpi::PhysicalPosition,
+        event::{DeviceId, ElementState, MouseButton},
+    };
+    let mut demo = paused_time();
+    let bounds = demo.ui.cached_layout().unwrap().bounds(TIME).unwrap();
+    let handle = demo
+        .game
+        .borrow()
+        .daylight
+        .projection(bounds)
+        .unwrap()
+        .handle();
+    demo.event(&WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(f64::from(handle.x), f64::from(handle.y)),
+    });
+    let mouse = |state| WindowEvent::MouseInput {
+        device_id: DeviceId::dummy(),
+        state,
+        button: MouseButton::Left,
+    };
+    demo.event(&mouse(ElementState::Pressed));
+    demo.update(hud::SIZE, Duration::ZERO).unwrap();
+    assert!(demo.game.borrow().daylight.dragging());
+    steer(&mut demo, Navigation::Right);
+    press(&mut demo, Key::RightTrigger);
+    press(&mut demo, Key::South);
+    assert_eq!(demo.ui.input_state().unwrap().focused(), Some(TIME));
+    assert_eq!(demo.game.borrow().daylight.value(), 48);
+    demo.event(&mouse(ElementState::Released));
+    demo.update(hud::SIZE, Duration::ZERO).unwrap();
+    let stale = button(Key::South, &demo.ui, &demo.game.borrow()).unwrap();
+    demo.update(Size::new(240, 150), Duration::ZERO).unwrap();
+    assert!(
+        demo.ui
+            .cached_layout()
+            .unwrap()
+            .visible_bounds(TIME)
+            .is_none()
+    );
+    deliver(&mut demo, stale);
+    assert!(demo.game.borrow().status.paused);
+    steer(&mut demo, Navigation::Right);
+    assert_eq!(
+        demo.ui.input_state().unwrap().focused(),
+        Some(WidgetId::new(hud::PAUSE))
+    );
+    assert_eq!(demo.game.borrow().daylight.value(), 48);
+}
+
+#[cfg(windows)]
 #[test]
 fn directions_aim_the_chart_and_bumpers_reach_the_real_buttons_at_both_widths() {
     for size in [hud::SIZE, Size::new(320, 600)] {
         let mut demo = Demo::new(size).unwrap();
         demo.update(size, Duration::ZERO).unwrap();
-        deliver(&mut demo, Intent::Move(Navigation::Right));
+        steer(&mut demo, Navigation::Right);
         assert_eq!(demo.game.borrow().map.cursor(), [16, 14]);
         assert!(!demo.game.borrow().moving());
         assert_eq!(demo.ui.input_state().unwrap().focused(), Some(MAP));
@@ -119,7 +267,7 @@ fn directions_aim_the_chart_and_bumpers_reach_the_real_buttons_at_both_widths() 
         assert!(demo.game.borrow().status.raised);
         press(&mut demo, Key::Start);
         assert!(demo.game.borrow().status.paused);
-        deliver(&mut demo, Intent::Move(Navigation::Down));
+        steer(&mut demo, Navigation::Down);
         assert_ne!(demo.ui.input_state().unwrap().focused(), Some(MAP));
         press(&mut demo, Key::East);
         assert!(!demo.game.borrow().status.paused);
@@ -197,7 +345,7 @@ fn delayed_confirmation_cannot_follow_a_focus_change_or_a_new_marker() {
     assert!(demo.game.borrow().status.feedback.is_none());
     assert!(demo.game.borrow().request.is_none());
     press(&mut demo, Key::Start);
-    deliver(&mut demo, Intent::Move(Navigation::Right));
+    steer(&mut demo, Navigation::Right);
     let confirmation = button(Key::South, &demo.ui, &demo.game.borrow()).unwrap();
     demo.game.borrow_mut().map.navigate(Navigation::Left);
     deliver(&mut demo, confirmation);
@@ -240,7 +388,7 @@ fn input_switches_keep_hover_and_pause_the_gamepad_route_on_device_loss() {
     demo.event(&pointer(cell));
     demo.update(size, Duration::ZERO).unwrap();
     assert_eq!(demo.game.borrow().map.hovered(), Some(LIGHTS[1]));
-    deliver(&mut demo, Intent::Move(Navigation::Right));
+    steer(&mut demo, Navigation::Right);
     assert_eq!(demo.game.borrow().map.hovered(), None);
     press(&mut demo, Key::South);
     let bridge = WidgetId::new(hud::BRIDGE);
@@ -276,11 +424,18 @@ fn refused_actions_leave_menu_navigation_available() {
         Some(Sample {
             pressed: button(Key::North, &demo.ui, &demo.game.borrow()),
             dpad: [0, 1],
+            paused: demo.game.borrow().status.paused,
             ..Sample::default()
         })
     };
     assert!(sample.poll(Instant::now(), read).redraw);
-    assert_eq!(sample.pending, Some(Intent::Move(Navigation::Down)));
+    assert_eq!(
+        sample.pending,
+        Some(Intent::Move {
+            direction: Navigation::Down,
+            paused: true,
+        })
+    );
 }
 
 #[cfg(windows)]
@@ -299,7 +454,7 @@ fn controller_hints_and_pause_fit_the_dashboard_without_a_device() {
         let mut demo = Demo::new(size).unwrap();
         demo.ui.change_scale(factor).unwrap();
         demo.update(size, Duration::ZERO).unwrap();
-        deliver(&mut demo, Intent::Move(Navigation::Right));
+        steer(&mut demo, Navigation::Right);
         for _ in 0..15 {
             press(&mut demo, Key::RightTrigger);
             if demo.ui.input_state().unwrap().focused() == Some(WidgetId::new(hud::EXPLORE)) {
