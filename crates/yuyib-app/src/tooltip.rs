@@ -1,10 +1,11 @@
-//! Paint a borrowed, single-line tooltip in the final UI layer.
+//! Paint a borrowed tooltip with an optional detail line in the final UI layer.
 
 use super::{
     ApplicationUi, ApplicationUiError, ApplicationUiText, ApplicationUiTextBatch,
-    NativeUiTextError, RenderFrame, TextDrawList, UiPaintStats, UiRectangle, UiScale, caption,
-    metric_to_ui, text_color, to_f32, to_f32_i32,
+    NativeUiTextError, RenderFrame, TextDrawList, TextError, TextGpuRenderError, UiPaintStats,
+    UiRectangle, UiScale, caption, metric_to_ui, text_color, to_f32, to_f32_i32,
 };
+use std::ops::RangeInclusive;
 use yuyib_ui::{
     CaptionStyle, Color, Insets, Point, Rect, Size, WidgetId, components::TooltipPlacement,
 };
@@ -22,7 +23,9 @@ pub struct NativeUiTooltip<'a> {
     pub target: WidgetId,
     /// Visible portion of the target in logical UI coordinates.
     pub anchor: Rect,
-    /// A single line. Excess text is ellipsized inside the available width.
+    /// The first LF or CRLF separates the title from optional detail.
+    /// Both rows ellipsize independently. Further breaks flatten to spaces.
+    /// Empty rows are skipped and the title takes priority in short viewports.
     pub text: &'a str,
     /// Preferred gap and reserved viewport margins.
     pub placement: TooltipPlacement,
@@ -74,18 +77,118 @@ impl ApplicationUi {
     }
 }
 
-// One line, independent of anchor and background. Following a moving object
-// or changing the focus ring never requires a second font or another shape.
+// One entry and one atlas-backed draw list for both rows. A moving anchor,
+// new background or resize within the same height range needs no shaping.
 pub(super) struct CachedLine {
     content: String,
     color: Color,
     width: u32,
+    heights: RangeInclusive<u32>,
     scale: UiScale,
     size: Size,
     glyphs: TextDrawList,
 }
 
 impl ApplicationUiText {
+    fn shape_tooltip(
+        &mut self,
+        tip: NativeUiTooltip<'_>,
+        available: Size,
+        scale: UiScale,
+    ) -> Result<CachedLine, NativeUiTextError> {
+        let (title, detail) = tip
+            .text
+            .split_once('\n')
+            .map_or((tip.text, ""), |(title, detail)| {
+                (title.strip_suffix('\r').unwrap_or(title), detail)
+            });
+        let style = CaptionStyle::default().ellipsized();
+        let factor = scale.factor() as f32;
+        let width = to_f32(available.width) * factor;
+        let mut options = caption::options(style, &self.config, Some(width));
+        options.font_size *= factor;
+        options.line_height *= factor;
+        let limits = self.config.text_limits;
+        let mut heights = 0..=u32::MAX;
+        let mut size = Size::default();
+        let mut glyphs = TextDrawList::default();
+        let mut glyph_count = 0_usize;
+        let mut top = 0.0_f32;
+        for row in [title, detail] {
+            if row.trim().is_empty() {
+                continue;
+            }
+            // Both rows use the same physical metrics. Do not shape detail
+            // that cannot fit, even when it would exhaust the glyph budget.
+            if !glyphs.quads().is_empty() {
+                let both = metric_to_ui((top + options.line_height) / factor)?;
+                if both > available.height {
+                    heights = 0..=both - 1;
+                    break;
+                }
+            }
+            let shaped = caption::shape(&mut self.engine, style, row, options)?;
+            let metrics = shaped.metrics();
+            // Some widths cannot accommodate even the ellipsis.
+            if metrics.width <= 0.0 || metrics.width > width {
+                break;
+            }
+            // Round the combined bottom edge once at fractional DPI.
+            let bottom = metric_to_ui((top + metrics.height) / factor)?;
+            if bottom > available.height {
+                heights = 0..=bottom - 1;
+                break;
+            }
+            glyph_count = glyph_count.saturating_add(metrics.glyph_count);
+            if glyph_count > limits.max_glyphs {
+                return Err(NativeUiTextError::Shape(TextError::TooManyGlyphs {
+                    limit: limits.max_glyphs,
+                }));
+            }
+            let paint = self
+                .rasterizer
+                .rasterize(&shaped, text_color(tip.foreground))
+                .map_err(NativeUiTextError::Rasterize)?;
+            let line = paint.draw_list();
+            if line.quads().is_empty() {
+                break;
+            }
+            let actual = glyphs.quads().len().saturating_add(line.quads().len());
+            let limit = self.config.gpu_limits.max_quads;
+            if actual > limit {
+                return Err(NativeUiTextError::Gpu(TextGpuRenderError::TooManyQuads {
+                    actual,
+                    limit,
+                }));
+            }
+            if glyphs.quads().is_empty() {
+                glyphs = line.clone();
+            } else {
+                heights = bottom..=u32::MAX;
+                glyphs
+                    .append(&line.translated(0.0, top.round()))
+                    .map_err(|_| NativeUiTextError::MetricsOutsideUiRange)?;
+            }
+            top += metrics.height;
+            size.width = size
+                .width
+                .max(metric_to_ui(metrics.width / factor)?.min(available.width));
+            size.height = bottom;
+            if limits.max_lines == 1 {
+                break;
+            }
+        }
+        Ok(CachedLine {
+            content: tip.text.to_owned(),
+            color: tip.foreground,
+            width: available.width,
+            heights,
+            scale,
+            size,
+            glyphs,
+        })
+    }
+
     pub(super) fn place_tooltip(
         &mut self,
         tip: NativeUiTooltip<'_>,
@@ -96,58 +199,42 @@ impl ApplicationUiText {
         let pad = tip.padding;
         let px = pad.left.saturating_add(pad.right);
         let py = pad.top.saturating_add(pad.bottom);
-        if tip.text.is_empty()
-            || space.width <= px
-            || space.height <= py
-            || tip
+        if tip.text.is_empty() || space.width <= px || space.height <= py {
+            return Ok(None);
+        }
+        // Check the whole input, including separators and any hidden detail,
+        // before comparing, splitting, scanning whitespace or copying it.
+        let limit = self.config.text_limits.max_text_bytes;
+        let available = Size::new(space.width - px, space.height - py);
+        let cached = tip.text.len() <= limit
+            && self.tooltip_cache.as_ref().is_some_and(|line| {
+                line.width == available.width
+                    && line.heights.contains(&available.height)
+                    && line.scale == scale
+                    && line.color == tip.foreground
+                    && line.content == tip.text
+            });
+        if !cached {
+            // A cache hit needs only the final placement check below.
+            if tip
                 .placement
                 .place(tip.anchor, Size::new(1, 1), viewport)
                 .is_none()
-        {
-            return Ok(None);
-        }
-        let width = space.width - px;
-        if self.tooltip_cache.as_ref().is_none_or(|line| {
-            line.content != tip.text
-                || line.width != width
-                || line.scale != scale
-                || line.color != tip.foreground
-        }) {
-            // Some rasterizers emit an empty quad even for a space. Keep the
-            // byte check before scanning caller-owned strings for whitespace.
-            if tip.text.len() <= self.config.text_limits.max_text_bytes
-                && tip.text.trim().is_empty()
             {
                 return Ok(None);
             }
-            let style = CaptionStyle::default().ellipsized();
-            let factor = scale.factor() as f32;
-            let mut options = caption::options(style, &self.config, Some(to_f32(width) * factor));
-            options.font_size *= factor;
-            options.line_height *= factor;
-            let line = caption::shape(&mut self.engine, style, tip.text, options)?;
-            let metrics = line.metrics();
-            let size = Size::new(
-                metric_to_ui(metrics.width / factor)?.min(width),
-                metric_to_ui(metrics.height / factor)?,
-            );
-            let paint = self
-                .rasterizer
-                .rasterize(&line, text_color(tip.foreground))
-                .map_err(NativeUiTextError::Rasterize)?;
-            self.tooltip_cache = Some(CachedLine {
-                content: tip.text.to_owned(),
-                color: tip.foreground,
-                width,
-                scale,
-                size,
-                glyphs: paint.draw_list().clone(),
-            });
+            if tip.text.len() > limit {
+                return Err(NativeUiTextError::Shape(TextError::TextTooLarge {
+                    actual: tip.text.len(),
+                    limit,
+                }));
+            }
+            self.tooltip_cache = Some(self.shape_tooltip(tip, available, scale)?);
         }
         let Some(line) = &self.tooltip_cache else {
             return Ok(None);
         };
-        if line.glyphs.quads().is_empty() || line.size.height > space.height - py {
+        if line.glyphs.quads().is_empty() || line.size.height > available.height {
             return Ok(None);
         }
         let desired = Size::new(line.size.width + px, line.size.height + py);
