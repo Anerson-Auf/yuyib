@@ -86,3 +86,40 @@ fn keyed_controls_work_without_a_game_or_3d_profile() -> Result<(), Box<dyn std:
     }
     Ok(())
 }
+
+#[test]
+fn one_shot_tooltip_for_a_visible_row_needs_no_runtime_features()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+    use yuyib::prelude::{NativeUiTooltip, RedrawTimer, Tooltip, TooltipPlacement};
+
+    let id = WidgetId::new(4);
+    let (tree, _) = column(WidgetId::new(0))
+        .child(button(id, "Увеличить", ()))
+        .build()?;
+    let size = Size::new(216, 112);
+    let mut ui = ApplicationUi::new(tree);
+    let anchor = ui.layout_for(size)?.visible_bounds(id).unwrap();
+    let mut state = Tooltip::new(Duration::from_millis(300));
+    let timer = RedrawTimer::default();
+    let now = Instant::now();
+    state.hover(Some(id), now);
+    timer.set_deadline(
+        state
+            .remaining(now)
+            .and_then(|delay| now.checked_add(delay)),
+    );
+    assert_eq!(state.visible(), None);
+    assert!(state.advance(timer.deadline().unwrap()));
+    let tip = NativeUiTooltip::new(state.visible().unwrap(), anchor, "Увеличить масштаб");
+    assert_eq!(tip.placement, TooltipPlacement::default());
+    let bounds = tip
+        .placement
+        .place(anchor, Size::new(500, 32), size)
+        .unwrap();
+    assert_eq!(bounds.size.width, size.width - 16);
+    assert_eq!(ui.tree().widget_count(), 2);
+    assert!(state.dismiss());
+    assert!(!state.focus(Some(id)));
+    Ok(())
+}
