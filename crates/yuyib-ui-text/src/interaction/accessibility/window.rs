@@ -149,14 +149,20 @@ impl WindowSnapshot {
         self.field(self.focus).is_some()
     }
 
-    /// Appends a leaf button, checkbox or switch. Keep a positive 31-bit
+    /// Appends a leaf button, checkbox, switch or slider. Keep a positive 31-bit
     /// registration number while the control is mounted. Use a fresh number
-    /// after removal. The node supplies the name, bounds and checked state.
+    /// after removal. The node supplies the name, bounds and role-specific state.
     /// Controls are disabled during composition.
+    ///
+    /// A [slider](Role::Slider) has no toggle. Supply a numeric range from zero
+    /// to a positive `u32` step count, an integer value in that range, a step
+    /// of one and a jump of `steps.div_ceil(10)`, all represented as `f64`.
+    /// Enabled sliders support focus, set value, increment and decrement.
     ///
     /// # Errors
     /// Rejects an invalid or duplicate registration, unsupported role, missing
-    /// label or geometry, conflicting focus or more than [`MAX_WINDOW_CONTROLS`].
+    /// label or geometry, invalid slider properties, conflicting focus or more
+    /// than [`MAX_WINDOW_CONTROLS`].
     pub fn push_control(
         &mut self,
         instance: NonZeroU32,
@@ -204,7 +210,7 @@ impl WindowSnapshot {
         self.insert_control(instance, node, false, Placement::List(count))
     }
 
-    /// Appends a visible button, checkbox or switch at its zero-based index
+    /// Appends a visible button, checkbox, switch or slider at its zero-based index
     /// in the full list. The Windows adapter exposes a one-based position.
     ///
     /// # Errors
@@ -260,12 +266,7 @@ impl WindowSnapshot {
                 node.set_size_of_set(count);
                 None
             }
-            Placement::Root | Placement::Row(_, _)
-                if !matches!(
-                    (node.role(), node.toggled()),
-                    (Role::Button, None) | (Role::CheckBox | Role::Switch, Some(_))
-                ) =>
-            {
+            Placement::Root | Placement::Row(_, _) if !valid_leaf(&node) => {
                 return Err(AccessError::WrongTarget);
             }
             Placement::Root => None,
@@ -307,7 +308,13 @@ impl WindowSnapshot {
         node.clear_actions();
         if !matches!(node.role(), Role::List | Role::Status) && !node.is_disabled() {
             node.add_action(Action::Focus);
-            node.add_action(Action::Click);
+            if node.role() == Role::Slider {
+                node.add_action(Action::SetValue);
+                node.add_action(Action::Increment);
+                node.add_action(Action::Decrement);
+            } else {
+                node.add_action(Action::Click);
+            }
         }
         if focused {
             if self.focus != ROOT || node.is_disabled() {
@@ -370,6 +377,30 @@ impl WindowSnapshot {
             focus: self.focus,
         }
     }
+}
+
+fn valid_leaf(node: &Node) -> bool {
+    match (node.role(), node.toggled()) {
+        (Role::Button, None) | (Role::CheckBox | Role::Switch, Some(_)) => true,
+        (Role::Slider, None) => {
+            let Some(steps) = node.max_numeric_value() else {
+                return false;
+            };
+            (1.0..=f64::from(u32::MAX)).contains(&steps)
+                && steps.fract() == 0.0
+                && node.min_numeric_value() == Some(0.0)
+                && node.numeric_value_step() == Some(1.0)
+                && node.numeric_value_jump() == Some((steps / 10.0).ceil())
+                && node
+                    .numeric_value()
+                    .is_some_and(|value| valid_slider_value(value, steps))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn valid_slider_value(value: f64, steps: f64) -> bool {
+    value.is_finite() && value.fract() == 0.0 && (0.0..=steps).contains(&value)
 }
 
 enum Placement {

@@ -14,14 +14,16 @@ use std::{
     },
 };
 
-use accesskit::{Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
+use accesskit::{
+    Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Node, Role, TreeUpdate,
+};
 use accesskit_windows::{HWND, SubclassingAdapter};
 use winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
 };
 
-use super::{AccessError, TextSnapshot, TreeId, WindowSnapshot};
+use super::{AccessError, TextSnapshot, TreeId, WindowSnapshot, window::valid_slider_value};
 
 /// Maximum pending UI Automation requests per window across fields and controls.
 pub const QUEUE_CAPACITY: usize = 16;
@@ -68,6 +70,8 @@ pub enum WindowRequest {
     /// Validate the selection and text revision before editing.
     Text(Arc<TextSnapshot>, ActionRequest),
     /// Resolve the node in the same retained layout that produced it.
+    /// A slider's [`Action::SetValue`] carries an integral [`ActionData::NumericValue`]
+    /// within its published range. Other control actions carry no data.
     Control(ActionRequest),
 }
 
@@ -114,6 +118,19 @@ struct Actions<W> {
     wake: W,
 }
 
+fn valid_control_data(node: &Node, request: &ActionRequest) -> bool {
+    if request.action != Action::SetValue {
+        return request.data.is_none();
+    }
+    let Some(ActionData::NumericValue(value)) = &request.data else {
+        return false;
+    };
+    node.role() == Role::Slider
+        && node
+            .max_numeric_value()
+            .is_some_and(|steps| valid_slider_value(*value, steps))
+}
+
 impl<W: FnMut()> ActionHandler for Actions<W> {
     fn do_action(&mut self, request: ActionRequest) {
         let window = self.source.current();
@@ -128,10 +145,9 @@ impl<W: FnMut()> ActionHandler for Actions<W> {
             } else {
                 Some(WindowRequest::Text(Arc::clone(field), request))
             }
-        } else if request.data.is_none()
-            && window
-                .control(request.target_node)
-                .is_some_and(|node| node.supports_action(request.action))
+        } else if let Some(node) = window.control(request.target_node)
+            && node.supports_action(request.action)
+            && valid_control_data(node, &request)
         {
             Some(WindowRequest::Control(request))
         } else {
@@ -275,6 +291,89 @@ impl WindowsTextAdapter {
     pub fn take_dropped(&self) -> usize {
         self.dropped.swap(0, Ordering::Relaxed)
     }
+}
+
+#[test]
+fn slider_requests_check_numeric_payloads_and_the_exact_publication() {
+    use super::tests::{button, request, slider};
+    use std::num::NonZeroU32;
+
+    let mut window = WindowSnapshot::new("Звук").unwrap();
+    let active = window
+        .push_control(NonZeroU32::MIN, slider(11, 4), false)
+        .unwrap();
+    let mut locked = slider(11, 4);
+    locked.set_disabled();
+    let disabled = window
+        .push_control(2.try_into().unwrap(), locked, false)
+        .unwrap();
+    let other = window
+        .push_control(3.try_into().unwrap(), button(), true)
+        .unwrap();
+    let source = Source(Arc::new(Mutex::new(Arc::new(window))));
+    let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+    let mut actions = Actions {
+        source: source.clone(),
+        sender,
+        dropped: Arc::new(AtomicUsize::new(0)),
+        wake: || {},
+    };
+    let send_to = |target_node, action, data| ActionRequest {
+        target_node,
+        ..request(action, data)
+    };
+    let number = |value| Some(ActionData::NumericValue(value));
+    let set = |value| send_to(active, Action::SetValue, number(value));
+    let invalid = [
+        set(-1.0),
+        set(12.0),
+        set(1.5),
+        set(f64::NAN),
+        set(f64::INFINITY),
+        send_to(active, Action::SetValue, None),
+        send_to(
+            active,
+            Action::SetValue,
+            Some(ActionData::Value("5".into())),
+        ),
+        send_to(active, Action::Click, None),
+        send_to(active, Action::Focus, number(4.0)),
+        send_to(active, Action::Increment, number(1.0)),
+        send_to(active, Action::Decrement, number(1.0)),
+        send_to(disabled, Action::SetValue, number(4.0)),
+        send_to(other, Action::SetValue, number(4.0)),
+        send_to(other, Action::Click, number(4.0)),
+    ];
+    let count = invalid.len();
+    for action in invalid {
+        actions.do_action(action);
+    }
+    assert_eq!(actions.dropped.load(Ordering::Relaxed), count);
+    assert!(receiver.try_recv().is_err());
+    for action in [
+        send_to(active, Action::Focus, None),
+        send_to(active, Action::Increment, None),
+        send_to(active, Action::Decrement, None),
+        set(0.0),
+        set(7.0),
+        set(11.0),
+    ] {
+        actions.do_action(action.clone());
+        assert!(matches!(
+            receiver.try_recv().unwrap().checked(&source.current()),
+            Ok(WindowRequest::Control(r)) if r == action
+        ));
+    }
+    actions.do_action(set(3.0));
+    let mut newer = WindowSnapshot::new("Звук").unwrap();
+    newer
+        .push_control(NonZeroU32::MIN, slider(11, 4), false)
+        .unwrap();
+    *source.0.lock().unwrap() = Arc::new(newer);
+    assert!(matches!(
+        receiver.try_recv().unwrap().checked(&source.current()),
+        Err(AccessError::StaleSnapshot)
+    ));
 }
 
 #[test]
