@@ -135,7 +135,7 @@ impl Application {
     ) -> Result<(), ApplicationError> {
         #[cfg(all(windows, feature = "windows-accessibility"))]
         if access.as_ref().is_some_and(|config| config.controls) {
-            access::validate_controls(self.ui.as_ref())
+            access::validate_controls(self.retained_ui())
                 .map_err(crate::WindowsTextError::Control)?;
         }
         let mut previous = self.on_render.take();
@@ -405,7 +405,7 @@ impl<S: TextSurface> TextHost<S> {
             && let Err(error) = access.publish(
                 &mut self.surface,
                 self.clip,
-                self.app.application.ui.as_mut(),
+                self.app.application.retained_ui_mut(),
             )
         {
             self.app.fail(_events, ApplicationError::Ui(error));

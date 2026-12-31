@@ -14,6 +14,10 @@ pub use views::{MAX_VIEWS, ViewError, ViewHandle, ViewLayer, ViewLayers, ViewLay
 mod components;
 #[cfg(feature = "ui")]
 pub use components::ComponentRefresh;
+#[cfg(feature = "ui")]
+mod ui_layer;
+#[cfg(feature = "ui")]
+pub use ui_layer::ApplicationUiLayer;
 
 #[cfg(feature = "ui")]
 use std::cell::Cell;
@@ -2539,7 +2543,7 @@ pub struct Application {
     #[cfg(feature = "webview")]
     webview: Option<ApplicationWebView>,
     #[cfg(feature = "ui")]
-    ui: Option<ApplicationUi>,
+    ui: Option<Box<dyn ApplicationUiLayer>>,
 }
 
 impl Application {
@@ -2734,7 +2738,7 @@ impl Application {
     #[cfg(feature = "ui")]
     #[must_use]
     pub fn ui(mut self, ui: ApplicationUi) -> Self {
-        self.ui = Some(ui);
+        self.ui = Some(Box::new(ui));
         self
     }
 
@@ -2791,6 +2795,9 @@ pub enum ApplicationError {
     /// Optional retained native UI failed during layout, upload, or recording.
     #[cfg(feature = "ui")]
     Ui(ApplicationUiError),
+    /// Application-specific simulation or drawing in a custom UI layer failed.
+    #[cfg(feature = "ui")]
+    UiLayer(Box<dyn Error + Send + Sync>),
 }
 
 impl fmt::Display for ApplicationError {
@@ -2810,6 +2817,8 @@ impl fmt::Display for ApplicationError {
             Self::WebView(error) => write!(formatter, "WebView lifecycle failed: {error}"),
             #[cfg(feature = "ui")]
             Self::Ui(error) => write!(formatter, "native UI lifecycle failed: {error}"),
+            #[cfg(feature = "ui")]
+            Self::UiLayer(error) => write!(formatter, "custom UI layer failed: {error}"),
         }
     }
 }
@@ -2829,6 +2838,8 @@ impl Error for ApplicationError {
             Self::WebView(error) => Some(error),
             #[cfg(feature = "ui")]
             Self::Ui(error) => Some(error),
+            #[cfg(feature = "ui")]
+            Self::UiLayer(error) => Some(error.as_ref()),
         }
     }
 }
@@ -3012,7 +3023,7 @@ impl ApplicationHost {
         };
 
         #[cfg(feature = "ui")]
-        if let Some(ui) = &mut self.application.ui
+        if let Some(ui) = self.application.retained_ui_mut()
             && let Err(error) = ui.initialize(&renderer, window.raw().scale_factor())
         {
             self.fail(event_loop, ApplicationError::Ui(error));
@@ -3073,7 +3084,7 @@ impl ApplicationHandler for ApplicationHost {
         }
         #[cfg(feature = "ui")]
         if let Some(ui) = &mut self.application.ui
-            && ui.handle_window_event(&event)
+            && ui.window_event(&event)
         {
             context.request_redraw();
         }
@@ -3185,7 +3196,7 @@ impl ApplicationHandler for ApplicationHost {
                     #[cfg(feature = "ui")]
                     if let Some(ui) = ui {
                         let [width, height] = frame.surface_size();
-                        match ui.update_input(UiSize::new(width, height), ui_elapsed) {
+                        match ui.update_ui(UiSize::new(width, height), ui_elapsed) {
                             Ok(true) => context.request_redraw(),
                             Ok(false) => {}
                             Err(error) => {
@@ -3235,7 +3246,7 @@ impl ApplicationHandler for ApplicationHost {
                     }
                     #[cfg(feature = "ui")]
                     if let Some(ui) = ui
-                        && let Err(error) = ui.render_to_frame(frame)
+                        && let Err(error) = ui.draw_ui(frame)
                     {
                         ui_error = Some(error);
                     }
@@ -3250,7 +3261,7 @@ impl ApplicationHandler for ApplicationHost {
                 }
                 #[cfg(feature = "ui")]
                 if let Some(error) = ui_error {
-                    self.fail(event_loop, ApplicationError::Ui(error));
+                    self.fail(event_loop, error);
                     return;
                 }
                 match render_result {

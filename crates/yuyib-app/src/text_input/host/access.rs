@@ -255,7 +255,7 @@ impl<S: TextSurface> TextHost<S> {
         else {
             return Ok(false);
         };
-        let Some(ui) = &mut self.app.application.ui else {
+        let Some(ui) = self.app.application.retained_ui_mut() else {
             return Ok(false);
         };
         controls.navigate(&mut self.surface, ui, self.clip, key)
@@ -266,7 +266,7 @@ impl<S: TextSurface> TextHost<S> {
             && let Some(provider) = &self.access
             && provider.adapter.is_some()
             && let Some(controls) = &provider.controls
-            && let Some(ui) = &self.app.application.ui
+            && let Some(ui) = self.app.application.retained_ui()
             && controls.changed(ui, self.clip.size)
         {
             self.sync_field(events);
@@ -317,7 +317,7 @@ impl<S: TextSurface> TextHost<S> {
             &window,
             &mut self.surface,
             self.clip,
-            self.app.application.ui.as_mut(),
+            self.app.application.retained_ui_mut(),
         ) {
             self.app.fail(events, ApplicationError::Ui(error));
             return;
@@ -375,7 +375,7 @@ impl<S: TextSurface> TextHost<S> {
                     .map_err(ApplicationUiError::from),
                 WindowRequest::Control(request) => {
                     let (Some(controls), Some(ui)) =
-                        (&provider.controls, &mut self.app.application.ui)
+                        (&provider.controls, self.app.application.retained_ui_mut())
                     else {
                         provider.reject(WindowsTextError::Control(UiAccessError::MissingUi));
                         continue;
