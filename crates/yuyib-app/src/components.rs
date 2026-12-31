@@ -286,6 +286,44 @@ impl ApplicationUi {
         self.dispatch_control(size, next, response)
     }
 
+    /// Re-evaluate the stationary cursor after a component refresh cleared
+    /// hover. Pass the physical surface size, after [`Self::update_input`].
+    ///
+    /// Dispatches a pointer move only when the hovered widget changes.
+    /// Never issues a click, steals capture or skips queued platform events.
+    /// Returns true if the hover transition was dispatched.
+    ///
+    /// # Errors
+    ///
+    /// Propagates input, scale, layout and callback failures.
+    pub fn refresh_hover(&mut self, size: UiSize) -> Result<bool, ApplicationUiError> {
+        let Some((size, mut state)) = self.prepare_control_input(size)? else {
+            return Ok(false);
+        };
+        let Some(point) = self
+            .input
+            .as_ref()
+            .and_then(|input| input.adapter.cursor_position())
+        else {
+            return Ok(false);
+        };
+        let layout = self
+            .cached_layout()
+            .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
+        let previous = state.hovered();
+        let response = yuyib_ui::handle_input(
+            &self.tree,
+            layout,
+            &mut state,
+            yuyib_ui::PointerInput::Move(point),
+        )
+        .map_err(ApplicationUiError::Layout)?;
+        if state.hovered() == previous {
+            return Ok(false);
+        }
+        self.dispatch_control(size, state, response)
+    }
+
     /// Routes a navigation key to the focused slider after [`Self::update_input`].
     /// Pass physical surface dimensions. A visible enabled custom leaf needs a
     /// [slider range](yuyib_ui::Widget::slider_range) and an

@@ -474,6 +474,14 @@ impl WinitUiAdapter {
         self.buffered.len()
     }
 
+    /// Last client cursor position in this adapter's UI coordinates.
+    /// Cleared on window focus loss or cursor exit. This may be newer than
+    /// the retained hover while input is waiting for the next frame.
+    #[must_use]
+    pub const fn cursor_position(&self) -> Option<Point> {
+        self.cursor
+    }
+
     /// Cancel hit tests queued for an obsolete viewport or model. Retains
     /// keyboard commands and focus loss in order, and the last client cursor
     /// position for new clicks. Clear the retained pointer state as well.
@@ -2352,7 +2360,14 @@ mod tests {
         let _ = adapter
             .handle_cursor_position(PhysicalPosition::new(5.0, 7.0))
             .expect("logical cursor");
-        assert_eq!(adapter.cursor, Some(Point::new(3, 4)));
+        assert_eq!(adapter.cursor_position(), Some(Point::new(3, 4)));
+        adapter.discard_pointer_input();
+        assert_eq!(adapter.cursor_position(), Some(Point::new(3, 4)));
+        let _ = adapter.handle_cursor_left();
+        assert_eq!(adapter.cursor_position(), None);
+        let _ = adapter.handle_cursor_position(PhysicalPosition::new(1.0, 5.0)).unwrap();
+        let _ = adapter.handle_focus_lost();
+        assert_eq!(adapter.cursor_position(), None);
     }
 
     #[test]

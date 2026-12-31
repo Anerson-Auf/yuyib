@@ -273,3 +273,57 @@ fn refresh_cannot_redirect_a_slider_key_to_a_replacement_row() {
     assert!(ui.navigate_slider(VIEW, Navigation::Right).unwrap());
     assert_eq!(*values.borrow(), [(OTHER, 1)]);
 }
+
+#[test]
+fn refreshed_hover_uses_the_current_layout_without_inventing_a_press_or_stealing_focus() {
+    let swapped = Rc::new(Cell::new(false));
+    let order = swapped.clone();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEW, move |cmd, _, _| {
+        assert!(cmd.is_none());
+        let [a, b] = if order.get() {
+            [OTHER, LEVEL]
+        } else {
+            [LEVEL, OTHER]
+        };
+        Ok(column::<()>(ROOT).child(slider(a)).child(slider(b)))
+    })
+    .unwrap();
+    assert!(ui.focus_control(VIEW, LEVEL).unwrap());
+    assert!(!ui.refresh_hover(VIEW).unwrap());
+    let _ = ui
+        .input
+        .as_mut()
+        .unwrap()
+        .adapter
+        .handle_cursor_position(PhysicalPosition::new(12., 12.))
+        .unwrap();
+    assert!(!ui.refresh_hover(VIEW).unwrap(), "platform events go first");
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert_eq!(ui.input_state().unwrap().hovered(), Some(LEVEL));
+    assert!(!ui.refresh_hover(VIEW).unwrap());
+    let refresh = ui.component_refresh().unwrap();
+    for (reverse, expected) in [(false, LEVEL), (true, OTHER)] {
+        swapped.set(reverse);
+        refresh.request();
+        ui.layout_for(VIEW).unwrap();
+        assert_eq!(ui.input_state().unwrap().hovered(), None);
+        assert!(ui.refresh_hover(VIEW).unwrap());
+        assert_eq!(ui.input_state().unwrap().hovered(), Some(expected));
+        assert_eq!(ui.input_state().unwrap().focused(), Some(LEVEL));
+        assert_eq!(ui.input_state().unwrap().pressed(), None);
+        assert!(!ui.refresh_hover(VIEW).unwrap());
+    }
+    let _ = ui
+        .input
+        .as_mut()
+        .unwrap()
+        .adapter
+        .handle_mouse_button(ElementState::Pressed, MouseButton::Left);
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert!(!ui.refresh_hover(VIEW).unwrap());
+    assert_eq!(ui.input_state().unwrap().pressed(), Some(OTHER));
+    let _ = ui.input.as_mut().unwrap().adapter.handle_cursor_left();
+    ui.update_input(VIEW, Duration::ZERO).unwrap();
+    assert!(!ui.refresh_hover(VIEW).unwrap());
+    assert_eq!(ui.input_state().unwrap().hovered(), None);
+}
