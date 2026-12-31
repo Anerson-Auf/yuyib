@@ -159,6 +159,13 @@ impl<A> Element<A> {
         self
     }
 
+    /// Sets the root widget's [accessible name](Widget::with_accessible_label),
+    /// retaining its visible caption, bindings and descendants.
+    pub fn with_accessible_label(mut self, label: impl Into<String>) -> Self {
+        self.widget = self.widget.with_accessible_label(label);
+        self
+    }
+
     /// Enables or disables this control, leaving descendants independent.
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.widget.enabled = enabled;

@@ -39,6 +39,47 @@ fn press(
 }
 
 #[test]
+fn accessible_label_is_explicit_and_independent_of_visible_text() {
+    let plain = Widget::button(ROOT, "+");
+    let named = plain.clone().with_accessible_label("Zoom in");
+    assert_eq!(plain.accessible_label(), None);
+    assert_ne!(plain, named);
+    assert_eq!(named.text(), Some("+"));
+    assert_eq!(named.accessible_label(), Some("Zoom in"));
+    let changed = named
+        .clone()
+        .with_accessible_label(String::from("Add layer"));
+    assert_eq!(changed.accessible_label(), Some("Add layer"));
+    assert_eq!(named.accessible_label(), Some("Zoom in"));
+    assert_eq!(changed.kind(), plain.kind());
+    let map = Widget::custom(ROOT, LayoutKind::Absolute).with_accessible_label("Select tile");
+    assert_eq!(map.text(), None);
+    assert_eq!(map.accessible_label(), Some("Select tile"));
+}
+
+#[test]
+fn accessible_label_survives_typed_mapping_and_virtual_row_mounting() {
+    let mut state = UiInputState::default();
+    let keys = ListKeys::new(vec![key(0)]).unwrap();
+    let rows = list(1, 24)
+        .keyed_rows(&mut state, &keys, |index, id| {
+            button(id, "+", index)
+                .with_accessible_label(format!("Add layer {}", index + 1))
+                .map(Edit::Select)
+        })
+        .unwrap();
+    let (tree, actions) = rows.build().unwrap();
+    let control = &tree.root().children()[0].children()[0];
+    assert_eq!(control.accessible_label(), Some("Add layer 1"));
+    assert_eq!(control.text(), Some("+"));
+    assert_eq!(tree.root().accessible_label(), None);
+    let layout = layout_with_input_state(&tree, Size::new(160, 24), &state).unwrap();
+    press(&tree, &layout, &mut state, KeyboardInput::Tab);
+    let event = press(&tree, &layout, &mut state, KeyboardInput::Enter);
+    assert_eq!(actions.resolve(&event), Some(Edit::Select(0)));
+}
+
+#[test]
 fn local_keys_follow_the_record_across_reorder_and_resize() {
     assert_ne!(ROOT.child("ab").child("c"), ROOT.child("a").child("bc"));
     assert_ne!(ROOT.child(""), ROOT);

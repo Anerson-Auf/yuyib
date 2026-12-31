@@ -7,8 +7,8 @@ use yuyib_platform::winit::{
     keyboard::KeyCode,
 };
 use yuyib_ui::{
-    Dimension, LayoutConstraints, Point, UiAction, UiScrollInertia, UiTree, Widget,
-    components::{UniformList, button, checkbox, column, toggle},
+    Dimension, LayoutConstraints, LayoutKind, Point, UiAction, UiScrollInertia, UiTree,
+    components::{UniformList, button, checkbox, column, custom, toggle},
 };
 use yuyib_ui_text::accessibility::accesskit::{ActionData, Rect as Bounds, Toggled};
 
@@ -81,6 +81,280 @@ fn opt_in_requires_retained_input_before_startup() {
             matches!(result, Err(ApplicationError::Ui(ApplicationUiError::TextAccess(
             WindowsTextError::Control(error)))) if error == reason)
         );
+    }
+}
+
+#[test]
+fn accessible_labels_override_captions_without_extra_nodes() {
+    let child = WidgetId::new(4);
+    let (tree, _) = column(WidgetId::new(0))
+        .child(
+            button(BUTTON, "+", ())
+                .with_accessible_label("Приблизить")
+                .with_constraints(row()),
+        )
+        .child(
+            checkbox(CHECK, "#", false, |_| ())
+                .with_accessible_label("Сетка")
+                .with_constraints(row()),
+        )
+        .child(
+            toggle(LOCKED, "!", true, |_| ())
+                .with_accessible_label("Привязка")
+                .with_constraints(row())
+                .with_enabled(false),
+        )
+        .child(Widget::label(WidgetId::new(5), "Заголовок").with_constraints(row()))
+        .child(custom(WidgetId::new(6), LayoutKind::Column, ()).with_constraints(row()))
+        .child(
+            custom(WidgetId::new(7), LayoutKind::Column, ())
+                .with_constraints(row())
+                .with_accessible_label("Панель")
+                .child(button(child, "Слой", ()).with_constraints(row())),
+        )
+        .build()
+        .unwrap();
+    let mut ui = app(tree);
+    let mut bridge = Controls::default();
+    let window = snapshot(&mut bridge, &mut ui, VIEWPORT);
+    assert_eq!(window.tree().nodes.len(), 5);
+    assert_eq!(bridge.visible.len(), 4);
+    for (id, role, name, checked) in [
+        (BUTTON, Role::Button, "Приблизить", None),
+        (CHECK, Role::CheckBox, "Сетка", Some(Toggled::False)),
+        (LOCKED, Role::Switch, "Привязка", Some(Toggled::True)),
+        (child, Role::Button, "Слой", None),
+    ] {
+        let node = window.control(bridge.visible[&id].node).unwrap();
+        assert_eq!(node.role(), role);
+        assert_eq!(node.label(), Some(name));
+        assert_eq!(node.toggled(), checked);
+        assert_eq!(node.is_disabled(), id == LOCKED);
+    }
+}
+
+#[test]
+fn accessible_label_minimap_tracks_the_cell_and_click_matches_enter() {
+    use std::cell::RefCell;
+    use yuyib_ui::{
+        UiBehaviorRegistry,
+        components::{Minimap, MinimapAction},
+    };
+
+    let map = Rc::new(RefCell::new(Minimap::new(BUTTON, [10, 8]).unwrap()));
+    let selections = Rc::new(RefCell::new(Vec::new()));
+    let mut behaviors = UiBehaviorRegistry::default();
+    let events = Rc::clone(&selections);
+    let target = Rc::clone(&map);
+    behaviors.on_event(BUTTON, move |event| {
+        if let Some(action) = target.borrow_mut().handle(event) {
+            events.borrow_mut().push(action);
+        }
+    });
+    let model = Rc::clone(&map);
+    let mut ui = ApplicationUi::from_components(adapter(), VIEWPORT.size, move |_, _, _| {
+        let map = model.borrow();
+        let [x, y] = map.cursor();
+        Ok(column::<()>(WidgetId::new(0)).child(
+            map.widget()
+                .with_constraints(row())
+                .with_accessible_label(format!("Карта, клетка {x}, {y}")),
+        ))
+    })
+    .unwrap()
+    .with_behaviors(behaviors);
+    let mut bridge = Controls::default();
+    let first = snapshot(&mut bridge, &mut ui, VIEWPORT);
+    let click = request(&bridge, BUTTON, Action::Click);
+    let focus = request(&bridge, BUTTON, Action::Focus);
+    assert_eq!(first.tree().nodes.len(), 2);
+    let node = first.control(click.target_node).unwrap();
+    assert_eq!(node.role(), Role::Button);
+    assert_eq!(node.label(), Some("Карта, клетка 0, 0"));
+    assert!(node.supports_action(Action::Focus) && node.supports_action(Action::Click));
+    bridge
+        .dispatch(&mut ui, VIEWPORT.size, &focus, false, true)
+        .unwrap();
+    let focused = snapshot(&mut bridge, &mut ui, VIEWPORT);
+    assert_eq!(focused.tree().focus, focus.target_node);
+    assert!(selections.borrow().is_empty());
+
+    assert!(map.borrow_mut().set_cursor([3, 5]));
+    ui.component_refresh().unwrap().request();
+    assert!(matches!(
+        bridge.dispatch(&mut ui, VIEWPORT.size, &click, false, true),
+        Err(ApplicationUiError::TextAccess(WindowsTextError::Action(
+            AccessError::StaleSnapshot
+        )))
+    ));
+    let next = snapshot(&mut bridge, &mut ui, VIEWPORT);
+    assert_eq!(next.tree().focus, focus.target_node);
+    assert_eq!(
+        next.control(click.target_node).unwrap().label(),
+        Some("Карта, клетка 3, 5")
+    );
+    assert_eq!(bridge.serial, 1);
+    bridge
+        .dispatch(&mut ui, VIEWPORT.size, &click, false, true)
+        .unwrap();
+    let selected = MinimapAction::Select([3, 5]);
+    assert_eq!(selections.borrow().as_slice(), &[selected]);
+    assert_eq!(ui.input_state().unwrap().focused(), Some(BUTTON));
+    let adapter = &mut ui.input.as_mut().unwrap().adapter;
+    assert_eq!(
+        adapter.handle_key_code(KeyCode::Enter.into(), ElementState::Pressed),
+        WinitUiUpdate::Buffered
+    );
+    assert!(!ui.update_input(VIEWPORT.size, Duration::ZERO).unwrap());
+    assert_eq!(selections.borrow().as_slice(), &[selected, selected]);
+}
+
+#[test]
+fn accessible_label_status_updates_in_place_and_rejects_input() {
+    let status = WidgetId::new(4);
+    let build = |name: &str| {
+        column(WidgetId::new(0))
+            .child(button(BUTTON, "Карта", ()).with_constraints(row()))
+            .child(
+                Widget::label(status, "3/5")
+                    .with_constraints(row())
+                    .with_accessible_label(name),
+            )
+            .build()
+            .unwrap()
+            .0
+    };
+    let adapter = WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 1.25 }).unwrap();
+    let mut ui = ApplicationUi::new(build("Найдено три маяка")).with_winit_input(adapter, |_| {});
+    let mut bridge = Controls::default();
+    let clip = Rect {
+        size: Size::new(157, 47),
+        ..VIEWPORT
+    };
+    let first = snapshot(&mut bridge, &mut ui, clip);
+    let id = bridge.visible[&status].node;
+    let node = first.control(id).unwrap();
+    assert_eq!(
+        first.tree().nodes[0].1.children(),
+        &[bridge.visible[&BUTTON].node, id]
+    );
+    assert_eq!(node.role(), Role::Status);
+    assert_eq!(node.live(), Some(Live::Polite));
+    assert_eq!(node.label(), Some("Найдено три маяка"));
+    assert_eq!(node.bounds(), Some(Bounds::new(0., 30., 157., 47.)));
+    assert!(!bridge.visible[&status].enabled);
+    for action in [Action::Focus, Action::Click] {
+        assert!(!node.supports_action(action));
+        let event = request(&bridge, status, action);
+        assert!(matches!(
+            bridge.dispatch(&mut ui, clip.size, &event, false, true),
+            Err(ApplicationUiError::TextAccess(WindowsTextError::Action(
+                AccessError::WrongTarget
+            )))
+        ));
+    }
+    assert_eq!(ui.input_state().unwrap().focused(), None);
+    ui.replace_tree(build("Осталось два маяка"));
+    let updated = snapshot(&mut bridge, &mut ui, clip);
+    assert_eq!(
+        updated.control(id).unwrap().label(),
+        Some("Осталось два маяка")
+    );
+    assert_eq!(updated.update_from(&first).nodes.len(), 2);
+    assert_eq!(bridge.serial, 2);
+    let clipped = snapshot(
+        &mut bridge,
+        &mut ui,
+        Rect {
+            size: Size::new(157, 30),
+            ..clip
+        },
+    );
+    assert!(clipped.control(id).is_none());
+}
+
+#[test]
+fn accessible_label_custom_row_never_publishes_a_nested_status() {
+    let list_id = WidgetId::new(7);
+    let keys = ListKeys::new(vec![BUTTON, CHECK]).unwrap();
+    let mut ui = ApplicationUi::from_components(adapter(), VIEWPORT.size, move |_, state, _| {
+        let list = UniformList::new(list_id, keys.len(), NonZeroU32::new(24).unwrap(), 48)?;
+        list.keyed_rows(state, &keys, |_, id| {
+            let item = custom(id, LayoutKind::Column, ()).with_accessible_label("Выбрать");
+            if id == BUTTON {
+                item
+            } else {
+                item.child(
+                    Widget::label(LOCKED, "2")
+                        .with_accessible_label("Два")
+                        .with_constraints(row()),
+                )
+            }
+        })
+    })
+    .unwrap();
+    let mut bridge = Controls::new(BTreeMap::from([(list_id, "Маяки".into())]));
+    let tree = snapshot(&mut bridge, &mut ui, VIEWPORT);
+    let group = bridge.visible[&list_id].node;
+    let item = bridge.visible[&BUTTON].node;
+    assert_eq!(tree.tree().nodes.len(), 3);
+    assert_eq!(tree.tree().nodes[0].1.children(), &[group]);
+    assert_eq!(tree.control(group).unwrap().children(), &[item]);
+    assert_eq!(tree.control(item).unwrap().position_in_set(), Some(0));
+    assert_eq!(tree.control(item).unwrap().label(), Some("Выбрать"));
+}
+
+#[test]
+fn accessible_label_budget_applies_after_clipping_to_the_published_name() {
+    let name = "я".repeat(WindowsTextAccess::MAX_CONTROL_LABEL_BYTES / 2);
+    let (tree, _) = column(WidgetId::new(0))
+        .child(
+            button(BUTTON, "я".repeat(129), ())
+                .with_accessible_label(name.as_str())
+                .with_constraints(row()),
+        )
+        .child(
+            custom(LOCKED, LayoutKind::Column, ())
+                .with_accessible_label("Закрыто")
+                .with_constraints(row())
+                .with_enabled(false),
+        )
+        .child(
+            Widget::label(CHECK, "Скрыто")
+                .with_accessible_label(" ")
+                .with_constraints(row()),
+        )
+        .build()
+        .unwrap();
+    let mut ui = app(tree);
+    let mut bridge = Controls::default();
+    let clip = Rect {
+        size: Size::new(320, 48),
+        ..VIEWPORT
+    };
+    let window = snapshot(&mut bridge, &mut ui, clip);
+    assert_eq!(
+        window
+            .control(bridge.visible[&BUTTON].node)
+            .unwrap()
+            .label(),
+        Some(name.as_str())
+    );
+    assert!(!bridge.visible.contains_key(&CHECK));
+    for action in [Action::Click, Action::Focus] {
+        let event = request(&bridge, LOCKED, action);
+        assert!(
+            !window
+                .control(event.target_node)
+                .unwrap()
+                .supports_action(action)
+        );
+        assert!(matches!(
+            bridge.dispatch(&mut ui, clip.size, &event, false, true),
+            Err(ApplicationUiError::TextAccess(WindowsTextError::Action(
+                AccessError::WrongTarget
+            )))
+        ));
     }
 }
 
@@ -191,7 +465,7 @@ fn logical_dpi_preserves_identity_and_uses_physical_bounds_after_resize() {
 fn accessible_rebuild_moves_the_hit_bounds_and_reuses_the_scaled_texture() {
     use crate::UiImages;
     use yuyib_render::{ClearColor, OffscreenRenderer};
-    use yuyib_ui::{LayoutKind, UiBuilder, UiImageId};
+    use yuyib_ui::{UiBuilder, UiImageId};
 
     const ICON: UiImageId = UiImageId::new(1);
     const INK: [u8; 4] = [32, 96, 182, 255];
@@ -894,12 +1168,20 @@ fn invalid_labels_and_budgets_are_reported_without_replacing_live_registrations(
         assert_eq!(bridge.serial, 3);
     };
     for label in [" ".into(), "x\0y".into(), "я".repeat(129)] {
-        let tree = column(WidgetId::new(0))
-            .child(button(BUTTON, label, ()).with_constraints(row()))
-            .build()
-            .unwrap()
-            .0;
-        check_error(tree, UiAccessError::InvalidLabel(BUTTON));
+        let label = label.as_str();
+        for widget in [
+            Widget::button(BUTTON, label),
+            Widget::button(BUTTON, "+").with_accessible_label(label),
+            Widget::custom(BUTTON, LayoutKind::Column).with_accessible_label(label),
+            Widget::label(BUTTON, "Статус").with_accessible_label(label),
+        ] {
+            let tree = column::<()>(WidgetId::new(0))
+                .child(widget.with_constraints(row()))
+                .build()
+                .unwrap()
+                .0;
+            check_error(tree, UiAccessError::InvalidLabel(BUTTON));
+        }
     }
     let tree = column(WidgetId::new(0))
         .children(
