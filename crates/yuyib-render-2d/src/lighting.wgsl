@@ -17,7 +17,7 @@ struct Scene {
 }
 
 @group(0) @binding(0) var<uniform> scene: Scene;
-@group(0) @binding(1) var<storage, read> cells: array<vec4u>;
+@group(0) @binding(1) var<storage, read> cells: array<u32>;
 @group(0) @binding(2) var<storage, read> walls: array<vec4f>;
 
 @vertex
@@ -63,9 +63,10 @@ fn angular_weight(cone: vec4f, p: vec2f, d: f32) -> f32 {
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2u(position.xy) - scene.origin;
     let cell = pixel / 32u;
+    let base = (cell.y * scene.columns + cell.x) * scene.words;
     var rgb = scene.ambient;
     for (var word = 0u; word < scene.words; word++) {
-        var mask = cells[cell.y * scene.columns + cell.x][word];
+        var mask = cells[base + word];
         while mask != 0u {
             let slot = word * 32u + firstTrailingBit(mask);
             mask &= mask - 1u;

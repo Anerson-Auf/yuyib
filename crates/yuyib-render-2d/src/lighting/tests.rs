@@ -2,6 +2,7 @@ use super::*;
 use yuyib_render::{CapturedFrameRgba8, ClearColor, OffscreenRenderer};
 
 mod cones;
+mod masks;
 
 fn pixel(frame: &CapturedFrameRgba8, x: u32, y: u32) -> [u8; 4] {
     let i = (y * frame.width() + x) as usize * 4;
@@ -256,7 +257,7 @@ fn budgets_reject_whole_pass_and_next_call_starts_clean() {
     scene.budget = exact;
     let (_, stats) = data.prepare(camera, view, scene, None).unwrap().unwrap();
     assert_eq!((stats.shadow_pairs, stats.pixel_tests), (4, 7168));
-    assert_eq!(data.cells, [[3, 0, 0, 0]]);
+    assert_eq!(data.cells, [3]);
     scene.clip = Some(SpriteClipRect2d::new(32, 0, 24, 32));
     assert!(data.prepare(camera, view, scene, None).unwrap().is_none());
     let excess = [lights[0]; MAX_LIGHTS + 1];
@@ -316,7 +317,7 @@ fn only_reachable_lights_and_walls_enter_the_grid() {
         .unwrap()
         .unwrap();
     assert_eq!((stats.visible_lights, stats.shadow_pairs), (3, 1));
-    assert_eq!(data.cells, [[3, 0, 0, 0], [2, 0, 0, 0], [4, 0, 0, 0]]);
+    assert_eq!(data.cells, [3, 2, 4]);
     for (actual, expected) in data.walls[0].into_iter().zip([0.125, -0.5, 0.25, 0.5]) {
         assert!((actual - expected).abs() < 1.0e-6);
     }
