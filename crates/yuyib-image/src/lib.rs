@@ -37,7 +37,7 @@
 use std::{
     error::Error,
     fmt, fs,
-    io::Cursor,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
 };
 
@@ -533,8 +533,12 @@ impl Error for ImageEncodeError {
     }
 }
 
-/// Decodes an image file after reading it into the policy's encoded-input
-/// budget.
+/// Decodes an image file with a bounded read.
+///
+/// A regular file already over the encoded byte limit is rejected from its
+/// reported size. Reading still checks the limit if the file grows or its
+/// size is unknown. In that case at most one extra byte is read to detect
+/// overflow and the reported byte count is a lower bound.
 ///
 /// Use [`decode_bytes`] when the asset layer already owns the encoded bytes or
 /// when loading from an archive, network stream, or virtual filesystem.
@@ -548,11 +552,34 @@ pub fn decode_path(
     policy: DecodePolicy,
 ) -> Result<DecodedImage, ImageImportError> {
     let path = path.as_ref();
-    let bytes = fs::read(path).map_err(|source| ImageImportError::ReadFile {
+    let read_error = |source| ImageImportError::ReadFile {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let file = fs::File::open(path).map_err(read_error)?;
+    let maximum = u64::try_from(policy.max_encoded_bytes).unwrap_or(u64::MAX);
+    if let Ok(metadata) = file.metadata()
+        && metadata.is_file()
+        && metadata.len() > maximum
+    {
+        return Err(ImageImportError::EncodedBytesExceeded {
+            actual: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
+            maximum: policy.max_encoded_bytes,
+        });
+    }
+
+    let bytes = read_encoded_prefix(file, maximum).map_err(read_error)?;
     decode_bytes(&bytes, policy)
+}
+
+// Keep the probe byte so decode_bytes applies the same check before parsing
+// any headers. Grow with the input, even when the policy allows usize::MAX.
+fn read_encoded_prefix(reader: impl Read, maximum: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(maximum.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Decodes encoded PNG, JPEG, or WebP bytes into a validated RGBA8 image.
@@ -930,5 +957,78 @@ mod tests {
             .expect_err("input is too large");
 
         assert_eq!(error.to_string(), "encoded image is 9 bytes; limit is 8");
+    }
+
+    #[test]
+    fn decode_path_reads_only_one_probe_byte_after_growth() {
+        let mut growth = Cursor::new(b"extra bytes");
+        let reader = b"abc".as_slice().chain(&mut growth);
+        let bytes = read_encoded_prefix(reader, 3).unwrap();
+        assert_eq!(growth.position(), 1);
+        assert_eq!(bytes, b"abce");
+        assert!(matches!(
+            decode_bytes(&bytes, DecodePolicy::default().with_max_encoded_bytes(3)),
+            Err(ImageImportError::EncodedBytesExceeded {
+                actual: 4,
+                maximum: 3
+            })
+        ));
+
+        assert_eq!(read_encoded_prefix(&mut growth, 0).unwrap(), b"x");
+        assert_eq!(growth.position(), 2);
+        assert!(read_encoded_prefix(std::io::empty(), 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn decode_path_does_not_confuse_probe_failure_with_eof() {
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+
+        let reader = b"abc".as_slice().chain(Failed);
+        let error = read_encoded_prefix(reader, 3).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn decode_path_checks_png_size_before_decoding() {
+        use std::io::Write;
+
+        struct TempFile<'a>(&'a Path);
+        impl Drop for TempFile<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0);
+            }
+        }
+
+        let bytes = png_bytes(1, 1);
+        let path = std::env::temp_dir().join(format!("yuyib-image-{}.png", std::process::id()));
+        let mut file = fs::File::create_new(&path).unwrap();
+        let temp = TempFile(&path);
+        file.write_all(&bytes).unwrap();
+        drop(file);
+
+        for maximum in [0, 3, bytes.len() - 1] {
+            let policy = DecodePolicy::default().with_max_encoded_bytes(maximum);
+            assert!(matches!(
+                decode_path(&path, policy),
+                Err(ImageImportError::EncodedBytesExceeded { actual, maximum: limit })
+                    if actual == bytes.len() && limit == maximum
+            ));
+        }
+        for maximum in [bytes.len(), usize::MAX] {
+            let policy = DecodePolicy::default().with_max_encoded_bytes(maximum);
+            let image = decode_path(&path, policy).expect("PNG fits the input budget");
+            assert_eq!(image.pixels(), [10, 20, 30, 40]);
+        }
+        drop(temp);
+        assert!(matches!(
+            decode_path(&path, DecodePolicy::default()),
+            Err(ImageImportError::ReadFile { path: requested, source })
+                if requested == path && source.kind() == std::io::ErrorKind::NotFound
+        ));
     }
 }
