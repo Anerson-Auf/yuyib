@@ -28,6 +28,8 @@ mod terrain;
 #[cfg(test)]
 #[path = "beacons_2d/tests.rs"]
 mod tests;
+#[path = "beacons_2d/tips.rs"]
+mod tips;
 #[path = "beacons_2d/world.rs"]
 mod world;
 
@@ -46,6 +48,7 @@ fn renderer_options() -> RendererOptions {
 struct Demo {
     game: Rc<RefCell<Game>>,
     input: input::Input,
+    tips: tips::Tips,
     ui: ApplicationUi,
     world: world::World,
     displayed: Status,
@@ -67,6 +70,7 @@ impl Demo {
             ui,
             displayed,
             input: input::Input::default(),
+            tips: tips::Tips::default(),
             pending: false,
             delta: Duration::ZERO,
             error: None,
@@ -78,6 +82,9 @@ impl Demo {
             // UI commands are drained in render, after this callback. Reserve
             // another frame on activation so an idle window can start walking.
             return std::mem::take(&mut self.pending) || self.game.borrow().moving();
+        }
+        if self.tips.event(event, self.input.held()) {
+            return true;
         }
         let buffered = self.ui.handle_window_event(event);
         self.pending |= buffered
@@ -97,7 +104,8 @@ impl Demo {
         // Fit the logical HUD first. Round the shared edge once using the
         // exact same scale as the UI pass. The scene uses physical pixels.
         let scale = self.ui.scale();
-        let area = hud::viewport(scale.logical_size(size)?);
+        let logical = scale.logical_size(size)?;
+        let area = hud::viewport(logical);
         let rect = scale.physical_rect(Rect {
             origin: Point::new(0, 0),
             size: Size::new(area.width(), area.height()),
@@ -121,6 +129,11 @@ impl Demo {
             self.displayed = game.status;
             self.ui.component_refresh().expect("typed HUD").request();
         }
+        drop(game);
+        // A command may have replaced or moved the anchor in this frame.
+        self.ui.layout_for(logical)?;
+        self.tips
+            .update(&self.ui, &self.game.borrow(), std::time::Instant::now());
         Ok(())
     }
 
@@ -128,7 +141,10 @@ impl Demo {
         let [w, h] = frame.surface_size();
         self.update(Size::new(w, h), self.delta)?;
         self.world.render(&self.game.borrow(), frame)?;
-        Ok(self.ui.render_to_frame(frame)?)
+        Ok(match self.tips.visible() {
+            Some(tip) => self.ui.render_with_tooltip(frame, tip)?,
+            None => self.ui.render_to_frame(frame)?,
+        })
     }
 }
 
@@ -160,7 +176,9 @@ fn main() -> Result<()> {
     let input = demo.clone();
     let tick = demo.clone();
     let render = demo.clone();
+    let timer = demo.borrow().tips.timer.clone();
     Application::new()
+        .redraw_timer(timer)
         .renderer_options(renderer_options())
         .window(WindowConfig {
             title: "Дальний свет   ·   Yuyib 2D".into(),

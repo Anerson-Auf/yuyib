@@ -1,4 +1,6 @@
 use super::*;
+#[path = "hints.rs"]
+mod hints;
 use yuyib::{
     platform::winit::{
         dpi::PhysicalPosition,

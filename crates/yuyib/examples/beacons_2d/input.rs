@@ -23,6 +23,10 @@ pub struct Input {
 }
 
 impl Input {
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
     pub fn update_hover(&self, game: &mut Game) {
         game.hover = if self.dragging || game.status.paused {
             None
