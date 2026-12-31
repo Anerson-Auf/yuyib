@@ -11,6 +11,12 @@ on:
       - "crates/yuyib-ui-text/**"
       - "crates/yuyib-ui-text-render/**"
       - "crates/yuyib-render/src/lib.rs"
+      - "crates/yuyib-render/src/surface_format.rs"
+      - "crates/yuyib-game-2d/**"
+      - "crates/yuyib-profile-2d/**"
+      - "crates/yuyib-render-2d/**"
+      - "crates/yuyib/examples/beacons_2d.rs"
+      - "crates/yuyib/examples/beacons_2d/**"
       - "crates/yuyib/Cargo.toml"
       - "crates/yuyib/src/lib.rs"
       - "crates/yuyib/tests/native_ui.rs"
@@ -27,6 +33,12 @@ on:
       - "crates/yuyib-ui-text/**"
       - "crates/yuyib-ui-text-render/**"
       - "crates/yuyib-render/src/lib.rs"
+      - "crates/yuyib-render/src/surface_format.rs"
+      - "crates/yuyib-game-2d/**"
+      - "crates/yuyib-profile-2d/**"
+      - "crates/yuyib-render-2d/**"
+      - "crates/yuyib/examples/beacons_2d.rs"
+      - "crates/yuyib/examples/beacons_2d/**"
       - "crates/yuyib/Cargo.toml"
       - "crates/yuyib/src/lib.rs"
       - "crates/yuyib/tests/native_ui.rs"
@@ -59,10 +71,10 @@ jobs:
           shared-key: native-ui-windows
 
       # A GPU, a live screen reader and OS clipboard access are not required.
-      - name: Keep the 3D renderer and scene importers out of UI-only builds
+      - name: Keep the 3D renderer and scene importers out of UI and 2D builds
         shell: pwsh
         run: |
-          foreach ($features in 'ui', 'windows-accessibility,windows-clipboard') {
+          foreach ($features in 'ui', 'windows-accessibility,windows-clipboard', 'two-d-runtime,ui') {
             $tree = cargo tree --locked -p yuyib --no-default-features --features $features --edges normal,build --prefix none
             if ($LASTEXITCODE) { throw "Cannot inspect yuyib with $features" }
             $extra = $tree | Where-Object { $_ -match '^yuyib-(render-3d|profile-3d|game-3d|gltf|scene) ' }
@@ -88,6 +100,23 @@ jobs:
           -- ui_adapter components::list:: components::view_tests:: components::tests::
           text_input::host::access:: text_input::clipboard::windows:: interaction::accessibility::
           tests::third_person_camera tests::free_camera follow_camera:: player_character::
+      - name: Visibility, routes, animation and 2D sprite clipping
+        run: >
+          cargo test --locked -p yuyib-game-2d -p yuyib-profile-2d -p yuyib-render-2d
+          --lib --features yuyib-profile-2d/packed-maps
+          -- fog:: nav:: tile_route:: region_tile_animation profile_advances_tile_timelines
+          imported_flips_and_animation scene_filters_masks clip_uses_rotated_bounds
+          clip_keeps_a_rotated_edge large_layered_map
+      - name: Minimap, captions, control feedback and image patches
+        run: >
+          cargo test --locked -p yuyib-ui -p yuyib-ui-render -p yuyib-app -p yuyib-render
+          --lib --features yuyib-app/ui-text
+          -- components::minimap:: image_tests:: control_tints caption:: surface_format::
+          application_retains_the_requested_presentation_format dpi_changes_relayout
+      - name: Interactive island without an actual GPU or display
+        run: >
+          cargo test --locked -p yuyib --no-default-features
+          --features two-d-runtime,ui --example beacons_2d
       - name: Native window models and input routing
         run: >
           cargo test --locked -p yuyib-app --features windows-accessibility
@@ -98,6 +127,15 @@ jobs:
           -p yuyib-ui-text -p yuyib-render --no-default-features
           --features yuyib/windows-accessibility,yuyib/windows-clipboard
           --lib --no-deps -- -D clippy::all -A clippy::pedantic
+      - name: Lint the 2D runtime and HUD
+        run: >
+          cargo clippy --locked -p yuyib-game-2d -p yuyib-profile-2d -p yuyib-render-2d
+          -p yuyib-ui-render -p yuyib --no-default-features --features yuyib/two-d-runtime,yuyib/ui
+          --lib --no-deps -- -D clippy::all -A clippy::pedantic
+      - name: Lint the island example
+        run: >
+          cargo clippy --locked -p yuyib --no-default-features --features two-d-runtime,ui
+          --example beacons_2d --no-deps -- -D clippy::all -A clippy::pedantic
       - name: Lint Windows examples
         run: >
           cargo clippy --locked -p yuyib-app --example native_ui_access --example native_layers
