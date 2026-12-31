@@ -7,6 +7,8 @@ use yuyib_render::{RenderFrame, RenderViewport, wgpu};
 
 use crate::{Camera2d, FrameDevice2d, SpriteClipRect2d, SpriteRenderError};
 
+mod cone;
+pub use cone::LightCone2d;
 mod query;
 pub use query::ShadowQuery2d;
 
@@ -136,8 +138,34 @@ impl<'a> Lighting2d<'a> {
         camera: Camera2d,
         viewport: RenderViewport,
     ) -> Result<Option<LightingSnapshot2d>, LightingError2d> {
+        self.snapshot(camera, viewport, None)
+    }
+
+    /// Restricts selected lights to world-space cones. Supply one entry per
+    /// original light, including culled lights. `None` keeps a radial light.
+    /// Shadow queries and work budgets conservatively cover the full radius.
+    ///
+    /// # Errors
+    /// As for [`Self::prepare`]. An invalid cone or a slice length mismatch
+    /// returns [`LightingError2d::InvalidLight`] at the first invalid or
+    /// unmatched index, even for an empty clip or white ambient light.
+    pub fn prepare_with_cones(
+        self,
+        camera: Camera2d,
+        viewport: RenderViewport,
+        cones: &[Option<LightCone2d>],
+    ) -> Result<Option<LightingSnapshot2d>, LightingError2d> {
+        self.snapshot(camera, viewport, Some(cones))
+    }
+
+    fn snapshot(
+        self,
+        camera: Camera2d,
+        viewport: RenderViewport,
+        cones: Option<&[Option<LightCone2d>]>,
+    ) -> Result<Option<LightingSnapshot2d>, LightingError2d> {
         let mut data = PreparedLights::new();
-        let Some((clip, stats)) = data.prepare(camera, viewport, self)? else {
+        let Some((clip, stats)) = data.prepare(camera, viewport, self, cones)? else {
             return Ok(None);
         };
         Ok(Some(LightingSnapshot2d {
@@ -207,7 +235,8 @@ pub enum LightingError2d {
     Camera(SpriteRenderError),
     /// A channel is outside the finite linear RGB range.
     InvalidAmbient,
-    /// Invalid position, colour, radius or projected geometry.
+    /// Invalid position, colour, radius, projected geometry or cone.
+    /// For mismatched light and cone slices, the first unmatched index.
     InvalidLight(usize),
     /// The rectangle is empty, inverted or has non-finite bounds.
     InvalidOccluder(usize),
@@ -272,12 +301,18 @@ struct GpuLight {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Scene {
-    ambient: [f32; 4],
+    ambient: [f32; 3],
+    // Visible slots through the last cone, including intervening radial lights.
+    cone_slots: u32,
     origin: [u32; 2],
     columns: u32,
     words: u32,
     lights: [GpuLight; MAX_LIGHTS],
+    // Keep the old prefix intact. Radial passes never upload this array.
+    cones: [[f32; 4]; MAX_LIGHTS],
 }
+
+const _: () = assert!(size_of::<Scene>() <= 16 * 1024);
 
 /// Снимок для фиксированной области цели. Не хранит ссылок на мир, свет или устройство.
 pub struct LightingSnapshot2d {
@@ -317,8 +352,13 @@ impl PreparedLights {
         camera: Camera2d,
         viewport: RenderViewport,
         input: Lighting2d<'_>,
+        cones: Option<&[Option<LightCone2d>]>,
     ) -> Result<Option<(RenderViewport, LightingStats2d)>, LightingError2d> {
-        let Some(view) = query::Projection::new(camera, viewport, input)? else {
+        let view = query::Projection::new(camera, viewport, input)?;
+        if let Some(cones) = cones {
+            LightCone2d::validate(cones, input.lights.len())?;
+        }
+        let Some(view) = view else {
             return Ok(None);
         };
         let clip = view.clip;
@@ -333,7 +373,8 @@ impl PreparedLights {
             .min(LightingBudget2d::MAX.max_shadow_pairs);
         self.cells.clear();
         self.walls.clear();
-        self.scene.ambient[..3].copy_from_slice(&input.ambient);
+        self.scene.ambient = input.ambient;
+        self.scene.cone_slots = 0;
         self.scene.origin = [clip.x(), clip.y()];
         self.scene.columns = columns;
 
@@ -368,6 +409,14 @@ impl PreparedLights {
             check("pixel tests", stats.pixel_tests, view.work_limit)?;
 
             let slot = stats.visible_lights as usize;
+            if let Some(cones) = cones {
+                self.scene.cones[slot] = if let Some(cone) = cones[index] {
+                    self.scene.cone_slots = stats.visible_lights + 1;
+                    cone.packed()
+                } else {
+                    [0.0; 4]
+                };
+            }
             self.scene.lights[slot] = GpuLight {
                 center,
                 first,
@@ -520,13 +569,24 @@ impl Buffers {
     fn upload(&self, queue: &wgpu::Queue, data: &PreparedLights, lights: u32) -> u64 {
         let bytes = std::mem::offset_of!(Scene, lights) + lights as usize * size_of::<GpuLight>();
         queue.write_buffer(&self.scene, 0, &bytemuck::bytes_of(&data.scene)[..bytes]);
+        let cones = &data.scene.cones[..data.scene.cone_slots as usize];
+        if !cones.is_empty() {
+            queue.write_buffer(
+                &self.scene,
+                std::mem::offset_of!(Scene, cones) as u64,
+                bytemuck::cast_slice(cones),
+            );
+        }
         if !data.cells.is_empty() {
             queue.write_buffer(&self.cells, 0, bytemuck::cast_slice(&data.cells));
         }
         if !data.walls.is_empty() {
             queue.write_buffer(&self.walls, 0, bytemuck::cast_slice(&data.walls));
         }
-        (bytes + size_of_val(data.cells.as_slice()) + size_of_val(data.walls.as_slice())) as u64
+        (bytes
+            + size_of_val(cones)
+            + size_of_val(data.cells.as_slice())
+            + size_of_val(data.walls.as_slice())) as u64
     }
 }
 
@@ -626,10 +686,38 @@ impl LightRenderer2d {
         camera: Camera2d,
         lighting: Lighting2d<'_>,
     ) -> Result<LightingStats2d, LightingError2d> {
+        self.draw_pass(frame, camera, lighting, None)
+    }
+
+    /// Applies [`Lighting2d::prepare_with_cones`] directly, reusing CPU and
+    /// GPU buffers. Each entry corresponds to the original light at that index.
+    ///
+    /// # Errors
+    /// As for [`Self::draw`] and [`Lighting2d::prepare_with_cones`].
+    pub fn draw_with_cones(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        camera: Camera2d,
+        lighting: Lighting2d<'_>,
+        cones: &[Option<LightCone2d>],
+    ) -> Result<LightingStats2d, LightingError2d> {
+        self.draw_pass(frame, camera, lighting, Some(cones))
+    }
+
+    fn draw_pass(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        camera: Camera2d,
+        lighting: Lighting2d<'_>,
+        cones: Option<&[Option<LightCone2d>]>,
+    ) -> Result<LightingStats2d, LightingError2d> {
         if !self.owner.accepts(frame) || frame.surface_format() != self.format {
             return Err(LightingError2d::IncompatibleFrame);
         }
-        let Some((clip, stats)) = self.data.prepare(camera, frame.viewport(), lighting)? else {
+        let Some((clip, stats)) = self
+            .data
+            .prepare(camera, frame.viewport(), lighting, cones)?
+        else {
             return Ok(LightingStats2d::default());
         };
         self.passes.check_slot(frame)?;

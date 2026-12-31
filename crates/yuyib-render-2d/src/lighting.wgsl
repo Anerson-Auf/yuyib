@@ -7,11 +7,13 @@ struct Light {
 }
 
 struct Scene {
-    ambient: vec4f,
+    ambient: vec3f,
+    cone_slots: u32,
     origin: vec2u,
     columns: u32,
     words: u32,
     lights: array<Light, 128>,
+    cones: array<vec4f, 128>,
 }
 
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -44,11 +46,24 @@ fn blocked(p: vec2f, first: u32, end: u32) -> bool {
     return false;
 }
 
+// xy is a unit world direction (zero for a radial slot), zw are the
+// cosines of the outer and inner half-angles. Never normalize the centre.
+fn angular_weight(cone: vec4f, p: vec2f, d: f32) -> f32 {
+    if d == 0.0 || all(cone.xy == vec2f(0.0)) {
+        return 1.0;
+    }
+    let alignment = clamp(dot(p, cone.xy) / d, -1.0, 1.0);
+    if cone.z >= cone.w {
+        return step(cone.z, alignment);
+    }
+    return smoothstep(cone.z, cone.w, alignment);
+}
+
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2u(position.xy) - scene.origin;
     let cell = pixel / 32u;
-    var rgb = scene.ambient.rgb;
+    var rgb = scene.ambient;
     for (var word = 0u; word < scene.words; word++) {
         var mask = cells[cell.y * scene.columns + cell.x][word];
         while mask != 0u {
@@ -61,8 +76,15 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
             }
             let p = delta / light.radius;
             let d = length(p);
-            if d < 1.0 && !blocked(p, light.first, light.end) {
-                rgb += light.color * (1.0 - smoothstep(0.0, 1.0, d));
+            if d >= 1.0 {
+                continue;
+            }
+            var weight = 1.0;
+            if slot < scene.cone_slots {
+                weight = angular_weight(scene.cones[slot], p, d);
+            }
+            if weight > 0.0 && !blocked(p, light.first, light.end) {
+                rgb += light.color * (weight * (1.0 - smoothstep(0.0, 1.0, d)));
             }
         }
     }
