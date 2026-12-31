@@ -88,6 +88,8 @@ pub use yuyib_ui_render::{
 
 #[cfg(feature = "ui-text")]
 mod caption;
+#[cfg(all(test, windows, feature = "ui-text"))]
+mod control_tests;
 #[cfg(feature = "ui-text")]
 mod text_input;
 #[cfg(feature = "ui-text")]
@@ -2126,7 +2128,11 @@ impl ApplicationUi {
         #[cfg(feature = "ui-text")]
         if let Some(text) = &mut self.text {
             let mut list = list;
-            interaction_overlays(input, layout, &mut list)?;
+            // A tint is already part of the button's background. A second
+            // overlay would wash out text and charge the rectangle budget twice.
+            if visuals.control_tints().is_none() {
+                interaction_overlays(input, layout, &mut list)?;
+            }
             let overlay = tooltip
                 .map(|tip| text.place_tooltip(tip, logical, scale))
                 .transpose()

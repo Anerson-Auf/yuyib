@@ -185,10 +185,18 @@ impl UiVisualStyle {
     /// at extraction time. Tint alpha sets the strength, leaving the fill's
     /// own opacity unchanged. A captured press takes priority over hover.
     /// No extra rectangles, layout changes or label redraws are required.
+    /// ApplicationUi uses this policy in place of its legacy translucent
+    /// overlays, so custom widgets can paint their own interaction state.
     #[must_use]
     pub const fn with_control_tints(mut self, hovered: Color, pressed: Color) -> Self {
         self.control_tints = Some([hovered, pressed]);
         self
+    }
+
+    /// Background colours for hover and press, in that order.
+    #[must_use]
+    pub const fn control_tints(self) -> Option<[Color; 2]> {
+        self.control_tints
     }
 
     /// Returns the background-widget border configuration.
