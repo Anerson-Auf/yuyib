@@ -223,6 +223,47 @@ fn cones_keep_parallel_contacts_rounded_edges_and_wide_sectors() {
 }
 
 #[test]
+fn hard_edges_use_a_bounded_angular_guard_even_when_cosines_coincide() {
+    let tiny = 1.5 / 8192.0_f32;
+    for angle in [
+        0.0,
+        tiny,
+        FRAC_PI_4,
+        FRAC_PI_2,
+        PI - tiny,
+        PI.next_down(),
+        PI,
+    ] {
+        let packed = LightCone2d::new(0.0, angle, angle).packed();
+        let [_, _, c, s] = packed;
+        assert!(c.abs().max(s.abs()) > 1.0);
+        let edge = f64::from(s).atan2(f64::from(c));
+        let exact = f64::from(angle).min(std::f64::consts::PI);
+        assert!((exact..=exact + 5.0 * f64::from(f32::EPSILON)).contains(&edge));
+        if angle < PI {
+            assert!(edge < std::f64::consts::PI);
+        }
+        // A blocker touching either guarded boundary must survive CPU culling.
+        if angle < FRAC_PI_2 {
+            let sector = cone::ShadowSector::new(packed).unwrap();
+            let x = c * 0.25;
+            for y in [s * 0.25, -s * 0.25] {
+                assert!(sector.intersects([x, y, x.next_up(), y.next_up()]));
+            }
+        }
+    }
+
+    // Soft edges retain their original two cosines, even for equal f32 values.
+    for (inner, outer) in [(0.0, tiny), (PI - tiny, PI)] {
+        let [_, _, z, w] = LightCone2d::new(0.0, inner, outer).packed();
+        assert_eq!(
+            [z, w].map(f32::to_bits),
+            [outer.cos(), inner.cos()].map(f32::to_bits)
+        );
+    }
+}
+
+#[test]
 fn cones_fit_the_uniform_and_clear_the_last_slot_on_reuse() {
     assert_eq!(std::mem::offset_of!(Scene, lights), 32);
     assert_eq!(std::mem::offset_of!(Scene, cones), 32 + 128 * 32);
@@ -246,6 +287,69 @@ fn cones_fit_the_uniform_and_clear_the_last_slot_on_reuse() {
         assert_eq!(stats.visible_lights, 128);
         assert_eq!(data.scene.cone_slots, slots);
     }
+}
+
+#[test]
+#[ignore = "requires a DX12 or Vulkan adapter"]
+fn offscreen_light_cones_include_hard_edges_without_widening_thin_beams() {
+    let mut target = OffscreenRenderer::new(64, 64).unwrap();
+    let camera = Camera2d::new([32.0; 2], 1.0);
+    let mut state = None;
+    let mut draw = |lights: &[PointLight2d], cones: &[Option<LightCone2d>]| {
+        let input = Lighting2d::new([0.0; 3], lights, &[]);
+        target
+            .render_and_capture_rgba8(ClearColor::linear(1.0, 1.0, 1.0, 1.0), |frame| {
+                let renderer = state.get_or_insert_with(|| LightRenderer2d::new_for_frame(frame));
+                renderer
+                    .draw_with_cones(frame, camera, input, cones)
+                    .unwrap();
+            })
+            .unwrap()
+    };
+    let hard = |angle| Some(LightCone2d::new(0.0, angle, angle));
+    let lights = [PointLight2d::new([32.0; 2], 39.0, [1.0; 3])];
+    let capture = draw(&lights, &[hard(FRAC_PI_4)]);
+    let radial = Lighting2d::new([0.0; 3], &lights, &[]);
+    // At (47, 47) dividing by length(p) could round one ulp below cos(π/4).
+    // Check both closed edges against the independent radial reference and
+    // the adjacent outside pixels against black, to within one UNORM8 step.
+    for n in [0, 3, 7, 15, 20] {
+        let x = 32 + n;
+        for (y, outside) in [(32 + n, 33 + n), (31 - n, 30 - n)] {
+            let point = [x, y].map(|v| f64::from(v) + 0.5);
+            expect_pixel(&capture, x, y, reference_rgb(point, radial));
+            expect_pixel(&capture, x, outside, [0, 0, 0, 255]);
+        }
+    }
+
+    // At 8192 px, one row is inside the narrow green beam and two rows
+    // are outside. The blue light has the matching gap behind it. Their
+    // boundary cosines round to +1 and -1, respectively.
+    let tiny = 1.5 / 8192.0;
+    let left = [32.5 - 8192.0, 32.5];
+    let right = [32.5 + 8192.0, 32.5];
+    let lights = [
+        PointLight2d::new(left, 16_384.0, [1.0, 0.0, 0.0]),
+        PointLight2d::new(left, 16_384.0, [0.0, 1.0, 0.0]),
+        PointLight2d::new(right, 16_384.0, [0.0, 0.0, 1.0]),
+    ];
+    let capture = draw(&lights, &[hard(0.0), hard(tiny), hard(PI - tiny)]);
+    expect_pixel(&capture, 32, 32, [128, 128, 0, 255]);
+    for y in [31, 33] {
+        expect_pixel(&capture, 32, y, [0, 128, 0, 255]);
+    }
+    for y in [30, 34] {
+        expect_pixel(&capture, 32, y, [0, 0, 128, 255]);
+    }
+
+    // A huge radius makes length(p) underflow. Only the exact apex should
+    // bypass the direction test, and only a full π includes the rear axis.
+    let lights = lights.map(|light| PointLight2d::new([32.5; 2], 1.0e30, light.color));
+    let capture = draw(&lights, &[hard(0.0), hard(PI.next_down()), hard(PI)]);
+    expect_pixel(&capture, 32, 32, [255; 4]);
+    expect_pixel(&capture, 33, 32, [255; 4]);
+    expect_pixel(&capture, 31, 32, [0, 0, 255, 255]);
+    expect_pixel(&capture, 32, 33, [0, 255, 255, 255]);
 }
 
 #[test]

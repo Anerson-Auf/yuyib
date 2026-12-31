@@ -46,9 +46,19 @@ fn blocked(p: vec2f, first: u32, end: u32) -> bool {
     return false;
 }
 
-// xy is a unit world direction (zero for a radial slot), zw are the
-// cosines of the outer and inner half-angles. Never normalize the centre.
-fn angular_weight(cone: vec4f, p: vec2f, d: f32) -> f32 {
+// xy is a unit world direction (zero for a radial slot). For hard edges zw
+// is twice (cos, sin) of the guarded half-angle, otherwise two soft cosines.
+fn angular_weight(cone: vec4f, delta: vec2f, p: vec2f, d: f32) -> f32 {
+    if any(abs(cone.zw) > vec2f(1.0)) {
+        // For unsigned ray angle b and half-angle a, test sin(a - b) >= 0.
+        // Use the unnormalized screen ray even when length(p) underflows.
+        // Scaling leaves headroom for the doubled coefficients at huge radii.
+        let ray = delta * 0.25;
+        let axial = dot(ray, cone.xy);
+        let side = abs(dot(ray, vec2f(-cone.y, cone.x)));
+        let in_sector = (cone.z <= 0.0 || axial >= 0.0) && cone.z * side <= cone.w * axial;
+        return select(0.0, 1.0, in_sector);
+    }
     if d == 0.0 || all(cone.xy == vec2f(0.0)) {
         return 1.0;
     }
@@ -82,7 +92,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
             }
             var weight = 1.0;
             if slot < scene.cone_slots {
-                weight = angular_weight(scene.cones[slot], p, d);
+                weight = angular_weight(scene.cones[slot], delta, p, d);
             }
             if weight > 0.0 && !blocked(p, light.first, light.end) {
                 rgb += light.color * (weight * (1.0 - smoothstep(0.0, 1.0, d)));
