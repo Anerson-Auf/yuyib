@@ -119,6 +119,7 @@ fn check_volume(volume: f32) -> Result<(), MixError> {
 struct Bus {
     name: Box<str>,
     level: Level,
+    paused: bool,
 }
 
 impl Bus {
@@ -129,6 +130,7 @@ impl Bus {
                 volume: 1.0,
                 muted: false,
             },
+            paused: false,
         }
     }
 }
@@ -212,13 +214,21 @@ impl State {
     fn mix(&mut self, out: &mut [[f32; 2]]) -> f32 {
         out.fill([0.0; 2]);
         let master = self.buses[0].level.gain();
+        if self.buses[0].paused {
+            // The output still applies master gain to independent streaming players.
+            return master;
+        }
         for voice in &mut self.voices {
+            let bus = &self.buses[voice.bus];
+            if bus.paused {
+                continue;
+            }
             let gain = if master == 0.0 {
                 0.0
             } else if voice.bus == 0 {
                 1.0
             } else {
-                self.buses[voice.bus].level.gain()
+                bus.level.gain()
             };
             voice.mix(out, gain);
         }
@@ -292,7 +302,7 @@ impl AudioMixer {
         self.limits
     }
 
-    /// Adds a case-sensitive bus with unity gain and mute disabled.
+    /// Adds a case-sensitive bus with unity gain, unmuted and unpaused.
     pub fn add_bus(&self, name: &str) -> Result<(), MixError> {
         self.state(|s| {
             match s.bus(name) {
@@ -323,6 +333,31 @@ impl AudioMixer {
         self.state(|s| {
             let index = s.bus(bus)?;
             s.buses[index].level.muted = muted;
+            Ok(())
+        })
+    }
+
+    /// Sets the pause state of a bus starting with the next mix block.
+    /// While paused, prepared voices on the bus stay silent and keep their cursors.
+    /// New and rerouted voices follow their current bus. [`MASTER_BUS`] covers
+    /// all prepared voices, including those routed directly to master.
+    ///
+    /// Each cursor resumes at its saved position once the voice, its bus and
+    /// master are all unpaused. Volume, mute and [`AudioVoice::set_paused`]
+    /// settings are preserved. Paused voices still count against mixer limits.
+    ///
+    /// Streaming `rodio::Player` playback follows master volume and mute but
+    /// continues during a bus pause, even on [`MASTER_BUS`].
+    /// Use [`crate::AudioPlaybackHandle::pause`] to pause a stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MixError::InvalidBusName`] or [`MixError::UnknownBus`] for
+    /// invalid routing, or the control error if the output is unavailable.
+    pub fn set_bus_paused(&self, bus: &str, paused: bool) -> Result<(), MixError> {
+        self.state(|s| {
+            let index = s.bus(bus)?;
+            s.buses[index].paused = paused;
             Ok(())
         })
     }
@@ -465,7 +500,7 @@ impl AudioVoice {
         })
     }
 
-    /// Freezes or resumes the voice cursor.
+    /// Sets this voice's own pause, independent of [`AudioMixer::set_bus_paused`].
     pub fn set_paused(&self, paused: bool) -> Result<(), MixError> {
         self.mixer.state(|s| {
             s.voice(self.id)?.paused = paused;
@@ -509,7 +544,8 @@ impl AudioVoice {
 
 impl MixerOutput {
     /// Fills up to [`MAX_BLOCK_FRAMES`] stereo frames with a deterministic mix.
-    /// The call advances playing voices, including muted ones. An oversized
+    /// Unpaused voices advance even when muted. A pause on the voice, its
+    /// bus or master keeps the cursor at the same frame. An oversized
     /// request leaves both the destination and voice positions unchanged.
     pub fn render_into(&mut self, frames: &mut [[f32; 2]]) -> Result<(), MixError> {
         if frames.len() > MAX_BLOCK_FRAMES {
