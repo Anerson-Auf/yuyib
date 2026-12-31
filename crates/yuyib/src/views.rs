@@ -14,19 +14,49 @@ use crate::{
 };
 #[cfg(feature = "two-d-runtime")]
 use crate::{
-    game_2d::{Game2dScene, Game2dSceneError, SceneSnapshot2d},
+    game_2d::{Game2dScene, Game2dSceneError, Game2dSceneStats, SceneSnapshot2d},
     render_2d::Camera2d,
+    two_d::TextureHandle,
 };
 #[cfg(feature = "three-d")]
 use std::rc::Rc;
 
 type CameraSource<C> = Box<dyn FnMut(&World, RenderViewport) -> C>;
 
+#[cfg(feature = "two-d-runtime")]
+type DrawObserver2d = Box<dyn FnMut(SceneDraw2d<'_>)>;
+
+#[cfg(all(test, feature = "two-d-runtime"))]
+mod residency;
+
+/// One successful layer draw, observed before any cache changes by the callback.
+#[cfg(feature = "two-d-runtime")]
+pub struct SceneDraw2d<'a> {
+    /// Work reported by [`Game2dScene::draw_snapshot`].
+    pub stats: Game2dSceneStats,
+    /// Queued images are waiting for a resident slot. A per-frame byte limit
+    /// alone leaves this false because another draw can make progress.
+    pub uploads_blocked: bool,
+    scene: &'a mut Game2dScene,
+}
+
+#[cfg(feature = "two-d-runtime")]
+impl SceneDraw2d<'_> {
+    /// Release a texture for future draws. Returns false for an unknown handle.
+    ///
+    /// As in [`Game2dScene::remove_texture`], removing a pending image cancels
+    /// its upload and removing any array layer releases the entire array.
+    pub fn remove_texture(&mut self, handle: TextureHandle) -> bool {
+        self.scene.remove_texture(handle)
+    }
+}
+
 /// A sprite and tile layer. Queue decoded textures on the scene before registration.
 #[cfg(feature = "two-d-runtime")]
 pub struct SceneView2d {
     scene: Game2dScene,
     camera: Option<CameraSource<Camera2d>>,
+    on_draw: Option<DrawObserver2d>,
 }
 
 #[cfg(feature = "two-d-runtime")]
@@ -37,6 +67,7 @@ impl SceneView2d {
         Self {
             scene,
             camera: None,
+            on_draw: None,
         }
     }
 
@@ -47,6 +78,35 @@ impl SceneView2d {
         camera: impl FnMut(&World, RenderViewport) -> Camera2d + 'static,
     ) -> Self {
         self.camera = Some(Box::new(camera));
+        self
+    }
+
+    /// Observe each successful draw of this layer on the render thread.
+    ///
+    /// Recorded sprite commands retain their bindings even while GPU completion
+    /// and presentation are pending. The callback can release textures that
+    /// future frames no longer need. The reported counts and `uploads_blocked`
+    /// describe the draw before any removals.
+    ///
+    /// This layer requests another frame only if uploads can progress after the
+    /// callback. If it stays blocked, trigger a redraw when a slot can be freed.
+    ///
+    /// ```
+    /// use yuyib::{game_2d::Game2dScene, two_d::TextureHandle, views::SceneView2d};
+    ///
+    /// fn map_view(scene: Game2dScene, mut retired: Vec<TextureHandle>) -> SceneView2d {
+    ///     SceneView2d::new(scene).on_draw(move |mut draw| {
+    ///         if draw.uploads_blocked && let Some(old) = retired.pop() {
+    ///             // The application tracks which residents are safe to retire.
+    ///             let removed = draw.remove_texture(old);
+    ///             eprintln!("{} waiting, removed {old:?}: {removed}", draw.stats.pending_textures);
+    ///         }
+    ///     })
+    /// }
+    /// ```
+    #[must_use]
+    pub fn on_draw(mut self, callback: impl FnMut(SceneDraw2d<'_>) + 'static) -> Self {
+        self.on_draw = Some(Box::new(callback));
         self
     }
 }
@@ -73,7 +133,16 @@ impl ViewLayer<World> for SceneView2d {
         frame: &mut RenderFrame<'_>,
         snapshot: Self::Snapshot,
     ) -> Result<(), Self::Error> {
-        self.scene.draw_snapshot(frame, &snapshot).map(|_| ())
+        let stats = self.scene.draw_snapshot(frame, &snapshot)?;
+        if let Some(callback) = &mut self.on_draw {
+            drop(snapshot);
+            callback(SceneDraw2d {
+                stats,
+                uploads_blocked: stats.pending_textures > 0 && !self.scene.can_upload_pending(),
+                scene: &mut self.scene,
+            });
+        }
+        Ok(())
     }
 
     fn needs_redraw(&self) -> bool {
