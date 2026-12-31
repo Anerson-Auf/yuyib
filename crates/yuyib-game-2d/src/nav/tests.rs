@@ -593,3 +593,48 @@ fn bounded_astar_matches_bfs_after_edits_moves_and_undo_on_irregular_grids() {
     }
     assert!(found > 100 && lost > 100 && stale > 0);
 }
+
+#[test]
+fn direct_and_sparse_search_agree_on_tie_breaks_predicates_and_circle_work() {
+    use std::cell::RefCell;
+    // The smaller budget forces sparse lookup while still covering each
+    // detour. The larger one uses direct pages on this 8,643-cell grid.
+    let mut levels = selected([129, 67]);
+    let mut edit = levels.edit().unwrap();
+    edit.fill_rect([41, 15, 2, 22], WALL).unwrap();
+    edit.fill_rect([68, 27, 1, 16], WALL).unwrap();
+    edit.commit().unwrap();
+    let nav = TileNavGrid2d::from_active(&levels, Default::default()).unwrap();
+    let small = 1920;
+    let large = 8192;
+    for (start, goal) in [
+        ([24, 30], [60, 30]),
+        ([28, 19], [70, 32]),
+        ([70, 42], [30, 22]),
+        ([24, 30], [24, 31]),
+    ] {
+        let run = |budget| {
+            let visited = RefCell::new(Vec::new());
+            let route = nav
+                .find_path_where(start, goal, budget, |cell| {
+                    visited.borrow_mut().push(cell);
+                    cell[0] != 58 || cell[1] != 30
+                })
+                .unwrap();
+            assert!(matches!(route.outcome, TileNavOutcome2d::Found(_)));
+            (route, visited.into_inner())
+        };
+        assert_eq!(run(large), run(small));
+        for radius in [0., 0.42, 0.65] {
+            let circle = |budget| {
+                let mut checks = 1_000_000;
+                let path = nav
+                    .find_path_for_circle(start, goal, radius, budget, &mut checks)
+                    .unwrap();
+                assert!(matches!(path.outcome, TileNavOutcome2d::Found(_)));
+                (path, checks)
+            };
+            assert_eq!(circle(large), circle(small));
+        }
+    }
+}

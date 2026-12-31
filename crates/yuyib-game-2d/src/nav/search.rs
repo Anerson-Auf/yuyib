@@ -1,11 +1,11 @@
-//! A* хранит только обнаруженную часть сетки. Допустимость шага задаёт запрос.
+//! A* ограничивает временный индекс бюджетом запроса. Допустимость шага задаёт запрос.
 
-use std::{
-    cmp::Ordering,
-    collections::{BinaryHeap, HashMap, hash_map::Entry},
-};
+use std::{cmp::Ordering, collections::BinaryHeap};
 
 use super::{TileNavError2d, TileNavGrid2d};
+
+mod routes;
+use routes::Routes;
 
 /// Итог поиска по сетке.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -65,6 +65,7 @@ impl PartialOrd for Node {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Route {
     cost: u64,
     parent: usize,
@@ -80,11 +81,11 @@ fn distance<const DIAGONALS: bool>([x, y]: [u32; 2], goal: [u32; 2]) -> u64 {
     }
 }
 
-fn reconstruct(routes: &HashMap<usize, Route>, mut index: usize, width: usize) -> Vec<[u32; 2]> {
+fn reconstruct(routes: &Routes, mut index: usize, width: usize) -> Vec<[u32; 2]> {
     let mut path = Vec::new();
     loop {
         path.push([(index % width) as u32, (index / width) as u32]);
-        let parent = routes[&index].parent;
+        let parent = routes.known(index).parent;
         if parent == index {
             break;
         }
@@ -195,13 +196,7 @@ impl TileNavGrid2d {
             heuristic: distance::<DIAGONALS>(start, goal),
             index: first,
         }]);
-        let mut routes = HashMap::from([(
-            first,
-            Route {
-                cost: 0,
-                parent: first,
-            },
-        )]);
+        let mut routes = Routes::new(width * self.grid[1] as usize, max_nodes, first);
         stats.peak_frontier = 1;
         let outcome = loop {
             if queue.is_empty() {
@@ -212,7 +207,7 @@ impl TileNavGrid2d {
             }
             let node = queue.pop().expect("nonempty frontier");
             stats.processed += 1;
-            if routes[&node.index].cost != node.cost {
+            if routes.known(node.index).cost != node.cost {
                 stats.stale += 1;
                 continue;
             }
@@ -236,16 +231,13 @@ impl TileNavGrid2d {
                     continue;
                 };
                 let cost = node.cost + distance::<DIAGONALS>([x, y], next);
-                let route = routes.entry(index);
-                if matches!(&route, Entry::Occupied(old) if old.get().cost <= cost)
-                    || !can_step([x, y], next, index)?
-                {
-                    continue;
-                }
-                route.insert_entry(Route {
+                let route = Route {
                     cost,
                     parent: node.index,
-                });
+                };
+                if !routes.improve(index, route, || can_step([x, y], next, index))? {
+                    continue;
+                }
                 queue.push(Node {
                     cost,
                     heuristic: distance::<DIAGONALS>(next, goal),
