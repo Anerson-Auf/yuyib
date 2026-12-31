@@ -25,6 +25,12 @@ pub const MAX_CHOICES: usize = 4096;
 pub const MAX_OPTIONS: usize = 32;
 /// Maximum entries per condition or effect list.
 pub const MAX_RULES: usize = 32;
+/// Maximum UTF-8 bytes in a single-line choice caption.
+pub const MAX_CHOICE_TEXT_BYTES: usize = 512;
+/// Maximum UTF-8 bytes in a multiline node utterance.
+pub const MAX_NODE_TEXT_BYTES: usize = 8192;
+/// Maximum UTF-8 bytes in a single-line speaker name.
+pub const MAX_SPEAKER_BYTES: usize = 256;
 /// Explicit media type for hosts with extensionless assets.
 pub const MEDIA_TYPE: &str = "application/vnd.yuyib.dialogue+json";
 

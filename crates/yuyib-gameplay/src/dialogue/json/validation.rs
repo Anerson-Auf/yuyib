@@ -109,7 +109,7 @@ impl Check {
             return Err(self.bad("choices", "too many conditions or effects"));
         }
         self.id("id", &c.id)?;
-        self.label("text", &c.text, 512, false)?;
+        self.label("text", &c.text, super::MAX_CHOICE_TEXT_BYTES, false)?;
         let next = c
             .next
             .as_deref()
@@ -135,10 +135,10 @@ impl Check {
             return Err(self.bad("enter", "too many effects"));
         }
         self.id("id", &line.id)?;
-        self.label("text", &line.text, 8192, true)?;
+        self.label("text", &line.text, super::MAX_NODE_TEXT_BYTES, true)?;
         let mut node = DialogueNode::new(line.id.as_str(), &line.text);
         if let Some(s) = &line.speaker {
-            self.label("speaker", s, 256, false)?;
+            self.label("speaker", s, super::MAX_SPEAKER_BYTES, false)?;
             node = node.with_speaker(s);
         }
         for effect in &line.enter {
