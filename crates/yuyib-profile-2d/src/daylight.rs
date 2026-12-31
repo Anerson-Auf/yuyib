@@ -2,6 +2,9 @@
 
 use std::{borrow::Cow, error::Error, fmt, time::Duration};
 
+mod clock;
+pub use clock::DaylightClock2d;
+
 #[cfg(test)]
 mod tests;
 
