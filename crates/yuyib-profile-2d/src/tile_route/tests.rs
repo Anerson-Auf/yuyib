@@ -65,6 +65,60 @@ fn bounded_catch_up_matches_small_updates_and_loses_no_substep_time() {
 }
 
 #[test]
+fn trigger_interrupts_catch_up_after_entry_without_crossing_a_portal() {
+    let nav = grid([7, 1]);
+    let mut route = TileRoute2d::new(&nav, [0, 0], config()).unwrap();
+    route.move_to(&nav, [6, 0]).unwrap();
+    let mut calls = Vec::new();
+    let mut on_entry = |cell| {
+        calls.push(cell);
+        cell == [2, 0]
+    };
+    route
+        .advance_until(&nav, ms(65), |_| true, &mut on_entry)
+        .unwrap();
+    let frame = route
+        .advance_until(&nav, Duration::MAX, |_| true, on_entry)
+        .unwrap();
+    assert_eq!(calls, [[1, 0], [2, 0]]);
+    assert_eq!(frame.entered, calls);
+    assert!(!frame.arrived);
+    assert_eq!(frame.dropped, Duration::MAX - ms(135));
+    assert_eq!(route.position(), [2.5, 0.5]);
+    assert_eq!(route.destination(), None);
+    assert!(route.advance(&nav, ms(400)).unwrap().entered.is_empty());
+
+    route.move_to(&nav, [3, 0]).unwrap();
+    let frame = route
+        .advance_until(&nav, ms(450), |_| true, |_| true)
+        .unwrap();
+    assert!(frame.arrived);
+    assert_eq!(frame.entered, [[3, 0]]);
+    assert_eq!(frame.dropped, ms(350));
+}
+
+#[test]
+fn only_cells_entered_on_the_actual_detour_can_trigger_a_stop() {
+    let mut nav = grid([4, 3]);
+    let mut route = TileRoute2d::new(&nav, [0, 1], config()).unwrap();
+    route.move_to(&nav, [3, 1]).unwrap();
+    nav.set_obstacle(7, [1, 1]).unwrap();
+    let frame = route
+        .advance_until(&nav, ms(400), |[_, y]| y != 0, |[x, _]| x == 1)
+        .unwrap();
+    assert!(frame.replan.is_some());
+    assert_eq!(frame.entered, [[0, 2], [1, 2]]);
+    assert_eq!(frame.dropped, ms(200));
+    assert_eq!(route.cell(), [1, 2]);
+    assert_eq!(route.destination(), None);
+    let other = grid([3, 3]);
+    assert_eq!(
+        route.advance_until(&other, ms(40), |_| panic!(), |_| panic!()),
+        Err(TileRouteError2d::WrongGrid)
+    );
+}
+
+#[test]
 fn disappearing_passage_reroutes_once_or_stops_outside_the_blocker() {
     let mut nav = grid([5, 3]);
     let mut r = TileRoute2d::new(&nav, [0, 1], config()).unwrap();

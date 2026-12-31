@@ -84,7 +84,7 @@ pub struct TileRouteUpdate2d {
     pub replan: Option<TileRoutePlan2d>,
     /// The destination was reached in this call.
     pub arrived: bool,
-    /// Frame time discarded by the catch-up limit.
+    /// Frame time discarded by the catch-up limit or a stop trigger.
     pub dropped: Duration,
 }
 
@@ -261,6 +261,28 @@ impl TileRoute2d {
         delta: Duration,
         allowed: impl Fn([u32; 2]) -> bool,
     ) -> Result<TileRouteUpdate2d, TileRouteError2d> {
+        self.advance_until(nav, delta, allowed, |_| false)
+    }
+
+    /// Like [`Self::advance_where`], but tests `stop_at` on entry to each
+    /// completed cell, including the destination. A true result ends the
+    /// route at that centre immediately, even during a catch-up frame.
+    /// Useful for portals, dialogue or an objective on the way to a goal.
+    ///
+    /// The triggering cell is the last in [`TileRouteUpdate2d::entered`].
+    /// `arrived` reports whether it was the requested destination. The
+    /// unused frame tail is included in [`TileRouteUpdate2d::dropped`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::advance`] before any callbacks.
+    pub fn advance_until(
+        &mut self,
+        nav: &TileNavGrid2d,
+        delta: Duration,
+        allowed: impl Fn([u32; 2]) -> bool,
+        mut stop_at: impl FnMut([u32; 2]) -> bool,
+    ) -> Result<TileRouteUpdate2d, TileRouteError2d> {
         self.validate(nav)?;
         let mut frame = TileRouteUpdate2d::default();
         let Some(goal) = self.destination() else {
@@ -294,8 +316,11 @@ impl TileRoute2d {
             self.cell = next;
             self.remaining.pop_front();
             frame.entered.push(next);
-            if self.remaining.is_empty() {
-                frame.arrived = true;
+            frame.arrived = self.remaining.is_empty();
+            if stop_at(next) {
+                self.cancel();
+                frame.dropped += time;
+                break;
             }
         }
         Ok(frame)
