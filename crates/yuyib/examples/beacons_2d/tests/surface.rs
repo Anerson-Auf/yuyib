@@ -1,6 +1,8 @@
 use super::*;
 #[path = "boundary.rs"]
 mod boundary;
+#[path = "clock_wheel.rs"]
+mod clock_wheel;
 #[path = "hints.rs"]
 mod hints;
 #[path = "lit_route.rs"]

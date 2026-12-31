@@ -3,7 +3,7 @@
 use super::*;
 use yuyib::{
     prelude::{Slider, SliderProjection, UiSliderStyle},
-    ui::{UiCustomEvent, components::toggle},
+    ui::{UiCustomEvent, UiCustomPointerEventKind, components::toggle},
 };
 
 pub(super) const HEIGHT: u32 = 52;
@@ -76,6 +76,9 @@ pub(super) fn install(
     let model = game.clone();
     behavior.on_event(TIME, move |event| {
         let mut game = model.borrow_mut();
+        if matches!(event, UiCustomEvent::Pointer(p) if matches!(p.kind(), UiCustomPointerEventKind::Leave | UiCustomPointerEventKind::Press)) {
+            game.wheel.clear();
+        }
         if game.status.paused {
             if matches!(event, UiCustomEvent::Activated(_)) {
                 game.cycle_daylight();

@@ -12,7 +12,7 @@ fn the_next_key_sees_an_unflushed_chart_activation() {
     mouse(&mut demo, ElementState::Released);
     // No frame between clicking the chart and pressing an arrow.
     assert_ne!(demo.ui.input_state().unwrap().focused(), Some(model::MAP));
-    assert!(demo.flush_for_key());
+    assert!(demo.flush_input());
     let focused = demo.ui.input_state().unwrap().focused();
     demo.input.key(
         &mut demo.game.borrow_mut(),

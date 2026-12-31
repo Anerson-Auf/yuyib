@@ -3,9 +3,9 @@
 use std::time::Duration;
 use yuyib::{
     prelude::{
-        DaylightClock2d, MapCamera2d, Minimap, MinimapAction, Slider, TileCollision2d, TileFog2d,
-        TileFogLimits2d, TileNavGrid2d, TileRoute2d, TileRouteConfig2d, TileRouteOutcome2d,
-        TileVisibility2d, TileVision2d, WorldBounds2d,
+        DaylightClock2d, MapCamera2d, Minimap, MinimapAction, Slider, SliderWheel, TileCollision2d,
+        TileFog2d, TileFogLimits2d, TileNavGrid2d, TileRoute2d, TileRouteConfig2d,
+        TileRouteOutcome2d, TileVisibility2d, TileVision2d, WorldBounds2d,
     },
     render::RenderViewport,
     ui::{Point, Size, UiCustomEvent, UiImageId, WidgetId},
@@ -88,6 +88,7 @@ pub struct Game {
     pub map: Minimap,
     /// Local time of day in quarter hours. Independent of expedition time.
     pub daylight: Slider,
+    pub wheel: SliderWheel,
     clock: Option<DaylightClock2d>,
     pub images: UiImages,
     pub view: RenderViewport,
@@ -152,6 +153,7 @@ impl Game {
             fog,
             map,
             daylight,
+            wheel: SliderWheel::default(),
             clock: None,
             images,
             camera,
@@ -227,6 +229,7 @@ impl Game {
         self.view = view;
         self.map.cancel_pointer();
         self.daylight.cancel_pointer();
+        self.wheel.clear();
         self.hover = None;
         if home {
             self.focus();
@@ -318,6 +321,7 @@ impl Game {
                 self.fresh = true;
                 self.map.cancel_pointer();
                 self.daylight.cancel_pointer();
+                self.wheel.clear();
             }
             Command::Stop if !self.status.won() && !self.status.paused => {
                 self.route.cancel();

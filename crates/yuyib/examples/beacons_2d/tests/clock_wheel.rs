@@ -110,3 +110,67 @@ fn queued_press_and_live_drag_exclude_wheel_changes_without_losing_capture() {
     assert_eq!(game.daylight.value(), preview);
     assert_eq!(game.camera, camera);
 }
+
+#[test]
+fn fresh_or_cancelled_trackpad_gestures_cannot_spend_an_old_fraction() {
+    let size = hud::SIZE;
+    let (mut demo, center) = paused_clock(size, 1.);
+    assert!(demo.ui.focus_control(size, TIME).unwrap());
+    pointer(&mut demo, center);
+    let impulse = |demo: &mut Demo, phase, lines| {
+        demo.event(&WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: PixelDelta(PhysicalPosition::new(0., lines * 90.)),
+            phase,
+        });
+        demo.update(size, Duration::ZERO).unwrap();
+    };
+    impulse(&mut demo, TouchPhase::Started, 0.75);
+    impulse(&mut demo, TouchPhase::Cancelled, 2.);
+    impulse(&mut demo, TouchPhase::Moved, 0.25);
+    impulse(&mut demo, TouchPhase::Started, 0.75);
+    assert_eq!(demo.game.borrow().daylight.value(), 48);
+    impulse(&mut demo, TouchPhase::Ended, 0.5);
+    impulse(&mut demo, TouchPhase::Moved, 0.75);
+    assert_eq!(demo.game.borrow().daylight.value(), 49);
+}
+
+#[test]
+fn keyboard_refresh_retains_hover_but_focus_changes_retire_wheel_fractions() {
+    let size = hud::SIZE;
+    let (mut demo, center) = paused_clock(size, 1.);
+    let resume = WidgetId::new(hud::PAUSE);
+    assert!(demo.ui.focus_control(size, resume).unwrap());
+    pointer(&mut demo, center);
+    demo.update(size, Duration::ZERO).unwrap();
+    demo.input.key(
+        &mut demo.game.borrow_mut(),
+        Some(resume),
+        KeyCode::KeyT,
+        false,
+    );
+    demo.update(size, Duration::ZERO).unwrap();
+    let state = demo.ui.input_state().unwrap();
+    assert_eq!(state.focused(), Some(resume));
+    assert_eq!(state.hovered(), Some(TIME));
+    let scroll = |demo: &mut Demo, lines| {
+        demo.event(&WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: LineDelta(0., lines),
+            phase: TouchPhase::Moved,
+        })
+    };
+    assert!(!scroll(&mut demo, 1.), "hover alone cannot edit the time");
+    assert!(demo.ui.focus_control(size, TIME).unwrap());
+    assert!(
+        !scroll(&mut demo, 0.75),
+        "an unfinished tick needs no frame"
+    );
+    assert!(demo.ui.focus_control(size, resume).unwrap());
+    assert!(demo.flush_input());
+    assert!(demo.ui.focus_control(size, TIME).unwrap());
+    assert!(!scroll(&mut demo, 0.25));
+    assert_eq!(demo.game.borrow().daylight.value(), 74);
+    assert!(scroll(&mut demo, 0.75));
+    assert_eq!(demo.game.borrow().daylight.value(), 75);
+}

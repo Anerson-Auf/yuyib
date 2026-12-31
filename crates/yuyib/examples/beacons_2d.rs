@@ -131,15 +131,33 @@ impl Demo {
         }
         #[cfg(feature = "gamepad-2d")]
         self.pad_event(event);
+        let had_tip = self.tips.visible().is_some();
         if self.tips.event(event, self.input.held()) {
             return true;
+        }
+        // Resolve queued moves and presses before deciding which surface
+        // owns the gesture. A paused clock must never scroll or zoom below.
+        if matches!(event, WindowEvent::MouseWheel { .. }) {
+            if !self.focused || self.occluded || !self.viewport_ready {
+                return false;
+            }
+            if !self.flush_input() {
+                return true;
+            }
+            if self.game.borrow().status.paused {
+                let mut game = self.game.borrow_mut();
+                let needed = self.input.event(&mut game, &mut self.ui, event, true);
+                return needed
+                    || had_tip
+                    || hud::Announcements::from_game(&game) != self.displayed.get();
+            }
         }
         let buffered = self.ui.handle_window_event(event);
         // A Tab, click or activation may still be queued when the next
         // arrow arrives. Resolve it before asking which control owns the key.
         if let WindowEvent::KeyboardInput { event, .. } = event
             && event.state.is_pressed()
-            && !self.flush_for_key()
+            && !self.flush_input()
         {
             return true;
         }
@@ -151,12 +169,23 @@ impl Demo {
         ) || buffered
     }
 
-    fn flush_for_key(&mut self) -> bool {
+    fn flush_input(&mut self) -> bool {
         if self.input_error.is_some() || self.surface.width == 0 || self.surface.height == 0 {
             return false;
         }
         self.input_error = self.ui.update_input(self.surface, Duration::ZERO).err();
+        self.clear_stale_wheel();
         self.input_error.is_none()
+    }
+
+    fn clear_stale_wheel(&self) {
+        if self
+            .ui
+            .input_state()
+            .is_none_or(|s| s.focused() != Some(model::TIME) || s.hovered() != Some(model::TIME))
+        {
+            self.game.borrow_mut().wheel.clear();
+        }
     }
 
     fn update(&mut self, size: Size, delta: Duration) -> Result<()> {
@@ -187,6 +216,7 @@ impl Demo {
         #[cfg(feature = "gamepad-2d")]
         self.gamepad_input(size)?;
         let now = std::time::Instant::now();
+        self.clear_stale_wheel();
         let mut game = self.game.borrow_mut();
         let hints = game.pad_hints;
         let loaded = self.slot.borrow_mut().update(&mut game, now);
@@ -227,9 +257,13 @@ impl Demo {
         if displayed != message && self.ui.input_state().is_none_or(|s| s.pressed().is_none()) {
             self.ui.component_refresh().expect("typed HUD").request();
         }
+        let clock_panel = game.status.paused && self.focused && !self.occluded;
         drop(game);
         // A command may have replaced or moved the anchor in this frame.
         self.ui.layout_for(logical)?;
+        if clock_panel && self.ui.input_state().is_some_and(|s| s.hovered().is_none()) {
+            self.ui.refresh_hover(size)?;
+        }
         self.tips.update(&self.ui, &mut self.game.borrow_mut(), now);
         if let Some(at) = self.slot.borrow().deadline(now) {
             let timer = &self.tips.timer;

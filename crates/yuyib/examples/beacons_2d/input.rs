@@ -8,7 +8,7 @@ use super::{
 use yuyib::{
     app::ApplicationUi,
     platform::winit::{
-        event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+        event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
         keyboard::{KeyCode, PhysicalKey},
     },
     ui::{WidgetId, components::Navigation},
@@ -39,6 +39,7 @@ impl Input {
         *self = Self::default();
         game.map.cancel_pointer();
         game.daylight.cancel_pointer();
+        game.wheel.clear();
         game.hover = None;
     }
 
@@ -115,6 +116,27 @@ impl Input {
                     }
                     self.dragging = false;
                 }
+            }
+            MouseWheel {
+                phase: TouchPhase::Cancelled,
+                ..
+            } => game.wheel.clear(),
+            MouseWheel { delta, phase, .. } if viewport_ready && game.status.paused => {
+                let previous = game.daylight.value();
+                if *phase == TouchPhase::Started {
+                    game.wheel.clear();
+                }
+                if let Some(state) = ui.input_state() {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+                        MouseScrollDelta::PixelDelta(px) => px.y / (90. * ui.scale().factor()),
+                    };
+                    let _ = game.wheel.apply(&mut game.daylight, state, lines);
+                }
+                if *phase == TouchPhase::Ended {
+                    game.wheel.clear();
+                }
+                return game.daylight.value() != previous;
             }
             MouseWheel { delta, .. } if viewport_ready && !game.status.paused => {
                 let Some(p) = self.cursor else {

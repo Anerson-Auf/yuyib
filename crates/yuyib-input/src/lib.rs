@@ -2365,7 +2365,9 @@ mod tests {
         assert_eq!(adapter.cursor_position(), Some(Point::new(3, 4)));
         let _ = adapter.handle_cursor_left();
         assert_eq!(adapter.cursor_position(), None);
-        let _ = adapter.handle_cursor_position(PhysicalPosition::new(1.0, 5.0)).unwrap();
+        let _ = adapter
+            .handle_cursor_position(PhysicalPosition::new(1.0, 5.0))
+            .unwrap();
         let _ = adapter.handle_focus_lost();
         assert_eq!(adapter.cursor_position(), None);
     }

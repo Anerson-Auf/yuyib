@@ -404,7 +404,8 @@ pub mod prelude {
     };
     #[cfg(feature = "ui")]
     pub use crate::ui::components::{
-        Minimap, MinimapAction, MinimapProjection, Slider, SliderAction, SliderProjection, Tooltip,
+        Minimap, MinimapAction, MinimapProjection, Slider, SliderAction, SliderProjection,
+        SliderWheel, Tooltip,
         TooltipPlacement,
     };
     #[cfg(feature = "ui")]
