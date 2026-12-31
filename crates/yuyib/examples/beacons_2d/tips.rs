@@ -3,7 +3,7 @@
 use std::{fmt::Write, time::Instant};
 
 use super::{
-    hud::{BRIDGE, LOAD, PAUSE, REPLAY, SAVE, VISIT},
+    hud::{BRIDGE, EXPLORE, LOAD, PAUSE, REPLAY, SAVE, VISIT},
     model::{Game, MAP},
     terrain::{self, Cell, DRAWBRIDGE, LIGHTS, NAMES, Tile},
 };
@@ -13,6 +13,7 @@ use yuyib::{
         event::{ElementState, WindowEvent},
         keyboard::{KeyCode, PhysicalKey},
     },
+    prelude::TileRouteOutcome2d,
     ui::{Color, Point, Rect, Size, WidgetId, components::Tooltip},
 };
 
@@ -79,7 +80,7 @@ impl Tips {
         false
     }
 
-    pub fn update(&mut self, ui: &ApplicationUi, game: &Game, now: Instant) {
+    pub fn update(&mut self, ui: &ApplicationUi, game: &mut Game, now: Instant) {
         let hit = self.hit(ui, game);
         let id = hit.map(|(id, _, _)| id);
         if self.source == Source::Keyboard {
@@ -89,9 +90,20 @@ impl Tips {
         }
         self.timer
             .set_deadline(self.state.remaining(now).and_then(|d| now.checked_add(d)));
-        if let Some((id, anchor, cell)) = hit
-            && self.state.visible().is_some()
-        {
+        let visible = hit.filter(|_| self.state.visible().is_some());
+        let goal = visible.and_then(|(id, _, cell)| {
+            if let Some(cell) = cell {
+                return Some(cell);
+            }
+            let i = usize::try_from(id.get().checked_sub(VISIT)?).ok()?;
+            LIGHTS.get(i).copied().filter(|_| !game.status.lit[i])
+        });
+        if visible.is_some_and(|(id, _, _)| id.get() == EXPLORE) {
+            game.suggest_exploration();
+        } else {
+            game.suggest(goal);
+        }
+        if let Some((id, anchor, cell)) = visible {
             self.anchor = anchor;
             self.dock = ui
                 .cached_layout()
@@ -108,6 +120,25 @@ impl Tips {
             } else {
                 self.text.push_str(control(id, game));
             }
+            match game.preview_outcome() {
+                Some(TileRouteOutcome2d::Ready(0)) => self.text.push_str("\nВы уже здесь"),
+                Some(TileRouteOutcome2d::Ready(n)) => {
+                    let _ = write!(self.text, "\n{n} {}", steps(n));
+                    if id.get() == EXPLORE {
+                        self.text.push_str(" до границы тумана");
+                    } else if game.preview_goal() != goal {
+                        self.text.push_str(" до последнего маяка");
+                    }
+                }
+                Some(TileRouteOutcome2d::Unreachable) if id.get() == EXPLORE => {
+                    self.text.push_str("\nВсё доступное разведано")
+                }
+                Some(TileRouteOutcome2d::Unreachable) => self.text.push_str("\nПуть перекрыт"),
+                Some(TileRouteOutcome2d::BudgetExhausted) => {
+                    self.text.push_str("\nВыберите цель поближе")
+                }
+                None => {}
+            }
         }
     }
 
@@ -117,11 +148,9 @@ impl Tips {
         tip.foreground = Color::rgb(10, 34, 46);
         tip.background = Color::rgb(255, 224, 160);
         tip.placement.gap = 6;
-        // Keep the entire chart and its neighbouring buttons usable. Land
-        // immediately above the compact dock or beside the desktop chart.
-        if id == MAP
-            && let Some(panel) = self.dock
-        {
+        // Even a long route hint must leave the entire dock usable. The
+        // anchor can be in the dock or next to its edge in the world.
+        if let Some(panel) = self.dock {
             if panel.origin.y > 0 {
                 tip.placement.margin.bottom += panel.size.height;
             } else {
@@ -158,7 +187,12 @@ impl Tips {
             return None;
         }
         let cell = game.hover?;
-        if !game.fog.is_explored(cell) || (!LIGHTS.contains(&cell) && cell != DRAWBRIDGE) {
+        let tower = LIGHTS.contains(&cell);
+        if !game.fog.is_explored(cell)
+            || (!tower
+                && cell != DRAWBRIDGE
+                && (game.tiles[terrain::index(cell)].solid() || (game.moving() && game.following)))
+        {
             return None;
         }
         let view = game.view;
@@ -175,7 +209,7 @@ impl Tips {
         let [next, _] = project([center[0] + 1., center[1]])?;
         let radius = ((next - x) / 2).max(4);
         let mut anchor = marker(Point::new(x, y), radius);
-        if cell != DRAWBRIDGE {
+        if tower {
             anchor.origin.y -= radius * 3;
             anchor.size.height += radius as u32 * 3;
         }
@@ -195,6 +229,15 @@ fn marker(point: Point, radius: i32) -> Rect {
     }
 }
 
+fn steps(count: usize) -> &'static str {
+    match (count % 100, count % 10) {
+        (11..=14, _) => "шагов",
+        (_, 1) => "шаг",
+        (_, 2..=4) => "шага",
+        _ => "шагов",
+    }
+}
+
 fn control(id: WidgetId, game: &Game) -> &'static str {
     match id.get() {
         8 => "Следовать за героем  ·  F",
@@ -205,6 +248,7 @@ fn control(id: WidgetId, game: &Game) -> &'static str {
         PAUSE => "Пауза и управление  ·  P",
         REPLAY => "Начать заново  ·  R",
         32 => "Отменить путь  ·  Esc",
+        EXPLORE => "Разведка  ·  E",
         BRIDGE if game.status.raised => "Открыть короткий путь  ·  B",
         BRIDGE => "Перекрыть короткий путь  ·  B",
         n if (VISIT..VISIT + 3).contains(&n) => [
@@ -216,34 +260,41 @@ fn control(id: WidgetId, game: &Game) -> &'static str {
     }
 }
 
-fn describe(out: &mut String, game: &Game, cell: Cell, chart: bool, keyboard: bool) {
+pub fn cell_name(game: &Game, cell: Cell) -> &'static str {
     if !game.fog.is_explored(cell) {
-        out.push_str("Не разведано");
+        "Не разведано"
     } else if let Some(i) = LIGHTS.iter().position(|&p| p == cell) {
-        out.push_str(NAMES[i]);
-        if game.status.lit[i] {
-            out.push_str("  ·  Маяк горит");
-        } else if !chart {
-            let _ = write!(out, "  ·  {}", i + 1);
-        }
+        NAMES[i]
     } else if cell == DRAWBRIDGE {
-        out.push_str(if game.status.raised {
+        if game.status.raised {
             "Мост поднят"
         } else {
             "Мост опущен"
-        });
-        if !chart {
-            out.push_str("  ·  B");
         }
     } else {
-        out.push_str(match game.tiles[terrain::index(cell)] {
+        match game.tiles[terrain::index(cell)] {
             Tile::Sea => "Вода",
             Tile::Pine => "Сосны",
             Tile::Rock => "Скалы",
             Tile::Grass => "Луг",
             Tile::Trail => "Тропа",
             Tile::Bridge => "Мост",
-        });
+        }
+    }
+}
+
+fn describe(out: &mut String, game: &Game, cell: Cell, chart: bool, keyboard: bool) {
+    out.push_str(cell_name(game, cell));
+    if game.fog.is_explored(cell) {
+        if let Some(i) = LIGHTS.iter().position(|&p| p == cell) {
+            if game.status.lit[i] {
+                out.push_str("  ·  Маяк горит");
+            } else if !chart {
+                let _ = write!(out, "  ·  {}", i + 1);
+            }
+        } else if !chart && cell == DRAWBRIDGE {
+            out.push_str("  ·  B");
+        }
     }
     if chart {
         let _ = write!(out, "  ·  {}, {}", cell[0] + 1, cell[1] + 1);

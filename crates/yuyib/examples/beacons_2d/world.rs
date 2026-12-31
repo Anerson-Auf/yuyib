@@ -161,6 +161,18 @@ impl World {
         for p in game.route.remaining() {
             self.draws.push(sprite(art::DOT, center(p), [0.29; 2]));
         }
+        // Arrows on segment midpoints leave the active route's gold dots
+        // visible even where both paths cross the same cell.
+        let mut last = game.route.cell();
+        for p in game.preview_cells() {
+            let a = center(last);
+            let b = center(p);
+            let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            let angle = (b[1] - a[1]).atan2(b[0] - a[0]);
+            self.draws
+                .push(sprite(art::CHEVRON, mid, [0.48; 2]).with_rotation(angle));
+            last = p;
+        }
         if let Some(p) = game.route.destination() {
             self.draws
                 .push(sprite(art::DESTINATION, center(p), [0.96; 2]));
@@ -183,7 +195,7 @@ impl World {
                 self.draws.push(sprite(art::STAR, [x, y - 1.94], [0.61; 2]));
             }
         }
-        if let Some(p) = game.hover.or(game.map.hovered()) {
+        if let Some(p) = game.preview_goal().or(game.hover).or(game.map.hovered()) {
             let mut cursor = sprite(art::HOVER, center(p), [1.; 2]);
             if !game.fog.is_explored(p)
                 || game.tiles[index(p)].solid()

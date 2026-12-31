@@ -1,5 +1,5 @@
 //! A single focusable chart, ordinary typed buttons and a retained status
-//! layer. Moving the player, camera or chart cursor needs no new UI tree.
+//! layer. Hover, camera motion and fractional steps need no new UI tree.
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use yuyib::{
@@ -22,6 +22,9 @@ use super::{
     terrain::{DRAWBRIDGE, LIGHTS, NAMES},
 };
 
+#[path = "hud/access.rs"]
+mod access;
+pub use access::Announcements;
 #[path = "hud/layout.rs"]
 mod layout;
 pub use layout::{SIZE, viewport};
@@ -41,6 +44,7 @@ pub const REPLAY: u64 = 31;
 pub const BRIDGE: u64 = 33;
 pub const SAVE: u64 = 34;
 pub const LOAD: u64 = 35;
+pub const EXPLORE: u64 = 36;
 
 fn box_at(x: u32, y: u32, w: u32, h: u32) -> Rect {
     Rect {
@@ -138,6 +142,7 @@ fn destinations(mut root: Element<Command>, game: &Game, area: Rect) -> Element<
         let fg = if paused && !lit[i] { MUTED } else { fg };
         root = root.child(
             action(VISIT + i as u64, text, Command::Visit(i), rect, bg, fg)
+                .with_accessible_label(access::target_name(game, i))
                 .with_enabled(!paused && !lit[i]),
         );
     }
@@ -181,19 +186,23 @@ fn controls(mut root: Element<Command>, status: Status, rect: Rect) -> Element<C
         return root.child(action(PAUSE, "Продолжить", Command::Pause, rect, MINT, INK));
     }
     let mut pause = rect;
-    if status.target.is_some() && rect.size.width >= 126 {
+    if rect.size.width >= 126 {
         let width = (rect.size.width - 6) / 2;
-        root = root.child(action(
-            32,
-            "Стоп",
-            Command::Stop,
-            Rect {
-                size: Size::new(width, rect.size.height),
-                ..rect
-            },
-            BUTTON,
-            TEXT,
-        ));
+        let left = Rect {
+            size: Size::new(width, rect.size.height),
+            ..rect
+        };
+        root = root.child(if status.target.is_some() {
+            action(32, "Стоп", Command::Stop, left, BUTTON, TEXT)
+        } else {
+            let text = if width >= 68 {
+                "Разведка"
+            } else {
+                "К краю"
+            };
+            action(EXPLORE, text, Command::Explore, left, BUTTON, MINT)
+                .with_accessible_label("Разведка. Идти к ближайшей границе тумана, клавиша E")
+        });
         pause.origin.x += (width + 6) as i32;
         pause.size.width -= width + 6;
     }
@@ -227,6 +236,14 @@ fn chart(game: &Game, bounds: Rect, focused: bool, canvas: &mut UiPaintCanvas) {
     }
     for p in game.route.remaining() {
         dot(canvas, map.marker(p).unwrap(), 1, GOLD);
+    }
+    let mut last = map.marker(game.route.cell()).unwrap();
+    for cell in game.preview_cells() {
+        let p = map.marker(cell).unwrap();
+        let mid = Point::new(last.x.midpoint(p.x), last.y.midpoint(p.y));
+        dot(canvas, mid, 1, INK);
+        dot(canvas, mid, 0, MINT);
+        last = p;
     }
     for (lit, cell) in game.status.lit.into_iter().zip(LIGHTS) {
         let p = map.marker(cell).unwrap();

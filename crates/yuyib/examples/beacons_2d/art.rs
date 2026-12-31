@@ -24,7 +24,8 @@ pub const BRIDGE: u32 = 52;
 pub const STAR: u32 = 53;
 pub const HAZE: u32 = 54;
 pub const RAISED: u32 = 55;
-pub const LAST: u32 = RAISED;
+pub const CHEVRON: u32 = 56;
+pub const LAST: u32 = CHEVRON;
 pub const SKY: [u32; 2] = [144, 48];
 
 struct Canvas {

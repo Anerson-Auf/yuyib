@@ -1,9 +1,19 @@
 use super::{
-    Canvas, DESTINATION, DOT, GLOW, HAZE, HERO, HOVER, PINE, RAISED, SHADOW, STAR, STONE, TOWER,
+    CHEVRON, Canvas, DESTINATION, DOT, GLOW, HAZE, HERO, HOVER, PINE, RAISED, SHADOW, STAR, STONE,
+    TOWER,
 };
 
 pub(super) fn paint(c: &mut Canvas, key: u32) {
     match key {
+        CHEVRON => {
+            for i in -7_i32..=7 {
+                let x = 14 - i.abs();
+                c.rect(x - 3, i + 3 + 7, 9, 5, 0x103347);
+            }
+            for i in -7_i32..=7 {
+                c.rect(13 - i.abs(), 12 + i, 5, 1, 0x85ffdc);
+            }
+        }
         HAZE => {
             for x in 0..24 {
                 for y in 0..21 {

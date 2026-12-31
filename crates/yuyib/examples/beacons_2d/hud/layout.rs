@@ -85,9 +85,8 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                 26,
                 TEXT,
             ))
-            .child(label(
-                6,
-                notice(game),
+            .child(access::live_notice(
+                game,
                 box_at(left, top + 40, width, 25),
                 16,
                 color,
@@ -99,11 +98,10 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                 13,
                 MUTED,
             ))
-            .child(
-                game.map
-                    .widget()
-                    .with_constraints(at(box_at(left, y, width, chart_height))),
-            )
+            .child(access::chart_widget(
+                game,
+                box_at(left, y, width, chart_height),
+            ))
             .child(action(
                 8,
                 "К герою",
@@ -154,9 +152,8 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
             let top = y + 35;
             let chart_height = dock - 85;
             root = root
-                .child(label(
-                    6,
-                    notice(game),
+                .child(access::live_notice(
+                    game,
                     box_at(left, y + 5, width - 80, 25),
                     15,
                     color,
@@ -171,12 +168,10 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                     )
                     .with_caption(caption(15, CaptionAlign::Right)),
                 )
-                .child(game.map.widget().with_constraints(at(box_at(
-                    left,
-                    top,
-                    col,
-                    chart_height - 33,
-                ))))
+                .child(access::chart_widget(
+                    game,
+                    box_at(left, top, col, chart_height - 33),
+                ))
                 .child(action(
                     8,
                     "К герою",
@@ -199,9 +194,8 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
         } else if dock > 0 {
             let button = (w / 2).clamp(96, 160);
             if w > button + 60 {
-                root = root.child(label(
-                    6,
-                    notice(game),
+                root = root.child(access::live_notice(
+                    game,
                     box_at(10, y + 10, w - button - 24, 21),
                     13,
                     color,
