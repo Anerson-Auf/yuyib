@@ -91,7 +91,7 @@ pub struct TileRoutePreview2d {
 
 impl TileRoutePreview2d {
     /// Takes the predicted cells in travel order, reusing the search allocation.
-    /// Useful when a UI needs to shorten the preview at an in-game trigger.
+    /// Use [`Self::truncate_at_first`] before taking the cells to stop at a trigger.
     #[must_use]
     pub fn into_cells(self) -> Vec<[u32; 2]> {
         self.remaining.into()
@@ -104,12 +104,60 @@ impl TileRoutePreview2d {
         self.remaining.iter().copied()
     }
 
+    /// Keeps the path through the first cell where `stop_at` returns true,
+    /// mirroring [`TileRoute2d::advance_until`]. Visits cells in travel order,
+    /// including the destination, and stops testing at the first match.
+    ///
+    /// Returns true only if cells were removed. The updated `Ready(n)` and
+    /// [`Self::remaining_duration`] describe the retained path, including any
+    /// partial first step. Search statistics still describe the original request.
+    /// Empty and failed previews skip the callback. Each call inspects only
+    /// the cells still present, without allocating or running another search.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use yuyib_game_2d::{TileCollision2d, TileNavGrid2d};
+    /// use yuyib_profile_2d::{TileRoute2d, TileRouteOutcome2d};
+    ///
+    /// let tiles = TileCollision2d::new([5, 1], vec![false; 5])?;
+    /// let nav = TileNavGrid2d::from_collision([5, 1], &tiles)?;
+    /// let route = TileRoute2d::new(&nav, [0, 0], Default::default())?;
+    /// let mut hint = route.preview(&nav, [4, 0])?;
+    /// let portal = [2, 0];
+    /// assert!(hint.truncate_at_first(|cell| cell == portal));
+    /// assert_eq!(hint.plan.outcome, TileRouteOutcome2d::Ready(2));
+    /// assert_eq!(hint.into_cells(), [[1, 0], portal]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn truncate_at_first(&mut self, stop_at: impl FnMut([u32; 2]) -> bool) -> bool {
+        if !matches!(self.plan.outcome, TileRouteOutcome2d::Ready(_)) {
+            return false;
+        }
+        let Some(index) = self.remaining().position(stop_at) else {
+            return false;
+        };
+        let keep = index + 1;
+        if keep == self.remaining.len() {
+            return false;
+        }
+        self.remaining.truncate(keep);
+        self.plan.outcome = TileRouteOutcome2d::Ready(keep);
+        true
+    }
+
     /// Motion time for the predicted path, counting only the unfinished part
     /// of a retained step. Excludes pauses and discarded frame time.
     ///
     /// Returns `Some(Duration::ZERO)` for `Ready(0)`. Returns `None` if planning
     /// failed or the duration exceeds [`Duration::MAX`]. Check [`Self::plan`]
     /// to distinguish the two. Later movement leaves this prediction unchanged.
+    ///
+    /// When caching a preview that retains a partial step, record
+    /// [`TileRoute2d::segment_elapsed`] at capture. Deduct only subsequent
+    /// progress on that same step and refresh the preview when the step changes.
     #[must_use]
     pub fn remaining_duration(&self) -> Option<Duration> {
         if !matches!(self.plan.outcome, TileRouteOutcome2d::Ready(_)) {
