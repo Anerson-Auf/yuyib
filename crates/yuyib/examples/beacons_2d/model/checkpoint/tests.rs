@@ -46,6 +46,13 @@ fn new_session_restores_detour_visible_memory_and_every_fractional_step() {
     assert_eq!(loaded.status.lit, [true, false, false]);
     assert!(loaded.status.raised && !loaded.nav.is_walkable(DRAWBRIDGE));
     assert_eq!(loaded.fog.stats().discovered, 0);
+    // A checkpoint stores exploration, not transient presentation weights.
+    // Compare the loaded chart with the exact settled original while the
+    // route still has the same fractional step.
+    assert!(original.fade.is_active() && loaded.fade.is_empty());
+    original.advance_transitions(original.fade.remaining());
+    original.flush_chart().unwrap();
+    assert_eq!(original.checkpoint().unwrap(), saved);
     assert_chart(&loaded, &original);
     loaded.tick(Duration::MAX).unwrap();
     assert_eq!(loaded.checkpoint().unwrap(), saved);
@@ -102,6 +109,10 @@ fn rejected_snapshots_never_publish_the_staging_chart_or_reset_the_live_game() {
     let expected = current.checkpoint().unwrap();
     let mut reference = make();
     reference.restore(&expected).unwrap();
+    // Failed loads must preserve the frame already being displayed, including
+    // any half-faded cells. Keep an independent copy of the pre-load weights.
+    assert!(current.fade.is_active());
+    reference.fade.clone_from(&current.fade);
     let new_game = make().checkpoint().unwrap();
     let mut bad = vec![vec![], vec![0; MAX_SLOT_BYTES + 1]];
     for offset in [0, 4, 6, 9, 38, new_game.len() - 1] {
@@ -138,6 +149,7 @@ fn rejected_snapshots_never_publish_the_staging_chart_or_reset_the_live_game() {
     for bytes in bad {
         assert!(current.restore(&bytes).is_err());
         assert_eq!(current.checkpoint().unwrap(), expected);
+        assert_eq!(current.fade.remaining(), reference.fade.remaining());
         assert_chart(&current, &reference);
     }
 }
