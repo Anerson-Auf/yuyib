@@ -669,13 +669,26 @@ impl SpriteRenderer {
         asset: TextureHandle,
         image: &DecodedImage,
     ) -> Result<GpuSpriteTexture, TextureUploadError> {
-        self.upload_rgba8_with(
-            frame.device(),
-            frame.queue(),
-            asset,
-            image.texture(),
-            image.pixels(),
-        )
+        self.upload_pixels_for_frame(frame, asset, image.texture(), image.pixels())
+    }
+
+    /// Uploads an already generated RGBA8 atlas without an image codec.
+    /// Pass the metadata registered under `asset` and top-to-bottom rows
+    /// with no padding. Generate the bytes outside the draw callback and
+    /// keep the returned texture for subsequent frames on this device.
+    ///
+    /// # Errors
+    ///
+    /// Rejects inconsistent byte counts, unsupported dimensions and
+    /// premultiplied alpha before creating a GPU texture.
+    pub fn upload_pixels_for_frame(
+        &self,
+        frame: &RenderFrame<'_>,
+        asset: TextureHandle,
+        texture: &Texture,
+        pixels: &[u8],
+    ) -> Result<GpuSpriteTexture, TextureUploadError> {
+        self.upload_rgba8_with(frame.device(), frame.queue(), asset, texture, pixels)
     }
 
     /// Prepares one texture batch using stable layer ordering.
@@ -1019,8 +1032,10 @@ impl SpriteRenderer {
         let size = texture.size();
         let width = size.width();
         let height = size.height();
-        let expected_bytes = usize::try_from(u64::from(width) * u64::from(height) * 4)
-            .map_err(|_| TextureUploadError::ByteSizeOverflow { width, height })?;
+        let expected_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(TextureUploadError::ByteSizeOverflow { width, height })?;
         if pixels.len() != expected_bytes {
             return Err(TextureUploadError::ByteLengthMismatch {
                 width,
@@ -1810,15 +1825,18 @@ mod tests {
                 frame
                     .with_viewport(viewport, |frame| {
                         let mut renderer = SpriteRenderer::new_for_frame(frame);
+                        let huge = Texture::new(TextureSize::new(u32::MAX, u32::MAX).unwrap());
+                        assert!(matches!(
+                            renderer.upload_pixels_for_frame(frame, atlas, &huge, &[]),
+                            Err(TextureUploadError::ByteSizeOverflow { .. })
+                        ));
+                        assert!(matches!(
+                            renderer.upload_pixels_for_frame(frame, atlas, &texture, &[0; 15]),
+                            Err(TextureUploadError::ByteLengthMismatch { expected: 16, .. })
+                        ));
                         let upload = |handle, data: &[u8]| {
                             renderer
-                                .upload_rgba8_with(
-                                    frame.device(),
-                                    frame.queue(),
-                                    handle,
-                                    &texture,
-                                    data,
-                                )
+                                .upload_pixels_for_frame(frame, handle, &texture, data)
                                 .unwrap()
                         };
                         let tiles = upload(atlas, &pixels);
