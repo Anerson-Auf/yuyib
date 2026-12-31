@@ -214,7 +214,13 @@ fn island_gpu_lights_pause_and_return_to_noon_on_one_device() {
     mouse(&mut demo, ElementState::Released);
     demo.update(size, Duration::ZERO).unwrap();
     for (name, w, h, scale, step) in [
+        ("clock-tiny", 270, 159, 1., 48),
+        ("clock-min", 270, 201, 1., 20),
         ("clock-low", 284, 344, 1., 0),
+        ("clock-left", 317, 600, 1., 26),
+        ("clock-center", 318, 600, 1., 56),
+        ("clock-break", 343, 600, 1., 65),
+        ("clock-wide", 344, 600, 1., 70),
         ("clock-slim", 280, 256, 1., 25),
         ("clock-tall", 480, 900, 1.5, 96),
         ("clock-scaled", 1395, 884, 1.25, 68),

@@ -3,7 +3,7 @@
 use std::{fmt::Write, time::Instant};
 
 use super::{
-    hud::{BRIDGE, EXPLORE, LOAD, PAUSE, REPLAY, SAVE, VISIT},
+    hud::{BRIDGE, COURSE, EXPLORE, ISLAND, LOAD, PAUSE, REPLAY, SAVE, VISIT},
     model::{Game, MAP},
     terrain::{self, Cell, DRAWBRIDGE, LIGHTS, NAMES, Tile},
 };
@@ -127,6 +127,19 @@ impl Tips {
                 );
             } else {
                 self.text.push_str(control(id, game));
+                if id.get() == 9
+                    && game.status.target.is_some()
+                    && ui
+                        .cached_layout()
+                        .and_then(|l| l.visible_bounds(WidgetId::new(ISLAND)))
+                        .is_none()
+                {
+                    self.text.push_str(if game.pad_hints {
+                        "\nВесь остров  ·  Select"
+                    } else {
+                        "\nВесь остров  ·  M"
+                    });
+                }
             }
             match game.preview_outcome() {
                 Some(TileRouteOutcome2d::Ready(0)) => self.text.push_str("\nВы уже здесь"),
@@ -203,6 +216,20 @@ impl Tips {
         if self.source != Source::Pointer {
             return None;
         }
+        if game.indicator_hot
+            && let Some(arrow) = game.indicator()
+        {
+            let [x, y] = arrow
+                .position
+                .map(|p| (p / ui.scale().factor()).round() as i32);
+            let radius =
+                (f64::from(game.indicator_size()) / (2. * ui.scale().factor())).ceil() as i32;
+            return Some((
+                WidgetId::new(COURSE),
+                marker(Point::new(x, y), radius),
+                None,
+            ));
+        }
         let cell = game.hover?;
         let tower = LIGHTS.contains(&cell);
         if !game.fog.is_explored(cell)
@@ -259,7 +286,8 @@ fn control(id: WidgetId, game: &Game) -> &'static str {
     if game.pad_hints {
         return match id.get() {
             8 => "Следовать за героем  ·  L3",
-            9 => "Весь остров  ·  Select",
+            9 | COURSE if game.status.target.is_some() => "Показать весь путь  ·  R3",
+            9 | ISLAND => "Весь остров  ·  Select",
             SAVE => "Сохранить  ·  A",
             LOAD => "Загрузить  ·  A",
             PAUSE if game.status.paused => "Продолжить  ·  Start",
@@ -275,7 +303,8 @@ fn control(id: WidgetId, game: &Game) -> &'static str {
     }
     match id.get() {
         8 => "Следовать за героем  ·  F",
-        9 => "Весь остров  ·  M",
+        9 | COURSE if game.status.target.is_some() => "Показать весь путь  ·  V",
+        9 | ISLAND => "Весь остров  ·  M",
         SAVE => "Запомнить путь и карту",
         LOAD => "Вернуть сохранённый путь",
         PAUSE if game.status.paused => "Продолжить  ·  P",

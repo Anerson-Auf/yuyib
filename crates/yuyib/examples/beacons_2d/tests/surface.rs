@@ -3,12 +3,22 @@ use super::*;
 mod boundary;
 #[path = "clock_wheel.rs"]
 mod clock_wheel;
+#[path = "concealed.rs"]
+mod concealed;
+#[path = "course.rs"]
+mod course;
+#[path = "framing.rs"]
+mod framing;
+#[path = "gesture.rs"]
+mod gesture;
 #[path = "hints.rs"]
 mod hints;
 #[path = "lit_route.rs"]
 mod lit_route;
 #[path = "night.rs"]
 mod night;
+#[path = "pause_layout.rs"]
+mod pause_layout;
 use yuyib::{
     platform::winit::{
         dpi::PhysicalPosition,

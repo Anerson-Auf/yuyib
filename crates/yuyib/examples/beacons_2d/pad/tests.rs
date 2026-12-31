@@ -130,6 +130,16 @@ fn time_uses_horizontal_dpad_and_stick_but_vertical_and_bumpers_traverse_control
         assert_eq!(demo.game.borrow().daylight.value(), expected);
         assert_eq!(demo.ui.input_state().unwrap().focused(), Some(TIME));
     }
+    // The keyboard updated the model, with the controller direction due
+    // before the next UI frame publishes its new range.
+    demo.input.key(
+        &mut demo.game.borrow_mut(),
+        Some(TIME),
+        yuyib::platform::winit::keyboard::KeyCode::Home,
+        false,
+    );
+    steer(&mut demo, Navigation::Right);
+    assert_eq!(demo.game.borrow().daylight.value(), 1);
     demo.game.borrow_mut().daylight.set_value(96);
     steer(&mut demo, Navigation::Right);
     assert_eq!(demo.ui.input_state().unwrap().focused(), Some(TIME));
@@ -472,4 +482,58 @@ fn controller_hints_and_pause_fit_the_dashboard_without_a_device() {
         assert!(demo.ui.focus_control(size, id).unwrap());
         capture(&mut demo, &mut surface, &format!("{name}-pause"));
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn right_stick_frames_the_trip_while_select_and_left_stick_keep_their_roles() {
+    let size = hud::SIZE;
+    let mut demo = Demo::new(size).unwrap();
+    demo.update(size, Duration::ZERO).unwrap();
+    let home = demo.game.borrow().camera;
+    press(&mut demo, Key::RightThumb);
+    assert_eq!(demo.game.borrow().camera, home);
+    demo.game.borrow_mut().travel([27, 14]);
+    demo.update(size, STEP).unwrap();
+    let saved = demo.game.borrow().checkpoint().unwrap();
+    press(&mut demo, Key::RightThumb);
+    let framed = demo.game.borrow().camera;
+    assert!(!demo.game.borrow().following);
+    assert!(framed.zoom() > 1.);
+    assert!(demo.game.borrow().indicator().is_none());
+    press(&mut demo, Key::Select);
+    assert_eq!(demo.game.borrow().camera.zoom(), 1.);
+    press(&mut demo, Key::LeftThumb);
+    assert!(demo.game.borrow().following);
+    assert_eq!(demo.game.borrow().checkpoint().unwrap(), saved);
+    assert!(demo.ui.focus_control(size, WidgetId::new(9)).unwrap());
+    let old = button(Key::South, &demo.ui, &demo.game.borrow()).unwrap();
+    demo.game.borrow_mut().command(Command::Stop);
+    demo.update(size, Duration::ZERO).unwrap();
+    let stopped = demo.game.borrow().camera;
+    deliver(&mut demo, old);
+    assert_eq!(
+        demo.game.borrow().camera,
+        stopped,
+        "A belonged to the old route, not the new overview"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn old_stick_press_cannot_frame_a_new_trip_chosen_after_polling() {
+    let size = hud::SIZE;
+    let mut demo = Demo::new(size).unwrap();
+    demo.update(size, Duration::ZERO).unwrap();
+    demo.game.borrow_mut().command(Command::Visit(0));
+    demo.update(size, Duration::ZERO).unwrap();
+    let pending = button(Key::RightThumb, &demo.ui, &demo.game.borrow()).unwrap();
+    demo.game.borrow_mut().command(Command::Visit(1));
+    demo.update(size, Duration::ZERO).unwrap();
+    let home = demo.game.borrow().camera;
+    deliver(&mut demo, pending);
+    let game = demo.game.borrow();
+    assert!(game.following);
+    assert_eq!(game.camera, home);
+    assert_eq!(game.status.target, Some(LIGHTS[1]));
 }

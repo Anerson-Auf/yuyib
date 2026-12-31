@@ -235,5 +235,7 @@ pub(crate) mod surface;
 mod daylight;
 #[path = "tests/preview.rs"]
 mod preview;
+#[path = "tests/timing.rs"]
+mod timing;
 #[path = "tests/visibility.rs"]
 mod visibility;

@@ -4,9 +4,9 @@ use terrain::{GRID, Tile, cells, index};
 const TILE_PX: u32 = 12;
 
 fn frames(game: &mut Game, target: &mut OffscreenRenderer) -> [Vec<u8>; 3] {
-    // Rebuild for each terrain variant so a mask cached by World::new
-    // cannot make two different maps look identical by accident.
-    let mut world = world::World::new(game).unwrap();
+    // Exercise both the first upload and subsequent lighting passes for
+    // each terrain variant on the same device.
+    let mut world = world::World::new().unwrap();
     let images = [(48, false), (0, false), (0, true)].map(|(step, beacon)| {
         game.daylight.set_value(step);
         // Illuminate unknown cells near the second beacon without advancing

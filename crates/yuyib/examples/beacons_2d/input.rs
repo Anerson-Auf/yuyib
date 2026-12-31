@@ -3,7 +3,7 @@
 
 use super::{
     model::{Command, Game, MAP, SlotAction, TIME},
-    terrain::GRID,
+    terrain::{Cell, GRID},
 };
 use yuyib::{
     app::ApplicationUi,
@@ -14,10 +14,17 @@ use yuyib::{
     ui::{WidgetId, components::Navigation},
 };
 
+#[derive(Clone, Copy)]
+struct WorldPress {
+    point: [f64; 2],
+    destination: Option<Cell>,
+    on_indicator: bool,
+}
+
 #[derive(Default)]
 pub struct Input {
     cursor: Option<[f64; 2]>,
-    down: Option<[f64; 2]>,
+    down: Option<WorldPress>,
     dragging: bool,
     held: bool,
 }
@@ -28,7 +35,9 @@ impl Input {
     }
 
     pub fn update_hover(&self, game: &mut Game) {
-        game.hover = if self.dragging || game.status.paused || game.pad_hints {
+        let pointer = !self.dragging && !game.status.paused && !game.pad_hints;
+        game.indicator_hot = pointer && self.cursor.is_some_and(|p| game.indicator_at(p));
+        game.hover = if !pointer || game.indicator_hot {
             None
         } else {
             self.cursor.and_then(|p| game.pick(p))
@@ -41,6 +50,7 @@ impl Input {
         game.daylight.cancel_pointer();
         game.wheel.clear();
         game.hover = None;
+        game.indicator_hot = false;
     }
 
     // The press may still be waiting for the UI's next frame. In either
@@ -79,14 +89,18 @@ impl Input {
             }
             CursorMoved { position, .. } => {
                 let p = [position.x, position.y];
-                if let Some(start) = self.down
+                if let Some(press) = self.down
+                    && press.destination == game.route.destination()
                     && (self.dragging
-                        || (p[0] - start[0]).abs().max((p[1] - start[1]).abs())
+                        || (p[0] - press.point[0])
+                            .abs()
+                            .max((p[1] - press.point[1]).abs())
                             >= 4. * ui.scale().factor())
                 {
+                    let start = press.point;
                     game.following = false;
                     self.dragging = true;
-                    self.down = Some(p);
+                    self.down = Some(WorldPress { point: p, ..press });
                     game.camera.pan_by(
                         game.view,
                         [(p[0] - start[0]) as f32, (p[1] - start[1]) as f32],
@@ -102,17 +116,34 @@ impl Input {
                 self.held = *state == ElementState::Pressed;
                 if self.held {
                     self.dragging = false;
-                    self.down = self.cursor.filter(|&[x, y]| {
-                        viewport_ready
-                            && !game.status.paused
-                            && game.view.local_position(x, y).is_some()
-                    });
+                    self.down = self
+                        .cursor
+                        .filter(|&[x, y]| {
+                            viewport_ready
+                                && !game.status.paused
+                                && game.view.local_position(x, y).is_some()
+                        })
+                        .map(|point| WorldPress {
+                            point,
+                            destination: game.route.destination(),
+                            on_indicator: game.indicator_at(point),
+                        });
                 } else {
-                    if self.down.take().is_some()
+                    if let Some(press) = self.down.take()
                         && !self.dragging
-                        && let Some(cell) = self.cursor.and_then(|p| game.pick(p))
+                        && !game.status.paused
+                        && game.route.destination() == press.destination
                     {
-                        game.travel(cell);
+                        if press.on_indicator {
+                            // A moving arrow may slide under the pointer. Never
+                            // turn its press into a new destination on release.
+                            game.command(Command::FramePath);
+                        } else if let Some(p) = self.cursor
+                            && !game.indicator_at(p)
+                            && let Some(cell) = game.pick(p)
+                        {
+                            game.travel(cell);
+                        }
                     }
                     self.dragging = false;
                 }
@@ -220,6 +251,7 @@ impl Input {
             Digit3 => Command::Visit(2),
             KeyF => Command::Focus,
             KeyM => Command::Overview,
+            KeyV => Command::FramePath,
             KeyB => Command::Bridge,
             KeyC => Command::Automatic(!game.automatic()),
             KeyE => Command::Explore,

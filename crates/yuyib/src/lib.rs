@@ -171,7 +171,7 @@ pub mod prelude {
         DaylightClock2d, DaylightCycle2d, DaylightError2d, DaylightKey2d, DaylightSample2d,
         FogFade2d, Game2dProfile, Game2dProfileError, LevelCell2d, LevelFlow2d, LevelFlowUpdate2d, LevelNav2d,
         LevelNavError2d, LocationFrame2d, LocationPortal2d, LocationPortalAction2d,
-        LocationStack2d, LocationStackError2d, MapCamera2d, PlayableLoop2d, PlayableLoopDesc2d,
+        LocationStack2d, LocationStackError2d, MapCamera2d, MapEdgeIndicator2d, PlayableLoop2d, PlayableLoopDesc2d,
         PlayableLoopError2d, TileRoute2d, TileRouteConfig2d, TileRouteError2d, TileRouteOutcome2d,
         TileRoutePlan2d, TileRoutePreview2d, TileRouteResumeError2d, TileRouteUpdate2d, WorldBounds2d,
         WorldBoundsError2d,

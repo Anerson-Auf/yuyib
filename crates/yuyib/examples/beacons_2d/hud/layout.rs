@@ -113,23 +113,8 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
             .child(access::chart_widget(
                 game,
                 box_at(left, y, width, chart_height),
-            ))
-            .child(action(
-                8,
-                "К герою",
-                Command::Focus,
-                box_at(left, row, 122, 32),
-                BUTTON,
-                TEXT,
-            ))
-            .child(action(
-                9,
-                "Весь остров",
-                Command::Overview,
-                box_at(left + 130, row, 122, 32),
-                BUTTON,
-                TEXT,
-            ))
+            ));
+        root = camera_controls(root, game, box_at(left, row, width, 32))
             .child(label(
                 11,
                 "МАЯКИ",
@@ -195,23 +180,8 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                 .child(access::chart_widget(
                     game,
                     box_at(left, top, col, chart_height - 33),
-                ))
-                .child(action(
-                    8,
-                    "К герою",
-                    Command::Focus,
-                    box_at(left, h - 78, (col - 4) / 2, 29),
-                    BUTTON,
-                    TEXT,
-                ))
-                .child(action(
-                    9,
-                    "Обзор",
-                    Command::Overview,
-                    box_at(left + (col - 4) / 2 + 4, h - 78, (col - 4) / 2, 29),
-                    BUTTON,
-                    TEXT,
-                ))
+                ));
+            root = camera_controls(root, game, box_at(left, h - 78, col, 29))
                 .child(bridge(status, box_at(left, h - 42, col, 32)));
             root = destinations(root, game, box_at(right, top, col, chart_height + 4));
             root = controls(root, game, box_at(right, h - 42, col, 32));
@@ -230,123 +200,6 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
     }
     if status.paused {
         root = pause(root, game, view);
-    }
-    root
-}
-
-fn pause(mut root: Element<Command>, game: &Game, view: RenderViewport) -> Element<Command> {
-    let vw = view.width();
-    let vh = view.height();
-    // Leave the island visible while the player previews the lighting.
-    root = root.child(panel(50, box_at(0, 0, vw, vh), Color::rgba(4, 13, 26, 74)));
-    if vw < 270 || vh < 159 {
-        if vw > 110 && vh > 50 {
-            root = root.child(
-                label(51, "Пауза", box_at(0, vh / 2 - 20, vw, 40), 29, TEXT)
-                    .with_caption(caption(29, CaptionAlign::Center)),
-            );
-        }
-        return root;
-    }
-
-    let show_slot = vh >= 214;
-    let base = 84 + dial::HEIGHT + if show_slot { 44 } else { 0 };
-    let lines = (vh.saturating_sub(base + 12) / 24).min(3);
-    let height = base + lines * 24;
-    let width = (vw - 16).min(348);
-    let top = (vh - height) / 2;
-    let left = (vw - width) / 2;
-    let inner = width - 32;
-    root = root.child(panel(
-        55,
-        box_at(left, top, width, height),
-        Color::rgba(6, 23, 37, 237),
-    ));
-    root = root.child(
-        label(51, "Пауза", box_at(left, top + 6, width, 35), 25, TEXT)
-            .with_caption(caption(25, CaptionAlign::Center)),
-    );
-    let help = if game.pad_hints {
-        [
-            "Стик — карта     A — выбрать",
-            "X — мост     Y — разведка",
-            "LB/RB — меню     B — назад",
-        ]
-    } else {
-        [
-            "WASD — шаг     1, 2, 3 — к маяку",
-            "F — к герою     M — весь остров",
-            "B — мост     Esc — продолжить",
-        ]
-    };
-    let size = if width < 304 { 13 } else { 15 };
-    for (i, text) in help.into_iter().take(lines as usize).enumerate() {
-        root = root.child(
-            label(
-                52 + i as u64,
-                text,
-                box_at(left, top + 44 + 24 * i as u32, width, 22),
-                size,
-                TEXT,
-            )
-            .with_caption(caption(size, CaptionAlign::Center)),
-        );
-    }
-
-    let row = top + 47 + lines * 24;
-    let button = if inner >= 270 { 140 } else { 96 };
-    let title = match (inner < 248, game.pad_hints) {
-        (true, false) => "Время  ·  T",
-        (true, true) => "Время  ·  A",
-        (false, false) => "Время суток  ·  T",
-        (false, true) => "Время суток  ·  A",
-    };
-    root = root
-        .child(panel(56, box_at(left + 16, row - 6, inner, 1), BUTTON))
-        .child(label(
-            57,
-            title,
-            box_at(left + 16, row + 1, inner - button - 4, 21),
-            15,
-            TEXT,
-        ))
-        .child(dial::automatic(
-            game,
-            box_at(left + width - 16 - button, row, button, 24),
-        ))
-        .child(dial::control(
-            game,
-            box_at(left + 16, row + 24, inner, dial::HEIGHT),
-        ));
-
-    if show_slot {
-        let col = (width - 32) / 2;
-        let row = top + height - 44;
-        root = root
-            .child(action(
-                SAVE,
-                if game.pad_hints || width < 292 {
-                    "Сохранить"
-                } else {
-                    "Сохранить  ·  F5"
-                },
-                Command::Checkpoint(SlotAction::Save),
-                box_at(left + 12, row, col, 32),
-                BUTTON,
-                TEXT,
-            ))
-            .child(action(
-                LOAD,
-                if game.pad_hints || width < 292 {
-                    "Загрузить"
-                } else {
-                    "Загрузить  ·  F9"
-                },
-                Command::Checkpoint(SlotAction::Load),
-                box_at(left + 20 + col, row, col, 32),
-                BUTTON,
-                TEXT,
-            ));
     }
     root
 }

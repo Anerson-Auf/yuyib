@@ -25,11 +25,17 @@ use super::{
 #[path = "hud/access.rs"]
 mod access;
 pub use access::Announcements;
+#[path = "hud/camera.rs"]
+mod camera;
+use camera::camera_controls;
 #[path = "hud/dial.rs"]
 mod dial;
 #[path = "hud/layout.rs"]
 mod layout;
 pub use layout::{SIZE, viewport};
+#[path = "hud/pause.rs"]
+mod pause;
+use pause::pause;
 
 const BANNER: UiImageId = UiImageId::new(2);
 const PANEL: Color = Color::rgb(11, 28, 43);
@@ -48,6 +54,8 @@ pub const SAVE: u64 = 34;
 pub const LOAD: u64 = 35;
 pub const EXPLORE: u64 = 36;
 pub const AUTO: u64 = 38;
+pub const COURSE: u64 = 39;
+pub const ISLAND: u64 = 40;
 
 fn box_at(x: u32, y: u32, w: u32, h: u32) -> Rect {
     Rect {
@@ -91,17 +99,15 @@ fn action(
     bg: Color,
     fg: Color,
 ) -> Element<Command> {
-    let line = if rect.size.height < 32 || rect.size.width < 136 {
+    let destination = matches!(cmd, Command::Visit(_));
+    let compact = rect.size.width < if destination { 156 } else { 136 };
+    let line = if rect.size.height < 32 || compact {
         13
     } else {
         15
     };
-    let side = if matches!(cmd, Command::Visit(_)) && rect.size.width >= 136 {
-        10
-    } else {
-        4
-    };
-    let align = if matches!(cmd, Command::Visit(_)) {
+    let side = if destination && !compact { 10 } else { 4 };
+    let align = if destination {
         CaptionAlign::Left
     } else {
         CaptionAlign::Center

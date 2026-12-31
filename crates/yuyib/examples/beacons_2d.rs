@@ -75,6 +75,7 @@ struct Demo {
     viewport_ready: bool,
     focused: bool,
     occluded: bool,
+    resume_frame: bool,
     input_error: Option<ApplicationUiError>,
     #[cfg(feature = "gamepad-2d")]
     pad: Option<pad::Pad>,
@@ -90,7 +91,7 @@ impl Demo {
     fn new(size: Size) -> Result<Self> {
         let game = Game::new(hud::viewport(size), UiImages::default())?;
         let displayed = Rc::new(std::cell::Cell::new(hud::Announcements::from_game(&game)));
-        let world = world::World::new(&game)?;
+        let world = world::World::new()?;
         let game = Rc::new(RefCell::new(game));
         let ui = hud::build(game.clone(), size, displayed.clone())?;
         Ok(Self {
@@ -102,6 +103,7 @@ impl Demo {
             viewport_ready: true,
             focused: true,
             occluded: false,
+            resume_frame: false,
             input_error: None,
             #[cfg(feature = "gamepad-2d")]
             pad: None,
@@ -118,6 +120,7 @@ impl Demo {
     }
 
     fn event(&mut self, event: &WindowEvent) -> bool {
+        let inactive = !self.focused || self.occluded;
         match event {
             WindowEvent::RedrawRequested => return self.game.borrow().request.is_some(),
             WindowEvent::Focused(focus) => self.focused = *focus,
@@ -129,6 +132,8 @@ impl Demo {
             WindowEvent::ScaleFactorChanged { .. } => self.viewport_ready = false,
             _ => {}
         }
+        let resumed = inactive && self.focused && !self.occluded;
+        self.resume_frame |= resumed;
         #[cfg(feature = "gamepad-2d")]
         self.pad_event(event);
         let had_tip = self.tips.visible().is_some();
@@ -161,12 +166,13 @@ impl Demo {
         {
             return true;
         }
-        self.input.event(
+        let changed = self.input.event(
             &mut self.game.borrow_mut(),
             &mut self.ui,
             event,
             self.viewport_ready,
-        ) || buffered
+        );
+        changed || buffered || (resumed && self.game.borrow().fade.is_active())
     }
 
     fn flush_input(&mut self) -> bool {
@@ -234,7 +240,9 @@ impl Demo {
         if (!self.focused || self.occluded) && game.moving() {
             game.command(Command::Pause);
         }
-        game.tick(if self.focused && !self.occluded {
+        game.dpi = scale.factor() as f32;
+        let resumed = std::mem::take(&mut self.resume_frame);
+        game.tick(if self.focused && !self.occluded && !resumed {
             delta
         } else {
             Duration::ZERO

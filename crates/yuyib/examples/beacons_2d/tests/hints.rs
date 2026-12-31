@@ -265,3 +265,18 @@ fn showing_a_help_label_keeps_the_chart_resident_and_button_clickable() {
         assert_eq!(demo.game.borrow().route.destination(), Some(LIGHTS[1]));
     }
 }
+
+#[test]
+fn offscreen_course_hint_explains_the_shortcut_and_does_not_preview_an_unrelated_tile() {
+    let size = hud::SIZE;
+    let mut demo = Demo::new(size).unwrap();
+    demo.update(size, Duration::ZERO).unwrap();
+    demo.game.borrow_mut().travel(LIGHTS[1]);
+    demo.update(size, Duration::ZERO).unwrap();
+    let at = demo.game.borrow().indicator().unwrap().position;
+    wait_for_tip(&mut demo, size, at);
+    assert!(demo.tips.visible().unwrap().text.contains("·  V"));
+    assert!(demo.game.borrow().hover.is_none());
+    assert!(demo.game.borrow().preview_goal().is_none());
+    assert_eq!(demo.game.borrow().route.destination(), Some(LIGHTS[1]));
+}

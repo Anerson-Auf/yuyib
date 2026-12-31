@@ -23,6 +23,7 @@ const SCANNING: Duration = Duration::from_millis(125);
 enum Intent {
     Move { direction: Navigation, paused: bool },
     Press(Key),
+    FramePath(Cell),
     Confirm(Target),
     Disconnected,
 }
@@ -34,6 +35,7 @@ struct Target {
     widget: Option<WidgetId>,
     cell: Option<Cell>,
     daylight: Option<u32>,
+    route: Option<Cell>,
     paused: bool,
     won: bool,
     raised: bool,
@@ -46,6 +48,9 @@ impl Target {
             widget,
             cell: (widget == Some(MAP)).then(|| game.map.cursor()),
             daylight: (widget == Some(TIME)).then(|| game.daylight.value()),
+            route: (widget == Some(WidgetId::new(9)))
+                .then_some(game.status.target)
+                .flatten(),
             paused: game.status.paused,
             won: game.status.won(),
             raised: game.status.raised,
@@ -57,6 +62,7 @@ fn button(key: Key, ui: &ApplicationUi, game: &Game) -> Option<Intent> {
     let playing = !game.status.paused && !game.status.won();
     match key {
         Key::South => Some(Intent::Confirm(Target::current(ui, game))),
+        Key::RightThumb => game.status.target.map(Intent::FramePath),
         Key::North if !playing || game.moving() => None,
         Key::West if !playing || game.route.cell() == DRAWBRIDGE => None,
         Key::East if game.status.won() => None,
@@ -111,6 +117,7 @@ impl Sample {
             Key::North,
             Key::Select,
             Key::LeftThumb,
+            Key::RightThumb,
         ] {
             if device.take_button_pressed(key) && pressed.is_none() {
                 pressed = button(key, ui, game);
@@ -258,6 +265,7 @@ impl Demo {
         match action {
             Intent::Move { paused, .. } => paused == game.status.paused,
             Intent::Confirm(expected) => expected == Target::current(&self.ui, &game),
+            Intent::FramePath(goal) => game.status.target == Some(goal),
             Intent::Press(_) | Intent::Disconnected => true,
         }
     }
@@ -298,6 +306,13 @@ impl Demo {
                 direction: direction @ (Navigation::Left | Navigation::Right),
                 paused: true,
             } if focused == Some(TIME) => {
+                // A keyboard or wheel change can arrive after the previous
+                // mount but before this queued direction. Start from the time
+                // shown by the live dial, including at the midnight limit.
+                if self.displayed.get() != super::hud::Announcements::from_game(&self.game.borrow())
+                {
+                    self.ui.component_refresh().expect("typed HUD").request();
+                }
                 // Consume both directions even at the ends. Up/Down and the
                 // bumpers remain available to leave the slider.
                 show_tip = self.ui.navigate_slider(size, direction)?;
@@ -332,6 +347,7 @@ impl Demo {
                     self.ui.control_input(size, KeyboardInput::Enter)?;
                 }
             }
+            Intent::FramePath(_) => self.game.borrow_mut().command(Command::FramePath),
             Intent::Press(key) => {
                 let command = match key {
                     Key::Start if status.won() => Some(Command::Replay),

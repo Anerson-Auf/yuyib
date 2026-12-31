@@ -17,6 +17,8 @@ use super::{
     terrain::{Cell, DRAWBRIDGE, GRID, LIGHTS, START, Tile, cells, center, index, island},
 };
 
+#[path = "model/camera.rs"]
+mod camera;
 #[path = "model/checkpoint.rs"]
 mod checkpoint;
 #[path = "model/preview.rs"]
@@ -51,6 +53,7 @@ pub enum Command {
     Explore,
     Focus,
     Overview,
+    FramePath,
     Bridge,
     Pause,
     Stop,
@@ -95,6 +98,8 @@ pub struct Game {
     clock: Option<DaylightClock2d>,
     pub images: UiImages,
     pub view: RenderViewport,
+    pub dpi: f32,
+    pub indicator_hot: bool,
     pub hover: Option<Cell>,
     pub following: bool,
     /// Reflect the active device without storing it in a checkpoint.
@@ -163,6 +168,8 @@ impl Game {
             images,
             camera,
             view,
+            dpi: 1.,
+            indicator_hot: false,
             following: true,
             pad_hints: false,
             hover: None,
@@ -191,6 +198,7 @@ impl Game {
         self.daylight.cancel_pointer();
         self.wheel.clear();
         self.hover = None;
+        self.indicator_hot = false;
         if home {
             self.focus();
         } else {
@@ -248,6 +256,9 @@ impl Game {
     }
 
     pub fn command(&mut self, command: Command) {
+        if command == Command::FramePath && self.route.destination().is_none() {
+            return;
+        }
         if let Command::Visit(i) = command
             && (self.status.paused || self.status.lit.get(i) != Some(&false))
         {
@@ -265,6 +276,7 @@ impl Game {
                 self.camera.reset();
                 self.following = false;
             }
+            Command::FramePath => self.frame_path(),
             Command::Visit(i) => self.travel(LIGHTS[i]),
             Command::Explore => self.explore(),
             Command::Bridge if !self.status.paused && !self.status.won() => self.toggle_bridge(),
@@ -359,7 +371,7 @@ impl Game {
     fn follow_target(&mut self, goal: Cell) {
         // A new trip must discard the time spent idle. Repeating an order
         // or choosing a detour mid-step must not freeze the current frame.
-        self.fresh |= self.status.target.is_none();
+        self.fresh |= self.status.target.is_none() && self.route.destination().is_some();
         self.status.target = self.route.destination();
         self.map.set_cursor(goal);
         self.following = true;
@@ -398,7 +410,7 @@ impl Game {
         let travelled = delta - frame.dropped;
         self.time = self.time.saturating_add(travelled);
         self.travel_time(travelled);
-        let previous_lights = self.status.lit;
+        let mut lit_on_arrival = false;
         // Account for each crossing at its exact time, even in a long frame.
         // The last fade may finish after arrival, without running the clock.
         let mut left = if frame.arrived || preview.won() {
@@ -411,7 +423,9 @@ impl Game {
             left = left.saturating_sub(to_next);
             to_next = STEP;
             self.steps = self.steps.saturating_add(1);
+            let before = self.status.lit;
             self.status.visit(cell);
+            lit_on_arrival = self.status.lit != before;
             self.reveal(cell)?;
             self.collect_chart_changes();
         }
@@ -421,7 +435,7 @@ impl Game {
         if self.status.won() {
             self.status.message = "Все маяки горят!";
             self.command(Command::Overview);
-        } else if frame.arrived && previous_lights == self.status.lit {
+        } else if frame.arrived && !lit_on_arrival {
             self.status.message = "На месте";
         }
         self.status.target = self.route.destination();

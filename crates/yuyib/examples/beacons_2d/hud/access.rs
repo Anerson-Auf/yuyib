@@ -23,10 +23,7 @@ impl Announcements {
     pub fn controls_changed(self, previous: Self) -> bool {
         let a = self.status;
         let b = previous.status;
-        a.paused != b.paused
-            || a.lit != b.lit
-            || a.raised != b.raised
-            || a.target.is_some() != b.target.is_some()
+        a.paused != b.paused || a.lit != b.lit || a.raised != b.raised || a.target != b.target
     }
 
     pub fn from_game(game: &Game) -> Self {

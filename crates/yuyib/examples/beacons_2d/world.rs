@@ -63,7 +63,7 @@ fn ground(game: &Game, [x, y]: Cell) -> u32 {
 }
 
 impl World {
-    pub fn new(_game: &Game) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let size = TextureSize::new(art::EDGE, art::EDGE)?;
         let tile = TextureSize::new(art::TILE, art::TILE)?;
         let mut textures = Assets::new();
@@ -246,6 +246,28 @@ impl World {
             [x, y - 0.45 - offset],
             [1.44 * facing, 1.44],
         ));
+
+        // Draw last in the unlit marker run. Keep both the click target
+        // and the symbol the same physical size at every camera zoom.
+        if let Some(arrow) = game.indicator()
+            && let Some(local) = game
+                .view
+                .local_position(arrow.position[0], arrow.position[1])
+        {
+            let at = camera.screen_to_world(
+                local.map(|v| v as f32),
+                [game.view.width(), game.view.height()],
+            )?;
+            let key = if game.indicator_hot {
+                art::COURSE_HOVER
+            } else {
+                art::COURSE
+            };
+            let [dx, dy] = arrow.direction;
+            let width = game.indicator_size() / camera.pixels_per_unit;
+            self.draws
+                .push(sprite(key, at, [width; 2]).with_rotation(dy.atan2(dx) as f32));
+        }
 
         let gpu = self.gpu.as_mut().expect("uploaded");
         let shade = self.light.update(game)
