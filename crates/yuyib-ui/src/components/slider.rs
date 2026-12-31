@@ -9,6 +9,26 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+impl UiSliderRange {
+    /// Returns the position requested by a navigation key. Right and Up
+    /// increase, Left and Down decrease, and Page keys use [`Self::jump`].
+    /// Home and End select the limits. At a limit a supported direction
+    /// still returns `Some(current_value)`. Escape returns `None`.
+    #[must_use]
+    pub fn navigated(self, direction: Navigation) -> Option<u32> {
+        let value = match direction {
+            Navigation::Left | Navigation::Down => self.value().saturating_sub(1),
+            Navigation::Right | Navigation::Up => self.value().saturating_add(1),
+            Navigation::PageDown => self.value().saturating_sub(self.jump()),
+            Navigation::PageUp => self.value().saturating_add(self.jump()),
+            Navigation::Home => 0,
+            Navigation::End => self.steps(),
+            Navigation::Escape => return None,
+        };
+        Some(value.min(self.steps()))
+    }
+}
+
 /// One snapshot of the geometry used by the slider and its painter.
 /// Use the full layout bounds and apply any scroll clip when painting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -269,16 +289,10 @@ impl Slider {
         if !self.enabled || (self.dragging() && direction != Navigation::Escape) {
             return false;
         }
-        let value = self.value();
-        self.set_value(match direction {
-            Navigation::Left | Navigation::Down => value.saturating_sub(1),
-            Navigation::Right | Navigation::Up => value.saturating_add(1),
-            Navigation::PageDown => value.saturating_sub(self.range.jump()),
-            Navigation::PageUp => value.saturating_add(self.range.jump()),
-            Navigation::Home => 0,
-            Navigation::End => self.steps(),
-            Navigation::Escape => return self.cancel_pointer(),
-        })
+        let Some(value) = self.range.navigated(direction) else {
+            return self.cancel_pointer();
+        };
+        self.set_value(value)
     }
 
     /// Pressing the track previews the nearest step immediately. Grabbing
