@@ -86,7 +86,7 @@ jobs:
           -- camera player_character:: ui_adapter
       - name: Components without the text renderer
         run: >
-          cargo test --locked -p yuyib-app --lib --features ui -- components::tests::
+          cargo test --locked -p yuyib-app --lib --features ui -- components::tests:: control_navigation::
       - name: Public UI without the desktop preset
         run: cargo test --locked -p yuyib --no-default-features --features ui --test native_ui
       - name: Windows opt-ins without the desktop preset
@@ -98,7 +98,7 @@ jobs:
           cargo test --locked -p yuyib-input -p yuyib-ui -p yuyib-app -p yuyib-ui-text
           --lib --features yuyib-app/windows-accessibility,yuyib-app/windows-clipboard
           -- ui_adapter components::list:: components::view_tests:: components::tests::
-          accessible_label ui_layer::
+          accessible_label ui_layer:: control_navigation::
           text_input::host::access:: text_input::clipboard::windows:: interaction::accessibility::
           tests::third_person_camera tests::free_camera follow_camera:: player_character::
       - name: Visibility, routes, animation and 2D sprite clipping
