@@ -157,6 +157,7 @@ type DeviceEventCallback = Box<dyn FnMut(&DeviceEvent, &mut WindowEventContext)>
 /// surface, or present outside the application's render lifecycle.
 #[derive(Default)]
 pub struct WindowEventContext {
+    scale_factor: Option<f64>,
     exit_requested: bool,
     redraw_requested: bool,
     cursor_control: Option<CursorControl>,
@@ -164,6 +165,14 @@ pub struct WindowEventContext {
 }
 
 impl WindowEventContext {
+    /// Native logical-to-physical scale, including the first redraw and
+    /// the new value during a scale change. Absent before window creation.
+    /// Custom UI hosts can use this to initialise logical pointer routing.
+    #[must_use]
+    pub const fn scale_factor(&self) -> Option<f64> {
+        self.scale_factor
+    }
+
     /// Requests orderly event-loop exit after the event callback returns.
     pub fn request_exit(&mut self) {
         self.exit_requested = true;
@@ -1488,7 +1497,16 @@ impl ApplicationUi {
         }
     }
 
-    fn change_scale(&mut self, scale_factor: f64) -> Result<bool, WinitUiError> {
+    /// Synchronizes a manually hosted logical-pixel adapter, including
+    /// before the first event. Pass [`WindowEventContext::scale_factor`]
+    /// when composing UI in a custom render callback. [`Application::ui`]
+    /// layers do this automatically. A change drops stale pointer events
+    /// and requests fresh layout. Physical-pixel and absent adapters ignore it.
+    ///
+    /// # Errors
+    ///
+    /// A logical-pixel adapter rejects a non-finite or non-positive scale.
+    pub fn change_scale(&mut self, scale_factor: f64) -> Result<bool, WinitUiError> {
         let Some(input) = &mut self.input else {
             return Ok(false);
         };
@@ -2725,6 +2743,7 @@ impl Error for ApplicationError {
 struct ApplicationHost {
     application: Application,
     runtime: Runtime,
+    scale_factor: Option<f64>,
     // Declared before `window` so unexpected host drop tears down WebView2 first.
     #[cfg(feature = "webview")]
     webview: Option<LiveApplicationWebView>,
@@ -2738,6 +2757,7 @@ impl ApplicationHost {
         Self {
             application,
             runtime: Runtime::new(),
+            scale_factor: None,
             #[cfg(feature = "webview")]
             webview: None,
             window: None,
@@ -2766,7 +2786,13 @@ impl ApplicationHost {
     }
 
     fn dispatch_window_event_hook(&mut self, event: &WindowEvent) -> WindowEventContext {
-        let mut context = WindowEventContext::default();
+        if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+            self.scale_factor = Some(*scale_factor);
+        }
+        let mut context = WindowEventContext {
+            scale_factor: self.scale_factor,
+            ..Default::default()
+        };
         if let Some(callback) = &mut self.application.on_window_event {
             callback(event, &mut context);
         }
@@ -2774,7 +2800,10 @@ impl ApplicationHost {
     }
 
     fn dispatch_device_event_hook(&mut self, event: &DeviceEvent) -> WindowEventContext {
-        let mut context = WindowEventContext::default();
+        let mut context = WindowEventContext {
+            scale_factor: self.scale_factor,
+            ..Default::default()
+        };
         if let Some(callback) = &mut self.application.on_device_event {
             callback(event, &mut context);
         }
@@ -2901,6 +2930,7 @@ impl ApplicationHost {
         {
             self.webview = webview;
         }
+        self.scale_factor = Some(window.raw().scale_factor());
         self.window = Some(window);
         self.renderer = Some(renderer);
     }
@@ -3300,7 +3330,19 @@ mod tests {
         });
         let mut host = ApplicationHost::new(application);
 
+        assert!(
+            super::WindowEventContext::default()
+                .scale_factor()
+                .is_none()
+        );
+        host.scale_factor = Some(1.5);
         let context = host.dispatch_window_event_hook(&WindowEvent::RedrawRequested);
+        assert_eq!(context.scale_factor(), Some(1.5));
+        assert_eq!(
+            host.dispatch_device_event_hook(&DeviceEvent::Added)
+                .scale_factor(),
+            Some(1.5)
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(!context.exit_requested());
         assert!(context.redraw_requested());
