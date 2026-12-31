@@ -18,6 +18,25 @@ fn order(ids: impl IntoIterator<Item = u64>) -> ListKeys {
     ListKeys::new(ids.into_iter().map(key).collect()).unwrap()
 }
 
+#[test]
+fn host_can_inspect_full_key_order_only_while_the_list_is_mounted() {
+    let mut state = UiInputState::default();
+    let keys = order((0..1_000).rev());
+    let list = UniformList::new(LIST, keys.len(), NonZeroU32::new(32).unwrap(), 64).unwrap();
+    assert!(state.list_keys(LIST).is_none());
+    let rows = list
+        .keyed_rows(&mut state, &keys, |_, id| button(id, "Row", ()))
+        .unwrap();
+    let tree = column(ROOT).child(rows).build().unwrap().0;
+    let layout = crate::layout_with_input_state(&tree, SIZE, &state).unwrap();
+    state.reconcile(&layout);
+    assert_eq!(state.list_keys(LIST).unwrap().index_of(key(0)), Some(999));
+    assert!(layout.bounds(key(0)).is_none());
+    let empty = column::<()>(ROOT).build().unwrap().0;
+    state.reconcile(&crate::layout_with_input_state(&empty, SIZE, &state).unwrap());
+    assert!(state.list_keys(LIST).is_none());
+}
+
 #[derive(Clone, PartialEq)]
 struct Model {
     keys: ListKeys,

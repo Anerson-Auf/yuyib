@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 use yuyib_ui::{
-    KeyboardInput, Rect, Size, UiInputState, WidgetId, WidgetKind, handle_keyboard_input,
+    KeyboardInput, Rect, Size, UiInputState, WidgetId, WidgetKind, components::ListKeys,
+    handle_keyboard_input,
 };
 use yuyib_ui_text::accessibility::{
     AccessError, MAX_WINDOW_CONTROLS, WindowSnapshot,
@@ -79,12 +80,21 @@ struct Registration {
 pub(super) struct Controls {
     serial: u32,
     visible: BTreeMap<WidgetId, Registration>,
+    list_labels: BTreeMap<WidgetId, String>,
     view: Option<View>,
 }
 
 impl Controls {
+    pub(super) fn new(list_labels: BTreeMap<WidgetId, String>) -> Self {
+        Self {
+            list_labels,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn changed(&self, ui: &ApplicationUi, size: Size) -> bool {
         self.view != View::current(ui, size)
+            || (size.width > 0 && size.height > 0 && ui.is_active() && ui.components_dirty())
     }
 
     pub(super) fn append(
@@ -100,33 +110,21 @@ impl Controls {
             self.view = View::current(ui, size);
             return Ok(());
         }
-        // Check a new model before measuring it. Even a very wide column
-        // cannot force the provider to allocate a stack for all its children.
-        if self.view.is_none_or(|old| {
-            !old.active
-                || old.revision != ui.tree_revision
-                || old.size.width == 0
-                || old.size.height == 0
-        }) {
-            let mut pending = vec![ui.tree().root()];
-            let mut remaining = WindowsTextAccess::MAX_MOUNTED_WIDGETS - 1;
-            while let Some(widget) = pending.pop() {
-                remaining = remaining
-                    .checked_sub(widget.children().len())
-                    .ok_or(UiAccessError::TreeLimit)?;
-                pending.extend(widget.children());
-            }
+        let scale = ui.scale();
+        let logical_size = scale
+            .logical_size(size)
+            .map_err(|_| UiAccessError::LogicalCoordinates)?;
+        // Bound both the initial tree and subsequent component mounts before
+        // layout. No traversal or temporary stack for an oversized column.
+        ui.limit_component_widgets(WindowsTextAccess::MAX_MOUNTED_WIDGETS);
+        if ui.tree().widget_count() > WindowsTextAccess::MAX_MOUNTED_WIDGETS {
+            return Err(UiAccessError::TreeLimit.into());
         }
         let input = ui.input.as_mut().ok_or(UiAccessError::MissingInput)?;
         if window.has_text_focus() && input.state.focused().is_some() {
             input.state.clear();
         }
-        let focused = input.state.focused();
         let composing = window.is_composing();
-        let scale = ui.scale();
-        let logical_size = scale
-            .logical_size(size)
-            .map_err(|_| UiAccessError::LogicalCoordinates)?;
         ui.layout_for(logical_size)?;
         let layout = ui
             .cached_layout()
@@ -142,17 +140,29 @@ impl Controls {
         };
         let mut serial = self.serial;
         let mut visible = BTreeMap::new();
-        let mut pending = vec![ui.tree().root()];
-        while let Some(widget) = pending.pop() {
-            let enabled = widget.enabled() && !composing;
-            pending.extend(widget.children().iter().rev());
+        let state = ui.input_state().ok_or(UiAccessError::MissingInput)?;
+        let focused = state.focused();
+        let mut pending = vec![(ui.tree().root(), None::<(NodeId, &ListKeys)>)];
+        while let Some((widget, parent)) = pending.pop() {
+            let id = widget.id();
+            let list = self
+                .list_labels
+                .get(&id)
+                .filter(|_| matches!(widget.kind(), WidgetKind::ScrollView))
+                .and_then(|label| state.list_keys(id).map(|keys| (label, keys)));
+            if list.is_none() {
+                pending.extend(widget.children().iter().rev().map(|child| (child, parent)));
+            }
             let (role, label, checked) = match widget.kind() {
                 WidgetKind::Button(name) => (Role::Button, name, None),
                 WidgetKind::Checkbox(name, value) => (Role::CheckBox, name, Some(*value)),
                 WidgetKind::Toggle(name, value) => (Role::Switch, name, Some(*value)),
-                _ => continue,
+                _ => match list {
+                    Some((name, _)) => (Role::List, name, None),
+                    None => continue,
+                },
             };
-            let id = widget.id();
+            let enabled = widget.enabled() && !composing;
             let bounds = layout
                 .bounds(id)
                 .ok_or(ApplicationUiError::LayoutCacheUnavailable)?;
@@ -192,16 +202,37 @@ impl Controls {
             if !enabled {
                 node.set_disabled();
             }
-            let node = window
-                .push_control(instance, node, enabled && focused == Some(id))
-                .map_err(WindowsTextError::Snapshot)?;
+            let has_focus = enabled && focused == Some(id);
+            let node = if let Some((_, keys)) = list {
+                let group = window
+                    .push_list(instance, node, keys.len())
+                    .map_err(WindowsTextError::Snapshot)?;
+                pending.extend(
+                    widget
+                        .children()
+                        .iter()
+                        .rev()
+                        .map(|child| (child, Some((group, keys)))),
+                );
+                group
+            } else if let Some((group, keys)) = parent
+                && let Some(index) = keys.index_of(id)
+            {
+                window
+                    .push_list_row(group, index, instance, node, has_focus)
+                    .map_err(WindowsTextError::Snapshot)?
+            } else {
+                window
+                    .push_control(instance, node, has_focus)
+                    .map_err(WindowsTextError::Snapshot)?
+            };
             visible.insert(
                 id,
                 Registration {
                     role,
                     instance,
                     node,
-                    enabled,
+                    enabled: enabled && role != Role::List,
                 },
             );
         }

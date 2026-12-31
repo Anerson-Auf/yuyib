@@ -7,7 +7,7 @@ use super::{AccessError, FIELD, ROOT, TextEditor, TextLayout, TextSnapshot};
 /// Bound on the number of editors sharing a window provider.
 pub const MAX_WINDOW_FIELDS: usize = 8;
 
-/// Visible retained controls sharing the same window and request queue.
+/// Visible retained nodes, including list containers, sharing the same window.
 pub const MAX_WINDOW_CONTROLS: usize = 256;
 
 // Named editors occupy nonzero high words. Keep controls in the upper
@@ -160,8 +160,54 @@ impl WindowSnapshot {
     pub fn push_control(
         &mut self,
         instance: NonZeroU32,
+        node: Node,
+        focused: bool,
+    ) -> Result<NodeId, AccessError> {
+        self.insert_control(instance, node, focused, Placement::Root)
+    }
+
+    /// Appends a named, non-interactive list. Its size includes unmounted
+    /// records. Only visible rows need to be [published](Self::push_list_row).
+    /// Both the container and each visible control use one slot in the
+    /// [window budget](MAX_WINDOW_CONTROLS).
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid registration, label or bounds, a non-list role
+    /// or a count outside the Windows signed property range.
+    pub fn push_list(
+        &mut self,
+        instance: NonZeroU32,
+        node: Node,
+        count: usize,
+    ) -> Result<NodeId, AccessError> {
+        self.insert_control(instance, node, false, Placement::List(count))
+    }
+
+    /// Appends a visible button, checkbox or switch at its zero-based index
+    /// in the full list. The Windows adapter exposes a one-based position.
+    ///
+    /// # Errors
+    ///
+    /// In addition to [control validation](Self::push_control), rejects a
+    /// missing list, an out-of-range index or rows outside reading order.
+    pub fn push_list_row(
+        &mut self,
+        list: NodeId,
+        index: usize,
+        instance: NonZeroU32,
+        node: Node,
+        focused: bool,
+    ) -> Result<NodeId, AccessError> {
+        self.insert_control(instance, node, focused, Placement::Row(list, index))
+    }
+
+    fn insert_control(
+        &mut self,
+        instance: NonZeroU32,
         mut node: Node,
         focused: bool,
+        placement: Placement,
     ) -> Result<NodeId, AccessError> {
         let id = NodeId(CONTROL_BASE + u64::from(instance.get()));
         if id.0 > u64::from(u32::MAX)
@@ -172,13 +218,51 @@ impl WindowSnapshot {
             })
             || node.is_hidden()
             || !node.children().is_empty()
-            || !matches!(
-                (node.role(), node.toggled()),
-                (Role::Button, None) | (Role::CheckBox | Role::Switch, Some(_))
-            )
         {
             return Err(AccessError::WrongTarget);
         }
+        node.clear_size_of_set();
+        node.clear_position_in_set();
+        let parent = match placement {
+            Placement::List(count) => {
+                if node.role() != Role::List
+                    || node.toggled().is_some()
+                    || i32::try_from(count).is_err()
+                {
+                    return Err(AccessError::WrongTarget);
+                }
+                node.set_size_of_set(count);
+                None
+            }
+            Placement::Root | Placement::Row(_, _)
+                if !matches!(
+                    (node.role(), node.toggled()),
+                    (Role::Button, None) | (Role::CheckBox | Role::Switch, Some(_))
+                ) =>
+            {
+                return Err(AccessError::WrongTarget);
+            }
+            Placement::Root => None,
+            Placement::Row(list, index) => {
+                let parent = self.controls.get(&list).ok_or(AccessError::WrongTarget)?;
+                if parent.role() != Role::List
+                    || index >= parent.size_of_set().unwrap_or(0)
+                    || parent
+                        .children()
+                        .last()
+                        .and_then(|id| self.controls.get(id))
+                        .and_then(Node::position_in_set)
+                        .is_some_and(|last| last >= index)
+                {
+                    return Err(AccessError::WrongTarget);
+                }
+                if parent.is_disabled() {
+                    node.set_disabled();
+                }
+                node.set_position_in_set(index);
+                Some(list)
+            }
+        };
         if node
             .label()
             .is_none_or(|name| name.trim().is_empty() || name.contains('\0'))
@@ -195,7 +279,7 @@ impl WindowSnapshot {
             node.set_disabled();
         }
         node.clear_actions();
-        if !node.is_disabled() {
+        if node.role() != Role::List && !node.is_disabled() {
             node.add_action(Action::Focus);
             node.add_action(Action::Click);
         }
@@ -205,7 +289,14 @@ impl WindowSnapshot {
             }
             self.focus = id;
         }
-        self.root.push_child(id);
+        if let Some(parent) = parent {
+            self.controls
+                .get_mut(&parent)
+                .ok_or(AccessError::WrongTarget)?
+                .push_child(id);
+        } else {
+            self.root.push_child(id);
+        }
         self.controls.insert(id, node);
         Ok(id)
     }
@@ -253,6 +344,12 @@ impl WindowSnapshot {
             focus: self.focus,
         }
     }
+}
+
+enum Placement {
+    Root,
+    List(usize),
+    Row(NodeId, usize),
 }
 
 impl From<TextSnapshot> for WindowSnapshot {

@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, ops::ControlFlow, time::Duration};
+use std::{collections::BTreeMap, error::Error, fmt, ops::ControlFlow, time::Duration};
 
 use yuyib_platform::winit::window::Window;
 use yuyib_ui::WidgetId;
@@ -16,6 +16,7 @@ type HiddenCallback = Box<dyn FnMut(&Window) -> ControlFlow<(), Duration>>;
 pub struct WindowsTextAccess {
     pub(crate) label: String,
     pub(crate) controls: bool,
+    pub(crate) list_labels: BTreeMap<WidgetId, String>,
     pub(crate) hidden: Option<HiddenCallback>,
     pub(crate) rejected: Option<Box<dyn FnMut(WindowsTextError)>>,
 }
@@ -28,6 +29,7 @@ impl WindowsTextAccess {
         Self {
             label: label.into(),
             controls: false,
+            list_labels: BTreeMap::new(),
             hidden: None,
             rejected: None,
         }
@@ -40,6 +42,18 @@ impl WindowsTextAccess {
     #[must_use]
     pub fn with_ui_controls(mut self) -> Self {
         self.controls = true;
+        self
+    }
+
+    /// Expose a named [keyed list](yuyib_ui::components::UniformList::keyed_rows)
+    /// with the total number of records and the position of each visible
+    /// button, checkbox or switch. Enables [`Self::with_ui_controls`].
+    /// Unnamed lists keep their existing flat representation.
+    /// Use a nonempty label within [`Self::MAX_CONTROL_LABEL_BYTES`].
+    #[must_use]
+    pub fn with_list_label(mut self, list: WidgetId, label: impl Into<String>) -> Self {
+        self.controls = true;
+        self.list_labels.insert(list, label.into());
         self
     }
 

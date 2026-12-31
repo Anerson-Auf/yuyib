@@ -37,6 +37,49 @@ pub(super) fn button() -> Node {
 }
 
 #[test]
+fn window_exposes_the_real_order_and_size_of_a_virtual_list() {
+    use std::num::NonZeroU32;
+    let mut list = Node::new(Role::List);
+    list.set_label("Палитра");
+    list.set_bounds(Rect::new(0., 0., 480., 72.));
+    list.add_action(Action::Focus);
+    let mut view = WindowSnapshot::new("Слои").unwrap();
+    assert_eq!(
+        view.push_list(NonZeroU32::MIN, list.clone(), usize::MAX),
+        Err(AccessError::WrongTarget)
+    );
+    let parent = view.push_list(NonZeroU32::MIN, list, 100_000).unwrap();
+    assert!(!view.control(parent).unwrap().supports_action(Action::Focus));
+    let first = view
+        .push_list_row(parent, 99_997, 2.try_into().unwrap(), button(), false)
+        .unwrap();
+    for (target, index) in [
+        (first, 1),
+        (parent, 99_997),
+        (parent, 10),
+        (parent, 100_000),
+    ] {
+        assert_eq!(
+            view.push_list_row(target, index, 3.try_into().unwrap(), button(), true),
+            Err(AccessError::WrongTarget)
+        );
+    }
+    let last = view
+        .push_list_row(parent, 99_999, 3.try_into().unwrap(), button(), true)
+        .unwrap();
+    assert_eq!(view.control(parent).unwrap().children(), &[first, last]);
+    let tree = Tree::new(view.tree(), true);
+    let focus = tree.state().focus().unwrap();
+    assert_eq!(focus.role(), Role::Button);
+    assert_eq!(focus.position_in_set(), Some(99_999));
+    assert_eq!(
+        focus.size_of_set_from_container(&|_| accesskit_consumer::FilterResult::Include),
+        Some(100_000)
+    );
+    assert!(view.control(last).unwrap().supports_action(Action::Click));
+}
+
+#[test]
 fn window_combines_editors_and_controls_without_aliasing_targets_or_focus() {
     use std::num::NonZeroU32;
     let one = NonZeroU32::MIN;

@@ -85,6 +85,36 @@ fn opt_in_requires_retained_input_before_startup() {
 }
 
 #[test]
+fn a_refresh_enforces_the_mounted_budget_before_replacing_the_view() {
+    let mut ui = ApplicationUi::from_components(adapter(), VIEWPORT.size, |_, _, size| {
+        let mut root = column(WidgetId::new(0)).child(button(BUTTON, "Слой", ()));
+        if size.width < VIEWPORT.size.width {
+            root = root.children(
+                (2..=WindowsTextAccess::MAX_MOUNTED_WIDGETS)
+                    .map(|n| Widget::spacer(WidgetId::new(n as u64))),
+            );
+        }
+        Ok(root)
+    })
+    .unwrap();
+    let mut bridge = Controls::default();
+    snapshot(&mut bridge, &mut ui, VIEWPORT);
+    let mut clip = VIEWPORT;
+    clip.size.width -= 1;
+    let mut next = WindowSnapshot::new("Слои").unwrap();
+    assert!(matches!(
+        bridge.append(&mut ui, clip, &mut next),
+        Err(ApplicationUiError::Layout(
+            yuyib_ui::UiError::TooManyWidgets {
+                limit: WindowsTextAccess::MAX_MOUNTED_WIDGETS
+            }
+        ))
+    ));
+    assert_eq!(ui.tree().widget_count(), 2);
+    assert!(ui.cached_layout().unwrap().bounds(BUTTON).is_some());
+}
+
+#[test]
 fn logical_dpi_preserves_identity_and_uses_physical_bounds_after_resize() {
     let adapter = WinitUiAdapter::new(UiDpiPolicy::LogicalPixels { scale_factor: 1.5 }).unwrap();
     let mut ui = ApplicationUi::new(panel()).with_rebuilding_input(adapter, |events, _, size| {
@@ -571,6 +601,106 @@ fn rows(state: &mut UiInputState) -> UiTree {
         .build()
         .unwrap()
         .0
+}
+
+#[test]
+fn named_list_reflows_before_publication_and_rejects_stale_requests() {
+    use std::cell::RefCell;
+    use yuyib_ui::components::ListKeys;
+    const LIST: WidgetId = WidgetId::new(7);
+    let order = Rc::new(RefCell::new(
+        ListKeys::new((100..100_100).map(WidgetId::new).collect()).unwrap(),
+    ));
+    let data = order.clone();
+    let calls = Rc::new(Cell::new(None));
+    let hit = calls.clone();
+    let mut ui =
+        ApplicationUi::from_components(adapter(), VIEWPORT.size, move |cmd, input, size| {
+            if let Some(key) = cmd {
+                hit.set(Some(key));
+            }
+            let keys = data.borrow();
+            let list =
+                UniformList::new(LIST, keys.len(), NonZeroU32::new(24).unwrap(), size.height)?;
+            Ok(
+                column(WidgetId::new(0)).child(list.keyed_rows(input, &keys, |_, id| {
+                    button(id, format!("Слой {}", id.get()), id)
+                })?),
+            )
+        })
+        .unwrap();
+    let mut bridge = Controls::new(BTreeMap::from([(LIST, "Слои".into())]));
+    let first = snapshot(&mut bridge, &mut ui, VIEWPORT);
+    let parent = bridge.visible[&LIST].node;
+    assert_eq!(first.tree().nodes[0].1.children(), &[parent]);
+    let group = first.control(parent).unwrap();
+    assert_eq!(group.role(), Role::List);
+    assert_eq!(group.children().len(), 10);
+    assert_eq!(group.size_of_set(), Some(100_000));
+    assert!(!group.supports_action(Action::Focus));
+    let key = WidgetId::new(108);
+    let focus = request(&bridge, key, Action::Focus);
+    bridge
+        .dispatch(&mut ui, VIEWPORT.size, &focus, false, true)
+        .unwrap();
+    let narrow = Rect {
+        size: Size::new(198, 48),
+        ..VIEWPORT
+    };
+    let short = snapshot(&mut bridge, &mut ui, narrow);
+    assert_eq!(short.tree().focus, focus.target_node);
+    assert_eq!(short.control(parent).unwrap().children().len(), 2);
+    let row = short.control(focus.target_node).unwrap();
+    assert_eq!(row.position_in_set(), Some(8));
+    assert_eq!(row.bounds(), Some(Bounds::new(0., 24., 198., 48.)));
+    let invoke = request(&bridge, key, Action::Click);
+    let refresh = ui.component_refresh().unwrap();
+    *order.borrow_mut() = ListKeys::new(
+        (100_u32..100_100)
+            .step_by(2)
+            .rev()
+            .map(|n| WidgetId::new(u64::from(n)))
+            .collect(),
+    )
+    .unwrap();
+    refresh.request();
+    assert!(matches!(
+        bridge.dispatch(&mut ui, narrow.size, &invoke, false, true),
+        Err(ApplicationUiError::TextAccess(WindowsTextError::Action(
+            AccessError::StaleSnapshot
+        )))
+    ));
+    assert_eq!(calls.get(), None);
+    let filtered = snapshot(&mut bridge, &mut ui, narrow);
+    assert_eq!(filtered.tree().focus, focus.target_node);
+    assert_eq!(
+        filtered.control(parent).unwrap().size_of_set(),
+        Some(50_000)
+    );
+    assert_eq!(
+        filtered
+            .control(focus.target_node)
+            .unwrap()
+            .position_in_set(),
+        Some(49_995)
+    );
+    let current = request(&bridge, key, Action::Click);
+    bridge
+        .dispatch(&mut ui, narrow.size, &current, false, true)
+        .unwrap();
+    assert_eq!(calls.get(), Some(key));
+    *order.borrow_mut() = ListKeys::default();
+    refresh.request();
+    let empty = snapshot(&mut bridge, &mut ui, narrow);
+    assert_eq!(empty.control(parent).unwrap().size_of_set(), Some(0));
+    assert!(empty.control(parent).unwrap().children().is_empty());
+    assert!(empty.control(focus.target_node).is_none());
+    assert_eq!(ui.input_state().unwrap().focused(), None);
+    assert!(
+        bridge
+            .dispatch(&mut ui, narrow.size, &current, false, true)
+            .is_err()
+    );
 }
 
 #[test]

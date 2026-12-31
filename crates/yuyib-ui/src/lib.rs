@@ -791,6 +791,7 @@ impl Default for UiLimits {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiTree {
     root: Widget,
+    widget_count: usize,
     component_focus: bool,
 }
 
@@ -799,6 +800,13 @@ impl UiTree {
     #[must_use]
     pub const fn root(&self) -> &Widget {
         &self.root
+    }
+
+    /// Number of validated widgets, including the root and mounted overscan.
+    /// Records outside a virtual list's mounted range are not counted.
+    #[must_use]
+    pub const fn widget_count(&self) -> usize {
+        self.widget_count
     }
 }
 
@@ -869,6 +877,7 @@ impl UiBuilder {
         validate_widget(&self.root, 1, self.limits, &mut ids, &mut count)?;
         Ok(UiTree {
             root: self.root,
+            widget_count: count,
             component_focus: false,
         })
     }

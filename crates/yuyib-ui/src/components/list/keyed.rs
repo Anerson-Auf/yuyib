@@ -300,6 +300,18 @@ impl UniformList {
     }
 }
 
+impl UiInputState {
+    /// Full ordered keys of a mounted [`UniformList::keyed_rows`] list.
+    /// Hosts can report a visible control's absolute position and collection
+    /// size without creating widgets for the hidden records. Use the same
+    /// input state for composition and layout and [reconcile](Self::reconcile)
+    /// it after removing a list.
+    #[must_use]
+    pub fn list_keys(&self, list: WidgetId) -> Option<&ListKeys> {
+        self.keyed_lists.get(&list).map(|mounted| &mounted.keys)
+    }
+}
+
 /// A visible control's logical position and clipped geometry for host
 /// accessibility or paint. Overscan and fully clipped controls are excluded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

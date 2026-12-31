@@ -1,5 +1,7 @@
 //! Native controls on a hidden Application HWND. Add `--text` for a mixed
 //! window or `--ime` for a synthetic preedit that must block all controls.
+//! The UIA client checks row positions before and after a resize, filter
+//! and reorder, then invokes a row by its stable key.
 
 #[cfg(all(windows, feature = "windows-accessibility"))]
 use yuyib_platform::winit;
@@ -31,8 +33,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use yuyib_platform::WindowConfig;
     use yuyib_ui::{
         Color, ColorToken, Dimension, Insets, LayoutConstraints, Point, Rect, Size, UiError,
-        UiInputState, UiTree, WidgetId, WidgetStyle,
-        components::{ActionMap, UniformList, button, checkbox, column, toggle},
+        UiInputState, WidgetId, WidgetStyle,
+        components::{Element, ListKeys, UniformList, button, checkbox, column, toggle},
     };
     use yuyib_ui_text::{FontSource, TextEditor};
 
@@ -41,6 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         applied: bool,
         grid: bool,
         snap: bool,
+        selected: Option<u64>,
     }
 
     #[derive(Clone, Copy)]
@@ -48,16 +51,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Apply,
         Grid(bool),
         Snap(bool),
+        Select(u64),
         Unexpected,
     }
 
-    const COUNT: usize = 100_000;
+    const COUNT: u64 = 100_000;
+    const LIST: WidgetId = WidgetId::new(5);
+    const BASE: u64 = 1_000;
     const ROW: u32 = 40;
+
+    fn order(model: Model) -> Result<ListKeys, UiError> {
+        let mut keys: Vec<_> = (0..COUNT)
+            .step_by(if model.grid { 2 } else { 1 })
+            .map(|index| WidgetId::new(BASE + index))
+            .collect();
+        if model.snap {
+            keys.reverse();
+        }
+        ListKeys::new(keys)
+    }
 
     fn view(
         model: Model,
+        keys: &ListKeys,
+        reveal_end: bool,
         state: &mut UiInputState,
-    ) -> Result<(UiTree, ActionMap<Command>), UiError> {
+        size: Size,
+    ) -> Result<Element<Command>, UiError> {
         let row = LayoutConstraints::auto()
             .with_width(Dimension::Fill)
             .with_height(Dimension::Points(ROW));
@@ -71,16 +91,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ColorToken::SurfaceMuted
                 })
         };
-        let list = UniformList::new(WidgetId::new(5), COUNT, NonZeroU32::new(24).unwrap(), 72)?;
-        if model.applied {
-            list.reveal(state, COUNT - 1);
+        let height = size.height.saturating_sub(4 * ROW + 108).min(72);
+        let list = UniformList::new(LIST, keys.len(), NonZeroU32::new(24).unwrap(), height)?;
+        if reveal_end {
+            list.reveal(state, keys.len() - 1);
         }
         let label = if model.applied {
             "Готово"
         } else {
             "Применить"
         };
-        column(WidgetId::new(0))
+        Ok(column(WidgetId::new(0))
             .child(
                 button(WidgetId::new(1), label, Command::Apply)
                     .with_style(style(true))
@@ -102,15 +123,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .with_enabled(false)
                     .with_constraints(row),
             )
-            .child(list.rows(state, |index| {
-                button(
-                    list.row_id(&index.to_string()),
-                    format!("Слой {index}"),
-                    Command::Unexpected,
-                )
-                .with_style(style(false).with_padding(Insets::all(2)))
-            }))
-            .build()
+            .child(list.keyed_rows(state, keys, |_, key| {
+                let index = key.get() - BASE;
+                let selected = model.selected == Some(index);
+                let suffix = if selected { " выбран" } else { "" };
+                button(key, format!("Слой {index}{suffix}"), Command::Select(index))
+                    .with_style(style(selected).with_padding(Insets::all(2)))
+            })?))
     }
 
     let started = Instant::now();
@@ -128,34 +147,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let count = Rc::clone(&changes);
     let failure = Rc::new(Cell::new(None));
     let unexpected = Rc::clone(&failure);
-    let (tree, mut actions) = view(model.get(), &mut UiInputState::default())?;
-    let ui = ApplicationUi::new(tree)
-        .with_text(config.clone())?
-        .with_rebuilding_input(
-            WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels)?,
-            move |events, input, _| {
-                let mut next = state.get();
-                for command in events.iter().filter_map(|event| actions.resolve(event)) {
-                    match command {
-                        Command::Apply => next.applied = true,
-                        Command::Grid(value) => next.grid = value,
-                        Command::Snap(value) => next.snap = value,
-                        Command::Unexpected => {
-                            unexpected.set(Some("unexpected command".to_owned()));
-                            return Ok(None);
-                        }
-                    }
-                    count.set(count.get() + 1);
+    let mut keys = order(model.get())?;
+    let ui = ApplicationUi::from_components(
+        WinitUiAdapter::new(UiDpiPolicy::PhysicalPixels)?,
+        Size::new(480, 340),
+        move |command, input, size| {
+            let mut next = state.get();
+            if let Some(command) = command {
+                match command {
+                    Command::Apply => next.applied = true,
+                    Command::Grid(value) => next.grid = value,
+                    Command::Snap(value) => next.snap = value,
+                    Command::Select(index) => next.selected = Some(index),
+                    Command::Unexpected => unexpected.set(Some("unexpected command".to_owned())),
                 }
-                if next == state.get() {
-                    return Ok(None);
-                }
-                let (tree, bindings) = view(next, input)?;
-                actions = bindings;
-                state.set(next);
-                Ok(Some(tree))
-            },
-        );
+                count.set(count.get() + 1);
+            }
+            if next.grid != state.get().grid || next.snap != state.get().snap {
+                keys = order(next)?;
+            }
+            let panel = view(
+                next,
+                &keys,
+                matches!(command, Some(Command::Apply)),
+                input,
+                size,
+            )?;
+            state.set(next);
+            Ok(panel)
+        },
+    )?
+    .with_text(config.clone())?;
 
     let result = Rc::new(Cell::new(None));
     let outcome = Rc::clone(&result);
@@ -165,6 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let refused = Rc::clone(&failure);
     let failed = Rc::clone(&failure);
     let access = WindowsTextAccess::new("Название")
+        .with_list_label(LIST, "Слои")
         .on_rejected(move |error| refused.set(Some(error.to_string())))
         .with_hidden_window(move |window| {
             if let Some(reason) = failed.take() {
@@ -199,7 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if !resized && commands.get() == 1 {
                 resized = true;
-                let _ = window.request_inner_size(PhysicalSize::new(size.width + 64, size.height));
+                let _ = window.request_inner_size(PhysicalSize::new(size.width + 64, 316));
             }
             match child.as_mut().unwrap().done() {
                 Ok(false) => ControlFlow::Continue(Duration::from_millis(20)),
@@ -253,8 +276,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         applied: !preview,
         grid: !preview,
         snap: !preview,
+        selected: (!preview).then_some(99_994),
     };
-    let expected_count = if preview { 0 } else { 3 };
+    let expected_count = if preview { 0 } else { 4 };
     if changes.get() != expected_count
         || model.get() != expected
         || rendered.get() != Some(expected)

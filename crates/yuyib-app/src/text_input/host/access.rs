@@ -57,9 +57,11 @@ pub(super) struct Provider {
 }
 
 impl Provider {
-    pub(super) fn new(config: WindowsTextAccess, proxy: EventLoopProxy<()>) -> Self {
+    pub(super) fn new(mut config: WindowsTextAccess, proxy: EventLoopProxy<()>) -> Self {
         Self {
-            controls: config.controls.then(controls::Controls::default),
+            controls: config
+                .controls
+                .then(|| controls::Controls::new(std::mem::take(&mut config.list_labels))),
             config,
             proxy,
             adapter: None,
