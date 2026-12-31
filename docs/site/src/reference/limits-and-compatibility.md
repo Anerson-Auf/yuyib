@@ -3,9 +3,11 @@
 > **Статус:** Current compatibility contract  
 > **Verified desktop platform:** Windows
 
-Каждый лимит имеет одну из четырёх категорий: **hard limit**, **default**, **recommendation** или **backend-dependent**. Документация не должна выдавать backend/GPU-dependent значение за universal maximum.
-
-Каждая page с лимитами указывает значение, конфигурационный API, поведение при превышении, корректный workaround и версию, в которой semantics появились или изменились.
+Здесь собраны ограничения SDK 0.1.0, включая изменения Unreleased.
+Жёсткие пределы проверяет API. Значения по умолчанию можно переопределить
+через указанные параметры. Ограничения GPU зависят от адаптера. Наличие
+API в [Rustdoc](api-reference.md) не гарантирует его доступность в каждой
+[конфигурации](features.md).
 
 ## Compatibility matrix
 
@@ -18,12 +20,12 @@
 | In-memory typed asset handles | Да | Experimental |
 | Typed importer plugin registry | Да | Experimental |
 | WAV/MP3/Vorbis/FLAC default-device playback | Да | Experimental |
-| Bounded versioned async TCP + typed JSON | Да | Experimental |
+| [TCP/JSON, NetClient, NetServer и события ECS](#networking-limits) | Да | Experimental |
 | PNG/JPEG/WebP decode with budgets | Да | Experimental |
-| 2D metadata, sheets и animation | Да | Experimental |
+| [2D, TileQueryCache2d и пакеты карт без импортёров](#текущие-2d-limits) | Да | Experimental |
 | Instanced GPU sprite renderer | Да | Experimental |
 | Gameplay actions/interactions/triggers | Да | Experimental |
-| Lightweight 2D/3D physics foundation | Да | Experimental |
+| [Статические запросы и опциональные адаптеры Rapier 2D/3D](#physics-limits) | Да | Experimental |
 | Unlit 3D mesh renderer | Да | Experimental |
 | Shader program configuration | Да | Experimental |
 | Static glTF/GLB import | Да | Experimental |
@@ -39,15 +41,16 @@
 | Fixed-step prototype 3D character motor | Да | Experimental |
 | Event-driven quest counters and snapshots | Да | Experimental |
 | Source 1 VMF reader and convex brush compiler | Да | Experimental |
-| Source 1 VMT metadata, VTF 7.2 RGBA/BGRA decode and local base-texture resolve | Да | Experimental |
+| Source 1 BSP, VMT и VTF 7.0–7.5, статический мир и StudioModel | Да | Experimental |
 | [Native UI](../guides/native-ui.md), компоненты, списки и ввод текста | Да | Experimental |
 | [UI Automation и буфер обмена](../guides/native-text-layout.md) | Да | Experimental, отдельные features |
 | Windows WebView2 local typed-bridge overlay | Да | Experimental |
-| Direct-light factor-only PBR 3D renderer | Да | Experimental |
+| PBR с параметрами материала и прямым светом | Да | Experimental |
 | glTF metallic/roughness textures and tangent-space normal maps | Да | Experimental |
 | PBR image-based lighting (SH diffuse + GGX specular / skybox) | Да | Experimental |
-| Directional shadow maps (single-cascade playable) | Да | Experimental |
-| HDR bloom / FXAA / SSAO / parametric color grade | Да | Experimental |
+| [Направленные тени PBR, один или два каскада, включая skinned casters](#current-3d-limits) | Да | Experimental |
+| GPU instancing Lambert и PBR | Да | Experimental |
+| HDR bloom / FXAA / SSAO / color grading / 3D LUT | Да | Experimental |
 | PBR alpha-mask cutouts | Да | Experimental |
 | glTF cook cache (imported-asset + external fingerprints) | Да | Experimental |
 | Source 2 maps | Исследование | Research |
@@ -77,6 +80,12 @@ input coordinates до входа в scoped frame.
 первой отрисовке с ненулевым размером. До неё окно можно изменить,
 свернуть и закрыть. При смене устройства или формата кадра нативное
 поле ввода заново создаёт ресурсы отрисовки.
+
+По умолчанию замеры выключены. `GpuTimingMode` зависит от поддержки timestamps устройством. Проверяйте
+`GpuTimingStatus`. Для замеров выделено четыре слота, в режиме измерения
+проходов учитываются первые 16 callbacks графа. `CookedColorLut` допускает
+ребро от 2 до 64, на кадр возможны до четырёх переопределений LUT по видам.
+При ошибке `ColorLutError` уменьшите размер или число отдельных настроек.
 
 ## Нативные компоненты и Windows
 
@@ -141,13 +150,28 @@ allocation.
 
 ## Текущие 2D limits
 
-`SpriteSheet::from_grid` работает только с полностью делящимся uniform grid.
-Sprites с padding/irregular regions должны использовать explicit
-`TextureRegion`. `SpriteRenderer2d` в текущем contract формирует batch для
-одной texture; используйте atlas для снижения draw calls. `TileMap2d` имеет
-viewport/chunk CPU extraction, shared animation timeline, bounded collision
-snapshots and a static-AABB kinematic adapter, но не GPU
-residency/streaming, navmesh, broadphase или multi-texture batching.
+`SpriteSheet::from_grid` требует равномерной сетки без остатка. Для атласа
+с отступами задайте `TextureRegion` явно. `SpriteRenderer` принимает одну
+текстуру или массив совместимых слоёв. Число слоёв ограничено меньшим из
+`MAX_SPRITE_ARRAY_LAYERS` (256) и лимита устройства. Разделите неподходящие
+изображения на несколько групп.
+
+[Кэш тайлов](../guides/tilemap-kinematic-physics.md#индекс-для-большой-карты)
+хранит маски занятости по 32 × 32 клетки. `TileCacheLimits2d` по умолчанию
+допускает 16 777 216 клеток и 65 536 блоков на карту, до 16 384 блоков
+на запрос. Учитываются и пустые блоки. Ошибка `TileCacheError2d` при
+превышении бюджета требует сузить область, разделить карту или изменить
+лимит. Число найденных коллайдеров ограничивается отдельно.
+
+### Поставка готовых карт
+
+При `default-features = false` флаг `two-d-runtime` открывает YPACK
+без импортёров Tiled и LDtk. Для связанного мира используйте `cooked-world`.
+[ZIP с этажами](../guides/levels-2d.md#запуск-2d-сцены-из-zip) допускает
+до 8 карт и 256 переходов, до 96 МиБ и только метод Store. Подготовьте
+архив заранее и проверяйте результат загрузки до смены мира.
+`two-d` и `world-bundle` включают исходные импортёры. Это разделение
+касается карт 2D, а не всего пути загрузки glTF или изображений.
 
 ### Видимость и маршруты
 
@@ -204,12 +228,19 @@ full policy is in [2D pointer interaction](../guides/interaction-2d.md).
 
 ## Networking limits
 
-`yuyib-net` проверяет big-endian frame length до allocation, различает clean
-EOF и truncated frame и не создаёт hidden queues/runtime: TCP backpressure
-проходит через awaited write. Phase 1 не предоставляет UDP/reliability, ECS
-replication, authentication, TLS, discovery, reconnect или timeout policy;
-caller владеет Tokio runtime и оборачивает operations в собственные deadlines.
-См. [Networking guide](../guides/networking.md).
+| Уровень | Контракт и значения по умолчанию |
+|---|---|
+| `FrameCodec` | `FrameLimits` ограничивает тело после префикса длины до 1 МиБ, имя типа до 256 байт. Увеличивайте согласованные лимиты на обеих сторонах или дробите данные. Длина проверяется до выделения тела |
+| `TcpConnection`, `JsonConnection` | Приложение вызывает async I/O и задаёт deadlines. Чистый EOF и незавершённый кадр различаются |
+| `NetClient`, `NetServer` | Фоновые задачи Tokio и ограниченные очереди. `ClientConfig` и `ServerConfig` по умолчанию задают heartbeat через 4 с и timeout 8 с. Клиенту доступны 5 повторных попыток с интервалом 2 с |
+| `MessageRouter`, `NetworkClient`, `NetworkServer` | Маршрутизация JSON и передача событий ECS. Фасад `net` включает `yuyib-net/ecs`. При прямой зависимости включите `ecs` на `yuyib-net` |
+
+В обоих вариантах Tokio runtime запускает приложение. Проверяйте результат
+`send` и обрабатывайте перегрузку. Успешная постановка в очередь не подтверждает
+доставку. Регулярно вызывайте `poll_event` либо подключите
+`poll_client_events_system` и `poll_server_events_system`.
+[Networking](../guides/networking.md) использует TCP. UDP, TLS, аутентификацию,
+репликацию состояния и правила авторитетного сервера выбирает разработчик.
 
 ## Current input, motor and quest limits
 
@@ -230,14 +261,11 @@ caller владеет Tokio runtime и оборачивает operations в со
 Это сохраняет направление вдали от начала координат. Сами координаты
 камеры и объектов по-прежнему используют `f32`.
 
-`yuyib-character-3d` is a fixed-step kinematic prototype, not a rigid-body
-controller. `CharacterMotor3d` resolves only against an infinite ground plane;
-`CharacterController3d` also resolves its sphere against a static triangle
-mesh or a caller-provided collision hook, with a configurable max walkable
-slope (`max_walkable_slope_radians`) and optional kinematic platform carry
-(`step_on_triangle_mesh_with_platform`). Dynamic bodies, step-offset climbing,
-CCD, built-in broad phase, camera-relative controls and multiplayer authority
-are intentionally outside the API.
+`CharacterMotor3d` моделирует движение относительно плоскости.
+`CharacterController3d` поддерживает статические треугольники, ограничение
+уклона, перенос платформой и пользовательский обработчик столкновений.
+Для запросов к живому миру Rapier используйте `RapierCharacter3d` в
+`profile_3d`. Обновление мира динамики остаётся явным.
 
 `QuestBook` supplies in-memory deterministic definition/progress state and a
 detached snapshot. Save encoding, schema migration, quest content loading,
@@ -245,62 +273,78 @@ UI, server authority and replication must be designed by the host game.
 
 ## Current Source 1 VMF limits
 
-`yuyib-vmf` is a bounded parser for Source 1 text VMF only and preserves
-unknown KeyValues blocks. `yuyib-source1::compile_map` bridges typed VMF brush
-planes to one `Model`, but does not materialize map entities into ECS.
-`yuyib-source1-scene` can materialize entity metadata and valid origins only;
-it does not bind brush/prop models or infer gameplay/hierarchy/output rules.
-`yuyib-vmf-model` compiles finite convex brushes with explicit work budgets
-and material names only; it produces no UVs/lightmaps and does not support
-BSP, props/displacements or Source 2 VMAP/VPK. Bounded VMT metadata, VTF 7.2
-RGBA/BGRA decode and safe local base-texture resolution are separate
-`yuyib-vmt`/`yuyib-vtf`/`yuyib-source1-assets` layers. See
-[Source 1 / Hammer guide](../guides/source1-vmf.md).
+[VMF](../guides/source1-vmf.md) содержит текстовые блоки Hammer.
+`compile_map` строит выпуклую геометрию, `compile_map_with_texture_sizes`
+использует размеры текстур для UV. `source1_scene::spawn_entities`
+переносит метаданные и положение объектов в ECS. Связи с игровыми
+компонентами и событиями задаёт приложение.
 
-`yuyib-vmt` itself only parses Source 1 material metadata. Its `$basetexture`
-identifier can be passed to `yuyib-source1-assets` for safe local path
-resolution and bounded VTF decode; VMT patch/include semantics and GPU binding
-remain separate layers.
+Для готового VBSP используйте `Bsp::read` с `BspLimits` и
+`Source1BspLoader`. Импортёр собирает статический мир и коллизии,
+читает PAKFILE в памяти и поддерживает локальные материалы.
+Движение дверей и entity I/O требуют игровой логики.
+Для анимированных StudioModel предусмотрен `Source1AnimatedModel3d`.
 
-`yuyib-vtf` decodes a bounded VTF 7.2 RGBA8888/BGRA8888 subset to RGBA8, but
-not VTF 7.0/7.1/7.3, compressed formats, cubemaps, frames, thumbnails or VPK
-assets. A host chooses a local asset root and GPU upload explicitly;
-`yuyib-source1-assets` supplies the safe base-texture path boundary, never a
-VPK resolver.
+`Source1MaterialResolver` разрешает локальные пути VMT/VTF, в том числе
+`Patch` для `$basetexture`. `yuyib-vtf` читает 2D VTF 7.0–7.5, в том числе
+многокадровые RGBA8888, BGRA8888, BGR888, DXT1/3/5. `decode_frames`
+возвращает RGBA8. Ограничения входа, числа кадров и объёма декодированных
+данных задаёт `VtfLimits`. Source 2 остаётся в статусе Research.
 
 ## Physics limits
 
-`physics` выполняет deterministic linear integration, circle/sphere overlap и
-AABB point/ray/overlap queries. Отдельный static-only
-`resolve_kinematic_aabb_2d` даёт bounded axis-sweep response для простых
-tile/character prototypes; это не dynamic solver. Не используйте foundation
-для arbitrary fast bodies, complex shapes или production network simulation
-без собственного fixed-step, authority и подходящей anti-tunnelling policy.
-Full details — в [Physics guide](../guides/physics.md) and
-[tilemap kinematic collision](../guides/tilemap-kinematic-physics.md).
+[Базовая физика](../guides/physics.md) включает проверки пересечения,
+лучи, статический BVH `TriangleMesh3d` и кинематику AABB с проходом по X,
+затем по Y. При изменении геометрии перестройте статический коллайдер.
+Для [тайлов](../guides/tilemap-kinematic-physics.md) старт внутри стены
+даёт ошибку. До движения проверяйте точку появления.
+
+| Задача | Флаг фасада | API и границы |
+|---|---|---|
+| Динамические тела 3D | `physics-rapier` | `RapierDynamicsWorld3d`, `DynamicsBackend3d` и `queries`. Поддерживаются контакты, joints и CCD |
+| Динамические тела 2D | `physics-rapier2d` | `RapierDynamicsWorld2d`, `DynamicsBackend2d` и shape casts. Для вида сверху есть `DynamicsWorldConfig2d::top_down_60hz` с нулевой гравитацией |
+| Платформер | `character-2d` | `PlatformerController2d` использует Rapier. Для синхронизации со спрайтом через `PlatformerPlayable2d` нужен также `two-d-runtime` |
+
+`DynamicsWorldConfig2d` и `DynamicsWorldConfig3d` по умолчанию задают земную гравитацию и шаг
+1/60 с. `DynamicsFixedStepper2d::hz60` и `DynamicsFixedStepper3d::hz60`
+позволяют догнать до 8 шагов за кадр, лишнее время отбрасывается.
+Для другого бюджета передайте положительный шаг и ненулевой максимум
+в `new`. Приложение вызывает `step` и синхронизирует ECS с миром Rapier.
 
 ## Current 3D limits
 
-The current 3D path caches GPU meshes, writes depth for opaque geometry and
-supports solid/textured unlit, directional Lambert and direct-light PBR. The
-PBR route has separate factor-only and partially/fully textured glTF
-base/normal/MR/emissive-map pipelines; textured `BLEND` is sorted per primitive and rendered without depth
-writes. Renderer-neutral ECS LOD selection and Source 1 brush import exist,
-but there is no IBL, instancing, occlusion culling, shadow system or automatic
-camera-prioritized residency. `Game3dScene` now performs CPU frustum
-culling with cached per-model/per-mesh bounds; instancing, occlusion culling
-and camera-prioritized residency remain absent. `LoadedGltfScene` provides bounded
-Lambert/PBR texture and primitive publication with observable progress;
-chunking inside one oversized primitive remains unsupported. Static
-glTF/GLB is supported only by the
-documented subset. Exact rules are in the
-[3D GPU mesh guide](../guides/3d-renderer.md) and
-[glTF importer guide](../guides/gltf-import.md).
+[`Game3dScene`](../guides/game-3d-scene.md) выполняет frustum culling
+на CPU по сохранённым границам моделей и мешей. Для оценки работы
+используйте `Game3dSceneStats`.
+
+| Путь | Что включить | Граница |
+|---|---|---|
+| GPU instancing | `Game3dSceneConfig::with_instancing`, включён по умолчанию | Объединяются соседние совместимые непрозрачные примитивы и маски Lambert/PBR. Прозрачные остаются отдельными командами. Сравните `instanced_draw_calls` и `instance_fallback_draws` |
+| Diffuse IBL | `DiffuseIrradianceSh3d::l2` | 9 конечных RGB-коэффициентов SH, нормированных по Ламберту. Невалидный ввод отклоняется |
+| Specular IBL и небо | `cook_ggx_specular_ibl`, `Game3dScene::with_environment` | Предфильтрованный cubemap и BRDF LUT. Передайте положительное значение в `PbrLighting3d::with_specular_ibl_strength`. По умолчанию интенсивность равна нулю. Skybox использует mip 0 |
+| Направленные тени PBR | `with_directional_shadow`, второй каскад через `DirectionalShadowPolicy::with_far_cascade` | Одна карта на вид с одним или двумя слоями. Разрешение — ненулевая степень двойки в пределах устройства. Оценка `Depth32Float` без выравнивания равна `4 × resolution² × cascade_count` байт. Следующий вид перезаписывает карту |
+| Скелетные тени | `draw_snapshot_with_skins` и `SkinnedSceneDraw3d` в PBR | До 256 входов за вызов, 4 096 записей примитивов и 256 палитр по 512 матриц на renderer за кадр. Превышение даёт ошибку, сократите число входов или разделите скелет. Активные морфы в этом проходе не поддерживаются |
+| Публикация моделей | `prepare_snapshots_with_zones_for_frame`, `SnapshotUploadBudget3d` | Сначала снимки камер, затем ближайшие зоны. До 256 зон и 65 536 ссылок суммарно, иначе `TooManyZones` или `TooManyZoneEntries`. Первое неделимое обновление может превысить целевой объём в байтах |
+
+Для направленных теней передавайте и меши вне кадра, когда тень видна
+в кадре. Непрозрачная геометрия и `MASK` пишут глубину, `BLEND`
+сортируется по центру примитива. Объекты, которым нужна карта через
+`directional_shadow`, рисуйте до следующей камеры.
+
+При [загрузке glTF](../guides/gltf-import.md) строгий режим рассчитан
+на статику. Для анимаций выберите `SkeletalPreview` и проверяйте
+`ImportReport`. Чтобы ограничить размер одной операции загрузки геометрии,
+вызовите `ImportedAsset::split_static_primitives` до публикации статической
+модели. Автоматическое разбиение по умолчанию отключено.
 
 ## Current textured-material limits
 
-`TextureCache` uploads one-mip RGBA8 sampled 2D images and replaces them only
-on explicit `upsert`. `MeshPrimitive` and strict glTF import retain UV0–UV7;
+`TextureCache::upsert` заменяет ресурс RGBA8. `TextureSamplingPreset::Balanced`
+по умолчанию строит цепочку mipmaps, `PixelArt` оставляет исходный уровень.
+`PreparedTextureArrayUpload` готовит массив слоёв, `TextureUploader` повторно
+использует sampler на одном устройстве. См. [сэмплинг](../guides/texture-sampling.md).
+
+`MeshPrimitive` and strict glTF import retain UV0–UV7;
 `TexturedMeshRenderer3d` uses UV0, while textured PBR independently selects
 the authored set for base/normal/MR/emissive. `ModelTextureLoader` separately
 resolves approved local glTF URI metadata, decodes and uploads it. High-level
@@ -336,21 +380,14 @@ the [lighting/resolver guide](../guides/lit-materials.md).
 
 ## Current scene and physics-query limits
 
-`ImportedScene` preserves hierarchy and local TRS or affine matrices;
-`yuyib-scene` can spawn one selected all-TRS scene into ECS and propagate
-derived world transforms. It does not yet synchronize imported cameras or all
-light types, prioritize residency from camera visibility, or provide automatic
-scene despawn. 3D physics includes deterministic sphere/AABB queries and a
-static triangle-mesh path used by raycasts, spawn clearance and the fixed-step
-character controller. There is still no broadphase, OBB, dynamic rigid-body
-solver or engine-owned trigger policy.
-See [scene/material guide](../guides/standard-material-and-scenes.md) and
-[physics guide](../guides/physics.md).
+`spawn_scene` переносит в ECS одну выбранную сцену glTF, включая локальные
+TRS и аффинные матрицы (`LocalMatrixTransform3d`). Для запросов к
+статической геометрии используйте [снимок коллизий](../guides/static-navigation.md).
+Для движущихся тел смотрите [адаптеры Rapier](#physics-limits).
 
 ## Current ECS scene and interaction limits
 
-`spawn_scene` selects exactly one glTF scene and preserves local hierarchy
-through `LocalTransform3d`/`Parent3d`; it lacks children cache, automatic
-despawn and camera/light world-space synchronization. `game.use` interaction
+`SceneCamera` и `SceneDirectionalLight` сохраняют данные источника.
+Приложение задаёт активную камеру, обновляет освещение и удаляет сущности. `game.use` interaction
 uses Started-only semantic actions plus O(n) sphere raycast. See the
 [Scene ECS guide](../guides/scene-ecs-and-interactions.md).
