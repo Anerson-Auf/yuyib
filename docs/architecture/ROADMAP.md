@@ -37,7 +37,7 @@
 | Gameplay | Интерактивные объекты, задания, [ветвление из JSON](../site/src/guides/dialogue-assets.md) | Сохранение активного сеанса, проверка действий на сервере |
 | Native UI | [Поиск по 100 000 слоёв](../site/src/guides/native-components.md#поиск-по-слоям-в-windows), общий фокус поля и списка, [UI Automation](../site/src/guides/native-text-layout.md#windows-ui-automation) | Полный проход с диктором и системной IME |
 | WebView | partial | facade decision, focus/accessibility/composition |
-| Audio | [Источники, слушатель и шины в памяти](https://github.com/Anerson-Auf/yuyib/pull/18) | Потоковое воспроизведение и смена физического устройства |
+| Audio | [Источники, слушатель и шины в памяти](https://github.com/Anerson-Auf/yuyib/pull/18), [раздельная пауза мира и меню](../site/src/guides/audio.md#пауза-игрового-мира) | Проверка физического выхода, потоков и смены устройства |
 | Networking | early partial | TLS/auth, replication, prediction and observability |
 | Source 1 | early partial | BSP/VPK/lightmaps/displacements/props/material integration |
 | Source 2 | missing/research | format/version/legal matrix and importer plugin |
@@ -482,10 +482,15 @@ Rapier, управление сверху, камеру и ECS в фиксиро
      Отдельно измеряются транзакция, применение изменений и A*.
      С `--frames` измеряется время от правки до завершения работы GPU.
      Попиксельная сверка семи состояний карты вынесена за пределы замера.
-   - Следующие проверки охватывают доступность и звуковые шины.
+   - L. [Управление с геймпада](../site/src/guides/beacons-2d.md#геймпад)
+     и [звук](../site/src/guides/beacons-2d.md#звуки-острова) без 3D.
+     `gamepad-2d` подключает контроллер, `UiPoll` разделяет опрос и
+     прорисовку. Тесты проверяют повторы, потерю устройства и переключение
+     между мышью, клавиатурой и контроллером. Пауза останавливает шаги
+     и звуки мира, сохраняя отклик меню. Микшер проверяется в памяти.
   Rapier2D facade / `PlatformerController2d` / `Game2dProfile` smokes уже есть.
 
-Базовые сценарии Deep 2D охватывают пункты A–K.
+Базовые сценарии Deep 2D охватывают пункты A–L.
 `LevelFlow2d::update_obstacles` обновляет расстояния до общей цели на всех
 этажах. Локальные изменения затрагивают часть сетки. Если область велика,
 возможен полный пересчёт в пределах заданного бюджета. При отказе прежние
@@ -509,6 +514,7 @@ dash/attack timelines beyond simple once→idle, blend trees / crossfades.
 | [Компоненты](../site/src/guides/native-components.md) | `native_components_window` для вкладок и меню, `native_layers` для поиска, сортировки и изменения размера | Проход по полю, фильтрам и списку с диктором |
 | [Подсказки](../site/src/guides/native-tooltips.md) | `beacons_2d` проверяет заголовок и длину пути, открытие с клавиатуры, задержку наведения и размещение у края карты. `RedrawTimer` возвращает окно Windows в ожидание | Читаемость на разных мониторах при смене DPI |
 | [Игровая панель](../site/src/guides/beacons-2d.md) | `beacons_2d --probe` вызывает мини-карту, маяк, мост, паузу и сохранение через Windows UI Automation. Отдельно проверяются мышь, дробный DPI и [байты обновлений на GPU](../site/src/guides/native-components.md#изображения-в-собственном-виджете) | Озвучивание клеток и игрового состояния с экранным диктором |
+| [Игровые устройства](../site/src/guides/beacons-2d.md#геймпад) | Синтетический ввод проверяет выбор клетки, смену фокуса и переподключение. Отдельные шины мира и меню проверяются без вывода звука | На физическом контроллере пройти маршрут с отключением в пути, проверить положение источников в наушниках и звук меню на паузе |
 | [Ввод текста](../site/src/guides/native-text-layout.md) | `native_text_input --headless` для графем и выделения, `native_ui_access --ime` для блокировки команд, [проверка глифов IME](../site/src/guides/native-components.md#поиск-с-ime) в `native_layers` | Кандидаты, подтверждение и отмена в системной IME |
 | Доступность списка | В скрытом окне `native_ui_access` проверяет номер строки, общее число строк и активацию по ключу. `native_layers --probe` меняет запрос через UI Automation | Озвучивание текущей строки, её номера и состояния флажка после изменения размеров |
 | Прокрутка и изображения | Вложенные области `ScrollView`, отсечение текста и прямоугольников, перенос ползунка, `ApplicationUi::extract_image_draw_list` | [Текстуры на GPU и инерция](https://github.com/Anerson-Auf/yuyib/pull/18) на разных DPI |
