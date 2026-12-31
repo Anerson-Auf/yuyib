@@ -215,11 +215,14 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
         let vh = view.height();
         root = root.child(panel(50, box_at(0, 0, vw, vh), Color::rgba(4, 13, 26, 145)));
         if vw >= 270 && vh >= 159 {
-            let top = vh / 2 - 72;
+            let show_slot = vh >= 214;
+            let height = if show_slot { 198 } else { 152 };
+            let top = (vh - height) / 2 + 5;
             let width = vw.saturating_sub(16).min(348);
+            let left = (vw - width) / 2;
             root = root.child(panel(
                 55,
-                box_at((vw - width) / 2, top - 5, width, 152),
+                box_at(left, top - 5, width, height),
                 Color::rgba(6, 23, 37, 219),
             ));
             root = root.child(
@@ -244,6 +247,27 @@ pub(super) fn view(game: &Game, size: Size) -> Element<Command> {
                     )
                     .with_caption(caption(15, CaptionAlign::Center)),
                 );
+            }
+            if show_slot {
+                let col = (width - 32) / 2;
+                let row = top + 147;
+                root = root
+                    .child(action(
+                        SAVE,
+                        "Сохранить  ·  F5",
+                        Command::Checkpoint(SlotAction::Save),
+                        box_at(left + 12, row, col, 32),
+                        BUTTON,
+                        TEXT,
+                    ))
+                    .child(action(
+                        LOAD,
+                        "Загрузить  ·  F9",
+                        Command::Checkpoint(SlotAction::Load),
+                        box_at(left + 20 + col, row, col, 32),
+                        BUTTON,
+                        TEXT,
+                    ));
             }
         } else if vw > 110 && vh > 50 {
             root = root.child(

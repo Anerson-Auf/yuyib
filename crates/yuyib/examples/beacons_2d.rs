@@ -2,6 +2,7 @@
 //!
 //! Run with `cargo run -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d`.
 //! Add `-- --check` to complete a deterministic expedition without a window or GPU.
+//! F5/F9 use memory by default. Pass `-- --slot <file>` for a persistent local save.
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use yuyib::{
@@ -23,6 +24,8 @@ mod hud;
 mod input;
 #[path = "beacons_2d/model.rs"]
 mod model;
+#[path = "beacons_2d/slot.rs"]
+mod slot;
 #[path = "beacons_2d/terrain.rs"]
 mod terrain;
 #[cfg(test)]
@@ -49,6 +52,7 @@ struct Demo {
     game: Rc<RefCell<Game>>,
     input: input::Input,
     tips: tips::Tips,
+    slot: slot::Slot,
     ui: ApplicationUi,
     world: world::World,
     displayed: Status,
@@ -71,6 +75,7 @@ impl Demo {
             displayed,
             input: input::Input::default(),
             tips: tips::Tips::default(),
+            slot: slot::Slot::default(),
             pending: false,
             delta: Duration::ZERO,
             error: None,
@@ -81,7 +86,8 @@ impl Demo {
         if matches!(event, WindowEvent::RedrawRequested) {
             // UI commands are drained in render, after this callback. Reserve
             // another frame on activation so an idle window can start walking.
-            return std::mem::take(&mut self.pending) || self.game.borrow().moving();
+            let game = self.game.borrow();
+            return std::mem::take(&mut self.pending) || game.moving() || game.request.is_some();
         }
         if self.tips.event(event, self.input.held()) {
             return true;
@@ -120,7 +126,14 @@ impl Demo {
             self.game.borrow_mut().resize(view);
         }
         self.ui.update_input(size, delta)?;
+        let now = std::time::Instant::now();
         let mut game = self.game.borrow_mut();
+        if self.slot.update(&mut game, now) {
+            self.input = input::Input::default();
+            self.ui.discard_pointer_input();
+            self.tips.clear();
+            self.ui.component_refresh().expect("typed HUD").request();
+        }
         game.tick(delta)?;
         self.input.update_hover(&mut game);
         if self.displayed != game.status
@@ -132,8 +145,11 @@ impl Demo {
         drop(game);
         // A command may have replaced or moved the anchor in this frame.
         self.ui.layout_for(logical)?;
-        self.tips
-            .update(&self.ui, &self.game.borrow(), std::time::Instant::now());
+        self.tips.update(&self.ui, &self.game.borrow(), now);
+        if let Some(at) = self.slot.deadline(now) {
+            let timer = &self.tips.timer;
+            timer.set_deadline(Some(timer.deadline().map_or(at, |t| t.min(at))));
+        }
         Ok(())
     }
 
@@ -178,15 +194,28 @@ fn check() -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    if std::env::args().skip(1).any(|s| s == "--check") {
-        return check();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let file = match args.as_slice() {
+        [] => None,
+        [arg] if arg == "--check" => return check(),
+        [arg, path] if arg == "--slot" && !path.is_empty() => Some(std::path::PathBuf::from(path)),
+        _ => return Err("beacons_2d [--check | --slot <файл>]".into()),
+    };
+    let mut demo = Demo::new(hud::SIZE)?;
+    if let Some(path) = file {
+        let mut game = demo.game.borrow_mut();
+        if let Err(error) = demo.slot.open(path, &mut game) {
+            eprintln!("Не удалось открыть сохранение. {error}");
+            demo.slot
+                .notify(&mut game, "Файл недоступен · только память");
+        }
     }
-    let demo = Rc::new(RefCell::new(Demo::new(hud::SIZE)?));
+    let demo = Rc::new(RefCell::new(demo));
     let input = demo.clone();
     let tick = demo.clone();
     let render = demo.clone();
     let timer = demo.borrow().tips.timer.clone();
-    Application::new()
+    let run = Application::new()
         .redraw_timer(timer)
         .renderer_options(renderer_options())
         .window(WindowConfig {
@@ -217,7 +246,10 @@ fn main() -> Result<()> {
                 demo.error = Some(error);
             }
         })
-        .run()?;
+        .run();
+    let saved = demo.borrow_mut().slot.finish();
+    run?;
+    saved?;
     if let Some(error) = demo.borrow_mut().error.take() {
         return Err(error);
     }

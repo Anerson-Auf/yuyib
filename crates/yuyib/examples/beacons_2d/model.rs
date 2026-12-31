@@ -31,7 +31,14 @@ fn home_zoom(view: RenderViewport) -> f32 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SlotAction {
+    Save,
+    Load,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    Checkpoint(SlotAction),
     Visit(usize),
     Focus,
     Overview,
@@ -47,6 +54,7 @@ pub struct Status {
     pub paused: bool,
     pub raised: bool,
     pub message: &'static str,
+    pub feedback: Option<&'static str>,
     pub target: Option<Cell>,
 }
 
@@ -78,6 +86,7 @@ pub struct Game {
     pub status: Status,
     pub steps: usize,
     pub time: Duration,
+    pub request: Option<SlotAction>,
     nav: TileNavGrid2d,
     chart_edits: Vec<(Point, [u8; 4])>,
     fresh: bool,
@@ -133,6 +142,7 @@ impl Game {
             following: true,
             hover: None,
             status: Status {
+                feedback: None,
                 lit: [false; 3],
                 paused: false,
                 raised: false,
@@ -141,6 +151,7 @@ impl Game {
             },
             steps: 0,
             time: Duration::ZERO,
+            request: None,
             fresh: false,
         };
         game.reveal(START)?;
@@ -250,7 +261,9 @@ impl Game {
     }
 
     pub fn command(&mut self, command: Command) {
+        self.status.feedback = None;
         match command {
+            Command::Checkpoint(action) => self.request = Some(action),
             Command::Focus => {
                 self.focus();
                 self.map.set_cursor(self.route.cell());
@@ -319,6 +332,7 @@ impl Game {
         if self.status.paused || self.status.won() {
             return;
         }
+        self.status.feedback = None;
         if !self.fog.is_explored(goal) {
             self.status.message = "Сначала разведайте путь";
             return;

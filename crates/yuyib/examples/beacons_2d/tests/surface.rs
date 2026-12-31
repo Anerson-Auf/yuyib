@@ -166,6 +166,48 @@ fn real_ui_actions_route_pause_and_replay_at_two_window_sizes() {
 }
 
 #[test]
+fn pause_buttons_and_hotkeys_share_a_slot_and_loading_cancels_stale_capture() {
+    for size in [hud::SIZE, Size::new(320, 600)] {
+        let mut demo = Demo::new(size).unwrap();
+        button(&mut demo, size, hud::VISIT + 1);
+        demo.update(size, STEP / 2).unwrap();
+        let position = demo.game.borrow().route.position();
+        button(&mut demo, size, hud::PAUSE);
+        button(&mut demo, size, hud::SAVE);
+        assert_eq!(
+            demo.game.borrow().status.feedback,
+            Some("Сохранено в памяти")
+        );
+        assert!(demo.tips.timer.deadline().is_some());
+        button(&mut demo, size, hud::PAUSE);
+        demo.update(size, STEP * 4).unwrap();
+        assert_ne!(demo.game.borrow().route.position(), position);
+        button(&mut demo, size, hud::PAUSE);
+        button(&mut demo, size, hud::LOAD);
+        assert_eq!(demo.game.borrow().route.position(), position);
+        assert!(demo.game.borrow().status.paused);
+        demo.game.borrow_mut().command(Command::Pause);
+        demo.input
+            .key(&mut demo.game.borrow_mut(), false, KeyCode::F5, false);
+        demo.update(size, Duration::ZERO).unwrap();
+        demo.game.borrow_mut().command(Command::Stop);
+        let at = marker(&mut demo, size, LIGHTS[0]);
+        pointer(&mut demo, at);
+        mouse(&mut demo, ElementState::Pressed);
+        demo.input
+            .key(&mut demo.game.borrow_mut(), false, KeyCode::F9, false);
+        assert!(demo.event(&WindowEvent::RedrawRequested));
+        demo.update(size, Duration::from_secs(999)).unwrap();
+        assert_eq!(demo.game.borrow().route.position(), position);
+        assert!(!demo.input.held());
+        mouse(&mut demo, ElementState::Released);
+        demo.update(size, STEP).unwrap();
+        assert_eq!(demo.game.borrow().route.destination(), Some(LIGHTS[1]));
+        assert_ne!(demo.game.borrow().route.position(), position);
+    }
+}
+
+#[test]
 fn cancelling_a_chart_press_preserves_the_route_even_before_the_next_frame() {
     let size = hud::SIZE;
     for flushed in [false, true] {

@@ -2,7 +2,7 @@
 //! The chart handles capture and focus separately through ApplicationUi.
 
 use super::{
-    model::{Command, Game, MAP},
+    model::{Command, Game, MAP, SlotAction},
     terrain::GRID,
 };
 use yuyib::{
@@ -92,9 +92,9 @@ impl Input {
                 self.held = *state == ElementState::Pressed;
                 if self.held {
                     self.dragging = false;
-                    self.down = self
-                        .cursor
-                        .filter(|&[x, y]| game.view.local_position(x, y).is_some());
+                    self.down = self.cursor.filter(|&[x, y]| {
+                        !game.status.paused && game.view.local_position(x, y).is_some()
+                    });
                 } else {
                     if self.down.take().is_some()
                         && !self.dragging
@@ -105,7 +105,7 @@ impl Input {
                     self.dragging = false;
                 }
             }
-            MouseWheel { delta, .. } => {
+            MouseWheel { delta, .. } if !game.status.paused => {
                 let Some(p) = self.cursor else {
                     return false;
                 };
@@ -182,6 +182,8 @@ impl Input {
             KeyM => Command::Overview,
             KeyB => Command::Bridge,
             KeyP => Command::Pause,
+            F5 => Command::Checkpoint(SlotAction::Save),
+            F9 => Command::Checkpoint(SlotAction::Load),
             KeyR => Command::Replay,
             Escape if game.moving() => Command::Stop,
             Escape => Command::Pause,

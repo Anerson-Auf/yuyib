@@ -3,7 +3,7 @@
 use std::{fmt::Write, time::Instant};
 
 use super::{
-    hud::{BRIDGE, PAUSE, REPLAY, VISIT},
+    hud::{BRIDGE, LOAD, PAUSE, REPLAY, SAVE, VISIT},
     model::{Game, MAP},
     terrain::{self, Cell, DRAWBRIDGE, LIGHTS, NAMES, Tile},
 };
@@ -199,6 +199,8 @@ fn control(id: WidgetId, game: &Game) -> &'static str {
     match id.get() {
         8 => "Следовать за героем  ·  F",
         9 => "Весь остров  ·  M",
+        SAVE => "Запомнить путь и карту",
+        LOAD => "Вернуть сохранённый путь",
         PAUSE if game.status.paused => "Продолжить  ·  P",
         PAUSE => "Пауза и управление  ·  P",
         REPLAY => "Начать заново  ·  R",

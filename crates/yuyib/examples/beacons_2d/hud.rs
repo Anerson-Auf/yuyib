@@ -18,7 +18,7 @@ use yuyib::{
 
 use super::{
     Result, art,
-    model::{CHART, Command, Game, MAP, Status},
+    model::{CHART, Command, Game, MAP, SlotAction, Status},
     terrain::{DRAWBRIDGE, LIGHTS, NAMES},
 };
 
@@ -39,6 +39,8 @@ pub const VISIT: u64 = 20;
 pub const PAUSE: u64 = 30;
 pub const REPLAY: u64 = 31;
 pub const BRIDGE: u64 = 33;
+pub const SAVE: u64 = 34;
+pub const LOAD: u64 = 35;
 
 fn box_at(x: u32, y: u32, w: u32, h: u32) -> Rect {
     Rect {
@@ -160,7 +162,9 @@ fn bridge(status: Status, rect: Rect) -> Element<Command> {
 }
 
 fn notice(game: &Game) -> String {
-    if game.status.paused {
+    if let Some(message) = game.status.feedback {
+        message.to_owned()
+    } else if game.status.paused {
         "На паузе".to_owned()
     } else if game.status.won() {
         format!("Остров освещён  ·  {} шагов", game.steps)
