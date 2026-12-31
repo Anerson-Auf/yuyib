@@ -1,0 +1,90 @@
+name: Native UI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/yuyib-app/**"
+      - "crates/yuyib-input/**"
+      - "crates/yuyib-ui/**"
+      - "crates/yuyib-ui-render/**"
+      - "crates/yuyib-ui-text/**"
+      - "crates/yuyib-ui-text-render/**"
+      - "crates/yuyib-render/src/lib.rs"
+      - "crates/yuyib/Cargo.toml"
+      - "crates/yuyib/src/lib.rs"
+      - "crates/yuyib/tests/native_ui.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/native-ui.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/yuyib-app/**"
+      - "crates/yuyib-input/**"
+      - "crates/yuyib-ui/**"
+      - "crates/yuyib-ui-render/**"
+      - "crates/yuyib-ui-text/**"
+      - "crates/yuyib-ui-text-render/**"
+      - "crates/yuyib-render/src/lib.rs"
+      - "crates/yuyib/Cargo.toml"
+      - "crates/yuyib/src/lib.rs"
+      - "crates/yuyib/tests/native_ui.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/native-ui.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Windows components, focus and UI Automation
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-ui-windows
+
+      # A GPU, a live screen reader and OS clipboard access are not required.
+      - name: Components without the text renderer
+        run: cargo test --locked -p yuyib-app --lib --features ui -- components::tests::
+      - name: Public UI without the desktop preset
+        run: cargo test --locked -p yuyib --no-default-features --features ui --test native_ui
+      - name: Windows opt-ins without the desktop preset
+        run: >
+          cargo test --locked -p yuyib --no-default-features
+          --features windows-accessibility,windows-clipboard --test native_ui
+      - name: Adapters, keyed lists, keyboard focus and Windows snapshots
+        run: >
+          cargo test --locked -p yuyib-input -p yuyib-ui -p yuyib-app -p yuyib-ui-text
+          --lib --features yuyib-app/windows-accessibility,yuyib-app/windows-clipboard
+          -- ui_adapter components::list:: components::view_tests:: components::tests::
+          text_input::host::access:: text_input::clipboard::windows:: interaction::accessibility::
+      - name: Native window models and input routing
+        run: >
+          cargo test --locked -p yuyib-app --features windows-accessibility
+          --example native_components_window --example native_layers
+      - name: Lint native libraries
+        run: >
+          cargo clippy --locked -p yuyib -p yuyib-app -p yuyib-input -p yuyib-ui
+          -p yuyib-ui-text -p yuyib-render --no-default-features
+          --features yuyib/windows-accessibility,yuyib/windows-clipboard
+          --lib --no-deps -- -D clippy::all -A clippy::pedantic
+      - name: Lint Windows examples
+        run: >
+          cargo clippy --locked -p yuyib-app --example native_ui_access --example native_layers
+          --features windows-accessibility,windows-clipboard --no-deps
+          -- -D clippy::all -A clippy::pedantic
