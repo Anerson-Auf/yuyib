@@ -9,6 +9,17 @@ minor. Подробный статус milestones — в
 
 ### Added
 
+- [Время суток и направленный свет](docs/site/src/guides/render-2d-visibility.md#время-суток-и-направленный-свет).
+  В «Дальнем свете» фонарь освещает тропу, маяки светят сквозь просветы
+  между деревьями. `LightCone2d` и `DaylightClock2d` доступны другим играм.
+  Размер маски освещения зависит от числа видимых источников.
+- [Обзор маршрута](docs/site/src/guides/beacons-2d.md#обзор-маршрута)
+  через `MapCamera2d::frame_points`, указатель за краем экрана и оценка
+  времени прибытия. `FogFade2d` плавно меняет яркость разведанных клеток.
+- [Ползунок Native UI](docs/site/src/guides/native-components.md#ползунок)
+  с захватом мыши, поддержкой колеса, клавиатуры, геймпада и команды
+  RangeValue в Windows UI Automation. После обновления интерфейса
+  `ApplicationUi::refresh_hover` повторно проверяет неподвижный курсор.
 - [Контроллер в 2D](docs/site/src/guides/input-character-quests.md#геймпад-в-2d-и-ui)
   через `gamepad-2d`, `GamepadNavigation2d` и `ApplicationUiLayer::poll_input`.
   В `beacons_2d` геймпад управляет картой и меню, подсказки меняются

@@ -156,6 +156,8 @@ fn main() -> Result<(), yuyib::app::ApplicationError> {
 
 Исследуйте остров и зажгите три маяка в [«Дальнем свете»](docs/site/src/guides/beacons-2d.md). Сохраняйтесь и загружайтесь через F5 и F9. Для сохранения между запусками добавьте `-- --slot <файл>`. Пройти маршрут без окна и GPU можно с `-- --check`.
 
+Чтобы увидеть [закат и свет маяков](docs/site/src/guides/beacons-2d.md#время-суток), добавьте `-- --time 18:45 --cycle`. В пути нажмите `V` для обзора маршрута, `F` для возврата к герою или `M` для обзора острова. На паузе `P` время можно менять ползунком.
+
 ```powershell
 cargo run --locked -p yuyib --no-default-features --features two-d-runtime,ui --example beacons_2d
 ```
