@@ -107,8 +107,8 @@ pub mod views;
 pub mod prelude {
     #[cfg(feature = "app")]
     pub use crate::app::{
-        Application, FrameContext, RenderLoop, ViewError, ViewHandle, ViewLayer, ViewLayers,
-        ViewLayout, ViewRect, WindowEventContext,
+        Application, FrameContext, RedrawTimer, RenderLoop, ViewError, ViewHandle, ViewLayer,
+        ViewLayers, ViewLayout, ViewRect, WindowEventContext,
     };
     #[cfg(all(feature = "app", feature = "two-d-runtime"))]
     pub use crate::views::SceneView2d;

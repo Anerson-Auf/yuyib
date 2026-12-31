@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+mod redraw;
 mod views;
+pub use redraw::RedrawTimer;
 pub use views::{MAX_VIEWS, ViewError, ViewHandle, ViewLayer, ViewLayers, ViewLayout, ViewRect};
 
 #[cfg(feature = "ui")]
@@ -2475,6 +2477,7 @@ pub struct Application {
     clear_color: ClearColor,
     color_post_process: Option<ColorPostProcess>,
     render_loop: RenderLoop,
+    redraw_timer: Option<RedrawTimer>,
     cursor_control: CursorControl,
     on_frame: Option<FrameCallback>,
     on_window_event: Option<WindowEventCallback>,
@@ -2498,6 +2501,7 @@ impl Application {
             clear_color: ClearColor::default(),
             color_post_process: None,
             render_loop: RenderLoop::default(),
+            redraw_timer: None,
             cursor_control: CursorControl::Released,
             on_frame: None,
             on_window_event: None,
@@ -2549,6 +2553,15 @@ impl Application {
     #[must_use]
     pub fn render_loop(mut self, render_loop: RenderLoop) -> Self {
         self.render_loop = render_loop;
+        self
+    }
+
+    /// Attach a one-shot redraw deadline. Keep a clone of the timer to
+    /// schedule or cancel a wake from an application callback. This is
+    /// useful for delayed UI in [`RenderLoop::OnDemand`].
+    #[must_use]
+    pub fn redraw_timer(mut self, timer: RedrawTimer) -> Self {
+        self.redraw_timer = Some(timer);
         self
     }
 
@@ -2978,6 +2991,12 @@ impl ApplicationHandler for ApplicationHost {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if matches!(event, WindowEvent::RedrawRequested)
+            && let Some(timer) = &self.application.redraw_timer
+        {
+            // A native paint can satisfy a due timer before about_to_wait.
+            timer.take_due(std::time::Instant::now());
+        }
         let mut context = self.dispatch_window_event_hook(&event);
         if !self.apply_window_requests(event_loop, &mut context) {
             return;
@@ -3229,8 +3248,13 @@ impl ApplicationHandler for ApplicationHost {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if self.application.render_loop == RenderLoop::Continuous
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let due = self.application.redraw_timer.as_ref().is_some_and(|timer| {
+            let (mode, due) = timer.prepare_wait(std::time::Instant::now());
+            event_loop.set_control_flow(mode);
+            due
+        });
+        if (due || self.application.render_loop == RenderLoop::Continuous)
             && let Some(window) = &self.window
         {
             window.request_redraw();
