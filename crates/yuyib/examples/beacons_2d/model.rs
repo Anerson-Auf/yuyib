@@ -376,11 +376,13 @@ impl Game {
     }
 
     fn follow_target(&mut self, goal: Cell) {
+        // A new trip must discard the time spent idle. Repeating an order
+        // or choosing a detour mid-step must not freeze the current frame.
+        self.fresh |= self.status.target.is_none();
         self.status.target = self.route.destination();
         self.map.set_cursor(goal);
         self.following = true;
         self.track();
-        self.fresh = true;
     }
 
     pub fn moving(&self) -> bool {

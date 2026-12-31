@@ -139,6 +139,32 @@ fn the_visible_lantern_and_the_door_pick_the_same_tile() {
 }
 
 #[test]
+fn repeated_orders_keep_moving_and_checkpoints_exclude_the_idle_frame_tail() {
+    let mut game = game();
+    let goal = [16, 14];
+    game.travel(goal);
+    game.travel(goal);
+    game.tick(Duration::MAX).unwrap();
+    assert_eq!(game.time, Duration::ZERO);
+    for _ in 0..4 {
+        game.travel(goal);
+        game.tick(STEP / 4).unwrap();
+    }
+    assert_eq!(game.route.cell(), goal);
+    assert_eq!(game.time, STEP);
+    game.travel(START);
+    game.tick(Duration::ZERO).unwrap();
+    game.tick(Duration::from_millis(500)).unwrap();
+    assert_eq!(game.route.cell(), START);
+    assert_eq!(game.time, STEP * 2);
+    let saved = game.checkpoint().unwrap();
+    game.restore(&saved).unwrap();
+    game.tick(Duration::MAX).unwrap();
+    assert_eq!(game.time, STEP * 2);
+    assert_eq!(game.steps, 2);
+}
+
+#[test]
 fn invalid_clicks_do_not_cancel_movement_and_idle_time_is_not_charged() {
     let mut game = game();
     game.travel(LIGHTS[1]);
