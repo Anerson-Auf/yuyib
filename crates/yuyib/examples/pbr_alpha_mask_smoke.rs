@@ -1,9 +1,7 @@
 //! M2.4 smoke: PBR alpha MASK discards shading fragments and shadow cutouts.
 //!
-//! No window. Two captures of the same cube/ground setup:
-//! 1. Opaque occluder → centre pixels are solid and the ground is shadowed.
-//! 2. MASK occluder with base alpha below cutoff → cube disappears and the
-//!    ground under it stays lit (caster discard).
+//! Use a ground-only reference and isolate the cube and its shadow in
+//! separate positive controls. Below-cutoff MASK must match the reference.
 //!
 //! ```text
 //! cargo run -p yuyib --example pbr_alpha_mask_smoke
@@ -30,71 +28,52 @@ const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
 const CLEAR: [f64; 4] = [0.08, 0.09, 0.11, 1.0];
 
-fn region_mean_luma(frame: &CapturedFrameRgba8, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
-    let width = frame.width();
-    let pixels = frame.pixels();
-    let mut sum = 0.0_f32;
-    let mut count = 0_u32;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let index = ((y * width + x) * 4) as usize;
-            sum += 0.2126 * f32::from(pixels[index])
-                + 0.7152 * f32::from(pixels[index + 1])
-                + 0.0722 * f32::from(pixels[index + 2]);
-            count += 1;
-        }
-    }
-    sum / count.max(1) as f32
+fn changed_pixels(a: &CapturedFrameRgba8, b: &CapturedFrameRgba8, tolerance: u8) -> usize {
+    assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+    a.pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels().as_chunks::<4>().0)
+        .filter(|(left, right)| (0..3).any(|i| left[i].abs_diff(right[i]) > tolerance))
+        .count()
 }
 
-fn non_clear_fraction(frame: &CapturedFrameRgba8) -> f32 {
-    let clear_rgb = [
-        (CLEAR[0] * 255.0) as u8,
-        (CLEAR[1] * 255.0) as u8,
-        (CLEAR[2] * 255.0) as u8,
-    ];
-    let pixels = frame.pixels();
-    let mut non_clear = 0_u32;
-    let mut total = 0_u32;
-    for texel in pixels.chunks_exact(4) {
-        total += 1;
-        if (texel[0].abs_diff(clear_rgb[0]) > 8)
-            || (texel[1].abs_diff(clear_rgb[1]) > 8)
-            || (texel[2].abs_diff(clear_rgb[2]) > 8)
-        {
-            non_clear += 1;
-        }
-    }
-    non_clear as f32 / total.max(1) as f32
+fn shadow_pixels(lit: &CapturedFrameRgba8, shadow: &CapturedFrameRgba8) -> usize {
+    lit.pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(shadow.pixels().as_chunks::<4>().0)
+        .filter(|(a, b)| (0..3).all(|i| a[i].saturating_sub(b[i]) > 12))
+        .count()
 }
 
-fn mean_luma(frame: &CapturedFrameRgba8) -> f32 {
-    region_mean_luma(frame, 0, 0, frame.width(), frame.height())
-}
-
-fn clear_luma() -> f32 {
-    (0.2126 * CLEAR[0] + 0.7152 * CLEAR[1] + 0.0722 * CLEAR[2]) as f32 * 255.0
-}
-
-fn capture(
-    gpu: &mut OffscreenRenderer,
-    occluder_mat: PbrMaterial3d,
-) -> Result<CapturedFrameRgba8, Box<dyn Error>> {
-    let cube = MeshPrimitive::cube(0.45)?;
-    let ground = MeshPrimitive::cube(2.0)?;
-    let camera = Camera3d::new(
+fn reference_camera() -> Camera3d {
+    Camera3d::new(
         [3.0, 2.4, 3.6],
         [0.0, 0.2, 0.0],
         [0.0, 1.0, 0.0],
         45.0_f32.to_radians(),
         0.05,
         64.0,
-    );
+    )
+}
+
+fn capture(
+    gpu: &mut OffscreenRenderer,
+    surface: Option<PbrMaterial3d>,
+    caster: Option<PbrMaterial3d>,
+) -> Result<CapturedFrameRgba8, Box<dyn Error>> {
+    let cube = MeshPrimitive::cube(0.45)?;
+    let ground = MeshPrimitive::cube(2.0)?;
+    let camera = reference_camera();
     let light_dir = [-0.55, -1.0, -0.15];
     let direct =
         LambertLighting3d::artistic(light_dir, [1.0, 0.98, 0.94], 2.4, [0.02, 0.022, 0.025])?;
     let lighting = PbrLighting3d::from(direct).with_specular_ibl_strength(0.0);
-    let shadow_config = DirectionalShadowConfig::new(512, [0.0, 0.5, 0.0], [4.0, 4.0, 6.0], 0.0015)?;
+    let shadow_config =
+        DirectionalShadowConfig::new(512, [0.0, 0.5, 0.0], [4.0, 4.0, 6.0], 0.0015)?;
     let cube_model =
         MeshTransform3d::new([0.0, 0.45, 0.0], [0.0, 0.15, 0.0], [1.0, 1.0, 1.0]).matrix()?;
     let ground_model =
@@ -107,14 +86,14 @@ fn capture(
         |frame| {
             let meshes = PbrMeshRenderer3d::new_for_frame(frame);
             let casters = DirectionalShadowCaster3d::new_for_frame(frame);
-            let shadow = match GpuDirectionalShadow::create_for_frame(frame, shadow_config, light_dir)
-            {
-                Ok(shadow) => shadow,
-                Err(error) => {
-                    draw_error = Some(error.to_string());
-                    return;
-                }
-            };
+            let shadow =
+                match GpuDirectionalShadow::create_for_frame(frame, shadow_config, light_dir) {
+                    Ok(shadow) => shadow,
+                    Err(error) => {
+                        draw_error = Some(error.to_string());
+                        return;
+                    }
+                };
             let gpu_cube = match meshes.upload_mesh_for_frame(frame, &cube) {
                 Ok(mesh) => mesh,
                 Err(error) => {
@@ -129,24 +108,21 @@ fn capture(
                     return;
                 }
             };
-            casters.draw_casters(
-                frame,
-                &shadow,
-                &[
-                    FactorShadowCasterDraw {
-                        mesh: &gpu_cube,
-                        model_matrix: cube_model,
-                        base_color: occluder_mat.base_color(),
-                        alpha_cutoff: occluder_mat.alpha_mode().shader_cutoff(),
-                    },
-                    FactorShadowCasterDraw {
-                        mesh: &gpu_ground,
-                        model_matrix: ground_model,
-                        base_color: ground_mat.base_color(),
-                        alpha_cutoff: ground_mat.alpha_mode().shader_cutoff(),
-                    },
-                ],
-            );
+            let mut draws = vec![FactorShadowCasterDraw {
+                mesh: &gpu_ground,
+                model_matrix: ground_model,
+                base_color: ground_mat.base_color(),
+                alpha_cutoff: ground_mat.alpha_mode().shader_cutoff(),
+            }];
+            if let Some(material) = caster {
+                draws.push(FactorShadowCasterDraw {
+                    mesh: &gpu_cube,
+                    model_matrix: cube_model,
+                    base_color: material.base_color(),
+                    alpha_cutoff: material.alpha_mode().shader_cutoff(),
+                });
+            }
+            casters.draw_casters(frame, &shadow, &draws);
             if let Err(error) = meshes.draw_with_specular_ibl(
                 frame,
                 camera,
@@ -162,6 +138,9 @@ fn capture(
                 draw_error = Some(error.to_string());
                 return;
             }
+            let Some(occluder_mat) = surface else {
+                return;
+            };
             if let Err(error) = meshes.draw_with_specular_ibl(
                 frame,
                 camera,
@@ -187,8 +166,7 @@ fn capture(
 fn write_debug_png(frame: &CapturedFrameRgba8, tag: &str) -> Result<PathBuf, Box<dyn Error>> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_millis());
     let path = std::env::temp_dir().join(format!("yuyib_pbr_alpha_mask_smoke_{tag}_{stamp}.png"));
     write_png_rgba8(&path, frame.width(), frame.height(), frame.pixels())?;
     Ok(path)
@@ -201,55 +179,35 @@ fn main() -> Result<(), Box<dyn Error>> {
     let masked = PbrMaterial3d::new([0.85, 0.82, 0.78, 0.2], 0.05, 0.35)?
         .with_alpha_mode(PbrAlphaMode3d::mask(0.5)?);
 
-    let opaque_frame = capture(&mut gpu, opaque)?;
-    let masked_frame = capture(&mut gpu, masked)?;
+    let floor = capture(&mut gpu, None, None)?;
+    let surface = capture(&mut gpu, Some(opaque), None)?;
+    let shadow = capture(&mut gpu, None, Some(opaque))?;
+    let cutout = capture(&mut gpu, Some(masked), Some(masked))?;
+    let boundary = PbrMaterial3d::new([0.85, 0.82, 0.78, 0.5], 0.05, 0.35)?
+        .with_alpha_mode(PbrAlphaMode3d::mask(0.5)?);
+    let at_cutoff = capture(&mut gpu, Some(boundary), Some(boundary))?;
+    let opaque_frame = capture(&mut gpu, Some(opaque), Some(opaque))?;
 
-    let opaque_fill = non_clear_fraction(&opaque_frame);
-    let masked_fill = non_clear_fraction(&masked_frame);
-    let opaque_luma = mean_luma(&opaque_frame);
-    let masked_luma = mean_luma(&masked_frame);
-    let clear = clear_luma();
-
-    if opaque_fill < 0.08 {
-        let path = write_debug_png(&opaque_frame, "opaque")?;
-        return Err(format!(
-            "pbr_alpha_mask_smoke: opaque scene almost empty \
-             (non_clear={opaque_fill:.3}, png {})",
-            path.display()
-        )
-        .into());
+    // Coverage against the clear colour counts the floor even behind a discarded cube.
+    let geometry = changed_pixels(&floor, &surface, 12);
+    let shade = shadow_pixels(&floor, &shadow);
+    let leaks = changed_pixels(&floor, &cutout, 1);
+    let missing = changed_pixels(&opaque_frame, &at_cutoff, 1);
+    if geometry < 512 || shade < 64 || leaks != 0 || missing != 0 {
+        for (frame, label) in [
+            (&floor, "ground"),
+            (&surface, "surface"),
+            (&shadow, "shadow"),
+            (&cutout, "masked"),
+            (&at_cutoff, "boundary"),
+            (&opaque_frame, "opaque"),
+        ] {
+            eprintln!("{label}: {}", write_debug_png(frame, label)?.display());
+        }
+        return Err(format!("invalid PBR mask: geometry={geometry}, shadow={shade}, below_cutoff_errors={leaks}, at_cutoff_errors={missing}").into());
     }
-    if masked_fill > opaque_fill * 0.55 {
-        let path = write_debug_png(&masked_frame, "masked")?;
-        return Err(format!(
-            "pbr_alpha_mask_smoke: MASK should discard most of the occluder \
-             (masked_fill={masked_fill:.3}, opaque_fill={opaque_fill:.3}, png {})",
-            path.display()
-        )
-        .into());
-    }
-    // Clear colour is dark; discarding the cube (and its shadow) pulls mean luma
-    // toward clear and shrinks non-clear coverage.
-    let opaque_delta = (opaque_luma - clear).abs();
-    let masked_delta = (masked_luma - clear).abs();
-    if masked_delta >= opaque_delta * 0.5 {
-        let path = write_debug_png(&masked_frame, "shadow_cutout")?;
-        return Err(format!(
-            "pbr_alpha_mask_smoke: expected MASK cutout closer to clear \
-             (masked_delta={masked_delta:.1}, opaque_delta={opaque_delta:.1}, png {})",
-            path.display()
-        )
-        .into());
-    }
-
-    let opaque_png = write_debug_png(&opaque_frame, "opaque")?;
-    let masked_png = write_debug_png(&masked_frame, "masked")?;
     println!(
-        "pbr_alpha_mask_smoke OK: opaque_fill={opaque_fill:.3} masked_fill={masked_fill:.3} \
-         opaque_luma={opaque_luma:.1} masked_luma={masked_luma:.1} \
-         pngs={} {}",
-        opaque_png.display(),
-        masked_png.display()
+        "pbr_alpha_mask_smoke OK: geometry={geometry} shadow={shade} below_cutoff_errors={leaks} at_cutoff_errors={missing}"
     );
     Ok(())
 }

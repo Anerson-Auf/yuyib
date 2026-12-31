@@ -1,39 +1,39 @@
-//! Static glTF 2.0 import for [`yuyib_model::Model`].
+//! Импорт glTF 2.0 в [`yuyib_model::Model`] и [`ImportedScene`].
 //!
-//! The importer accepts textual `.gltf` and binary `.glb` documents, resolves
-//! local external buffers relative to the document, and supports data-URI and
-//! GLB binary buffers. It imports triangle primitives with `POSITION`, optional
-//! `NORMAL`, `TANGENT` and `TEXCOORD_0`, plus basic metallic-roughness material
-//! factors, referenced image URIs and encoded image buffer views.
+//! Импортёр читает текстовые `.gltf` и двоичные `.glb`, локальные буферы
+//! относительно документа и буферы data URI. Треугольники сохраняют `POSITION`,
+//! доступные потоки `NORMAL`, `TANGENT`, `TEXCOORD_0` по `TEXCOORD_7`, привязки
+//! материалов, ссылки на изображения и встроенные данные изображений.
 //!
-//! The default strict policy rejects rather than silently drops non-triangle
-//! primitive modes, sparse accessors, morph targets, skins, animations, Draco
-//! compression, data-URI images, and texture references
-//! that do not use UV set zero. [`ImportPolicy::StaticPreview`] is an explicit
-//! opt-in for a static preview: it drops skinning data, extra UV sets and
-//! animations, while retaining the same geometry, material and resource limits.
-//! [`ImportPolicy::SkeletalPreview`] additionally permits a model preview to
-//! skip non-triangle helper primitives, and records every skipped primitive in
-//! an [`ImportReport`].
-//! Node transforms are not baked: each source mesh becomes one
-//! [`yuyib_model::Mesh`]. Both glTF TRS and finite affine matrix transforms are
-//! preserved exactly in the imported scene graph.
+//! Строгий режим отклоняет нетреугольные примитивы, разреженные потоки,
+//! морфы, скелеты и анимации. Сжатие Draco и изображения data URI
+//! не поддерживаются. [`ImportPolicy::StaticPreview`] отбрасывает
+//! скелетные данные и анимации, сохраняя номера UV. При выборе
+//! [`ImportPolicy::SkeletalPreview`] пропущенные примитивы перечислены
+//! в [`ImportReport`]. Меш без треугольников пропускается целиком.
+//! Сцена хранит локальные трансформации узлов в форме TRS или аффинных матриц.
+//!
+//! [`ImportedAsset::split_static_primitives`] ограничивает размер геометрии
+//! после обычного импорта или чтения из кэша. По умолчанию разбиение выключено.
 
 #![forbid(unsafe_code)]
 
 mod cook;
 mod mixer;
+mod split;
 
 pub use cook::{
-    GLTF_IMPORTED_COOK_SCHEMA, GLTF_IMPORTED_COOKER_ID, cook_key_for_gltf_source,
-    decode_imported_asset, dependency_fingerprints_match, encode_imported_asset,
-    fingerprint_gltf_dependencies, gltf_imported_cooker_identity, import_options_fingerprint,
-    import_scene_bytes_cached, import_scene_bytes_cached_at,
+    GLTF_IMPORTED_COOK_SCHEMA, GLTF_IMPORTED_COOKER_ID, StaticSceneCookConfig,
+    cook_key_for_gltf_source, decode_imported_asset, dependency_fingerprints_match,
+    encode_imported_asset, fingerprint_gltf_dependencies, gltf_imported_cooker_identity,
+    import_options_fingerprint, import_scene_bytes_cached, import_scene_bytes_cached_at,
 };
 pub use mixer::{
     AnimationCrossFadeChange, AnimationCrossFadeDuration, AnimationCrossFadeDurationError,
     AnimationCrossFadeError, AnimationCrossFadeMixer, blend_animation_snapshots,
 };
+pub use split::StaticMeshSplitError;
+pub use yuyib_model::{MeshSplitLimits, MeshSplitReport};
 
 use std::{
     collections::HashSet,
@@ -124,13 +124,12 @@ impl ImportOptions {
         }
     }
 
-    /// Creates the high-level configuration for previewing a rigged model.
+    /// Настройки предварительного просмотра модели со скелетом.
     ///
-    /// It has the same skeletal contract as [`Self::skeletal`], but explicitly
-    /// omits `LINES`, `LINE_STRIP`, `LINE_LOOP` and `POINTS` primitives. Those
-    /// primitives cannot be represented by the triangle-only `Model` API.
-    /// Nothing is dropped silently: [`ImportedAsset::report`] lists the source
-    /// mesh, primitive and topology for each omission.
+    /// Сохраняет скелетные данные как [`Self::skeletal`]. В модель попадают
+    /// только `TRIANGLES`. Для `POINTS`, `LINES`, `LINE_LOOP`, `LINE_STRIP`,
+    /// `TRIANGLE_STRIP` и `TRIANGLE_FAN` отчёт [`ImportedAsset::report`]
+    /// указывает исходный меш, номер примитива и его топологию.
     #[must_use]
     pub fn skeletal_preview() -> Self {
         Self {
@@ -207,23 +206,29 @@ impl AssetImporter<ImportedAsset> for GltfAssetImporter {
         &self,
         source: ImportSource<'_>,
     ) -> Result<ImporterOutput<ImportedAsset>, Self::Error> {
-        let dependencies = discover_external_dependencies(source.bytes())?;
-        let asset = import_scene_bytes_embedded(source.bytes(), self.options)?;
-        let skipped = asset.report().skipped_primitive_count();
+        let gltf = gltf::Gltf::from_slice(source.bytes()).map_err(ImportError::Parse)?;
+        let asset = import_document(&gltf, None, self.options)?;
         let mut output = ImporterOutput::new(asset);
-        output.dependencies = dependencies;
+        output.dependencies = external_dependencies(&gltf.document);
         output.cpu_bytes = u64::try_from(source.bytes().len()).ok();
-        if skipped > 0 {
-            output.diagnostics.push(ImportDiagnostic {
-                code: "gltf-skipped-primitives".to_owned(),
-                message: format!("preview policy skipped {skipped} non-triangle primitives"),
-                severity: ImportDiagnosticSeverity::Warning,
-            });
-        }
-        push_model_material_diagnostics(&output.asset.model, &mut output.diagnostics);
-        push_model_texture_diagnostics(&output.asset.model, &mut output.diagnostics);
+        output.diagnostics = import_diagnostics(&output.asset);
         Ok(output)
     }
+}
+
+fn import_diagnostics(asset: &ImportedAsset) -> Vec<ImportDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let skipped = asset.report().skipped_primitive_count();
+    if skipped > 0 {
+        diagnostics.push(ImportDiagnostic {
+            code: "gltf-skipped-primitives".to_owned(),
+            message: format!("preview policy skipped {skipped} non-triangle primitives"),
+            severity: ImportDiagnosticSeverity::Warning,
+        });
+    }
+    push_model_material_diagnostics(&asset.model, &mut diagnostics);
+    push_model_texture_diagnostics(&asset.model, &mut diagnostics);
+    diagnostics
 }
 
 fn push_model_texture_diagnostics(model: &Model, diagnostics: &mut Vec<ImportDiagnostic>) {
@@ -623,15 +628,7 @@ pub fn import_scene_bytes_with_base_path(
     options: ImportOptions,
 ) -> Result<ImportedAsset, ImportError> {
     let gltf = gltf::Gltf::from_slice(bytes).map_err(ImportError::Parse)?;
-    validate_document(&gltf.document, options.policy)?;
-    let buffers = load_buffers(&gltf, base_path.as_ref(), options.limits)?;
-    let converted = convert_document(&gltf.document, &buffers, options)?;
-    let scene = convert_scene(&gltf.document, &buffers, options, &converted.mesh_mapping)?;
-    Ok(ImportedAsset {
-        model: converted.model,
-        scene,
-        report: converted.report,
-    })
+    import_document(&gltf, Some(base_path.as_ref()), options)
 }
 
 /// Imports a self-contained GLB or data-URI glTF without filesystem access.
@@ -649,8 +646,19 @@ pub fn import_scene_bytes_embedded(
     options: ImportOptions,
 ) -> Result<ImportedAsset, ImportError> {
     let gltf = gltf::Gltf::from_slice(bytes).map_err(ImportError::Parse)?;
+    import_document(&gltf, None, options)
+}
+
+fn import_document(
+    gltf: &gltf::Gltf,
+    base_path: Option<&Path>,
+    options: ImportOptions,
+) -> Result<ImportedAsset, ImportError> {
     validate_document(&gltf.document, options.policy)?;
-    let buffers = load_embedded_buffers(&gltf, options.limits)?;
+    let buffers = match base_path {
+        Some(path) => load_buffers(gltf, path, options.limits)?,
+        None => load_embedded_buffers(gltf, options.limits)?,
+    };
     let converted = convert_document(&gltf.document, &buffers, options)?;
     let scene = convert_scene(&gltf.document, &buffers, options, &converted.mesh_mapping)?;
     Ok(ImportedAsset {
@@ -671,6 +679,10 @@ pub fn import_scene_bytes_embedded(
 /// Returns [`ImportError::Parse`] when the glTF/GLB container cannot be parsed.
 pub fn discover_external_dependencies(bytes: &[u8]) -> Result<Vec<ImportDependency>, ImportError> {
     let gltf = gltf::Gltf::from_slice(bytes).map_err(ImportError::Parse)?;
+    Ok(external_dependencies(&gltf.document))
+}
+
+fn external_dependencies(gltf: &gltf::Document) -> Vec<ImportDependency> {
     let mut dependencies = Vec::new();
     let mut seen = HashSet::new();
 
@@ -700,7 +712,7 @@ pub fn discover_external_dependencies(bytes: &[u8]) -> Result<Vec<ImportDependen
         });
     }
 
-    Ok(dependencies)
+    dependencies
 }
 
 /// A loaded model and its renderer-neutral scene graph.
@@ -710,7 +722,8 @@ pub struct ImportedAsset {
     pub model: Model,
     /// Scene hierarchy and node instances that reference model meshes.
     pub scene: ImportedScene,
-    /// Explicit omissions made by an opt-in preview policy.
+    /// Явные пропуски при предварительном просмотре. Для сохранения отчёта
+    /// используйте [`encode_imported_asset`], обычный Serde его пропускает.
     #[serde(skip)]
     pub report: ImportReport,
 }
@@ -2132,65 +2145,50 @@ fn convert_local_transform(
     node: usize,
     transform: &gltf::scene::Transform,
 ) -> Result<LocalTransform, ImportError> {
-    match *transform {
+    let local = match *transform {
         gltf::scene::Transform::Decomposed {
+            translation,
+            rotation,
+            scale,
+        } => LocalTransform::Trs {
+            translation,
+            rotation,
+            scale,
+        },
+        gltf::scene::Transform::Matrix { matrix } => LocalTransform::Matrix {
+            column_major: std::array::from_fn(|i| matrix[i / 4][i % 4]),
+        },
+    };
+    validate_local_transform(node, local)?;
+    Ok(local)
+}
+
+fn validate_local_transform(node: usize, local: LocalTransform) -> Result<(), ImportError> {
+    let invalid = |issue| ImportError::InvalidNodeTransform { node, issue };
+    match local {
+        LocalTransform::Trs {
             translation,
             rotation,
             scale,
         } => {
             if !all_finite(&translation) || !all_finite(&rotation) || !all_finite(&scale) {
-                return Err(ImportError::InvalidNodeTransform {
-                    node,
-                    issue: NodeTransformIssue::NonFinite,
-                });
+                return Err(invalid(NodeTransformIssue::NonFinite));
             }
             let length_squared = rotation.iter().map(|value| value * value).sum::<f32>();
             if !length_squared.is_finite() || (length_squared - 1.0).abs() > 1.0e-3 {
-                return Err(ImportError::InvalidNodeTransform {
-                    node,
-                    issue: NodeTransformIssue::NonUnitQuaternion,
-                });
+                return Err(invalid(NodeTransformIssue::NonUnitQuaternion));
             }
-            Ok(LocalTransform::Trs {
-                translation,
-                rotation,
-                scale,
-            })
         }
-        gltf::scene::Transform::Matrix { matrix } => {
-            let column_major = [
-                matrix[0][0],
-                matrix[0][1],
-                matrix[0][2],
-                matrix[0][3],
-                matrix[1][0],
-                matrix[1][1],
-                matrix[1][2],
-                matrix[1][3],
-                matrix[2][0],
-                matrix[2][1],
-                matrix[2][2],
-                matrix[2][3],
-                matrix[3][0],
-                matrix[3][1],
-                matrix[3][2],
-                matrix[3][3],
-            ];
+        LocalTransform::Matrix { column_major } => {
             if !all_finite(&column_major) {
-                return Err(ImportError::InvalidNodeTransform {
-                    node,
-                    issue: NodeTransformIssue::NonFinite,
-                });
+                return Err(invalid(NodeTransformIssue::NonFinite));
             }
             if !is_affine_matrix(column_major) {
-                return Err(ImportError::InvalidNodeTransform {
-                    node,
-                    issue: NodeTransformIssue::NonAffineMatrix,
-                });
+                return Err(invalid(NodeTransformIssue::NonAffineMatrix));
             }
-            Ok(LocalTransform::Matrix { column_major })
         }
     }
+    Ok(())
 }
 
 fn is_affine_matrix(matrix: [f32; 16]) -> bool {
@@ -3743,7 +3741,7 @@ mod tests {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3F, 0, 0, 0, 0,
     ];
 
-    fn valid_triangle_glb() -> Vec<u8> {
+    pub(super) fn valid_triangle_glb() -> Vec<u8> {
         let mut binary = Vec::new();
         binary.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         binary.extend([0_u8; 2]);
@@ -3760,7 +3758,7 @@ mod tests {
     ///
     /// glTF declares the actual buffer length separately, so the binary chunk
     /// remains byte-for-byte equal to the source fixture payload.
-    fn glb_from_json_and_binary(json: &[u8], binary: Vec<u8>) -> Vec<u8> {
+    pub(super) fn glb_from_json_and_binary(json: &[u8], binary: Vec<u8>) -> Vec<u8> {
         let mut json = json.to_vec();
         while !json.len().is_multiple_of(4) {
             json.push(b' ');
@@ -3797,7 +3795,7 @@ mod tests {
         assert_eq!(primitive.indices(), [0, 1, 2]);
     }
 
-    fn triangle_and_line_fixture_glb() -> Vec<u8> {
+    pub(super) fn triangle_and_line_fixture_glb() -> Vec<u8> {
         let mut binary = Vec::new();
         binary.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         binary.extend([0_u8; 2]);
@@ -3840,7 +3838,7 @@ mod tests {
         );
     }
 
-    fn static_preview_fixture_glb() -> Vec<u8> {
+    pub(super) fn static_preview_fixture_glb() -> Vec<u8> {
         let mut binary = Vec::new();
         binary.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         binary.extend([0_u8; 2]);
@@ -4086,7 +4084,7 @@ mod tests {
         binary
     }
 
-    fn embedded_image_fixture_glb(specular_glossiness: bool) -> Vec<u8> {
+    pub(super) fn embedded_image_fixture_glb(specular_glossiness: bool) -> Vec<u8> {
         let (extensions, material) = if specular_glossiness {
             (
                 r#","extensionsUsed":["KHR_materials_pbrSpecularGlossiness"],"extensionsRequired":["KHR_materials_pbrSpecularGlossiness"]"#,
@@ -4215,7 +4213,7 @@ mod tests {
         );
     }
 
-    fn scene_fixture_json(matrix_transform: bool, directional_light: bool) -> String {
+    pub(super) fn scene_fixture_json(matrix_transform: bool, directional_light: bool) -> String {
         let mut binary = Vec::new();
         binary.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         binary.extend([0_u8; 2]);

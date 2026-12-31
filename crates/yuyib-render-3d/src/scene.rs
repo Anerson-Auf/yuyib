@@ -1,5 +1,13 @@
 //! High-level ECS 3D scene composition over the explicit renderer slices.
 
+mod residency;
+
+pub use residency::{
+    ManagedUploadError3d, ManagedUploadReport3d, ModelPrefetchZone3d, ModelReclaimPolicy3d,
+    ReclaimedModel3d, SnapshotUploadBudget3d, SnapshotUploadError3d, SnapshotUploadReport3d,
+    ZoneUploadReport3d,
+};
+
 use std::{collections::HashMap, error::Error, fmt, path::Path};
 
 use yuyib_2d::Texture;
@@ -204,6 +212,7 @@ fn debug_unbound_material() -> &'static Material {
 /// Policies for high-level 3D extraction and rendering.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Game3dSceneConfig {
+    instancing: bool,
     camera: Camera3d,
     shading: Game3dShading,
     lighting: Game3dLighting,
@@ -226,6 +235,7 @@ impl Game3dSceneConfig {
             return Err(Game3dSceneConfigError::ZeroVisibleModelLimit);
         }
         Ok(Self {
+            instancing: true,
             camera: Camera3d::default(),
             shading: Game3dShading::default(),
             lighting: Game3dLighting::default(),
@@ -236,6 +246,15 @@ impl Game3dSceneConfig {
             frustum_culling: true,
             unbound_material_policy: UnboundMaterialPolicy3d::Error,
         })
+    }
+
+    /// Объединяет совместимые меши Lambert и PBR, включая альфа-маски.
+    /// Полупрозрачные материалы сохраняют отдельные команды в порядке глубины.
+    /// По умолчанию включена. Отключите для сравнения с одиночными командами.
+    #[must_use]
+    pub const fn with_instancing(mut self, enabled: bool) -> Self {
+        self.instancing = enabled;
+        self
     }
 
     /// Replaces the initial camera.
@@ -330,7 +349,9 @@ pub struct Game3dScene {
     unlit: Option<BaseColorSceneRenderer3d>,
     lambert: Option<LitSceneRenderer3d>,
     pbr: Option<PbrSceneRenderer>,
+    skin_gpu: Option<crate::skin::Gpu>,
     pending_prepared_models: HashMap<ModelHandle, PreparedModelTextures>,
+    publication: residency::Publication,
     model_bounds: ModelBoundsRegistry3d,
     /// CPU-prefiltered specular environment applied on the next PBR GPU upload.
     pending_specular_environment: Option<crate::PreparedSpecularIbl3d>,
@@ -354,6 +375,7 @@ enum SnapshotLighting {
 /// Model handles are resolved against the same asset store at draw time.
 pub struct SceneSnapshot3d {
     config: Game3dSceneConfig,
+    mask: ViewMask,
     size: [u32; 2],
     world: yuyib_game_3d::ExtractedModels,
     overlays: yuyib_game_3d::ExtractedModels,
@@ -424,7 +446,9 @@ impl Game3dScene {
             unlit: None,
             lambert: None,
             pbr: None,
+            skin_gpu: None,
             pending_prepared_models: HashMap::new(),
+            publication: residency::Publication::default(),
             model_bounds: ModelBoundsRegistry3d::new(),
             pending_specular_environment: None,
             pending_skybox: None,
@@ -527,6 +551,14 @@ impl Game3dScene {
         }
     }
 
+    /// Карта последнего нарисованного вида PBR для дополнительных получателей тени.
+    /// Записывайте их команды до перехода к другой камере. Следующий вид
+    /// использует те же слои глубины и собственные матрицы света.
+    #[must_use]
+    pub fn directional_shadow(&self) -> Option<&crate::GpuDirectionalShadow> {
+        self.pbr.as_ref()?.directional_shadow.as_ref()
+    }
+
     fn shadow_policy(&self) -> Option<crate::DirectionalShadowPolicy> {
         if self.config.shading != Game3dShading::Pbr {
             return None;
@@ -567,6 +599,7 @@ impl Game3dScene {
     /// [`Self::prepare_model_for_frame`]. Re-queueing replaces the previous
     /// not-yet-published value deterministically.
     pub fn queue_prepared_model(&mut self, model: ModelHandle, prepared: PreparedModelTextures) {
+        self.publication.forget_model(model);
         if let Some(renderer) = &mut self.lambert {
             renderer.invalidate_model(model);
         }
@@ -648,10 +681,23 @@ impl Game3dScene {
         model: ModelHandle,
         budget: ModelUploadBudget3d,
     ) -> Result<ModelUploadProgress3d, Game3dSceneError> {
+        self.publication.manual(frame.frame_serial())?;
+        self.pin_upload(model);
+        self.publish_model(frame, models, model, budget)
+    }
+
+    fn publish_model(
+        &mut self,
+        frame: &RenderFrame<'_>,
+        models: &Assets<Model>,
+        model: ModelHandle,
+        budget: ModelUploadBudget3d,
+    ) -> Result<ModelUploadProgress3d, Game3dSceneError> {
         match self.config.shading {
             Game3dShading::Lambert => {
                 let renderer = self.lambert.get_or_insert_with(|| {
                     LitSceneRenderer3d::new_for_frame(frame, self.texture_loader.clone())
+                        .with_instancing(self.config.instancing)
                         .with_unbound_material_policy(self.config.unbound_material_policy)
                 });
                 if let Some(prepared) = self.pending_prepared_models.remove(&model) {
@@ -668,6 +714,7 @@ impl Game3dScene {
                         self.texture_loader.clone(),
                         self.config.pbr_blend_policy,
                         self.config.unbound_material_policy,
+                        self.config.instancing,
                     )
                 });
                 if let Some(prepared) = self.pending_prepared_models.remove(&model) {
@@ -685,6 +732,7 @@ impl Game3dScene {
 
     /// Invalidates one model in every initialized shading cache.
     pub fn invalidate_model(&mut self, model: yuyib_model::ModelHandle) -> bool {
+        self.publication.forget_model(model);
         let bounds = self.model_bounds.remove_model(model) != 0;
         let pending = self.pending_prepared_models.remove(&model).is_some();
         let unlit = self
@@ -704,6 +752,7 @@ impl Game3dScene {
 
     /// Releases every standard model/texture cache owned by this scene.
     pub fn clear_model_caches(&mut self) {
+        self.publication.forget_models();
         self.pending_prepared_models.clear();
         self.model_bounds = ModelBoundsRegistry3d::new();
         if let Some(renderer) = &mut self.unlit {
@@ -793,6 +842,7 @@ impl Game3dScene {
         };
         Ok(SceneSnapshot3d {
             config: self.config,
+            mask: self.mask,
             size,
             world: scene_extracted,
             overlays: overlay_extracted,
@@ -805,8 +855,9 @@ impl Game3dScene {
         })
     }
 
-    /// Draw one CPU snapshot using the same model store, without borrowing ECS.
-    /// The snapshot retains its own camera even if a later view moved the camera.
+    /// Рисует снимок из того же хранилища моделей без обращения к ECS.
+    /// Камера берётся из снимка. Один снимок можно сравнить с инстансингом
+    /// и без него, поскольку этот параметр влияет только на запись команд.
     ///
     /// # Errors
     /// Rejects mismatched viewport dimensions or policies before GPU work.
@@ -818,11 +869,29 @@ impl Game3dScene {
         models: &Assets<Model>,
         snapshot: &SceneSnapshot3d,
     ) -> Result<Game3dSceneStats, Game3dSceneError> {
+        self.draw_snapshot_with_skins(frame, models, snapshot, &[])
+    }
+
+    /// Рисует мир PBR и переданные позы. Маска камеры берётся из снимка.
+    /// Позы записываются до отрисовки получателей тени, без повторного
+    /// вычисления костей для каждого каскада. Непрозрачные части участвуют в
+    /// общей проверке глубины, прозрачные сортируются с материалами мира.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибки [`Self::draw_snapshot`], несовместимой позы,
+    /// неподдерживаемого режима, отсутствующей текстуры или превышения лимита.
+    pub fn draw_snapshot_with_skins(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        models: &Assets<Model>,
+        snapshot: &SceneSnapshot3d,
+        skins: &[crate::SkinnedSceneDraw3d<'_>],
+    ) -> Result<Game3dSceneStats, Game3dSceneError> {
         let camera = snapshot.camera();
-        if snapshot.size != frame.draw_size()
-            || self.config.with_camera(camera) != snapshot.config
-            || self.shadow_policy() != snapshot.casters.as_ref().map(|(policy, _)| *policy)
-        {
+        if snapshot.size == frame.draw_size() && self.accepts_snapshot(snapshot) {
+            self.check_draw_residency(frame.frame_serial(), models, snapshot)?;
+        } else {
             return Err(Game3dSceneError::IncompatibleSnapshot);
         }
         if self.config.shading == Game3dShading::Pbr
@@ -833,6 +902,13 @@ impl Game3dScene {
         }
         let scene_extracted = &snapshot.world;
         let overlay_extracted = &snapshot.overlays;
+        let mut shadow = SceneDrawStats::default();
+        let mut skinned = crate::SkinnedSceneStats3d::default();
+        if !skins.is_empty() && !matches!(snapshot.lighting, SnapshotLighting::Pbr(_)) {
+            return Err(Game3dSceneError::Skin(
+                crate::SkinnedSceneError3d::UnsupportedShading(self.config.shading),
+            ));
+        }
         let draw = match snapshot.lighting {
             SnapshotLighting::Unlit => {
                 let renderer = self.unlit.get_or_insert_with(|| {
@@ -849,6 +925,7 @@ impl Game3dScene {
             SnapshotLighting::Lambert(lighting) => {
                 let renderer = self.lambert.get_or_insert_with(|| {
                     LitSceneRenderer3d::new_for_frame(frame, self.texture_loader.clone())
+                        .with_instancing(self.config.instancing)
                         .with_unbound_material_policy(self.config.unbound_material_policy)
                 });
                 let mut draw =
@@ -866,6 +943,38 @@ impl Game3dScene {
                 draw
             }
             SnapshotLighting::Pbr(lighting) => {
+                let plan = crate::skin::Plan::collect(
+                    skins,
+                    snapshot.mask,
+                    camera,
+                    lighting.direct(),
+                    snapshot.casters.is_some(),
+                )
+                .map_err(Game3dSceneError::Skin)?;
+                let skin_pass = if plan.instances == 0 {
+                    None
+                } else {
+                    let actual = snapshot.frustum.input_draws
+                        + overlay_extracted.model_count()
+                        + plan.instances;
+                    if actual > self.config.visible_model_limit {
+                        return Err(Game3dSceneError::VisibleModelLimitExceeded {
+                            maximum: self.config.visible_model_limit,
+                            actual,
+                        });
+                    }
+                    let gpu = self.skin_gpu.get_or_insert_with(|| {
+                        crate::skin::Gpu::new(
+                            frame.device(),
+                            frame.surface_format(),
+                            frame.depth_format(),
+                        )
+                    });
+                    gpu.check_scene(frame, &plan).map_err(|error| {
+                        Game3dSceneError::Skin(crate::SkinnedSceneError3d::Data(error))
+                    })?;
+                    Some((&*gpu, &plan))
+                };
                 let pending_env = self.pending_specular_environment.take();
                 let pending_sky = self.pending_skybox.take();
                 let pending_shadow = self.pending_shadow_policy.take();
@@ -875,6 +984,7 @@ impl Game3dScene {
                         self.texture_loader.clone(),
                         self.config.pbr_blend_policy,
                         self.config.unbound_material_policy,
+                        self.config.instancing,
                     )
                 });
                 if let Some(prepared) = pending_env {
@@ -889,22 +999,26 @@ impl Game3dScene {
                     renderer.shadow_policy = Some(policy);
                     renderer.directional_shadow = None;
                 }
-                let mut draw = renderer.draw_for_frame(
+                let (mut draw, shadow_stats, skin_stats) = renderer.draw_for_frame(
                     frame,
                     camera,
                     lighting,
                     models,
-                    scene_extracted,
-                    snapshot.casters.as_ref().map(|(_, geometry)| geometry),
+                    PbrLayer::World {
+                        scene: scene_extracted,
+                        casters: snapshot.casters.as_ref().map(|(_, geometry)| geometry),
+                        skins: skin_pass,
+                    },
                 )?;
+                shadow = shadow_stats;
+                skinned = skin_stats;
                 if !overlay_extracted.is_empty() {
-                    let overlay = renderer.draw_for_frame(
+                    let (overlay, _, _) = renderer.draw_for_frame(
                         frame,
                         camera,
                         lighting,
                         models,
-                        overlay_extracted,
-                        None,
+                        PbrLayer::Overlay(overlay_extracted),
                     )?;
                     accumulate_scene_draw_stats(&mut draw, overlay);
                 }
@@ -937,6 +1051,8 @@ impl Game3dScene {
             frustum: snapshot.frustum,
             mesh_frustum: snapshot.mesh_frustum,
             draw,
+            shadow,
+            skinned,
         })
     }
 
@@ -1004,6 +1120,11 @@ fn accumulate_scene_draw_stats(into: &mut SceneDrawStats, extra: SceneDrawStats)
     into.primitive_draws += extra.primitive_draws;
     into.triangles += extra.triangles;
     into.draw_calls += extra.draw_calls;
+    into.instanced_draw_calls += extra.instanced_draw_calls;
+    into.instanced_instances += extra.instanced_instances;
+    into.instance_page_writes += extra.instance_page_writes;
+    into.instance_buffer_allocations += extra.instance_buffer_allocations;
+    into.instance_fallback_draws += extra.instance_fallback_draws;
     into.cache_misses += extra.cache_misses;
     into.render_passes += extra.render_passes;
     into.material_bind_group_creations += extra.material_bind_group_creations;
@@ -1030,6 +1151,10 @@ pub struct Game3dSceneStats {
     pub mesh_frustum: MeshFrustumCullingStats3d,
     /// Lower-level GPU/cache counters.
     pub draw: SceneDrawStats,
+    /// Проходы глубины направленного света по всем каскадам. Считаются отдельно от цвета.
+    pub shadow: SceneDrawStats,
+    /// Вклад скелетных мешей в команды цвета и глубины.
+    pub skinned: crate::SkinnedSceneStats3d,
 }
 
 impl Game3dSceneStats {
@@ -1037,7 +1162,7 @@ impl Game3dSceneStats {
     #[must_use]
     pub fn summary_line(&self) -> String {
         format!(
-            "shading={:?} visible={}/{} culled={} lights={} {} mesh_visible={}",
+            "shading={:?} visible={}/{} culled={} lights={} {} mesh_visible={} shadow_draws={} shadow_passes={} shadow_instances={} skin_draws={} skin_shadow_draws={} palettes={}",
             self.shading,
             self.frustum.visible_draws,
             self.frustum.input_draws,
@@ -1045,6 +1170,12 @@ impl Game3dSceneStats {
             self.directional_lights,
             self.draw.summary_line(),
             self.mesh_frustum.visible_meshes,
+            self.shadow.draw_calls,
+            self.shadow.render_passes,
+            self.shadow.instanced_instances,
+            self.skinned.draw_calls,
+            self.skinned.shadow_draw_calls,
+            self.skinned.palette_writes,
         )
     }
 }
@@ -1097,6 +1228,10 @@ pub enum Game3dSceneError {
     Lambert(LitSceneRenderError),
     /// Factor-only PBR scene rendering failed.
     Pbr(PbrSceneRenderError),
+    /// Ошибка привязки позы, материала или бюджета до записи команд.
+    Skin(crate::SkinnedSceneError3d),
+    /// Нарушены условия общей подготовки моделей для снимков.
+    SnapshotUpload(SnapshotUploadError3d),
 }
 
 impl fmt::Display for Game3dSceneError {
@@ -1132,6 +1267,8 @@ impl fmt::Display for Game3dSceneError {
             Self::Unlit(error) => write!(formatter, "unlit 3D scene failed: {error}"),
             Self::Lambert(error) => write!(formatter, "Lambert 3D scene failed: {error}"),
             Self::Pbr(error) => write!(formatter, "PBR 3D scene failed: {error}"),
+            Self::Skin(error) => error.fmt(formatter),
+            Self::SnapshotUpload(error) => error.fmt(formatter),
         }
     }
 }
@@ -1142,6 +1279,7 @@ impl Error for Game3dSceneError {
             Self::Hierarchy(error) => Some(error),
             Self::Lod(error) => Some(error),
             Self::Bounds(error) => Some(error),
+            Self::SnapshotUpload(error) => Some(error),
             Self::Frustum(error) => Some(error),
             Self::FrustumCulling(error) => Some(error),
             Self::MeshFrustumCulling(error) => Some(error),
@@ -1150,6 +1288,7 @@ impl Error for Game3dSceneError {
             Self::Unlit(error) => Some(error),
             Self::Lambert(error) => Some(error),
             Self::Pbr(error) => Some(error),
+            Self::Skin(error) => Some(error),
             Self::IncompatibleSnapshot
             | Self::SsaoNeedsFullTarget
             | Self::VisibleModelLimitExceeded { .. }
@@ -1225,7 +1364,17 @@ impl From<PbrSceneRenderError> for Game3dSceneError {
     }
 }
 
+enum PbrLayer<'a> {
+    World {
+        scene: &'a yuyib_game_3d::ExtractedModels,
+        casters: Option<&'a yuyib_game_3d::ExtractedModels>,
+        skins: Option<(&'a crate::skin::Gpu, &'a crate::skin::Plan<'a>)>,
+    },
+    Overlay(&'a yuyib_game_3d::ExtractedModels),
+}
+
 struct PbrSceneRenderer {
+    instancing: bool,
     factor_renderer: PbrMeshRenderer3d,
     textured_renderer: TexturedPbrMeshRenderer3d,
     texture_loader: ModelTextureLoader,
@@ -1333,6 +1482,7 @@ enum PbrGpuPrimitive {
         mesh: crate::GpuPbrMesh,
         material: PbrMaterial3d,
         double_sided: bool,
+        blend_center: Option<[f32; 3]>,
         promoted_from_blend: bool,
     },
     Textured {
@@ -1341,14 +1491,14 @@ enum PbrGpuPrimitive {
         material: PbrMaterial3d,
         normal_scale: f32,
         double_sided: bool,
-        transparent: bool,
-        local_center: [f32; 3],
+        blend_center: Option<[f32; 3]>,
         promoted_from_blend: bool,
     },
 }
 
 #[derive(Clone, Copy)]
-struct FactorPbrRequest {
+struct PbrRequest {
+    render_order: i32,
     model: ModelHandle,
     mesh_index: usize,
     primitive_index: usize,
@@ -1356,11 +1506,9 @@ struct FactorPbrRequest {
 }
 
 #[derive(Clone, Copy)]
-struct TexturedPbrRequest {
-    model: ModelHandle,
-    mesh_index: usize,
-    primitive_index: usize,
-    model_matrix: [f32; 16],
+struct BlendRequest {
+    draw: PbrRequest,
+    textured: bool,
     camera_distance_squared: f32,
 }
 
@@ -1370,8 +1518,10 @@ impl PbrSceneRenderer {
         texture_loader: ModelTextureLoader,
         blend_policy: PbrBlendPolicy3d,
         unbound_material_policy: UnboundMaterialPolicy3d,
+        instancing: bool,
     ) -> Self {
         Self {
+            instancing,
             factor_renderer: PbrMeshRenderer3d::new_for_frame(frame),
             textured_renderer: TexturedPbrMeshRenderer3d::new_for_frame(frame),
             texture_loader,
@@ -1577,9 +1727,18 @@ impl PbrSceneRenderer {
         camera: Camera3d,
         lighting: PbrLighting3d,
         models: &Assets<Model>,
-        scene: &yuyib_game_3d::ExtractedModels,
-        shadow_casters: Option<&yuyib_game_3d::ExtractedModels>,
-    ) -> Result<SceneDrawStats, PbrSceneRenderError> {
+        layer: PbrLayer<'_>,
+    ) -> Result<(SceneDrawStats, SceneDrawStats, crate::SkinnedSceneStats3d), PbrSceneRenderError>
+    {
+        // Наложение очищает глубину, но сохраняет цвет уже нарисованного мира.
+        let (scene, shadow_casters, skins, overlay) = match layer {
+            PbrLayer::World {
+                scene,
+                casters,
+                skins,
+            } => (scene, casters, skins, false),
+            PbrLayer::Overlay(scene) => (scene, None, None, true),
+        };
         let mut stats = SceneDrawStats::default();
         self.ensure_models_uploaded(frame, models, scene, &mut stats)?;
         if let Some(casters) = shadow_casters {
@@ -1603,6 +1762,7 @@ impl PbrSceneRenderer {
         // pops when a caster leaves the view while its receivers stay visible.
         // GPU ortho still clips outside the shadow map; do not CPU-coverage-filter
         // by translation alone (that previously dropped large glTF meshes).
+        let mut shadow_stats = SceneDrawStats::default();
         if let Some(casters) = shadow_casters {
             let mut factor_casters = Vec::new();
             let mut textured_casters = Vec::new();
@@ -1616,7 +1776,7 @@ impl PbrSceneRenderer {
                 &mut transparent_ignored,
                 &mut caster_stats,
             )?;
-            self.prepare_directional_shadow(
+            shadow_stats = self.prepare_directional_shadow(
                 frame,
                 camera,
                 lighting,
@@ -1624,64 +1784,68 @@ impl PbrSceneRenderer {
                 &textured_casters,
             )?;
         }
-        let shadow = self.directional_shadow.as_ref();
+        let shadow = self.directional_shadow.as_ref().filter(|_| !overlay);
+        let mut skin_stats = crate::SkinnedSceneStats3d::default();
+        let skin = if let Some((gpu, plan)) = skins {
+            let prepared = gpu
+                .scene(frame, camera, plan, shadow)
+                .map_err(PbrMeshRenderError::Mesh)?;
+            if let Some(shadow) = shadow {
+                prepared.shadows(frame, shadow, &mut shadow_stats);
+            }
+            skin_stats = prepared.stats(
+                plan.instances,
+                shadow.map_or(0, crate::GpuDirectionalShadow::cascade_count),
+            );
+            stats.model_instances += plan.instances as u64;
+            Some(prepared)
+        } else {
+            None
+        };
 
-        let mut depth_started = false;
-        for request in &factor_opaque_requests {
-            let (mesh, material, double_sided) = self.resolve_factor_draw(request)?;
-            let depth_load = if depth_started {
-                crate::DepthLoad::Load
-            } else {
-                crate::DepthLoad::Clear
-            };
-            let draw_stats = self.factor_renderer.draw_with_specular_ibl(
-                frame,
-                camera,
-                mesh,
-                request.model_matrix,
-                material,
-                lighting,
-                depth_load,
-                double_sided,
-                self.specular_ibl.as_ref(),
-                shadow,
-            )?;
-            depth_started = true;
-            stats.primitive_draws += 1;
-            stats.draw_calls += u64::from(draw_stats.draw_calls);
-            stats.triangles += u64::from(draw_stats.triangles);
-            stats.transient_uniform_buffer_allocations +=
-                u64::from(draw_stats.transient_uniform_buffer_allocations);
-            stats.render_passes += 1;
+        let mut pass = crate::pbr::OpaquePass {
+            camera,
+            lighting,
+            depth: crate::DepthLoad::Clear,
+            ibl: self.specular_ibl.as_ref(),
+            shadow,
+            instancing: self.instancing,
+        };
+        for requests in factor_opaque_requests.chunks(crate::pbr::PBR_BATCH_CAPACITY) {
+            let items = requests
+                .iter()
+                .map(|request| {
+                    self.resolve_factor_draw(request).map(|resolved| {
+                        crate::pbr::PbrItem::factor(
+                            resolved,
+                            request.model_matrix,
+                            request.render_order,
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            pass.factors(&self.factor_renderer, frame, &items, &mut stats)?;
+            pass.depth = crate::DepthLoad::Load;
         }
-        let opaque_draws = opaque_requests
-            .iter()
-            .map(|request| self.resolve_textured_draw(request))
-            .collect::<Result<Vec<_>, _>>()?;
-        for chunk in opaque_draws.chunks(512) {
-            let draw_stats = self.textured_renderer.draw_batch_with_specular_ibl(
+        for requests in opaque_requests.chunks(crate::pbr::PBR_BATCH_CAPACITY) {
+            let draws = requests
+                .iter()
+                .map(|request| self.resolve_textured_draw(request))
+                .collect::<Result<Vec<_>, _>>()?;
+            pass.textured(
+                &self.textured_renderer,
                 frame,
-                camera,
-                chunk,
-                lighting,
-                if depth_started {
-                    crate::DepthLoad::Load
-                } else {
-                    crate::DepthLoad::Clear
-                },
-                false,
-                self.specular_ibl.as_ref(),
-                shadow,
+                &draws,
+                |index| requests[index].render_order,
+                &mut stats,
             )?;
-            depth_started = true;
-            stats.primitive_draws += u64::try_from(chunk.len()).expect("batch length fits u64");
-            stats.draw_calls += u64::from(draw_stats.draw_calls);
-            stats.triangles += u64::from(draw_stats.triangles);
-            stats.transient_uniform_buffer_allocations +=
-                u64::from(draw_stats.transient_uniform_buffer_allocations);
-            stats.render_passes += 1;
+            pass.depth = crate::DepthLoad::Load;
         }
-        if let Some(skybox) = self.skybox.as_ref() {
+        let mut next_skin = skin
+            .as_ref()
+            .map_or(0, |skin| skin.opaque(frame, pass.depth, &mut stats));
+        let mut depth_started = stats.render_passes != 0;
+        if let Some(skybox) = self.skybox.as_ref().filter(|_| !overlay) {
             let depth_load = if depth_started {
                 crate::DepthLoad::Load
             } else {
@@ -1698,22 +1862,67 @@ impl PbrSceneRenderer {
                 .camera_distance_squared
                 .total_cmp(&left.camera_distance_squared)
         });
-        let transparent_draws = transparent_requests
-            .iter()
-            .map(|request| self.resolve_textured_draw(request))
-            .collect::<Result<Vec<_>, _>>()?;
-        for chunk in transparent_draws.chunks(512) {
-            let draw_stats = self.textured_renderer.draw_batch_with_specular_ibl(
+        let mut remaining = transparent_requests.as_slice();
+        loop {
+            let capacity = remaining.len().min(crate::pbr::PBR_BATCH_CAPACITY);
+            let mut count = capacity;
+            if let Some(skin) = &skin
+                && let Some(distance) = skin.distance(next_skin)
+            {
+                // Два стабильных ряда. При равной глубине сначала рисуется мир.
+                count = remaining[..capacity]
+                    .partition_point(|r| r.camera_distance_squared.total_cmp(&distance).is_ge());
+                if count == 0 {
+                    let start = next_skin;
+                    while let Some(d) = skin.distance(next_skin)
+                        && remaining
+                            .first()
+                            .is_none_or(|r| d.total_cmp(&r.camera_distance_squared).is_gt())
+                    {
+                        next_skin += 1;
+                    }
+                    let depth = if depth_started {
+                        crate::DepthLoad::Load
+                    } else {
+                        crate::DepthLoad::Clear
+                    };
+                    skin.color(frame, start..next_skin, depth, &mut stats);
+                    depth_started = true;
+                    continue;
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            let (chunk, tail) = remaining.split_at(count);
+            remaining = tail;
+            let mut draws = Vec::with_capacity(chunk.len());
+            for request in chunk {
+                let draw = &request.draw;
+                draws.push(if request.textured {
+                    crate::pbr::PbrItem::textured(
+                        &self.resolve_textured_draw(draw)?,
+                        draw.render_order,
+                    )
+                } else {
+                    crate::pbr::PbrItem::factor(
+                        self.resolve_factor_draw(draw)?,
+                        draw.model_matrix,
+                        draw.render_order,
+                    )
+                });
+            }
+            let draw_stats = self.textured_renderer.draw_blend_page(
                 frame,
                 camera,
-                chunk,
+                &self.factor_renderer,
+                &draws,
                 lighting,
                 if depth_started {
                     crate::DepthLoad::Load
                 } else {
                     crate::DepthLoad::Clear
                 },
-                true,
                 self.specular_ibl.as_ref(),
                 shadow,
             )?;
@@ -1725,7 +1934,7 @@ impl PbrSceneRenderer {
                 u64::from(draw_stats.transient_uniform_buffer_allocations);
             stats.render_passes += 1;
         }
-        Ok(stats)
+        Ok((stats, shadow_stats, skin_stats))
     }
 
     fn ensure_models_uploaded(
@@ -1761,9 +1970,9 @@ impl PbrSceneRenderer {
         &self,
         camera: Camera3d,
         scene: &yuyib_game_3d::ExtractedModels,
-        factor_opaque_requests: &mut Vec<FactorPbrRequest>,
-        opaque_requests: &mut Vec<TexturedPbrRequest>,
-        transparent_requests: &mut Vec<TexturedPbrRequest>,
+        factor_opaque_requests: &mut Vec<PbrRequest>,
+        opaque_requests: &mut Vec<PbrRequest>,
+        transparent_requests: &mut Vec<BlendRequest>,
         stats: &mut SceneDrawStats,
     ) -> Result<(), PbrSceneRenderError> {
         for batch in scene.batches() {
@@ -1784,44 +1993,40 @@ impl PbrSceneRenderer {
                         continue;
                     }
                     for (primitive_index, primitive) in primitives.iter().enumerate() {
-                        match primitive {
+                        let (textured, center, promoted) = match primitive {
                             PbrGpuPrimitive::Textured {
-                                transparent,
-                                local_center,
+                                blend_center,
                                 promoted_from_blend,
                                 ..
-                            } => {
-                                stats.promoted_blend_draws += u64::from(*promoted_from_blend);
-                                let world_center =
-                                    crate::transform_point(draw.model_matrix, *local_center);
-                                let request = TexturedPbrRequest {
-                                    model: batch.model(),
-                                    mesh_index,
-                                    primitive_index,
-                                    model_matrix: draw.model_matrix,
-                                    camera_distance_squared: crate::squared_distance(
-                                        world_center,
-                                        camera.position,
-                                    ),
-                                };
-                                if *transparent {
-                                    transparent_requests.push(request);
-                                } else {
-                                    opaque_requests.push(request);
-                                }
-                            }
+                            } => (true, blend_center, promoted_from_blend),
                             PbrGpuPrimitive::Factor {
+                                blend_center,
                                 promoted_from_blend,
                                 ..
-                            } => {
-                                stats.promoted_blend_draws += u64::from(*promoted_from_blend);
-                                factor_opaque_requests.push(FactorPbrRequest {
-                                    model: batch.model(),
-                                    mesh_index,
-                                    primitive_index,
-                                    model_matrix: draw.model_matrix,
-                                });
-                            }
+                            } => (false, blend_center, promoted_from_blend),
+                        };
+                        stats.promoted_blend_draws += u64::from(*promoted);
+                        let request = PbrRequest {
+                            render_order: draw.render_order,
+                            model: batch.model(),
+                            mesh_index,
+                            primitive_index,
+                            model_matrix: draw.model_matrix,
+                        };
+                        if let Some(center) = center {
+                            let world = crate::transform_point(draw.model_matrix, *center);
+                            transparent_requests.push(BlendRequest {
+                                draw: request,
+                                textured,
+                                camera_distance_squared: crate::squared_distance(
+                                    world,
+                                    camera.position,
+                                ),
+                            });
+                        } else if textured {
+                            opaque_requests.push(request);
+                        } else {
+                            factor_opaque_requests.push(request);
                         }
                     }
                 }
@@ -1835,12 +2040,12 @@ impl PbrSceneRenderer {
         frame: &mut RenderFrame<'_>,
         camera: Camera3d,
         lighting: PbrLighting3d,
-        factor_opaque: &[FactorPbrRequest],
-        textured_opaque: &[TexturedPbrRequest],
-    ) -> Result<(), PbrSceneRenderError> {
+        factor_opaque: &[PbrRequest],
+        textured_opaque: &[PbrRequest],
+    ) -> Result<SceneDrawStats, PbrSceneRenderError> {
         let Some(policy) = self.shadow_policy else {
             self.directional_shadow = None;
-            return Ok(());
+            return Ok(SceneDrawStats::default());
         };
         let config = policy
             .config_for_camera(camera)
@@ -1857,50 +2062,53 @@ impl PbrSceneRenderer {
             );
         } else if let Some(shadow) = self.directional_shadow.as_mut() {
             shadow
-                .update_light(frame.queue(), config, light_dir)
+                .update_light_for_frame(frame, config, light_dir)
                 .map_err(PbrSceneRenderError::Shadow)?;
         }
         let Some(shadow) = self.directional_shadow.as_ref() else {
-            return Ok(());
+            return Ok(SceneDrawStats::default());
         };
 
-        // Draw every opaque submitted for shading. MASK cutoffs discard in the
-        // caster fragment stage. GPU ortho clips outside the map — avoid CPU
-        // coverage filters that drop large glTF meshes by translation alone.
-        let mut factor_casters = Vec::with_capacity(factor_opaque.len());
+        // Вне поля зрения остаются объекты, отбрасывающие тень в кадр.
+        let mut casters = Vec::with_capacity(factor_opaque.len() + textured_opaque.len());
         for request in factor_opaque {
-            let (mesh, material, _) = self.resolve_factor_draw(request)?;
-            factor_casters.push(crate::FactorShadowCasterDraw {
+            let (mesh, material, double_sided) = self.resolve_factor_draw(request)?;
+            let caster = crate::FactorShadowCasterDraw {
                 mesh,
                 model_matrix: request.model_matrix,
                 base_color: material.base_color(),
                 alpha_cutoff: material.alpha_mode().shader_cutoff(),
-            });
+            };
+            casters.push(
+                crate::shadow::Caster::from(caster).for_scene(request.render_order, double_sided),
+            );
         }
-
-        let mut textured_casters = Vec::with_capacity(textured_opaque.len());
         for request in textured_opaque {
             let draw = self.resolve_textured_draw(request)?;
-            textured_casters.push(crate::TexturedShadowCasterDraw {
+            let caster = crate::TexturedShadowCasterDraw {
                 mesh: draw.mesh,
                 material: draw.binding,
                 model_matrix: request.model_matrix,
                 base_color: draw.material.base_color(),
                 alpha_cutoff: draw.material.alpha_mode().shader_cutoff(),
-            });
+            };
+            casters.push(
+                crate::shadow::Caster::from(caster)
+                    .for_scene(request.render_order, draw.double_sided),
+            );
         }
-        self.shadow_caster.draw_opaque_casters(
+        Ok(self.shadow_caster.draw_cascades(
             frame,
             shadow,
-            &factor_casters,
-            &textured_casters,
-        );
-        Ok(())
+            casters.into_iter(),
+            true,
+            self.instancing,
+        ))
     }
 
     fn resolve_factor_draw(
         &self,
-        request: &FactorPbrRequest,
+        request: &PbrRequest,
     ) -> Result<(&crate::GpuPbrMesh, PbrMaterial3d, bool), PbrSceneRenderError> {
         let cached = self
             .models
@@ -1930,7 +2138,7 @@ impl PbrSceneRenderer {
 
     fn resolve_textured_draw<'a>(
         &'a self,
-        request: &TexturedPbrRequest,
+        request: &PbrRequest,
     ) -> Result<TexturedPbrBatchDraw<'a>, PbrSceneRenderError> {
         let cached = self
             .models
@@ -2100,13 +2308,6 @@ impl PbrSceneRenderer {
                 && self
                     .blend_policy
                     .promotes_factor(source.base_color_factor()[3]);
-            if source.alpha_mode() == AlphaMode::Blend && !promoted_from_blend {
-                return Err(PbrSceneRenderError::AlphaUnsupported {
-                    model: handle,
-                    mesh: mesh_index,
-                    primitive: primitive_index,
-                });
-            }
             let material = if promoted_from_blend {
                 material.with_alpha_mode(PbrAlphaMode3d::Opaque)
             } else {
@@ -2119,6 +2320,8 @@ impl PbrSceneRenderer {
                         .upload_mesh_for_frame(frame, primitive)?,
                     material,
                     double_sided: source.double_sided(),
+                    blend_center: (material.alpha_mode() == PbrAlphaMode3d::Blend)
+                        .then(|| crate::primitive_local_center(primitive)),
                     promoted_from_blend,
                 },
                 0,
@@ -2222,8 +2425,8 @@ impl PbrSceneRenderer {
                 material,
                 normal_scale: normal.map_or(1.0, yuyib_model::NormalTextureBinding::scale),
                 double_sided: source.double_sided(),
-                transparent: source.alpha_mode() == AlphaMode::Blend && !promoted_from_blend,
-                local_center: crate::primitive_local_center(primitive),
+                blend_center: (material.alpha_mode() == PbrAlphaMode3d::Blend)
+                    .then(|| crate::primitive_local_center(primitive)),
                 promoted_from_blend,
             },
             1,
@@ -2331,7 +2534,8 @@ pub enum PbrSceneRenderError {
         /// Requested texture slot.
         texture: usize,
     },
-    /// A non-promoted factor-only blend has no supported transparent path.
+    /// Сохранён для совместимости с обработчиками ошибок ранних версий PBR.
+    /// Оба встроенных варианта материала поддерживают фазу `BLEND`.
     AlphaUnsupported {
         /// Source model.
         model: ModelHandle,

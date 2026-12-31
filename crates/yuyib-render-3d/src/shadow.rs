@@ -4,10 +4,10 @@
 //! comparison sampler and 3×3 PCF in PBR. Up to two cascades
 //! (`texture_depth_2d_array`): a tight near slab for street density and an
 //! optional far slab for coverage. Focus XZ snaps to the near-cascade texel
-//! grid (Valient/Bevy-style). Skinned casters remain a later slice. Alpha-mask
-//! materials discard in the caster fragment stage so cutouts do not cast solid
-//! blobs. The shadow target is a caller-owned `Depth32Float` texture — it never
-//! touches the surface depth attachment.
+//! grid (Valient/Bevy-style). [Skinned casters](crate::SkinnedSceneDraw3d)
+//! append the current pose to the same layers as static meshes. Alpha masks
+//! discard fragments in the depth pass. The caller-owned `Depth32Float`
+//! texture is independent of the surface depth attachment.
 
 use crate::{
     GpuPbrMesh, GpuTexturedPbrMaterial, GpuTexturedPbrMesh, LIT_VERTEX_LAYOUT, all_finite,
@@ -20,23 +20,20 @@ use std::{error::Error, fmt, mem::size_of};
 use bytemuck::{Pod, Zeroable};
 use yuyib_render::{RenderFrame, Renderer, wgpu};
 
+mod instances;
+pub(crate) use instances::Caster;
+
 /// Maximum cascade layers stored in the shadow depth array.
 pub const DIRECTIONAL_SHADOW_MAX_CASCADES: u32 = 2;
 
-const SHADOW_CASTER_FACTOR_WGSL: &str = r#"
-struct ShadowDraw {
-    light_view_proj: mat4x4<f32>,
-    model: mat4x4<f32>,
-    base_color: vec4<f32>,
-    alpha_cutoff: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> draw: ShadowDraw;
+const SHADOW_CASTER_FACTOR_WGSL: &str = concat!(
+    include_str!("shadow/caster.wgsl"),
+    r#"
 struct VertexInput { @location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, };
 struct VertexOutput { @builtin(position) clip_position: vec4<f32>, };
-@vertex
-fn vs_main(input: VertexInput) -> VertexOutput {
+fn transform_vertex(input: VertexInput, model: mat4x4<f32>) -> VertexOutput {
     var output: VertexOutput;
-    let world = draw.model * vec4<f32>(input.position, 1.0);
+    let world = model * vec4<f32>(input.position, 1.0);
     output.clip_position = draw.light_view_proj * world;
     return output;
 }
@@ -46,16 +43,12 @@ fn fs_main(_input: VertexOutput) {
         discard;
     }
 }
-"#;
+"#
+);
 
-const SHADOW_CASTER_TEXTURED_WGSL: &str = r#"
-struct ShadowDraw {
-    light_view_proj: mat4x4<f32>,
-    model: mat4x4<f32>,
-    base_color: vec4<f32>,
-    alpha_cutoff: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> draw: ShadowDraw;
+const SHADOW_CASTER_TEXTURED_WGSL: &str = concat!(
+    include_str!("shadow/caster.wgsl"),
+    r#"
 @group(1) @binding(0) var base_color_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_color_sampler: sampler;
 struct VertexInput {
@@ -71,32 +64,35 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) base_tex_coord: vec2<f32>,
 };
-@vertex
-fn vs_main(input: VertexInput) -> VertexOutput {
+fn transform_vertex(input: VertexInput, model: mat4x4<f32>) -> VertexOutput {
     var output: VertexOutput;
-    let world = draw.model * vec4<f32>(input.position, 1.0);
+    let world = model * vec4<f32>(input.position, 1.0);
     output.clip_position = draw.light_view_proj * world;
     output.base_tex_coord = input.base_tex_coord;
     return output;
 }
 @fragment
 fn fs_main(input: VertexOutput) {
-    let sampled = textureSample(base_color_texture, base_color_sampler, input.base_tex_coord);
-    let alpha = sampled.a * draw.base_color.a;
-    if (draw.alpha_cutoff.x >= 0.0 && alpha < draw.alpha_cutoff.x) {
+    if (draw.alpha_cutoff.x < 0.0) { return; }
+    var alpha = draw.base_color.a;
+    if (draw.alpha_cutoff.y > 0.0) {
+        alpha *= textureSample(base_color_texture, base_color_sampler, input.base_tex_coord).a;
+    }
+    if (alpha < draw.alpha_cutoff.x) {
         discard;
     }
 }
-"#;
+"#
+);
 
 /// Failure while validating a directional shadow configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DirectionalShadowError {
-    /// Map edge must be a positive power of two.
+    /// Недопустимый размер карты, смена размеров при обновлении или превышение лимита GPU.
     InvalidResolution,
-    /// Focus half-extent must be finite and positive on every axis.
+    /// Недопустимый полуразмер или непредставимый масштаб проекции.
     InvalidFocusExtent,
-    /// Focus centre contained a non-finite value.
+    /// Центр или его проекция не представимы конечными координатами.
     InvalidFocusCenter,
     /// Light direction was non-finite or too small to normalize.
     InvalidLightDirection,
@@ -108,13 +104,15 @@ impl fmt::Display for DirectionalShadowError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidResolution => {
-                formatter.write_str("shadow map resolution must be a positive power of two")
+                formatter.write_str(
+                    "shadow map size must be a supported power of two and updates must preserve size and layers",
+                )
             }
             Self::InvalidFocusExtent => {
-                formatter.write_str("shadow focus extent must be finite and positive")
+                formatter.write_str("shadow extent must have finite positive size and inverse scale")
             }
             Self::InvalidFocusCenter => {
-                formatter.write_str("shadow focus centre must be finite")
+                formatter.write_str("shadow focus centre and projection must be finite")
             }
             Self::InvalidLightDirection => {
                 formatter.write_str("shadow light direction must be finite and non-zero")
@@ -127,6 +125,19 @@ impl fmt::Display for DirectionalShadowError {
 }
 
 impl Error for DirectionalShadowError {}
+
+fn validate_extent(half: [f32; 3]) -> Result<(), DirectionalShadowError> {
+    // В проекции нужны полная глубина и обратные размеры. Проверяем
+    // обе операции до создания текстуры или обновления активной карты.
+    if half
+        .into_iter()
+        .all(|v| v > 0.0 && (2.0 * v).is_finite() && v.recip().is_finite())
+    {
+        Ok(())
+    } else {
+        Err(DirectionalShadowError::InvalidFocusExtent)
+    }
+}
 
 /// Orthographic focus volume and map settings for one directional light.
 ///
@@ -165,11 +176,7 @@ impl DirectionalShadowConfig {
         if !all_finite(&focus_center) {
             return Err(DirectionalShadowError::InvalidFocusCenter);
         }
-        if !all_finite(&focus_half_extent)
-            || focus_half_extent.iter().any(|axis| *axis <= 0.0)
-        {
-            return Err(DirectionalShadowError::InvalidFocusExtent);
-        }
+        validate_extent(focus_half_extent)?;
         if !depth_bias.is_finite() || depth_bias < 0.0 {
             return Err(DirectionalShadowError::InvalidDepthBias);
         }
@@ -186,15 +193,13 @@ impl DirectionalShadowConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`DirectionalShadowError::InvalidFocusExtent`] when any axis is
-    /// non-finite or non-positive.
+    /// Возвращает [`DirectionalShadowError::InvalidFocusExtent`] для неположительных
+    /// размеров, бесконечных координат или переполнения масштаба проекции.
     pub fn with_far_cascade(
         mut self,
         far_half_extent: [f32; 3],
     ) -> Result<Self, DirectionalShadowError> {
-        if !all_finite(&far_half_extent) || far_half_extent.iter().any(|axis| *axis <= 0.0) {
-            return Err(DirectionalShadowError::InvalidFocusExtent);
-        }
+        validate_extent(far_half_extent)?;
         self.far_half_extent = Some(far_half_extent);
         Ok(self)
     }
@@ -239,6 +244,18 @@ impl DirectionalShadowConfig {
         }
     }
 
+    /// Размер всех слоёв `Depth32Float` в байтах без выравнивания драйвера.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`DirectionalShadowError::InvalidResolution`] при переполнении.
+    pub fn depth_texture_bytes(self) -> Result<u64, DirectionalShadowError> {
+        u64::from(self.resolution)
+            .pow(2)
+            .checked_mul(4 * u64::from(self.cascade_count()))
+            .ok_or(DirectionalShadowError::InvalidResolution)
+    }
+
     /// Half-extents used for CPU caster coverage (union of cascades).
     #[must_use]
     pub fn coverage_half_extent(self) -> [f32; 3] {
@@ -272,12 +289,8 @@ impl DirectionalShadowConfig {
     }
 }
 
-/// Camera-follow directional shadow policy for [`crate::Game3dScene`].
-///
-/// Each frame rebuilds the light VP around a **target-locked** focus (follow
-/// pivot / character). Camera orbit must not move the slab — otherwise casters
-/// and receivers churn every frame and shadows appear to "randomly" pop.
-/// Focus XZ snaps to the near-cascade texel size by default (stable CSM practice).
+/// Каскады направленного света для [`crate::Game3dScene`]. Центр привязан к цели камеры.
+#[doc = include_str!("shadow/guide.md")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionalShadowPolicy {
     resolution: u32,
@@ -324,21 +337,15 @@ impl DirectionalShadowPolicy {
         mut self,
         far_half_extent: [f32; 3],
     ) -> Result<Self, DirectionalShadowError> {
-        let _ = DirectionalShadowConfig::new(
-            self.resolution,
-            [0.0; 3],
-            far_half_extent,
-            self.depth_bias,
-        )?;
+        validate_extent(far_half_extent)?;
         self.far_half_extent = Some(far_half_extent);
         Ok(self)
     }
 
-    /// Street-city default: single 1024² slab (~80 m) locked to the follow target.
+    /// Одна карта 1024² с охватом 80 м вокруг цели камеры.
     ///
-    /// Multi-cascade remains available via [`Self::with_far_cascade`], but street
-    /// playable stays on one map until CSM is validated in-engine — nested ortho
-    /// cascades previously produced empty near maps and invisible shadows.
+    /// Для проверенной сцены второй слой включается через [`Self::with_far_cascade`].
+    /// Встроенный профиль сохраняет одну карту до проверки на исходных моделях.
     #[must_use]
     pub fn street_city() -> Self {
         Self::new(1024, [40.0, 40.0, 70.0], 0.002, 0.0).expect("street-city shadow policy")
@@ -397,10 +404,11 @@ pub fn shadow_texel_world_size(resolution: u32, focus_half_extent: [f32; 3]) -> 
     }
 }
 
-/// Conservative world-space coverage test for caster selection helpers.
+/// Грубый отбор источников тени в мировых координатах.
 ///
-/// Uses the union of near/far cascade extents so casters that only matter for
-/// the far map are still submitted.
+/// Для двух карт сфера описывает оба объёма при любом наклоне света.
+/// Для одной карты сохранён прежний прямоугольник XZ с ограничением по высоте.
+/// В `padding` можно передать радиус объекта.
 #[must_use]
 pub fn shadow_coverage_contains(
     point: [f32; 3],
@@ -409,6 +417,14 @@ pub fn shadow_coverage_contains(
 ) -> bool {
     let focus = config.focus_center();
     let half = config.coverage_half_extent();
+    if config.far_half_extent().is_some() {
+        // Направление здесь неизвестно. Включаем диагональ каждого объёма
+        // с запасом в половину текселя на смещение его центра по двум осям.
+        let snap = 1.0 + 1.0 / config.resolution() as f32;
+        let radius = (half[0].hypot(half[1]) * snap).hypot(half[2]) + padding;
+        let horizontal = (point[0] - focus[0]).hypot(point[2] - focus[2]);
+        return horizontal.hypot(point[1] - focus[1]) <= radius;
+    }
     let horizontal = half[0].max(half[1]) + padding;
     let vertical = half[2] + padding;
     (point[0] - focus[0]).abs() <= horizontal
@@ -422,6 +438,11 @@ fn snap_axis(value: f32, cell: f32) -> f32 {
     } else {
         (value / cell).round() * cell
     }
+}
+
+struct ShadowBinding {
+    params_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 /// GPU directional shadow map + sampling bind group.
@@ -438,8 +459,9 @@ pub struct GpuDirectionalShadow {
     /// Per-cascade render attachments.
     layer_views: [wgpu::TextureView; DIRECTIONAL_SHADOW_MAX_CASCADES as usize],
     sampler: wgpu::Sampler,
-    params_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    bindings: Vec<ShadowBinding>,
+    active: usize,
+    sample_frame: Option<u64>,
 }
 
 impl GpuDirectionalShadow {
@@ -447,7 +469,7 @@ impl GpuDirectionalShadow {
     ///
     /// # Errors
     ///
-    /// Returns [`DirectionalShadowError`] when the light direction is invalid.
+    /// Отклоняет неверное направление, непредставимую проекцию и размеры сверх лимитов GPU.
     pub fn create(
         renderer: &Renderer,
         config: DirectionalShadowConfig,
@@ -462,18 +484,20 @@ impl GpuDirectionalShadow {
     ///
     /// # Errors
     ///
-    /// Returns [`DirectionalShadowError`] when the light direction is invalid.
+    /// Отклоняет неверное направление, непредставимую проекцию и размеры сверх лимитов GPU.
     pub fn create_for_frame(
         frame: &RenderFrame<'_>,
         config: DirectionalShadowConfig,
         light_direction_toward_scene: [f32; 3],
     ) -> Result<Self, DirectionalShadowError> {
-        Self::create_with(
+        let mut map = Self::create_with(
             frame.device(),
             frame.queue(),
             config,
             light_direction_toward_scene,
-        )
+        )?;
+        map.sample_frame = Some(frame.frame_serial());
+        Ok(map)
     }
 
     /// Map edge length in texels.
@@ -510,7 +534,7 @@ impl GpuDirectionalShadow {
     /// Bind group for factor-only PBR `@group(3)` (map + compare sampler + params).
     #[must_use]
     pub const fn bind_group(&self) -> &wgpu::BindGroup {
-        &self.bind_group
+        &self.bindings.as_slice()[self.active].bind_group
     }
 
     /// Depth array view for PBR sampling.
@@ -528,7 +552,8 @@ impl GpuDirectionalShadow {
 
     /// Rewrites light view-projections and sampling params in place.
     ///
-    /// The depth texture is kept; callers must re-draw casters after this.
+    /// Call between submissions, before drawing any casters or receivers.
+    /// Within a frame use [`Self::update_light_for_frame`] for each view.
     ///
     /// # Errors
     ///
@@ -540,6 +565,58 @@ impl GpuDirectionalShadow {
         config: DirectionalShadowConfig,
         light_direction_toward_scene: [f32; 3],
     ) -> Result<(), DirectionalShadowError> {
+        let params = self.prepare_light(config, light_direction_toward_scene)?;
+        queue.write_buffer(self.params_buffer(), 0, bytemuck::bytes_of(&params));
+        self.sample_frame = None;
+        Ok(())
+    }
+
+    /// Обновляет матрицы света для очередной камеры в том же кадре.
+    /// Сразу после обновления запишите проход теней и отрисовку его получателей.
+    /// Карта глубины общая, параметры выборки сохраняются до отправки кадра.
+    ///
+    /// # Errors
+    ///
+    /// Отклоняет неверное направление, смену разрешения или числа каскадов.
+    pub fn update_light_for_frame(
+        &mut self,
+        frame: &RenderFrame<'_>,
+        config: DirectionalShadowConfig,
+        light_direction_toward_scene: [f32; 3],
+    ) -> Result<(), DirectionalShadowError> {
+        let params = self.prepare_light(config, light_direction_toward_scene)?;
+        let serial = frame.frame_serial();
+        // Записи очереди выполнятся до проходов всех камер. Для уже записанной
+        // камеры сохраняем неизменяемую привязку, включая первый вид после create.
+        let next = if self.sample_frame.is_some_and(|previous| previous != serial) {
+            0
+        } else {
+            self.active + 1
+        };
+        if next == self.bindings.len() {
+            let binding = Self::create_binding(frame.device(), &self.array_view, &self.sampler);
+            if next == crate::CAMERA_UNIFORM_RING_CAPACITY {
+                // Команды WGPU удерживают старую привязку до завершения прохода.
+                self.bindings[self.active] = binding;
+            } else {
+                self.bindings.push(binding);
+                self.active = next;
+            }
+        } else {
+            self.active = next;
+        }
+        self.sample_frame = Some(serial);
+        frame
+            .queue()
+            .write_buffer(self.params_buffer(), 0, bytemuck::bytes_of(&params));
+        Ok(())
+    }
+
+    fn prepare_light(
+        &mut self,
+        config: DirectionalShadowConfig,
+        light_direction_toward_scene: [f32; 3],
+    ) -> Result<ShadowSampleUniform, DirectionalShadowError> {
         if config.resolution != self.resolution || config.cascade_count() != self.cascade_count {
             return Err(DirectionalShadowError::InvalidResolution);
         }
@@ -550,18 +627,13 @@ impl GpuDirectionalShadow {
         self.focus_center = config.focus_center();
         self.cascade_half_extents = cascade_half_extents(config);
         self.depth_bias = config.depth_bias;
-        queue.write_buffer(
-            &self.params_buffer,
-            0,
-            bytemuck::bytes_of(&sample_uniform(
-                &light_view_projs,
-                cascade_count,
-                self.resolution,
-                config.depth_bias,
-                true,
-            )),
-        );
-        Ok(())
+        Ok(sample_uniform(
+            &light_view_projs,
+            cascade_count,
+            self.resolution,
+            config.depth_bias,
+            true,
+        ))
     }
 
     pub(crate) fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -612,7 +684,7 @@ impl GpuDirectionalShadow {
 
     fn with_enabled(self, device: &wgpu::Device, queue: &wgpu::Queue, enabled: bool) -> Self {
         queue.write_buffer(
-            &self.params_buffer,
+            self.params_buffer(),
             0,
             bytemuck::bytes_of(&sample_uniform(
                 &self.light_view_projs,
@@ -632,6 +704,12 @@ impl GpuDirectionalShadow {
         config: DirectionalShadowConfig,
         light_direction_toward_scene: [f32; 3],
     ) -> Result<Self, DirectionalShadowError> {
+        let limits = device.limits();
+        if config.resolution() > limits.max_texture_dimension_2d
+            || config.cascade_count() > limits.max_texture_array_layers
+        {
+            return Err(DirectionalShadowError::InvalidResolution);
+        }
         let (light_view_projs, cascade_count) =
             cascade_light_matrices(light_direction_toward_scene, config)?;
         let layers = cascade_count.max(1);
@@ -699,32 +777,8 @@ impl GpuDirectionalShadow {
             config.depth_bias,
             enabled,
         );
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib directional shadow params"),
-            size: size_of::<ShadowSampleUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&params_buffer, 0, bytemuck::bytes_of(&uniform));
-        let layout = Self::bind_group_layout(device);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib directional shadow bind group"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&array_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let binding = Self::create_binding(device, &array_view, &sampler);
+        queue.write_buffer(&binding.params_buffer, 0, bytemuck::bytes_of(&uniform));
         Ok(Self {
             resolution: config.resolution,
             depth_bias: config.depth_bias,
@@ -736,9 +790,46 @@ impl GpuDirectionalShadow {
             array_view,
             layer_views,
             sampler,
+            bindings: vec![binding],
+            active: 0,
+            sample_frame: None,
+        })
+    }
+
+    fn create_binding(
+        device: &wgpu::Device,
+        array_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> ShadowBinding {
+        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("yuyib directional shadow params"),
+            size: size_of::<ShadowSampleUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let layout = Self::bind_group_layout(device);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuyib directional shadow bind group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        ShadowBinding {
             params_buffer,
             bind_group,
-        })
+        }
     }
 
     pub(crate) const fn compare_sampler(&self) -> &wgpu::Sampler {
@@ -746,7 +837,7 @@ impl GpuDirectionalShadow {
     }
 
     pub(crate) const fn params_buffer(&self) -> &wgpu::Buffer {
-        &self.params_buffer
+        &self.bindings.as_slice()[self.active].params_buffer
     }
 
     /// Byte size of the shadow sampling uniform (cascade VPs + params).
@@ -799,6 +890,17 @@ fn cascade_light_matrices(
             config.depth_bias(),
         )?;
         matrices[1] = light_orthographic_view_projection(light_direction_toward_scene, far_config)?;
+        // Шаг по XZ не совпадает с осями наклонного света. На каждой карте
+        // закрепляем проекцию начала мира на её собственной сетке текселей.
+        let step = 2.0 / config.resolution() as f32;
+        for matrix in &mut matrices {
+            for offset in &mut matrix[12..14] {
+                *offset = snap_axis(*offset, step);
+                if !offset.is_finite() {
+                    return Err(DirectionalShadowError::InvalidFocusCenter);
+                }
+            }
+        }
         count = 2;
     }
     Ok((matrices, count))
@@ -832,13 +934,12 @@ pub struct TexturedShadowCasterDraw<'a> {
     pub alpha_cutoff: f32,
 }
 
-const SHADOW_PAGE_SIZE: usize = 512;
-
 /// Depth-only caster drawer for factor and textured PBR geometry.
 pub struct DirectionalShadowCaster3d {
-    factor_pipeline: wgpu::RenderPipeline,
-    textured_pipeline: wgpu::RenderPipeline,
+    factor: instances::Pipelines,
+    textured: instances::Pipelines,
     uniforms: crate::draw_uniforms::DrawUniforms<ShadowCasterUniform>,
+    pages: std::cell::RefCell<crate::instancing::InstancePages<[f32; 16]>>,
 }
 
 impl DirectionalShadowCaster3d {
@@ -857,8 +958,7 @@ impl DirectionalShadowCaster3d {
 
     /// Clears every cascade and draws factor-only casters into each layer.
     ///
-    /// Each caster gets a distinct uniform per cascade. An empty list still
-    /// clears each depth target to the far plane.
+    /// An empty list still clears each depth target to the far plane.
     pub fn draw_casters(
         &self,
         frame: &mut RenderFrame<'_>,
@@ -880,7 +980,13 @@ impl DirectionalShadowCaster3d {
         casters: &[TexturedShadowCasterDraw<'_>],
         clear_first: bool,
     ) {
-        self.draw_cascades(frame, shadow, &[], casters, clear_first);
+        self.draw_cascades(
+            frame,
+            shadow,
+            casters.iter().copied().map(Caster::from),
+            clear_first,
+            true,
+        );
     }
 
     /// Clears each cascade once, then draws factor + textured casters.
@@ -891,185 +997,44 @@ impl DirectionalShadowCaster3d {
         factor: &[FactorShadowCasterDraw<'_>],
         textured: &[TexturedShadowCasterDraw<'_>],
     ) {
-        self.draw_cascades(frame, shadow, factor, textured, true);
+        self.draw_opaque_casters_with_stats(frame, shadow, factor, textured, true);
     }
 
-    fn draw_cascades(
+    /// Рисует все каскады с очисткой и возвращает счётчики проходов глубины.
+    /// При `instancing = false` каждый примитив имеет отдельную команду.
+    /// Запись матриц общая для каскадов, число команд учитывает каждый каскад.
+    pub fn draw_opaque_casters_with_stats(
         &self,
         frame: &mut RenderFrame<'_>,
         shadow: &GpuDirectionalShadow,
         factor: &[FactorShadowCasterDraw<'_>],
         textured: &[TexturedShadowCasterDraw<'_>],
-        clear_first: bool,
-    ) {
-        let capacity = factor
-            .len()
-            .saturating_add(textured.len())
-            .min(SHADOW_PAGE_SIZE);
-        let mut draws = Vec::with_capacity(capacity);
-        let mut data = Vec::with_capacity(capacity);
-        for cascade in 0..shadow.cascade_count() {
-            let depth_view = shadow.cascade_depth_view(cascade);
-            let light = shadow.light_view_proj_cascade(cascade);
-            if capacity == 0 && clear_first {
-                frame.with_depth_only_pass(depth_view, wgpu::LoadOp::Clear(1.0), |_| {});
-            }
-            let mut sources = factor
-                .iter()
-                .copied()
-                .map(CasterDraw::Factor)
-                .chain(textured.iter().copied().map(CasterDraw::Textured));
-            let mut clear = clear_first;
-            loop {
-                draws.clear();
-                draws.extend(sources.by_ref().take(SHADOW_PAGE_SIZE));
-                if draws.is_empty() {
-                    break;
-                }
-                data.clear();
-                data.extend(draws.iter().map(|draw| draw.uniform(light)));
-                let load = if clear {
-                    wgpu::LoadOp::Clear(1.0)
-                } else {
-                    wgpu::LoadOp::Load
-                };
-                self.uniforms.record_page(frame, &data, |frame, batch| {
-                    frame.with_depth_only_pass(depth_view, load, |pass| {
-                        for (i, draw) in draws.iter().enumerate() {
-                            let (group, offset) = batch.binding(i);
-                            let (vertex, indices, count) = match draw {
-                                CasterDraw::Factor(item) => {
-                                    pass.set_pipeline(&self.factor_pipeline);
-                                    let mesh = &item.mesh.0;
-                                    (&mesh.vertex_buffer, &mesh.index_buffer, mesh.index_count)
-                                }
-                                CasterDraw::Textured(item) => {
-                                    pass.set_pipeline(&self.textured_pipeline);
-                                    pass.set_bind_group(1, item.material.bind_group(), &[]);
-                                    (
-                                        &item.mesh.vertex_buffer,
-                                        &item.mesh.index_buffer,
-                                        item.mesh.index_count,
-                                    )
-                                }
-                            };
-                            pass.set_bind_group(0, group, &[offset]);
-                            pass.set_vertex_buffer(0, vertex.slice(..));
-                            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                            pass.draw_indexed(0..count, 0, 0..1);
-                        }
-                    });
-                });
-                clear = false;
-            }
-        }
+        instancing: bool,
+    ) -> crate::SceneDrawStats {
+        let casters = factor
+            .iter()
+            .copied()
+            .map(Caster::from)
+            .chain(textured.iter().copied().map(Caster::from));
+        self.draw_cascades(frame, shadow, casters, true, instancing)
     }
 
     fn create(device: &wgpu::Device, depth_format: wgpu::TextureFormat) -> Self {
-        let factor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib directional shadow caster factor WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADOW_CASTER_FACTOR_WGSL.into()),
-        });
-        let textured_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib directional shadow caster textured WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADOW_CASTER_TEXTURED_WGSL.into()),
-        });
         let draw_layout = crate::dynamic_uniform_layout(
             device,
             "yuyib shadow caster draw layout",
             wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
             size_of::<ShadowCasterUniform>() as u64,
         );
-        let material_layout = textured_pbr_material_layout(device);
-        let factor_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuyib shadow caster factor pipeline layout"),
-            bind_group_layouts: &[Some(&draw_layout)],
-            immediate_size: 0,
-        });
-        let textured_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("yuyib shadow caster textured pipeline layout"),
-                bind_group_layouts: &[Some(&draw_layout), Some(&material_layout)],
-                immediate_size: 0,
-            });
-        let depth_stencil = wgpu::DepthStencilState {
-            format: depth_format,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 1.5,
-                clamp: 0.0,
-            },
-        };
-        let make_pipeline =
-            |label, layout, shader, buffers| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(layout),
-                    vertex: wgpu::VertexState {
-                        module: shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &[Some(buffers)],
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: Some(wgpu::Face::Back),
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(depth_stencil.clone()),
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &[],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        let factor_pipeline = make_pipeline(
-            "yuyib shadow caster factor",
-            &factor_pipeline_layout,
-            &factor_shader,
-            LIT_VERTEX_LAYOUT,
-        );
-        let textured_pipeline = make_pipeline(
-            "yuyib shadow caster textured",
-            &textured_pipeline_layout,
-            &textured_shader,
-            TEXTURED_PBR_VERTEX_LAYOUT,
-        );
-        let uniforms =
-            crate::draw_uniforms::DrawUniforms::new(device, &draw_layout, SHADOW_PAGE_SIZE);
         Self {
-            factor_pipeline,
-            textured_pipeline,
-            uniforms,
-        }
-    }
-}
-
-enum CasterDraw<'a> {
-    Factor(FactorShadowCasterDraw<'a>),
-    Textured(TexturedShadowCasterDraw<'a>),
-}
-
-impl CasterDraw<'_> {
-    fn uniform(&self, light_view_proj: [f32; 16]) -> ShadowCasterUniform {
-        let (model, base_color, cutoff) = match self {
-            Self::Factor(item) => (item.model_matrix, item.base_color, item.alpha_cutoff),
-            Self::Textured(item) => (item.model_matrix, item.base_color, item.alpha_cutoff),
-        };
-        ShadowCasterUniform {
-            light_view_proj,
-            model,
-            base_color,
-            alpha_cutoff: [cutoff, 0.0, 0.0, 0.0],
+            factor: instances::Pipelines::new(device, depth_format, &draw_layout, false),
+            textured: instances::Pipelines::new(device, depth_format, &draw_layout, true),
+            uniforms: crate::draw_uniforms::DrawUniforms::new(
+                device,
+                &draw_layout,
+                crate::instancing::PAGE,
+            ),
+            pages: std::cell::RefCell::default(),
         }
     }
 }
@@ -1158,7 +1123,7 @@ fn light_orthographic_view_projection(
     ];
     let matrix = multiply_matrix4(projection, view);
     if !all_finite(&matrix) {
-        return Err(DirectionalShadowError::InvalidLightDirection);
+        return Err(DirectionalShadowError::InvalidFocusCenter);
     }
     Ok(matrix)
 }
@@ -1193,6 +1158,166 @@ mod tests {
         DirectionalShadowConfig, DirectionalShadowError, DirectionalShadowPolicy,
         light_orthographic_view_projection,
     };
+
+    #[test]
+    #[ignore = "requires a Vulkan or DX12 adapter"]
+    fn shadow_bindings_are_unique_within_a_frame_and_bounded_across_frames() {
+        use yuyib_render::{ClearColor, OffscreenRenderer};
+
+        let mut target = OffscreenRenderer::new(32, 32).unwrap();
+        let mut map = None;
+        let config = DirectionalShadowConfig::new(32, [0.0; 3], [2.0; 3], 0.001)
+            .unwrap()
+            .with_far_cascade([10.0; 3])
+            .unwrap();
+        let light = [0.2, -1.0, -0.5];
+        let mut first = None;
+        for _ in 0..2 {
+            target.render_frame(ClearColor::linear(0.0, 0.0, 0.0, 1.0), |frame| {
+                let mut buffers = Vec::new();
+                for i in 0..crate::CAMERA_UNIFORM_RING_CAPACITY + 2 {
+                    let config = config.with_focus_center([i as f32, 0.0, 0.0]).unwrap();
+                    let shadow = if let Some(ref mut shadow) = map {
+                        super::GpuDirectionalShadow::update_light_for_frame(
+                            shadow, frame, config, light,
+                        )
+                        .unwrap();
+                        shadow
+                    } else {
+                        map.insert(
+                            super::GpuDirectionalShadow::create_for_frame(frame, config, light)
+                                .unwrap(),
+                        )
+                    };
+                    assert!(!buffers.contains(shadow.params_buffer()));
+                    buffers.push(shadow.params_buffer().clone());
+                    assert!(shadow.bindings.len() <= crate::CAMERA_UNIFORM_RING_CAPACITY);
+                    let before = shadow.light_view_proj();
+                    assert_eq!(
+                        shadow.update_light_for_frame(frame, config, [0.0; 3]),
+                        Err(DirectionalShadowError::InvalidLightDirection)
+                    );
+                    assert_eq!(before, shadow.light_view_proj());
+                    assert_eq!(buffers.last(), Some(shadow.params_buffer()));
+                }
+                assert_eq!(first.get_or_insert_with(|| buffers[0].clone()), &buffers[0]);
+            });
+        }
+    }
+
+    #[test]
+    fn cascade_budget_and_invalid_inputs() {
+        use DirectionalShadowError::{
+            InvalidDepthBias, InvalidFocusCenter, InvalidFocusExtent, InvalidResolution,
+        };
+        let half = [40.0, 40.0, 70.0];
+        let config = DirectionalShadowConfig::new(1024, [0.0; 3], half, 0.002).unwrap();
+        let dual = config.with_far_cascade([120.0, 120.0, 160.0]).unwrap();
+        assert_eq!(config.depth_texture_bytes(), Ok(4 << 20));
+        assert_eq!(dual.depth_texture_bytes(), Ok(8 << 20));
+        let huge = DirectionalShadowConfig::new(1 << 31, [0.0; 3], half, 0.0).unwrap();
+        assert_eq!(huge.depth_texture_bytes(), Err(InvalidResolution));
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let extent = [120.0, bad, 160.0];
+            assert_eq!(config.with_far_cascade(extent), Err(InvalidFocusExtent));
+            assert_eq!(
+                DirectionalShadowPolicy::street_city().with_far_cascade(extent),
+                Err(InvalidFocusExtent)
+            );
+        }
+        assert_eq!(
+            dual.with_focus_center([f32::NAN; 3]),
+            Err(InvalidFocusCenter)
+        );
+        assert_eq!(
+            DirectionalShadowConfig::new(1024, [0.0; 3], half, -0.1),
+            Err(InvalidDepthBias)
+        );
+    }
+
+    #[test]
+    fn invalid_projection_scales_are_rejected_before_upload() {
+        let config = DirectionalShadowConfig::smoke();
+        for extent in [[1.0, 1.0, f32::MAX], [f32::from_bits(1), 5.0, 1.0]] {
+            assert_eq!(
+                config.with_far_cascade(extent),
+                Err(DirectionalShadowError::InvalidFocusExtent)
+            );
+            assert_eq!(
+                DirectionalShadowConfig::new(1024, [0.0; 3], extent, 0.002),
+                Err(DirectionalShadowError::InvalidFocusExtent)
+            );
+        }
+    }
+
+    #[test]
+    fn light_grid_is_stable_on_both_axes_without_quantizing_depth() {
+        let half = [37.0, 19.0, 70.0];
+        let far = [113.0, 89.0, 160.0];
+        for direction in [[-0.58, -1.0, -0.77], [0.0, -1.0, 0.0]] {
+            for step in -128..=128 {
+                let t = step as f32 * 0.047;
+                let center = [t * 0.47, 1.15 - t * 0.7, t];
+                let single = DirectionalShadowConfig::new(1024, center, half, 0.002).unwrap();
+                let reference = light_orthographic_view_projection(direction, single).unwrap();
+                let one = super::cascade_light_matrices(direction, single).unwrap();
+                assert_eq!(one, ([reference; 2], 1));
+                let config = single.with_far_cascade(far).unwrap();
+                let (both, count) = super::cascade_light_matrices(direction, config).unwrap();
+                assert_eq!(count, 2);
+                for matrix in both {
+                    let focus = transform_point(matrix, center);
+                    for axis in 0..2 {
+                        assert_eq!((matrix[12 + axis] * 512.0).fract(), 0.0);
+                        assert!(focus[axis].abs() * 512.0 <= 0.5001);
+                    }
+                    assert!((focus[2] - 0.5).abs() < 0.00001);
+                }
+                assert_eq!(both[0][14], reference[14]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or DX12 adapter"]
+    fn cascade_limits_and_rejected_updates_preserve_the_active_map() {
+        use super::{DirectionalShadowError::InvalidResolution, GpuDirectionalShadow};
+        use yuyib_render::{ClearColor, OffscreenRenderer};
+
+        let mut target = OffscreenRenderer::new(32, 32).unwrap();
+        target.render_frame(ClearColor::linear(0.0, 0.0, 0.0, 1.0), |frame| {
+            let size = frame.device().limits().max_texture_dimension_2d;
+            let single = |n| DirectionalShadowConfig::new(n, [0.0; 3], [3.0; 3], 0.002).unwrap();
+            let light = [0.75, -1.0, -0.3];
+            let huge = single((size + 1).next_power_of_two());
+            assert_eq!(
+                GpuDirectionalShadow::create_for_frame(frame, huge, light).err(),
+                Some(InvalidResolution)
+            );
+            let dual = |n| single(n).with_far_cascade([11.0; 3]).unwrap();
+            let mut map = GpuDirectionalShadow::create_for_frame(frame, dual(32), light).unwrap();
+            let before = map.light_view_projs;
+            let binding = map.params_buffer().clone();
+            for config in [single(32), dual(64)] {
+                assert_eq!(
+                    map.update_light_for_frame(frame, config, light),
+                    Err(InvalidResolution)
+                );
+            }
+            assert_eq!(
+                map.update_light_for_frame(frame, dual(32), [f32::NAN; 3]),
+                Err(DirectionalShadowError::InvalidLightDirection)
+            );
+            let extreme = dual(32).with_focus_center([f32::MAX; 3]).unwrap();
+            assert_eq!(
+                map.update_light_for_frame(frame, extreme, light),
+                Err(DirectionalShadowError::InvalidFocusCenter)
+            );
+            assert_eq!(map.light_view_projs, before);
+            assert_eq!(map.params_buffer(), &binding);
+            assert_eq!(map.bindings.len(), 1);
+        });
+    }
 
     #[test]
     fn rejects_non_pow2_resolution() {
@@ -1288,6 +1413,25 @@ mod tests {
     }
 
     #[test]
+    fn dual_coverage_keeps_oblique_casters_outside_the_world_xz_square() {
+        let config = DirectionalShadowConfig::new(1024, [0.0; 3], [40.0, 40.0, 70.0], 0.002)
+            .unwrap()
+            .with_far_cascade([120.0, 120.0, 160.0])
+            .unwrap();
+        let direction = [-0.9, -0.4, 0.0];
+        let (matrices, _) = super::cascade_light_matrices(direction, config).unwrap();
+        let caster = [139.5, 62.0, 0.0];
+        let [x, y, z, _] = transform_point(matrices[1], caster);
+        assert!(x.abs() < 0.001 && y.abs() < 0.001 && (0.0..1.0).contains(&z));
+        assert!(super::shadow_coverage_contains(caster, config, 0.0));
+        assert!(!super::shadow_coverage_contains(
+            [300.0, 0.0, 0.0],
+            config,
+            0.0
+        ));
+    }
+
+    #[test]
     fn coverage_contains_focus_and_rejects_far_points() {
         let config = DirectionalShadowConfig::new(512, [0.0, 1.0, 0.0], [10.0, 10.0, 20.0], 0.001)
             .expect("config");
@@ -1367,9 +1511,14 @@ fn both_casters_reach_both_shadow_cascades() {
         });
         // The last draw starts a second page. It must load the previous depth,
         // and must keep the original model and light matrix for each cascade.
-        let mut casters = vec![draws[0]; SHADOW_PAGE_SIZE];
+        let mut casters = vec![draws[0]; crate::instancing::PAGE];
         casters.push(draws[1]);
-        DirectionalShadowCaster3d::new_for_frame(frame).draw_casters(frame, &shadow, &casters);
+        let caster = DirectionalShadowCaster3d::new_for_frame(frame);
+        let stats = caster.draw_opaque_casters_with_stats(frame, &shadow, &casters, &[], true);
+        assert_eq!(stats.draw_calls, 4);
+        assert_eq!(stats.instanced_draw_calls, 2);
+        assert_eq!(stats.instance_page_writes, 1);
+        assert_eq!(stats.primitive_draws, 1026);
         saved = Some(shadow);
     });
     let shadow = saved.unwrap();

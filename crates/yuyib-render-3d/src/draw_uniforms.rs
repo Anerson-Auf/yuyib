@@ -119,24 +119,24 @@ impl<T: bytemuck::Pod> DrawUniforms<T> {
 
     // The existing shadow API is infallible. Beyond the resident budget,
     // record one temporary page instead of overwriting an in-flight batch.
+    // Return true only if that temporary page was allocated.
     pub(super) fn record_page(
         &self,
         frame: &mut RenderFrame<'_>,
         uniforms: &[T],
         record: impl FnOnce(&mut RenderFrame<'_>, &Batch<'_>),
-    ) {
+    ) -> bool {
         debug_assert!(uniforms.len() <= self.per_page);
-        let overflow;
-        let batch = match self.write(frame, uniforms) {
-            Ok(batch) => batch,
-            Err(_) => {
-                overflow = Self::new(frame.device(), &self.layout, self.per_page);
-                overflow
-                    .write(frame, uniforms)
-                    .expect("a single page fits a fresh uniform ring")
-            }
-        };
+        if let Ok(batch) = self.write(frame, uniforms) {
+            record(frame, &batch);
+            return false;
+        }
+        let overflow = Self::new(frame.device(), &self.layout, self.per_page);
+        let batch = overflow
+            .write(frame, uniforms)
+            .expect("a single page fits a fresh uniform ring");
         record(frame, &batch);
+        true
     }
 }
 

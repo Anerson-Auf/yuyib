@@ -691,7 +691,7 @@ mod tests {
     fn mean_luma(pixels: &[u8]) -> f32 {
         let mut sum = 0.0_f32;
         let mut count = 0_u32;
-        for texel in pixels.chunks_exact(4) {
+        for texel in pixels.as_chunks::<4>().0 {
             sum += 0.2126 * f32::from(texel[0])
                 + 0.7152 * f32::from(texel[1])
                 + 0.0722 * f32::from(texel[2]);

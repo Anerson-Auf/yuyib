@@ -16,9 +16,9 @@
 //! It remains detection-only: response and trigger semantics belong to the
 //! caller.
 //!
-//! Dynamic rigid bodies ship behind the M4 [`backend`] facade (`rapier` / `rapier2d`
-//! features). Playable 3D character motion continues to use [`TriangleMesh3d`]
-//! static queries.
+//! Динамика доступна через фасад M4 (`rapier` и `rapier2d`). С функцией `rapier`
+//! метод `RapierDynamicsWorld3d::queries` проверяет луч, шар и капсулу в текущей
+//! сцене. Стандартный контроллер 3D по-прежнему использует [`TriangleMesh3d`].
 //!
 //! ```
 //! use yuyib_physics::{Body2d, Circle, Vec2, collide_circles};
@@ -41,7 +41,7 @@ pub use backend::{
 };
 
 #[cfg(feature = "rapier")]
-pub use backend::RapierDynamicsWorld3d;
+pub use backend::{RapierDynamicsWorld3d, queries3d};
 
 #[cfg(feature = "rapier2d")]
 pub use backend::{

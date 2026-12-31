@@ -13,6 +13,8 @@ use super::{
     DynamicsWorldConfig3d, JointId3d, require_finite3, require_nonzero3, require_positive,
 };
 
+pub mod queries3d;
+
 /// Rapier-backed dynamics world used by the M4 facade path.
 pub struct RapierDynamicsWorld3d {
     gravity: [f32; 3],
@@ -21,6 +23,9 @@ pub struct RapierDynamicsWorld3d {
     integration_parameters: IntegrationParameters,
     islands: IslandManager,
     broad_phase: BroadPhaseBvh,
+    // В фасаде коллайдеры только добавляются. При телепортации индекс
+    // симуляции снова станет актуальным после следующего шага.
+    indexed_colliders: Option<usize>,
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
     colliders: ColliderSet,
@@ -38,8 +43,10 @@ impl RapierDynamicsWorld3d {
     pub fn new(config: DynamicsWorldConfig3d) -> Result<Self, DynamicsBackendError3d> {
         let gravity = require_finite3(config.gravity)?;
         let default_dt = require_positive(config.default_dt)?;
-        let mut integration_parameters = IntegrationParameters::default();
-        integration_parameters.dt = default_dt;
+        let integration_parameters = IntegrationParameters {
+            dt: default_dt,
+            ..IntegrationParameters::default()
+        };
         Ok(Self {
             gravity,
             default_dt,
@@ -47,6 +54,7 @@ impl RapierDynamicsWorld3d {
             integration_parameters,
             islands: IslandManager::new(),
             broad_phase: BroadPhaseBvh::new(),
+            indexed_colliders: None,
             narrow_phase: NarrowPhase::new(),
             bodies: RigidBodySet::new(),
             colliders: ColliderSet::new(),
@@ -180,7 +188,8 @@ impl RapierDynamicsWorld3d {
 
     /// Inserts a position-based kinematic sphere (character proxies, moving sensors).
     ///
-    /// Drive it with [`Self::set_next_kinematic_translation`] before each step.
+    /// Drive it with [`Self::set_next_kinematic_translation`] or
+    /// [`Self::set_next_kinematic_pose`] before each step.
     ///
     /// # Errors
     ///
@@ -222,7 +231,8 @@ impl RapierDynamicsWorld3d {
 
     /// Inserts a position-based kinematic cuboid for scripted pose updates.
     ///
-    /// Drive it with [`Self::set_next_kinematic_translation`] before each step.
+    /// Drive it with [`Self::set_next_kinematic_translation`] or
+    /// [`Self::set_next_kinematic_pose`] before each step.
     ///
     /// # Errors
     ///
@@ -283,6 +293,42 @@ impl RapierDynamicsWorld3d {
             translation[1],
             translation[2],
         ));
+        Ok(())
+    }
+
+    /// Немедленно переносит тело и его коллайдеры. Сохраняет скорость и
+    /// текущий поворот, сбрасывает отложенные позицию и поворот платформы.
+    ///
+    /// # Errors
+    ///
+    /// Отклоняет неизвестное тело и позицию с неконечным квадратом длины
+    /// до изменения мира.
+    pub fn set_translation(
+        &mut self,
+        body: BodyId3d,
+        translation: [f32; 3],
+    ) -> Result<(), DynamicsBackendError3d> {
+        let position = Vector::from_array(require_finite3(translation)?);
+        if !position.length_squared().is_finite() {
+            return Err(DynamicsBackendError3d::NonFiniteInput);
+        }
+        let handle = handle_from_body_id(body).ok_or(DynamicsBackendError3d::UnknownBody(body))?;
+        let rigid = self
+            .bodies
+            .get_mut(handle)
+            .ok_or(DynamicsBackendError3d::UnknownBody(body))?;
+        // Телепортация отменяет и ещё не применённый поворот платформы.
+        let current = *rigid.rotation();
+        rigid.set_position(rapier3d::prelude::Pose::from_parts(position, current), true);
+        // Только это тело. Серия телепортаций не должна повторно обходить
+        // все перемещения, накопленные с предыдущего шага.
+        for &id in rigid.colliders() {
+            let collider = &mut self.colliders[id];
+            if let Some(local) = collider.position_wrt_parent() {
+                collider.set_position(rigid.position() * local);
+            }
+        }
+        self.indexed_colliders = None;
         Ok(())
     }
 
@@ -617,9 +663,9 @@ impl RapierDynamicsWorld3d {
 
     /// Inserts a fixed triangle-mesh collider from interleaved vertices + tri indices.
     ///
-    /// Used to mirror a slice of [`crate::TriangleMesh3d`] into Rapier so dynamic
-    /// props collide with map walls/floors. Character motion stays on the mesh
-    /// query path.
+    /// Меш участвует в симуляции и доступен через [`Self::queries`] до первого шага.
+    /// Стандартный контроллер продолжает использовать [`crate::TriangleMesh3d`].
+    /// Грани с нулевой площадью пропускаются. Пустой результат отклоняется.
     ///
     /// # Errors
     ///
@@ -636,7 +682,11 @@ impl RapierDynamicsWorld3d {
         let mut points = Vec::with_capacity(vertices.len());
         for vertex in vertices {
             let vertex = require_finite3(*vertex)?;
-            points.push(Vector::new(vertex[0], vertex[1], vertex[2]));
+            let vertex = Vector::from_array(vertex);
+            if !vertex.length_squared().is_finite() {
+                return Err(DynamicsBackendError3d::TrimeshFailed);
+            }
+            points.push(vertex);
         }
         let mut tris = Vec::with_capacity(indices.len());
         for tri in indices {
@@ -644,7 +694,17 @@ impl RapierDynamicsWorld3d {
             if max_index >= points.len() {
                 return Err(DynamicsBackendError3d::TrimeshFailed);
             }
-            tris.push(*tri);
+            let [a, b, c] = tri.map(|i| points[i as usize]);
+            let area_squared = (b - a).cross(c - a).length_squared();
+            if !area_squared.is_finite() {
+                return Err(DynamicsBackendError3d::TrimeshFailed);
+            }
+            if area_squared > 0.0 {
+                tris.push(*tri);
+            }
+        }
+        if tris.is_empty() {
+            return Err(DynamicsBackendError3d::TrimeshFailed);
         }
         let collider = ColliderBuilder::trimesh_with_flags(
             points,
@@ -834,6 +894,7 @@ impl DynamicsBackend3d for RapierDynamicsWorld3d {
             &(),
             &(),
         );
+        self.indexed_colliders = Some(self.colliders.len());
         Ok(())
     }
 

@@ -5,6 +5,9 @@
 //! indexed triangle lists, materials are PBR-oriented metadata, and texture
 //! references remain separate from decoded image/GPU resources.
 //!
+//! Для подготовки крупной статической геометрии до публикации используйте
+//! [`Model::split_static_primitives`] либо [`MeshPrimitive::split_triangles`].
+//!
 //! The initial API includes a high-level [`Model::cube`] for prototypes and
 //! low-level [`MeshPrimitive`] construction for importers. Source 1/2 maps,
 //! Hammer assets, skeletal animation, glTF file import, PBR rendering and LOD
@@ -13,12 +16,14 @@
 #![forbid(unsafe_code)]
 
 mod material_policy;
+mod split;
 mod texture_usage;
 
 pub use material_policy::{
     MaterialFactorPatch, MeshPrimitiveRef, ModelMaterialPolicy, ModelMaterialPolicyError,
     ModelMaterialPolicyReport, ModelMaterialUsage, ModelMaterialUsageEntry,
 };
+pub use split::{MeshSplitError, MeshSplitLimits, MeshSplitPart, MeshSplitReport, MeshSplitSource};
 pub use texture_usage::{MissingUvBinding, ModelTextureUsage, ModelTextureUsageEntry};
 
 use std::{error::Error, fmt, sync::Arc};

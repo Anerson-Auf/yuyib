@@ -4,8 +4,9 @@
 //! draws it through the shared [`yuyib_render::RenderFrame`]. [`SceneRenderer3d`]
 //! is the higher-level bridge from an ECS [`yuyib_game_3d::ExtractedModels`]
 //! snapshot and [`yuyib_assets::Assets`] to the solid-colour mesh API.
-//! [`TexturedMeshRenderer3d`] is a separate explicit pipeline for opaque
-//! base-colour textures and UV0. [`LitMeshRenderer3d`] consumes normals for one
+//! [`TexturedMeshRenderer3d`] обрабатывает базовый цвет UV0 с поддержкой
+//! [`AlphaMode::Opaque`], [`AlphaMode::Mask`] и [`AlphaMode::Blend`].
+//! [`LitMeshRenderer3d`] consumes normals for one
 //! directional Lambert-lighting path, while [`StandardRenderer3d`] selects the
 //! currently supported solid, textured-unlit or colour-Lambert pipeline from
 //! model materials. Standard materials preserve per-material `doubleSided`
@@ -21,10 +22,14 @@
 //! prefiltered specular cube + BRDF LUT. HDR equirect ingestion is available as
 //! [`PreparedEquirectEnvironment3d`]; CPU GGX cook
 //! ([`cook_ggx_specular_ibl`]) produces that cube pack. Skybox presentation
-//! ([`SkyboxRenderer3d`]) samples mip0 of the same probe. Textured-PBR specular
-//! probe wiring beyond the scene attachment path, float HDR cubes, textured
-//! shadow sampling / cascaded shadows, instancing and occlusion culling remain
-//! outside the first shadow MVP.
+//! ([`SkyboxRenderer3d`]) samples mip0 of the same probe.
+//! [`Game3dScene`] объединяет соседние совместимые меши Lambert и PBR в команды GPU.
+//! Тени PBR учитывают маски текстур и используют до двух каскадов.
+//! Для анимированных мешей передавайте текущие позы через
+//! [`Game3dScene::draw_snapshot_with_skins`]. Пример есть у [`SkinnedSceneDraw3d`].
+//! Для собственного меша и массива матриц используйте
+//! [`LitMeshRenderer3d::draw_instances_with_depth_load`].
+//!
 //! [`SkinnedMeshRenderer3d`] is a separate low-level path
 //! for a glTF four-joint skin and a sampled [`yuyib_gltf::SkinPalette`]; scene
 //! ownership, animation choice and character materials remain outside it.
@@ -55,20 +60,24 @@
 //! [`MeshRenderer3d::draw_with_depth_load`] with [`DepthLoad::Load`], or use
 //! [`SceneRenderer3d`] for an extracted ECS scene.
 
+#![doc = include_str!("instancing.md")]
 #![forbid(unsafe_code)]
 
 mod draw_uniforms;
 mod equirect;
 mod ggx_cook;
 mod ibl;
+mod instancing;
 mod loading;
 mod pbr;
 mod scene;
 mod shadow;
+mod skin;
 mod skybox;
 mod source1_water;
 mod ssao;
 mod static_world;
+mod unlit;
 mod volumetric;
 
 pub use equirect::{EquirectEnvironmentError, PreparedEquirectEnvironment3d};
@@ -81,7 +90,7 @@ pub use loading::{
     GltfSceneCollisionPredicate3d, GltfSceneCollisionSelector3d, GltfSceneGpuProgress,
     GltfSceneLoad, GltfSceneLoadConfig, GltfSceneLoadError, GltfSceneLoadProgress,
     GltfSceneLoadStage, GltfSceneLoadStartError, LoadedGltfScene,
-    LoadedGltfSceneMaterialPolicyError, LoadedGltfSceneRenderError,
+    LoadedGltfSceneMaterialPolicyError, LoadedGltfSceneModelEditError, LoadedGltfSceneRenderError,
 };
 pub use pbr::{
     DiffuseIrradianceSh3d, DiffuseIrradianceShError, GpuPbrMesh, GpuTexturedPbrMaterial,
@@ -92,13 +101,19 @@ pub use pbr::{
 };
 pub use scene::{
     Game3dLighting, Game3dScene, Game3dSceneConfig, Game3dSceneConfigError, Game3dSceneError,
-    Game3dSceneStats, Game3dShading, PbrBlendPolicy3d, PbrBlendPolicyError3d, PbrSceneRenderError,
-    SceneSnapshot3d, UnboundMaterialPolicy3d,
+    Game3dSceneStats, Game3dShading, ManagedUploadError3d, ManagedUploadReport3d,
+    ModelPrefetchZone3d, ModelReclaimPolicy3d, PbrBlendPolicy3d, PbrBlendPolicyError3d,
+    PbrSceneRenderError, ReclaimedModel3d, SceneSnapshot3d, SnapshotUploadBudget3d,
+    SnapshotUploadError3d, SnapshotUploadReport3d, UnboundMaterialPolicy3d, ZoneUploadReport3d,
 };
 pub use shadow::{
     DIRECTIONAL_SHADOW_MAX_CASCADES, DirectionalShadowCaster3d, DirectionalShadowConfig,
     DirectionalShadowError, DirectionalShadowPolicy, FactorShadowCasterDraw, GpuDirectionalShadow,
     TexturedShadowCasterDraw, shadow_coverage_contains, shadow_texel_world_size,
+};
+pub use skin::{
+    MAX_SKIN_DRAWS_PER_FRAME, MAX_SKIN_PALETTES_PER_FRAME, SkinnedSceneDraw3d, SkinnedSceneError3d,
+    SkinnedSceneStats3d,
 };
 pub use skybox::{GpuSkybox3d, PreparedSkybox3d, SkyboxError, SkyboxRenderError, SkyboxRenderer3d};
 pub use source1_water::{
@@ -523,12 +538,9 @@ impl DepthLoad {
 /// the last uniform. Use [`Self::draw_batch_depth_clear_double_sided`] (or the
 /// single-draw helpers) instead.
 pub struct MeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
-    transparent_double_sided_pipeline: wgpu::RenderPipeline,
+    pipelines: unlit::Pipelines,
     camera_uniforms: CameraUniformRing,
-    instance_uniforms: DynamicUniformRing<MeshUniform>,
+    instance_uniforms: DynamicUniformRing<unlit::Uniform>,
     batch_capacity: usize,
 }
 
@@ -646,9 +658,7 @@ impl MeshRenderer3d {
     /// This is the multi-draw companion to [`Self::draw`]. Start an opaque
     /// phase with [`DepthLoad::Clear`], then use [`DepthLoad::Load`] for each
     /// later opaque mesh so nearer fragments correctly hide farther fragments.
-    /// Transparent meshes are not supported by this unlit path and must not be
-    /// mixed into this depth-writing phase without a dedicated transparency
-    /// policy.
+    /// Для масок и прозрачных материалов используйте [`Self::draw_with_alpha_mode`].
     ///
     /// # Errors
     ///
@@ -671,7 +681,7 @@ impl MeshRenderer3d {
             uniform,
             depth_load,
             false,
-            false,
+            AlphaMode::Opaque,
         )
     }
 
@@ -813,7 +823,8 @@ impl MeshRenderer3d {
         let view_projection = camera.view_projection(frame.draw_size())?;
         let mut uniforms = Vec::with_capacity(draws.len());
         for &(_, model_matrix, color) in draws {
-            uniforms.push(MeshUniform::from_matrix(model_matrix, color)?);
+            let mesh = MeshUniform::from_matrix(model_matrix, color)?;
+            uniforms.push(unlit::Uniform::new(mesh, AlphaMode::Opaque)?);
         }
         let camera_offset = self
             .camera_uniforms
@@ -833,8 +844,9 @@ impl MeshRenderer3d {
 
         let mut triangles = 0_u32;
         let draw_calls = draws.len() as u32;
+        let pipeline = self.pipelines.get(frame.device(), false, true, false);
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(&self.double_sided_pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             for ((mesh, _, _), instance_offset) in draws.iter().zip(instance_offsets) {
                 pass.set_bind_group(1, self.instance_uniforms.bind_group(), &[instance_offset]);
@@ -851,12 +863,6 @@ impl MeshRenderer3d {
         })
     }
 
-    /// Records one unlit draw for the standard-material bridge.
-    ///
-    /// Unlike the public low-level API, this internal bridge preserves the
-    /// source material's rasterization mode.  It intentionally remains
-    /// private: callers that need custom raster state should own their own
-    /// explicit pipeline instead of changing global renderer behavior.
     #[allow(clippy::too_many_arguments)] // Matrix, depth phase and material-owned raster state are explicit at this boundary.
     fn draw_with_model_matrix_depth_load_rasterization(
         &self,
@@ -868,6 +874,36 @@ impl MeshRenderer3d {
         depth_load: DepthLoad,
         double_sided: bool,
     ) -> Result<MeshDrawStats, MeshRenderError> {
+        self.draw_with_alpha_mode(
+            frame,
+            camera,
+            mesh,
+            model_matrix,
+            color,
+            depth_load,
+            double_sided,
+            AlphaMode::Opaque,
+        )
+    }
+
+    /// Рисует однотонный меш с явным режимом альфы. Маска записывает глубину
+    /// при альфе не ниже порога. Прозрачные объекты рисуйте от дальних к ближним.
+    ///
+    /// # Errors
+    ///
+    /// Отклоняет неверную камеру, матрицу, цвет и порог вне `0..=1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_alpha_mode(
+        &self,
+        frame: &mut RenderFrame<'_>,
+        camera: Camera3d,
+        mesh: &GpuMesh,
+        model_matrix: [f32; 16],
+        color: [f32; 4],
+        depth_load: DepthLoad,
+        double_sided: bool,
+        alpha: AlphaMode,
+    ) -> Result<MeshDrawStats, MeshRenderError> {
         let view_projection = camera.view_projection(frame.draw_size())?;
         let uniform = MeshUniform::from_matrix(model_matrix, color)?;
         self.draw_uniform(
@@ -877,7 +913,7 @@ impl MeshRenderer3d {
             uniform,
             depth_load,
             double_sided,
-            false,
+            alpha,
         )
     }
 
@@ -920,16 +956,15 @@ impl MeshRenderer3d {
         color: [f32; 4],
         double_sided: bool,
     ) -> Result<MeshDrawStats, MeshRenderError> {
-        let view_projection = camera.view_projection(frame.draw_size())?;
-        let uniform = MeshUniform::from_matrix(model_matrix, color)?;
-        self.draw_uniform(
+        self.draw_with_alpha_mode(
             frame,
-            view_projection,
+            camera,
             mesh,
-            uniform,
+            model_matrix,
+            color,
             DepthLoad::Load,
             double_sided,
-            true,
+            AlphaMode::Blend,
         )
     }
 
@@ -953,8 +988,10 @@ impl MeshRenderer3d {
         uniform: MeshUniform,
         depth_load: DepthLoad,
         double_sided: bool,
-        transparent: bool,
+        alpha: AlphaMode,
     ) -> Result<MeshDrawStats, MeshRenderError> {
+        let mirrored = model_matrix_reverses_winding(uniform.model);
+        let uniform = unlit::Uniform::new(uniform, alpha)?;
         let camera_offset = self
             .camera_uniforms
             .write_for_frame(frame, view_projection)?;
@@ -965,13 +1002,14 @@ impl MeshRenderer3d {
                 uniform: "unlit instance",
                 capacity: overflow.capacity,
             })?;
+        let pipeline = self.pipelines.get(
+            frame.device(),
+            alpha == AlphaMode::Blend,
+            double_sided,
+            mirrored,
+        );
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(match (transparent, double_sided) {
-                (false, false) => &self.pipeline,
-                (false, true) => &self.double_sided_pipeline,
-                (true, false) => &self.transparent_pipeline,
-                (true, true) => &self.transparent_double_sided_pipeline,
-            });
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             pass.set_bind_group(1, self.instance_uniforms.bind_group(), &[instance_offset]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -993,7 +1031,7 @@ impl MeshRenderer3d {
         batch_capacity: usize,
     ) -> Self {
         let batch_capacity = batch_capacity.max(1);
-        let instance_uniform_size = size_of::<MeshUniform>() as u64;
+        let instance_uniform_size = size_of::<unlit::Uniform>() as u64;
         let camera_layout = dynamic_uniform_layout(
             device,
             "yuyib 3d camera layout",
@@ -1029,157 +1067,8 @@ impl MeshRenderer3d {
             bind_group_layouts: &[Some(&camera_layout), Some(&instance_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuyib unlit mesh pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(POSITION_VERTEX_LAYOUT)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let double_sided_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("yuyib unlit mesh double-sided pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(POSITION_VERTEX_LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-        let transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuyib unlit mesh transparent pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(POSITION_VERTEX_LAYOUT)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let transparent_double_sided_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("yuyib unlit mesh transparent double-sided pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(POSITION_VERTEX_LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
         Self {
-            pipeline,
-            double_sided_pipeline,
-            transparent_pipeline,
-            transparent_double_sided_pipeline,
+            pipelines: unlit::Pipelines::new(pipeline_layout, shader, format, depth_format, false),
             camera_uniforms,
             instance_uniforms,
             batch_capacity,
@@ -1421,16 +1310,7 @@ impl Error for SkinnedMeshRenderError {
 /// regular opaque depth phase. A future high-level character renderer can own
 /// those policies without hiding this API.
 pub struct SkinnedMeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
-    transparent_double_sided_pipeline: wgpu::RenderPipeline,
-    camera_buffer: wgpu::Buffer,
-    instance_buffer: wgpu::Buffer,
-    palette_buffer: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
-    instance_bind_group: wgpu::BindGroup,
-    palette_bind_group: wgpu::BindGroup,
+    gpu: skin::Gpu,
 }
 
 /// Explicit factor-only material for [`SkinnedMeshRenderer3d`].
@@ -1729,189 +1609,31 @@ impl SkinnedMeshRenderer3d {
         depth_load: DepthLoad,
     ) -> Result<MeshDrawStats, SkinnedMeshRenderError> {
         validate_skin_palette(palette.matrices(), mesh.required_joint_count)?;
-        frame
-            .queue()
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&view_projection));
-        frame
-            .queue()
-            .write_buffer(&self.instance_buffer, 0, bytemuck::bytes_of(&uniform));
-        frame.queue().write_buffer(
-            &self.palette_buffer,
-            0,
-            bytemuck::cast_slice(palette.matrices()),
+        let item = skin::Item::new(
+            skin::Geometry::Factor(mesh),
+            uniform.into(),
+            double_sided,
+            transparent,
         );
-        frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(match (transparent, double_sided) {
-                (false, false) => &self.pipeline,
-                (false, true) => &self.double_sided_pipeline,
-                (true, false) => &self.transparent_pipeline,
-                (true, true) => &self.transparent_double_sided_pipeline,
-            });
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_bind_group(1, &self.instance_bind_group, &[]);
-            pass.set_bind_group(2, &self.palette_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-        });
-        Ok(MeshDrawStats {
-            triangles: mesh.index_count / 3,
-            draw_calls: 1,
-            transient_uniform_buffer_allocations: 0,
-        })
+        self.gpu
+            .single(
+                frame,
+                view_projection,
+                item,
+                palette.matrices(),
+                depth_load,
+                None,
+            )
+            .map_err(SkinnedMeshRenderError::Mesh)
     }
 
-    #[allow(clippy::too_many_lines)] // GPU resource ownership and pipeline state need adjacent review.
     fn create(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
-        let camera_layout = uniform_layout(
-            device,
-            "yuyib skinned camera layout",
-            wgpu::ShaderStages::VERTEX,
-        );
-        let instance_layout = uniform_layout(
-            device,
-            "yuyib skinned instance layout",
-            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-        );
-        let palette_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yuyib skinned palette layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib skinned camera"),
-            size: size_of::<[f32; 16]>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib skinned instance"),
-            size: size_of::<MeshUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let palette_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib skinned palette"),
-            size: (MAX_SKIN_JOINTS * size_of::<[f32; 16]>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib skinned camera bind group"),
-            layout: &camera_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
-        let instance_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib skinned instance bind group"),
-            layout: &instance_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: instance_buffer.as_entire_binding(),
-            }],
-        });
-        let palette_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib skinned palette bind group"),
-            layout: &palette_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: palette_buffer.as_entire_binding(),
-            }],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib skinned mesh WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SKINNED_MESH_WGSL.into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuyib skinned mesh pipeline layout"),
-            bind_group_layouts: &[
-                Some(&camera_layout),
-                Some(&instance_layout),
-                Some(&palette_layout),
-            ],
-            immediate_size: 0,
-        });
-        let make_pipeline =
-            |label: &'static str, cull_mode: Option<wgpu::Face>, transparent: bool| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &[Some(SKINNED_VERTEX_LAYOUT)],
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode,
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: depth_format,
-                        depth_write_enabled: Some(!transparent),
-                        depth_compare: Some(wgpu::CompareFunction::Less),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(if transparent {
-                                wgpu::BlendState::ALPHA_BLENDING
-                            } else {
-                                wgpu::BlendState::REPLACE
-                            }),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        let pipeline = make_pipeline("yuyib skinned mesh pipeline", Some(wgpu::Face::Back), false);
-        let double_sided_pipeline =
-            make_pipeline("yuyib skinned mesh double-sided pipeline", None, false);
-        let transparent_pipeline = make_pipeline(
-            "yuyib skinned mesh transparent pipeline",
-            Some(wgpu::Face::Back),
-            true,
-        );
-        let transparent_double_sided_pipeline = make_pipeline(
-            "yuyib skinned mesh transparent double-sided pipeline",
-            None,
-            true,
-        );
         Self {
-            pipeline,
-            double_sided_pipeline,
-            transparent_pipeline,
-            transparent_double_sided_pipeline,
-            camera_buffer,
-            instance_buffer,
-            palette_buffer,
-            camera_bind_group,
-            instance_bind_group,
-            palette_bind_group,
+            gpu: skin::Gpu::new(device, format, depth_format),
         }
     }
 
@@ -2234,40 +1956,26 @@ impl SkinVertex3d {
 /// [`AlphaMode::Blend`] are explicit material modes; blended calls must be
 /// submitted back to front through [`Self::draw_transparent_with_depth_load`].
 pub struct TexturedSkinnedMeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
-    transparent_double_sided_pipeline: wgpu::RenderPipeline,
-    camera_buffer: wgpu::Buffer,
-    instance_buffer: wgpu::Buffer,
-    palette_buffer: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
-    instance_bind_group: wgpu::BindGroup,
-    palette_bind_group: wgpu::BindGroup,
-    texture_layout: wgpu::BindGroupLayout,
-    neutral_shadow: GpuDirectionalShadow,
+    gpu: skin::Gpu,
 }
 
 impl TexturedSkinnedMeshRenderer3d {
-    /// Creates the renderer from the persistent application GPU device.
+    /// Создаёт рендерер для формата целевого окна.
     #[must_use]
     pub fn new(renderer: &Renderer) -> Self {
         let depth_format = renderer.depth_format();
         let color_format = renderer.color_target_format();
-        renderer.with_raw_gpu(|device, queue, _configuration| {
-            Self::create(device, queue, color_format, depth_format)
+        renderer.with_raw_gpu(|device, _, _| Self {
+            gpu: skin::Gpu::new(device, color_format, depth_format),
         })
     }
 
-    /// Creates the renderer during lazy initialisation in a render callback.
+    /// Создаёт рендерер в текущем кадре.
     #[must_use]
     pub fn new_for_frame(frame: &RenderFrame<'_>) -> Self {
-        Self::create(
-            frame.device(),
-            frame.queue(),
-            frame.surface_format(),
-            frame.depth_format(),
-        )
+        Self {
+            gpu: skin::Gpu::new(frame.device(), frame.surface_format(), frame.depth_format()),
+        }
     }
 
     /// Uploads a primitive and its matching glTF skin stream.
@@ -2524,225 +2232,24 @@ impl TexturedSkinnedMeshRenderer3d {
         .map_err(|error| {
             TexturedSkinnedMeshRenderError::Skin(SkinnedMeshRenderError::Mesh(error))
         })?;
-        let texture_bind_group = frame
-            .device()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("yuyib textured skinned material bind group"),
-                layout: &self.texture_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(texture.view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(texture.sampler()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            material
-                                .shadow
-                                .map_or_else(|| self.neutral_shadow.depth_view(), GpuDirectionalShadow::depth_view),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(
-                            material.shadow.map_or_else(
-                                || self.neutral_shadow.compare_sampler(),
-                                GpuDirectionalShadow::compare_sampler,
-                            ),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: material.shadow.map_or_else(
-                            || self.neutral_shadow.params_buffer(),
-                            GpuDirectionalShadow::params_buffer,
-                        ).as_entire_binding(),
-                    },
-                ],
-            });
-        frame
-            .queue()
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&view_projection));
-        frame
-            .queue()
-            .write_buffer(&self.instance_buffer, 0, bytemuck::bytes_of(&uniform));
-        frame
-            .queue()
-            .write_buffer(&self.palette_buffer, 0, bytemuck::cast_slice(palette));
-        frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(match (transparent, material.double_sided) {
-                (false, false) => &self.pipeline,
-                (false, true) => &self.double_sided_pipeline,
-                (true, false) => &self.transparent_pipeline,
-                (true, true) => &self.transparent_double_sided_pipeline,
-            });
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_bind_group(1, &self.instance_bind_group, &[]);
-            pass.set_bind_group(2, &self.palette_bind_group, &[]);
-            pass.set_bind_group(3, &texture_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-        });
-        Ok(MeshDrawStats {
-            triangles: mesh.index_count / 3,
-            draw_calls: 1,
-            transient_uniform_buffer_allocations: 0,
-        })
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn create(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        format: wgpu::TextureFormat,
-        depth_format: wgpu::TextureFormat,
-    ) -> Self {
-        let camera_layout = uniform_layout(
-            device,
-            "yuyib textured skinned camera layout",
-            wgpu::ShaderStages::VERTEX,
+        let item = skin::Item::new(
+            skin::Geometry::Textured(mesh, texture),
+            uniform,
+            material.double_sided,
+            transparent,
         );
-        let instance_layout = uniform_layout(
-            device,
-            "yuyib textured skinned instance layout",
-            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-        );
-        let palette_layout = skin_palette_layout(device, "yuyib textured skinned palette layout");
-        let texture_layout =
-            textured_skinned_material_layout(device, "yuyib textured skinned material layout");
-        let neutral_shadow = GpuDirectionalShadow::neutral_lit(device, queue);
-        let camera_buffer = uniform_buffer(
-            device,
-            "yuyib textured skinned camera",
-            size_of::<[f32; 16]>() as u64,
-        );
-        let instance_buffer = uniform_buffer(
-            device,
-            "yuyib textured skinned instance",
-            size_of::<TexturedSkinnedUniform>() as u64,
-        );
-        let palette_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuyib textured skinned palette"),
-            size: (MAX_SKIN_JOINTS * size_of::<[f32; 16]>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let camera_bind_group = uniform_bind_group(
-            device,
-            "yuyib textured skinned camera bind group",
-            &camera_layout,
-            &camera_buffer,
-        );
-        let instance_bind_group = uniform_bind_group(
-            device,
-            "yuyib textured skinned instance bind group",
-            &instance_layout,
-            &instance_buffer,
-        );
-        let palette_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yuyib textured skinned palette bind group"),
-            layout: &palette_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: palette_buffer.as_entire_binding(),
-            }],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yuyib textured skinned mesh WGSL"),
-            source: wgpu::ShaderSource::Wgsl(TEXTURED_SKINNED_MESH_WGSL.into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuyib textured skinned mesh pipeline layout"),
-            bind_group_layouts: &[
-                Some(&camera_layout),
-                Some(&instance_layout),
-                Some(&palette_layout),
-                Some(&texture_layout),
-            ],
-            immediate_size: 0,
-        });
-        let make_pipeline =
-            |label: &'static str, cull_mode: Option<wgpu::Face>, transparent: bool| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &[Some(TEXTURED_SKINNED_VERTEX_LAYOUT)],
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode,
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: depth_format,
-                        depth_write_enabled: Some(!transparent),
-                        depth_compare: Some(if transparent {
-                            wgpu::CompareFunction::LessEqual
-                        } else {
-                            wgpu::CompareFunction::Less
-                        }),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(if transparent {
-                                wgpu::BlendState::ALPHA_BLENDING
-                            } else {
-                                wgpu::BlendState::REPLACE
-                            }),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-        Self {
-            pipeline: make_pipeline(
-                "yuyib textured skinned mesh pipeline",
-                Some(wgpu::Face::Back),
-                false,
-            ),
-            double_sided_pipeline: make_pipeline(
-                "yuyib textured skinned mesh double-sided pipeline",
-                None,
-                false,
-            ),
-            transparent_pipeline: make_pipeline(
-                "yuyib textured skinned transparent pipeline",
-                Some(wgpu::Face::Back),
-                true,
-            ),
-            transparent_double_sided_pipeline: make_pipeline(
-                "yuyib textured skinned transparent double-sided pipeline",
-                None,
-                true,
-            ),
-            camera_buffer,
-            instance_buffer,
-            palette_buffer,
-            camera_bind_group,
-            instance_bind_group,
-            palette_bind_group,
-            texture_layout,
-            neutral_shadow,
-        }
+        self.gpu
+            .single(
+                frame,
+                view_projection,
+                item,
+                palette,
+                depth_load,
+                material.shadow,
+            )
+            .map_err(|error| {
+                TexturedSkinnedMeshRenderError::Skin(SkinnedMeshRenderError::Mesh(error))
+            })
     }
 
     fn upload_skin_stream_with(
@@ -3145,7 +2652,7 @@ struct TexturedSkeletalGpuPrimitive {
     color: [f32; 4],
     double_sided: bool,
     alpha_mode: AlphaMode,
-    local_center: [f32; 3],
+    blend_center: skin::BlendCenter,
 }
 
 struct TexturedMorphGpuPrimitive {
@@ -3272,6 +2779,7 @@ enum TexturedSkeletalGpuMesh {
 /// specular does not paint black silhouettes. This does not invent a white
 /// texture. Its count is exposed by [`Self::factor_only_primitive_count`].
 pub struct TexturedSkeletalSceneRenderer3d {
+    rig: skin::Rig,
     renderer: TexturedSkinnedMeshRenderer3d,
     factor_renderer: SkinnedMeshRenderer3d,
     morph_renderer: TexturedMeshRenderer3d,
@@ -3570,11 +3078,26 @@ impl TexturedSkeletalSceneRenderer3d {
                 color,
                 double_sided,
                 alpha_mode,
-                local_center: primitive_local_center(primitive),
+                blend_center: if alpha_mode == AlphaMode::Blend {
+                    skin::BlendCenter::new(primitive, skin)
+                } else {
+                    skin::BlendCenter::default()
+                },
             });
         }
         let mut morph_primitives = Vec::new();
         for morph in scene.morph_primitives() {
+            // Only independent morph nodes use this texture path. Skinned nodes
+            // validate active weights against their sampled pose instead.
+            let mut nodes = scene
+                .nodes()
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.mesh() == Some(morph.mesh()) && node.skin().is_none())
+                .peekable();
+            if nodes.peek().is_none() {
+                continue;
+            }
             let mesh = model
                 .meshes()
                 .get(morph.mesh())
@@ -3613,10 +3136,7 @@ impl TexturedSkeletalSceneRenderer3d {
                     actual: 0,
                 },
             )?;
-            for (node_index, node) in scene.nodes().iter().enumerate() {
-                if node.mesh() != Some(morph.mesh()) || node.skin().is_some() {
-                    continue;
-                }
+            for (node_index, _) in nodes {
                 morph_primitives.push(TexturedMorphGpuPrimitive {
                     node: NodeIndex::new(node_index),
                     mesh: morph.mesh(),
@@ -3639,6 +3159,7 @@ impl TexturedSkeletalSceneRenderer3d {
             }
         }
         Ok(Self {
+            rig: skin::Rig::new(scene, &primitives),
             renderer,
             factor_renderer,
             morph_renderer,
@@ -3687,20 +3208,19 @@ impl TexturedSkeletalSceneRenderer3d {
         })
     }
 
-    /// Flat RGB multiplier shared by skinned and morph character draws.
-    fn draw_exposure(&self) -> [f32; 3] {
-        let lighting = self.draw_lighting();
+    fn exposed_color(&self, color: [f32; 4]) -> [f32; 4] {
+        Self::lit_factor(self.draw_lighting(), color)
+    }
+
+    /// Flat RGB multiplier shared by skinned and morph draws.
+    fn lit_factor(lighting: LambertLighting3d, color: [f32; 4]) -> [f32; 4] {
         let light = lighting.light();
         let ambient = lighting.ambient();
-        [
+        let exposure = [
             ambient[0] + light.color[0] * light.illuminance_lux,
             ambient[1] + light.color[1] * light.illuminance_lux,
             ambient[2] + light.color[2] * light.illuminance_lux,
-        ]
-    }
-
-    fn exposed_color(&self, color: [f32; 4]) -> [f32; 4] {
-        let exposure = self.draw_exposure();
+        ];
         [
             color[0] * exposure[0],
             color[1] * exposure[1],
@@ -3958,7 +3478,16 @@ impl TexturedSkeletalSceneRenderer3d {
                     continue;
                 }
                 if primitive.alpha_mode == AlphaMode::Blend {
-                    let center = transform_point(matrix, primitive.local_center);
+                    let local =
+                        primitive
+                            .blend_center
+                            .posed(palette.matrices())
+                            .map_err(|error| {
+                                TexturedSkeletalSceneRenderError::Draw(
+                                    TexturedSkinnedMeshRenderError::Skin(error),
+                                )
+                            })?;
+                    let center = transform_point(matrix, local);
                     transparent.push(TexturedCharacterTransparent::Skin {
                         primitive,
                         palette,
@@ -4084,7 +3613,7 @@ impl TexturedSkeletalSceneRenderer3d {
             let texture = textures.resolve(primitive.texture)?;
             let draw = self
                 .morph_renderer
-                .draw_with_depth_load_rasterization_phase(
+                .draw_with_alpha_mode(
                     frame,
                     camera,
                     &primitive.gpu,
@@ -4096,7 +3625,7 @@ impl TexturedSkeletalSceneRenderer3d {
                         DepthLoad::Clear
                     },
                     primitive.double_sided,
-                    false,
+                    primitive.alpha_mode,
                 )
                 .map_err(TexturedSkeletalSceneRenderError::MorphDraw)?;
             has_depth = true;
@@ -4165,7 +3694,7 @@ impl TexturedSkeletalSceneRenderer3d {
                 } => {
                     let texture = textures.resolve(primitive.texture)?;
                     self.morph_renderer
-                        .draw_with_depth_load_rasterization_phase(
+                        .draw_with_alpha_mode(
                             frame,
                             camera,
                             &primitive.gpu,
@@ -4173,7 +3702,7 @@ impl TexturedSkeletalSceneRenderer3d {
                             TexturedMaterial3d::new(texture, self.exposed_color(primitive.color)),
                             depth_load,
                             primitive.double_sided,
-                            true,
+                            primitive.alpha_mode,
                         )
                         .map_err(TexturedSkeletalSceneRenderError::MorphDraw)?
                 }
@@ -4784,6 +4313,16 @@ pub struct SceneDrawStats {
     pub triangles: u64,
     /// Number of GPU draw calls issued.
     pub draw_calls: u64,
+    /// Число индексированных команд с двумя или более экземплярами.
+    pub instanced_draw_calls: u64,
+    /// Число примитивов в таких командах с учётом всех экземпляров.
+    pub instanced_instances: u64,
+    /// Записи непрерывных диапазонов экземпляров в GPU за этот вызов.
+    pub instance_page_writes: u64,
+    /// Новые страницы вершинных буферов экземпляров. При повторном кадре переиспользуются.
+    pub instance_buffer_allocations: u64,
+    /// Примитивы, отправленные по одиночному пути из-за пределов GPU или страниц.
+    pub instance_fallback_draws: u64,
     /// Number of models uploaded to the cache during this call.
     pub cache_misses: u64,
     /// Number of GPU render passes recorded by this scene call.
@@ -4815,7 +4354,7 @@ impl SceneDrawStats {
     #[must_use]
     pub fn summary_line(&self) -> String {
         format!(
-            "draws={} passes={} tris={} primitives={} cache_miss={} mat_bg={} promoted_blend={} transient_ubo={}",
+            "draws={} passes={} tris={} primitives={} cache_miss={} mat_bg={} promoted_blend={} transient_ubo={} instanced_draws={} instances={} instance_writes={} instance_alloc={} instance_fallback={}",
             self.draw_calls,
             self.render_passes,
             self.triangles,
@@ -4824,6 +4363,11 @@ impl SceneDrawStats {
             self.material_bind_group_creations,
             self.promoted_blend_draws,
             self.transient_uniform_buffer_allocations,
+            self.instanced_draw_calls,
+            self.instanced_instances,
+            self.instance_page_writes,
+            self.instance_buffer_allocations,
+            self.instance_fallback_draws,
         )
     }
 }
@@ -4904,6 +4448,7 @@ impl Error for SceneRenderError {
 /// низкоуровневые [`TexturedLitMeshRenderer3d`] и [`LitMeshRenderer3d`].
 pub struct LitSceneRenderer3d {
     standard: StandardRenderer3d,
+    instancing: bool,
     texture_loader: ModelTextureLoader,
     texture_assets: Assets<Texture>,
     texture_cache: TextureCache,
@@ -5114,6 +4659,9 @@ pub(crate) fn primitive_source_geometry_bytes(primitive: &MeshPrimitive) -> u64 
 /// material's culling policy. Singular/non-finite matrices are rejected by
 /// draw-uniform validation before GPU submission.
 pub(crate) fn model_matrix_reverses_winding(matrix: [f32; 16]) -> bool {
+    // Знак нужен и для обратимых матриц, у которых куб масштаба
+    // выходит за диапазон f32. Все произведения трёх f32 помещаются в f64.
+    let matrix = matrix.map(f64::from);
     let determinant = matrix[0] * matrix[5].mul_add(matrix[10], -(matrix[9] * matrix[6]))
         - matrix[4] * matrix[1].mul_add(matrix[10], -(matrix[9] * matrix[2]))
         + matrix[8] * matrix[1].mul_add(matrix[6], -(matrix[5] * matrix[2]));
@@ -5143,6 +4691,7 @@ impl LitSceneRenderer3d {
     pub fn new_for_frame(frame: &RenderFrame<'_>, texture_loader: ModelTextureLoader) -> Self {
         Self {
             standard: StandardRenderer3d::new_for_frame(frame),
+            instancing: true,
             texture_loader,
             texture_assets: Assets::new(),
             texture_cache: TextureCache::new(),
@@ -5151,6 +4700,13 @@ impl LitSceneRenderer3d {
             preparing_models: HashMap::new(),
             unbound_material_policy: UnboundMaterialPolicy3d::Error,
         }
+    }
+
+    /// Разрешает объединять соседние совместимые объекты в одну команду GPU.
+    #[must_use]
+    pub const fn with_instancing(mut self, enabled: bool) -> Self {
+        self.instancing = enabled;
+        self
     }
 
     /// Selects how unbound primitives are handled on this Lambert scene path.
@@ -5422,10 +4978,6 @@ impl LitSceneRenderer3d {
     ///
     /// Возвращает [`LitSceneRenderError`] при отсутствующей модели, ошибке
     /// загрузки текстуры, неподдержанном material feature или GPU draw.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "The high-level route keeps cache, batch and exceptional fallback phases adjacent for review."
-    )]
     pub fn draw_for_frame(
         &mut self,
         frame: &mut RenderFrame<'_>,
@@ -5456,130 +5008,7 @@ impl LitSceneRenderer3d {
             material_bind_group_creations,
             ..Default::default()
         };
-        // The common map path is fully textured + lit.  Collect it first so
-        // the GPU gets one depth render pass instead of one pass per imported
-        // primitive. Opaque draw order is irrelevant under the shared depth
-        // test; the unusual solid/untextured material variants are submitted
-        // afterwards with `Load` and keep their existing StandardRenderer API.
-        let mut textured_lit_draws = Vec::new();
-        for batch in scene.batches() {
-            let cached = self.cached_models.get(&batch.model()).ok_or(
-                LitSceneRenderError::MissingModel {
-                    model: batch.model(),
-                },
-            )?;
-            for draw in batch.draws() {
-                if let Some(mesh) = draw.mesh
-                    && mesh >= cached.meshes.len()
-                {
-                    return Err(LitSceneRenderError::MissingMesh {
-                        model: batch.model(),
-                        mesh,
-                    });
-                }
-                stats.model_instances += 1;
-                for (mesh_index, primitives) in cached.meshes.iter().enumerate() {
-                    if draw.mesh.is_some_and(|requested| requested != mesh_index) {
-                        continue;
-                    }
-                    for primitive in primitives {
-                        stats.primitive_draws += 1;
-                        if let (Some(mesh), Some(material)) = (
-                            primitive.mesh.textured_lit.as_ref(),
-                            primitive.textured_lit_material.as_ref(),
-                        ) {
-                            textured_lit_draws.push(TexturedLitBatchDraw::new(
-                                mesh,
-                                LitMeshInstance3d::new(
-                                    draw.model_matrix,
-                                    LitMaterial3d::new(primitive.material.base_color_factor),
-                                    lighting,
-                                ),
-                                material,
-                                primitive.material.double_sided,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        let mut depth_started = false;
-        for draws in textured_lit_draws.chunks(TexturedLitMeshRenderer3d::DEFAULT_BATCH_CAPACITY) {
-            let draw_stats = self
-                .standard
-                .textured_lit
-                .draw_batch_with_depth_load(
-                    frame,
-                    camera,
-                    draws,
-                    if depth_started {
-                        DepthLoad::Load
-                    } else {
-                        DepthLoad::Clear
-                    },
-                )
-                .map_err(|source| {
-                    LitSceneRenderError::StandardRender(StandardRenderError::TexturedLit(source))
-                })?;
-            depth_started = true;
-            stats.render_passes += 1;
-            stats.triangles += u64::from(draw_stats.triangles);
-            stats.draw_calls += u64::from(draw_stats.draw_calls);
-        }
-        // Only the exceptional material variants reach this loop.  Keeping it
-        // explicit preserves StandardRenderer's exact fallback/error behavior
-        // without charging the normal textured-map path an extra pass.
-        for batch in scene.batches() {
-            let cached = self.cached_models.get(&batch.model()).ok_or(
-                LitSceneRenderError::MissingModel {
-                    model: batch.model(),
-                },
-            )?;
-            for draw in batch.draws() {
-                for (mesh_index, primitives) in cached.meshes.iter().enumerate() {
-                    if draw.mesh.is_some_and(|requested| requested != mesh_index) {
-                        continue;
-                    }
-                    for primitive in primitives {
-                        if primitive.textured_lit_material.is_some()
-                            && primitive.mesh.textured_lit.is_some()
-                        {
-                            continue;
-                        }
-                        let draw_stats = self
-                            .standard
-                            .draw_with_depth_load(
-                                frame,
-                                camera,
-                                &primitive.mesh,
-                                StandardDraw3d::new(
-                                    draw.model_matrix,
-                                    primitive.material,
-                                    Some(lighting),
-                                ),
-                                StandardTextureResources {
-                                    bindings: &cached.textures,
-                                    textures: &self.texture_cache,
-                                },
-                                if depth_started {
-                                    DepthLoad::Load
-                                } else {
-                                    DepthLoad::Clear
-                                },
-                            )
-                            .map_err(LitSceneRenderError::StandardRender)?;
-                        depth_started = true;
-                        stats.render_passes += 1;
-                        stats.triangles += u64::from(draw_stats.triangles);
-                        stats.draw_calls += u64::from(draw_stats.draw_calls);
-                    }
-                }
-            }
-        }
-        if !depth_started {
-            MeshRenderer3d::begin_depth_phase(frame);
-            stats.render_passes = 1;
-        }
+        self.draw_resident(frame, camera, lighting, scene, &mut stats)?;
         Ok(stats)
     }
 
@@ -6025,22 +5454,22 @@ impl Error for LitSceneRenderError {
 
 /// Высокоуровневый рендерер ECS-сцены с текстурами базового цвета.
 ///
-/// Он предназначен для быстрого показа импортированной сцены: сам декодирует
-/// изображения модели, хранит их на GPU и выбирает простой однотонный либо
-/// текстурированный проход для каждой примитивной части меша. Это **не** PBR:
-/// normal map, metallic/roughness, emissive, прозрачность и освещение здесь
-/// намеренно не обрабатываются. Поэтому такой режим не выдаёт себя за более
-/// точный материал, чем он есть.
+/// Режим [`Game3dShading::Unlit`] показывает базовый цвет без освещения.
+/// Для маски задайте [`Material::with_alpha_mode`] с [`AlphaMode::Mask`].
+/// Альфа множителя материала умножается на альфу текстуры UV0 при её наличии.
+/// Фрагмент ниже порога пропускается, остальные записывают цвет и глубину.
+/// Прозрачные примитивы сортируются вместе от дальних к ближним и читают
+/// глубину без записи. Порог задаётся в коде модели (CodeOnly).
 ///
-/// Для собственного шейдера используйте низкоуровневые
-/// [`MeshRenderer3d`] и [`TexturedMeshRenderer3d`].
+/// Отдельные вызовы доступны через [`MeshRenderer3d::draw_with_alpha_mode`]
+/// и [`TexturedMeshRenderer3d::draw_with_alpha_mode`].
 ///
 /// # Жизненный цикл
 ///
 /// Создайте рендерер один раз, передав ему [`ModelTextureLoader`], и храните
-/// его между кадрами. При первом появлении [`ModelHandle`] он загружает все
-/// изображения модели и её меши. После изменения модели вызовите
-/// [`Self::invalidate_model`].
+/// его между кадрами. При первом появлении [`ModelHandle`] он загружает меши
+/// и создаёт одну привязку на каждый используемый индекс текстуры базового
+/// цвета. После изменения модели вызовите [`Self::invalidate_model`].
 pub struct BaseColorSceneRenderer3d {
     solid: MeshRenderer3d,
     textured: TexturedMeshRenderer3d,
@@ -6053,35 +5482,18 @@ pub struct BaseColorSceneRenderer3d {
 struct BaseColorGpuModel {
     meshes: Vec<Vec<BaseColorGpuPrimitive>>,
     textures: ModelTextureBindings,
+    material_bind_groups: u64,
 }
 
-/// One deferred transparent primitive. Indices point into immutable cached
-/// GPU data, so sorting does not clone buffers or GPU resource handles.
-#[derive(Clone, Copy)]
-struct TransparentPrimitiveRequest {
-    model: ModelHandle,
-    mesh_index: usize,
-    primitive_index: usize,
-    model_matrix: [f32; 16],
-    camera_distance_squared: f32,
+struct BaseColorGpuPrimitive {
+    mesh: BaseColorGpuMesh,
+    material: BaseColorMaterial,
+    local_center: [f32; 3],
 }
 
-enum BaseColorGpuPrimitive {
-    Solid {
-        mesh: GpuMesh,
-        color: [f32; 4],
-        double_sided: bool,
-        transparent: bool,
-        local_center: [f32; 3],
-    },
-    Textured {
-        mesh: GpuTexturedMesh,
-        texture: ModelTextureIndex,
-        color: [f32; 4],
-        double_sided: bool,
-        transparent: bool,
-        local_center: [f32; 3],
-    },
+enum BaseColorGpuMesh {
+    Solid(GpuMesh),
+    Textured(GpuTexturedMesh, wgpu::BindGroup),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -6089,7 +5501,7 @@ struct BaseColorMaterial {
     color: [f32; 4],
     texture: Option<ModelTextureIndex>,
     double_sided: bool,
-    transparent: bool,
+    alpha: AlphaMode,
 }
 
 fn base_color_material(material: &Material) -> Result<BaseColorMaterial, u8> {
@@ -6102,7 +5514,7 @@ fn base_color_material(material: &Material) -> Result<BaseColorMaterial, u8> {
         color: material.base_color_factor(),
         texture,
         double_sided: material.double_sided(),
-        transparent: material.alpha_mode() == AlphaMode::Blend,
+        alpha: material.alpha_mode(),
     })
 }
 
@@ -6165,6 +5577,7 @@ impl BaseColorSceneRenderer3d {
         let Some(cached) = self.cached_models.remove(&model) else {
             return false;
         };
+        drop(cached.meshes);
         cached
             .textures
             .release(&mut self.texture_assets, &mut self.texture_cache);
@@ -6174,23 +5587,23 @@ impl BaseColorSceneRenderer3d {
     /// Освобождает кэш всех моделей, мешей и изображений.
     pub fn clear_model_cache(&mut self) {
         for (_, cached) in self.cached_models.drain() {
+            drop(cached.meshes);
             cached
                 .textures
                 .release(&mut self.texture_assets, &mut self.texture_cache);
         }
     }
 
-    /// Рисует ECS-снимок, сохраняя его порядок и общую фазу depth-buffer.
+    /// Рисует непрозрачные материалы и маски в порядке ECS-снимка.
+    /// Затем накладывает прозрачные примитивы от дальних к ближним.
     ///
     /// При первом использовании модели загружаются её изображения и меши.
-    /// Текстурированная часть требует UV0; при его отсутствии возвращается
-    /// структурированная ошибка вместо белого «запасного» изображения.
+    /// Для текстуры требуется UV0. При отсутствии UV0 вызов возвращает ошибку.
     ///
     /// # Errors
     ///
     /// Возвращает ошибку импорта изображения, подготовки GPU, материала либо
     /// некорректных данных камеры/сцены.
-    #[allow(clippy::too_many_lines)] // Opaque and sorted transparent phase are one transaction.
     pub fn draw_for_frame(
         &mut self,
         frame: &mut RenderFrame<'_>,
@@ -6211,7 +5624,6 @@ impl BaseColorSceneRenderer3d {
     ///
     /// Returns the same upload, material, camera and scene failures as
     /// [`Self::draw_for_frame`].
-    #[allow(clippy::too_many_lines)] // Opaque and sorted transparent phase are one transaction.
     pub fn draw_for_frame_with_depth_load(
         &mut self,
         frame: &mut RenderFrame<'_>,
@@ -6220,23 +5632,58 @@ impl BaseColorSceneRenderer3d {
         scene: &ExtractedModels,
         depth_load: DepthLoad,
     ) -> Result<SceneDrawStats, BaseColorSceneRenderError> {
-        let mut cache_misses = 0;
+        let mut stats = SceneDrawStats::default();
         for batch in scene.batches() {
             if !self.cached_models.contains_key(&batch.model()) {
                 let uploaded = self.upload_model_for_frame(frame, models, batch.model())?;
+                stats.material_bind_group_creations += uploaded.material_bind_groups;
                 self.cached_models.insert(batch.model(), uploaded);
-                cache_misses += 1;
+                stats.cache_misses += 1;
             }
         }
 
-        let mut stats = SceneDrawStats {
-            cache_misses,
-            ..Default::default()
-        };
         let mut transparent = Vec::new();
         if depth_load == DepthLoad::Clear {
             MeshRenderer3d::begin_depth_phase(frame);
+            stats.render_passes += 1;
         }
+        let mut draw_primitive = |primitive: &BaseColorGpuPrimitive, matrix| {
+            let material = primitive.material;
+            let draw = match &primitive.mesh {
+                BaseColorGpuMesh::Solid(mesh) => self
+                    .solid
+                    .draw_with_alpha_mode(
+                        frame,
+                        camera,
+                        mesh,
+                        matrix,
+                        material.color,
+                        DepthLoad::Load,
+                        material.double_sided,
+                        material.alpha,
+                    )
+                    .map_err(BaseColorSceneRenderError::SolidRender)?,
+                BaseColorGpuMesh::Textured(mesh, binding) => self
+                    .textured
+                    .draw_bound(
+                        frame,
+                        camera,
+                        mesh,
+                        matrix,
+                        material.color,
+                        binding,
+                        DepthLoad::Load,
+                        material.double_sided,
+                        material.alpha,
+                    )
+                    .map_err(BaseColorSceneRenderError::TexturedRender)?,
+            };
+            stats.primitive_draws += 1;
+            stats.triangles += u64::from(draw.triangles);
+            stats.draw_calls += u64::from(draw.draw_calls);
+            stats.render_passes += 1;
+            Ok::<_, BaseColorSceneRenderError>(())
+        };
         for batch in scene.batches() {
             let cached = self.cached_models.get(&batch.model()).ok_or(
                 BaseColorSceneRenderError::MissingModel {
@@ -6244,165 +5691,30 @@ impl BaseColorSceneRenderer3d {
                 },
             )?;
             for draw in batch.draws() {
-                if let Some(mesh) = draw.mesh
-                    && mesh >= cached.meshes.len()
-                {
-                    return Err(BaseColorSceneRenderError::MissingMesh {
-                        model: batch.model(),
-                        mesh,
-                    });
-                }
+                let meshes = match draw.mesh {
+                    None => cached.meshes.as_slice(),
+                    Some(mesh) => std::slice::from_ref(cached.meshes.get(mesh).ok_or(
+                        BaseColorSceneRenderError::MissingMesh {
+                            model: batch.model(),
+                            mesh,
+                        },
+                    )?),
+                };
                 stats.model_instances += 1;
-                for (mesh_index, primitives) in cached.meshes.iter().enumerate() {
-                    if draw.mesh.is_some_and(|requested| requested != mesh_index) {
-                        continue;
-                    }
-                    for (primitive_index, primitive) in primitives.iter().enumerate() {
-                        let (is_transparent, local_center) = match primitive {
-                            BaseColorGpuPrimitive::Solid {
-                                transparent,
-                                local_center,
-                                ..
-                            }
-                            | BaseColorGpuPrimitive::Textured {
-                                transparent,
-                                local_center,
-                                ..
-                            } => (*transparent, *local_center),
-                        };
-                        if is_transparent {
-                            let center = transform_point(draw.model_matrix, local_center);
-                            transparent.push(TransparentPrimitiveRequest {
-                                model: batch.model(),
-                                mesh_index,
-                                primitive_index,
-                                model_matrix: draw.model_matrix,
-                                camera_distance_squared: squared_distance(camera.position, center),
-                            });
-                            continue;
-                        }
-                        let draw_stats = match primitive {
-                            BaseColorGpuPrimitive::Solid {
-                                mesh,
-                                color,
-                                double_sided,
-                                ..
-                            } => self
-                                .solid
-                                .draw_with_model_matrix_depth_load_rasterization(
-                                    frame,
-                                    camera,
-                                    mesh,
-                                    draw.model_matrix,
-                                    *color,
-                                    DepthLoad::Load,
-                                    *double_sided,
-                                )
-                                .map_err(BaseColorSceneRenderError::SolidRender)?,
-                            BaseColorGpuPrimitive::Textured {
-                                mesh,
-                                texture,
-                                color,
-                                double_sided,
-                                ..
-                            } => {
-                                let binding = cached.textures.get(*texture).ok_or(
-                                    BaseColorSceneRenderError::MissingTextureBinding {
-                                        model: batch.model(),
-                                        texture: *texture,
-                                    },
-                                )?;
-                                let gpu_texture = self.texture_cache.get(binding.handle()).ok_or(
-                                    BaseColorSceneRenderError::MissingGpuTexture {
-                                        model: batch.model(),
-                                        texture: *texture,
-                                    },
-                                )?;
-                                self.textured
-                                    .draw_with_depth_load_rasterization(
-                                        frame,
-                                        camera,
-                                        mesh,
-                                        draw.model_matrix,
-                                        TexturedMaterial3d::new(gpu_texture, *color),
-                                        DepthLoad::Load,
-                                        *double_sided,
-                                    )
-                                    .map_err(BaseColorSceneRenderError::TexturedRender)?
-                            }
-                        };
-                        stats.primitive_draws += 1;
-                        stats.triangles += u64::from(draw_stats.triangles);
-                        stats.draw_calls += u64::from(draw_stats.draw_calls);
+                for primitive in meshes.iter().flatten() {
+                    if primitive.material.alpha == AlphaMode::Blend {
+                        let center = transform_point(draw.model_matrix, primitive.local_center);
+                        let distance = squared_distance(camera.position, center);
+                        transparent.push((distance, primitive, draw.model_matrix));
+                    } else {
+                        draw_primitive(primitive, draw.model_matrix)?;
                     }
                 }
             }
         }
-        transparent.sort_by(|left, right| {
-            right
-                .camera_distance_squared
-                .total_cmp(&left.camera_distance_squared)
-        });
-        for request in transparent {
-            let cached = self.cached_models.get(&request.model).ok_or(
-                BaseColorSceneRenderError::MissingModel {
-                    model: request.model,
-                },
-            )?;
-            let primitive = &cached.meshes[request.mesh_index][request.primitive_index];
-            let draw_stats = match primitive {
-                BaseColorGpuPrimitive::Solid {
-                    mesh,
-                    color,
-                    double_sided,
-                    ..
-                } => self
-                    .solid
-                    .draw_transparent_with_model_matrix_rasterization(
-                        frame,
-                        camera,
-                        mesh,
-                        request.model_matrix,
-                        *color,
-                        *double_sided,
-                    )
-                    .map_err(BaseColorSceneRenderError::SolidRender)?,
-                BaseColorGpuPrimitive::Textured {
-                    mesh,
-                    texture,
-                    color,
-                    double_sided,
-                    ..
-                } => {
-                    let binding = cached.textures.get(*texture).ok_or(
-                        BaseColorSceneRenderError::MissingTextureBinding {
-                            model: request.model,
-                            texture: *texture,
-                        },
-                    )?;
-                    let gpu_texture = self.texture_cache.get(binding.handle()).ok_or(
-                        BaseColorSceneRenderError::MissingGpuTexture {
-                            model: request.model,
-                            texture: *texture,
-                        },
-                    )?;
-                    self.textured
-                        .draw_with_depth_load_rasterization_phase(
-                            frame,
-                            camera,
-                            mesh,
-                            request.model_matrix,
-                            TexturedMaterial3d::new(gpu_texture, *color),
-                            DepthLoad::Load,
-                            *double_sided,
-                            true,
-                        )
-                        .map_err(BaseColorSceneRenderError::TexturedRender)?
-                }
-            };
-            stats.primitive_draws += 1;
-            stats.triangles += u64::from(draw_stats.triangles);
-            stats.draw_calls += u64::from(draw_stats.draw_calls);
+        transparent.sort_by(|left, right| right.0.total_cmp(&left.0));
+        for (_, primitive, matrix) in transparent {
+            draw_primitive(primitive, matrix)?;
         }
         Ok(stats)
     }
@@ -6431,37 +5743,25 @@ impl BaseColorSceneRenderer3d {
             .map_err(|source| BaseColorSceneRenderError::TextureLoad { model, source })?;
         let upload = (|| {
             let mut meshes = Vec::with_capacity(source.meshes().len());
+            let mut groups = HashMap::new();
+            let default_material = Material::new();
             for (mesh_index, mesh) in source.meshes().iter().enumerate() {
                 let mut primitives = Vec::with_capacity(mesh.primitives().len());
                 for (primitive_index, primitive) in mesh.primitives().iter().enumerate() {
-                    let material = if let Some(index) = primitive.material() {
-                        source.materials().get(index.get()).ok_or(
+                    let material = match primitive.material() {
+                        Some(index) => source.materials().get(index.get()).ok_or(
                             BaseColorSceneRenderError::MissingMaterial {
                                 model,
                                 mesh_index,
                                 primitive_index,
                                 material: index.get(),
                             },
-                        )?
-                    } else {
-                        let gpu_mesh = self.solid.upload_mesh_for_frame(frame, primitive).map_err(
-                            |source| BaseColorSceneRenderError::SolidUpload {
-                                model,
-                                mesh_index,
-                                primitive_index,
-                                source,
-                            },
-                        )?;
-                        primitives.push(BaseColorGpuPrimitive::Solid {
-                            mesh: gpu_mesh,
-                            color: [1.0; 4],
-                            double_sided: false,
-                            transparent: false,
-                            local_center: primitive_local_center(primitive),
-                        });
-                        continue;
+                        )?,
+                        None => &default_material,
                     };
-                    if let AlphaMode::Mask { cutoff } = material.alpha_mode() {
+                    if let AlphaMode::Mask { cutoff } = material.alpha_mode()
+                        && !(0.0..=1.0).contains(&cutoff)
+                    {
                         return Err(BaseColorSceneRenderError::AlphaMaskUnsupported {
                             model,
                             mesh_index,
@@ -6469,64 +5769,67 @@ impl BaseColorSceneRenderer3d {
                             cutoff,
                         });
                     }
-                    let material = match base_color_material(material) {
-                        Ok(material) => material,
-                        Err(actual) => {
-                            return Err(BaseColorSceneRenderError::TextureCoordinatesUnsupported {
+                    let material = base_color_material(material).map_err(|actual| {
+                        BaseColorSceneRenderError::TextureCoordinatesUnsupported {
+                            model,
+                            mesh_index,
+                            primitive_index,
+                            actual,
+                        }
+                    })?;
+                    let gpu = if let Some(texture) = material.texture {
+                        let mesh = self
+                            .textured
+                            .upload_mesh_for_frame(frame, primitive)
+                            .map_err(|source| BaseColorSceneRenderError::TexturedUpload {
                                 model,
                                 mesh_index,
                                 primitive_index,
-                                actual,
-                            });
-                        }
-                    };
-                    if let Some(texture) = material.texture {
-                        let gpu_mesh = match self.textured.upload_mesh_for_frame(frame, primitive) {
-                            Ok(mesh) => mesh,
-                            Err(source) => {
-                                return Err(BaseColorSceneRenderError::TexturedUpload {
-                                    model,
-                                    mesh_index,
-                                    primitive_index,
-                                    source,
-                                });
+                                source,
+                            })?;
+                        let binding = match groups.entry(texture) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                let slot = textures.get(texture).ok_or(
+                                    BaseColorSceneRenderError::MissingTextureBinding {
+                                        model,
+                                        texture,
+                                    },
+                                )?;
+                                let image = self.texture_cache.get(slot.handle()).ok_or(
+                                    BaseColorSceneRenderError::MissingGpuTexture { model, texture },
+                                )?;
+                                entry.insert(self.textured.bind_texture(frame.device(), image))
                             }
                         };
-                        primitives.push(BaseColorGpuPrimitive::Textured {
-                            mesh: gpu_mesh,
-                            texture,
-                            color: material.color,
-                            double_sided: material.double_sided,
-                            transparent: material.transparent,
-                            local_center: primitive_local_center(primitive),
-                        });
+                        BaseColorGpuMesh::Textured(mesh, binding.clone())
                     } else {
-                        let gpu_mesh = match self.solid.upload_mesh_for_frame(frame, primitive) {
-                            Ok(mesh) => mesh,
-                            Err(source) => {
-                                return Err(BaseColorSceneRenderError::SolidUpload {
-                                    model,
-                                    mesh_index,
-                                    primitive_index,
-                                    source,
-                                });
-                            }
-                        };
-                        primitives.push(BaseColorGpuPrimitive::Solid {
-                            mesh: gpu_mesh,
-                            color: material.color,
-                            double_sided: material.double_sided,
-                            transparent: material.transparent,
-                            local_center: primitive_local_center(primitive),
-                        });
-                    }
+                        let mesh = self.solid.upload_mesh_for_frame(frame, primitive).map_err(
+                            |source| BaseColorSceneRenderError::SolidUpload {
+                                model,
+                                mesh_index,
+                                primitive_index,
+                                source,
+                            },
+                        )?;
+                        BaseColorGpuMesh::Solid(mesh)
+                    };
+                    primitives.push(BaseColorGpuPrimitive {
+                        mesh: gpu,
+                        material,
+                        local_center: primitive_local_center(primitive),
+                    });
                 }
                 meshes.push(primitives);
             }
-            Ok(meshes)
+            Ok((meshes, groups.len() as u64))
         })();
         match upload {
-            Ok(meshes) => Ok(BaseColorGpuModel { meshes, textures }),
+            Ok((meshes, material_bind_groups)) => Ok(BaseColorGpuModel {
+                meshes,
+                textures,
+                material_bind_groups,
+            }),
             Err(error) => {
                 textures.release(&mut self.texture_assets, &mut self.texture_cache);
                 Err(error)
@@ -6565,7 +5868,7 @@ pub enum BaseColorSceneRenderError {
         primitive_index: usize,
         actual: u8,
     },
-    /// Для alpha-mask нужен отдельный проход с отбрасыванием фрагментов.
+    /// Порог маски должен быть конечным числом в пределах от 0 до 1 включительно.
     AlphaMaskUnsupported {
         model: ModelHandle,
         mesh_index: usize,
@@ -6637,7 +5940,7 @@ impl fmt::Display for BaseColorSceneRenderError {
                 cutoff,
             } => write!(
                 formatter,
-                "model {model:?}, mesh {mesh_index}, primitive {primitive_index} needs alpha-mask cutoff {cutoff}"
+                "model {model:?}, mesh {mesh_index}, primitive {primitive_index} has invalid alpha-mask cutoff {cutoff}"
             ),
             Self::SolidUpload {
                 model,
@@ -6751,6 +6054,8 @@ pub enum MeshRenderError {
     InvalidModelMatrix,
     /// The unlit RGBA multiplier contains NaN or infinity.
     InvalidInstanceColor,
+    /// Порог отсечения должен быть конечным числом от нуля до единицы.
+    InvalidAlphaCutoff,
     /// A batch draw requested more instances than the uniform buffer holds.
     BatchTooLarge {
         /// Number of draws requested by the caller.
@@ -6776,12 +6081,15 @@ impl fmt::Display for MeshRenderError {
                 formatter.write_str("model matrix must contain only finite values")
             }
             Self::InvalidInstanceColor => formatter.write_str("mesh instance color must be finite"),
+            Self::InvalidAlphaCutoff => {
+                formatter.write_str("alpha cutoff must be finite and in 0..=1")
+            }
             Self::BatchTooLarge {
                 requested,
                 capacity,
             } => write!(
                 formatter,
-                "unlit batch has {requested} draws but capacity is {capacity}"
+                "mesh batch has {requested} draws but capacity is {capacity}"
             ),
             Self::UniformRingFull { uniform, capacity } => write!(
                 formatter,
@@ -6902,13 +6210,8 @@ impl MeshUniform {
     }
 }
 
-/// Uniform layout used only by the textured skin pipeline.
-///
-/// Keeping the mask cutoff here rather than in a global renderer setting lets
-/// one character draw opaque, masked and blended primitives in one frame.
-///
-/// Layout must match WGSL uniform alignment: `vec3` after a scalar is aligned
-/// to 16 bytes, and the whole struct rounds up to 16 → 144 bytes.
+/// Общий блок примитива. Однотонный шейдер читает первые 80 байт.
+/// После порога есть 12 байт выравнивания WGSL, весь блок занимает 160 байт.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TexturedSkinnedUniform {
@@ -6977,19 +6280,9 @@ impl TexturedSkinnedUniform {
     }
 }
 
-const UNLIT_MESH_WGSL: &str = r"
-struct Camera {
-    view_projection: mat4x4<f32>,
-};
-
-struct Instance {
-    model: mat4x4<f32>,
-    color: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> camera: Camera;
-@group(1) @binding(0) var<uniform> instance: Instance;
-
+const UNLIT_MESH_WGSL: &str = concat!(
+    include_str!("unlit.wgsl"),
+    r"
 struct VertexInput {
     @location(0) position: vec3<f32>,
 };
@@ -7007,9 +6300,10 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main() -> @location(0) vec4<f32> {
-    return instance.color;
+    return apply_alpha(instance.color);
 }
-";
+"
+);
 
 const SKINNED_MESH_WGSL: &str = r"
 struct Camera {
@@ -7058,7 +6352,8 @@ fn fs_main() -> @location(0) vec4<f32> {
 }
 ";
 
-const TEXTURED_SKINNED_MESH_WGSL: &str = r"
+const TEXTURED_SKINNED_MESH_WGSL: &str = concat!(
+    r"
 struct Camera { view_projection: mat4x4<f32>, };
 struct Instance {
     model: mat4x4<f32>,
@@ -7114,28 +6409,19 @@ fn skin_matrix(joints: vec4<u32>, weights: vec4<f32>) -> mat4x4<f32> {
     output.world_position = world_position.xyz;
     return output;
 }
-fn sample_cascade(world_position: vec3<f32>, layer: i32, matrix: mat4x4<f32>) -> f32 {
-    let clip = matrix * vec4<f32>(world_position, 1.0);
-    let ndc = clip.xyz / clip.w;
-    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
-        return -1.0;
-    }
-    return textureSampleCompare(shadow_map, shadow_sampler, uv, layer, ndc.z - shadow.params.y);
-}
+",
+    include_str!("shadow/receiver.wgsl"),
+    r"
 fn sample_shadow(world_position: vec3<f32>) -> f32 {
-    var visibility = 1.0;
-    let near = sample_cascade(world_position, 0, shadow.light_view_proj_0);
-    if (near >= 0.0) { visibility = min(visibility, near); }
-    if (shadow.params.w > 1.5) {
-        let far = sample_cascade(world_position, 1, shadow.light_view_proj_1);
-        if (far >= 0.0) { visibility = min(visibility, far); }
-    }
-    return visibility;
+    return filtered_shadow(world_position, false);
+}
+fn skin_base(uv: vec2<f32>) -> vec4<f32> {
+    let base = textureSample(base_color_texture, base_color_sampler, uv) * instance.color;
+    if instance.alpha_cutoff >= 0.0 && base.a < instance.alpha_cutoff { discard; }
+    return base;
 }
 @fragment fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let base = textureSample(base_color_texture, base_color_sampler, input.tex_coord) * instance.color;
-    if instance.alpha_cutoff >= 0.0 && base.a < instance.alpha_cutoff { discard; }
+    let base = skin_base(input.tex_coord);
     var direct = instance.light_radiance;
     if (instance.cel.x >= 2.0) {
         let n_dot_l = max(dot(normalize(input.world_normal), normalize(-instance.light_direction)), 0.0);
@@ -7153,7 +6439,11 @@ fn sample_shadow(world_position: vec3<f32>) -> f32 {
     let light = instance.ambient + direct;
     return vec4<f32>(base.rgb * light, base.a);
 }
-";
+@fragment fn fs_shadow(input: VertexOutput) {
+    _ = skin_base(input.tex_coord);
+}
+"
+);
 
 /// A mesh with positions, indices and mandatory primary UV coordinates on the GPU.
 ///
@@ -7220,20 +6510,12 @@ impl<'texture> TexturedMaterial3d<'texture> {
     }
 }
 
-/// GPU renderer for opaque, textured unlit meshes.
-///
-/// It consumes [`GpuTexture`] so image decoding/upload can be shared with the
-/// 2D renderer. This is deliberately **not** PBR: normals, lighting,
-/// alpha blending, mip generation and texture transforms are outside this
-/// phase. The material writes depth with the same `Less` policy as
-/// [`MeshRenderer3d`].
+/// Рисует меш с текстурой базового цвета без расчёта освещения.
+/// Непрозрачный материал и маска пишут глубину, `BLEND` только проверяет её.
 pub struct TexturedMeshRenderer3d {
-    pipeline: wgpu::RenderPipeline,
-    double_sided_pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
-    transparent_double_sided_pipeline: wgpu::RenderPipeline,
+    pipelines: unlit::Pipelines,
     camera_uniforms: CameraUniformRing,
-    instance_uniforms: DynamicUniformRing<MeshUniform>,
+    instance_uniforms: DynamicUniformRing<unlit::Uniform>,
     texture_layout: wgpu::BindGroupLayout,
 }
 
@@ -7353,7 +6635,7 @@ impl TexturedMeshRenderer3d {
         depth_load: DepthLoad,
         double_sided: bool,
     ) -> Result<MeshDrawStats, TexturedMeshRenderError> {
-        self.draw_with_depth_load_rasterization_phase(
+        self.draw_with_alpha_mode(
             frame,
             camera,
             mesh,
@@ -7361,7 +6643,7 @@ impl TexturedMeshRenderer3d {
             material,
             depth_load,
             double_sided,
-            false,
+            AlphaMode::Opaque,
         )
     }
 
@@ -7381,7 +6663,7 @@ impl TexturedMeshRenderer3d {
         model_matrix: [f32; 16],
         material: TexturedMaterial3d<'_>,
     ) -> Result<MeshDrawStats, TexturedMeshRenderError> {
-        self.draw_with_depth_load_rasterization_phase(
+        self.draw_with_alpha_mode(
             frame,
             camera,
             mesh,
@@ -7389,12 +6671,18 @@ impl TexturedMeshRenderer3d {
             material,
             DepthLoad::Load,
             false,
-            true,
+            AlphaMode::Blend,
         )
     }
 
+    /// Рисует меш с явным режимом альфы. Маска сравнивает с порогом
+    /// произведение альфы текстуры и множителя материала.
+    ///
+    /// # Errors
+    ///
+    /// Отклоняет неверную камеру, матрицу, цвет, порог или отсутствующую текстуру.
     #[allow(clippy::too_many_arguments)]
-    fn draw_with_depth_load_rasterization_phase(
+    pub fn draw_with_alpha_mode(
         &self,
         frame: &mut RenderFrame<'_>,
         camera: Camera3d,
@@ -7403,32 +6691,61 @@ impl TexturedMeshRenderer3d {
         material: TexturedMaterial3d<'_>,
         depth_load: DepthLoad,
         double_sided: bool,
-        transparent: bool,
+        alpha: AlphaMode,
+    ) -> Result<MeshDrawStats, TexturedMeshRenderError> {
+        let texture = material
+            .texture
+            .ok_or(TexturedMeshRenderError::MissingTexture)?;
+        let binding = self.bind_texture(frame.device(), texture);
+        self.draw_bound(
+            frame,
+            camera,
+            mesh,
+            model_matrix,
+            material.base_color_factor,
+            &binding,
+            depth_load,
+            double_sided,
+            alpha,
+        )
+    }
+
+    fn bind_texture(&self, device: &wgpu::Device, texture: &GpuTexture) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuyib textured mesh material bind group"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(texture.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(texture.sampler()),
+                },
+            ],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bound(
+        &self,
+        frame: &mut RenderFrame<'_>,
+        camera: Camera3d,
+        mesh: &GpuTexturedMesh,
+        model_matrix: [f32; 16],
+        color: [f32; 4],
+        texture_bind_group: &wgpu::BindGroup,
+        depth_load: DepthLoad,
+        double_sided: bool,
+        alpha: AlphaMode,
     ) -> Result<MeshDrawStats, TexturedMeshRenderError> {
         let view_projection = camera
             .view_projection(frame.draw_size())
             .map_err(TexturedMeshRenderError::Mesh)?;
-        let uniform = MeshUniform::from_matrix(model_matrix, material.base_color_factor)
+        let uniform = MeshUniform::from_matrix(model_matrix, color)
+            .and_then(|mesh| unlit::Uniform::new(mesh, alpha))
             .map_err(TexturedMeshRenderError::Mesh)?;
-        let texture = material
-            .texture
-            .ok_or(TexturedMeshRenderError::MissingTexture)?;
-        let texture_bind_group = frame
-            .device()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("yuyib textured mesh material bind group"),
-                layout: &self.texture_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(texture.view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(texture.sampler()),
-                    },
-                ],
-            });
         let camera_offset = self
             .camera_uniforms
             .write_for_frame(frame, view_projection)
@@ -7442,16 +6759,17 @@ impl TexturedMeshRenderer3d {
                     capacity: overflow.capacity,
                 })
             })?;
+        let pipeline = self.pipelines.get(
+            frame.device(),
+            alpha == AlphaMode::Blend,
+            double_sided,
+            model_matrix_reverses_winding(model_matrix),
+        );
         frame.with_surface_pass_with_depth(wgpu::LoadOp::Load, depth_load.operation(), |pass| {
-            pass.set_pipeline(match (transparent, double_sided) {
-                (false, false) => &self.pipeline,
-                (false, true) => &self.double_sided_pipeline,
-                (true, false) => &self.transparent_pipeline,
-                (true, true) => &self.transparent_double_sided_pipeline,
-            });
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, self.camera_uniforms.bind_group(), &[camera_offset]);
             pass.set_bind_group(1, self.instance_uniforms.bind_group(), &[instance_offset]);
-            pass.set_bind_group(2, &texture_bind_group, &[]);
+            pass.set_bind_group(2, texture_bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -7479,7 +6797,7 @@ impl TexturedMeshRenderer3d {
             device,
             "yuyib textured mesh instance layout",
             wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-            size_of::<MeshUniform>() as u64,
+            size_of::<unlit::Uniform>() as u64,
         );
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("yuyib textured mesh material layout"),
@@ -7523,100 +6841,8 @@ impl TexturedMeshRenderer3d {
             ],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuyib textured unlit mesh pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(TEXTURED_VERTEX_LAYOUT)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let double_sided_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("yuyib textured unlit mesh double-sided pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(TEXTURED_VERTEX_LAYOUT)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-        let transparent_pipeline = create_textured_transparent_pipeline(
-            device,
-            &pipeline_layout,
-            &shader,
-            format,
-            depth_format,
-            false,
-        );
-        let transparent_double_sided_pipeline = create_textured_transparent_pipeline(
-            device,
-            &pipeline_layout,
-            &shader,
-            format,
-            depth_format,
-            true,
-        );
         Self {
-            pipeline,
-            double_sided_pipeline,
-            transparent_pipeline,
-            transparent_double_sided_pipeline,
+            pipelines: unlit::Pipelines::new(pipeline_layout, shader, format, depth_format, true),
             camera_uniforms,
             instance_uniforms,
             texture_layout,
@@ -8492,60 +7718,6 @@ struct VertexOutput { @builtin(position) clip_position: vec4<f32>, @location(0) 
 }
 ";
 
-fn create_textured_transparent_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    format: wgpu::TextureFormat,
-    depth_format: wgpu::TextureFormat,
-    double_sided: bool,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(if double_sided {
-            "yuyib textured transparent double-sided pipeline"
-        } else {
-            "yuyib textured transparent pipeline"
-        }),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(TEXTURED_VERTEX_LAYOUT)],
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: if double_sided {
-                None
-            } else {
-                Some(wgpu::Face::Back)
-            },
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
 /// Failure while uploading a textured mesh.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TexturedMeshUploadError {
@@ -8891,11 +8063,9 @@ fn dynamic_uniform_bind_group(
     })
 }
 
-const TEXTURED_UNLIT_MESH_WGSL: &str = r"
-struct Camera { view_projection: mat4x4<f32>, };
-struct Instance { model: mat4x4<f32>, color: vec4<f32>, };
-@group(0) @binding(0) var<uniform> camera: Camera;
-@group(1) @binding(0) var<uniform> instance: Instance;
+const TEXTURED_UNLIT_MESH_WGSL: &str = concat!(
+    include_str!("unlit.wgsl"),
+    r"
 @group(2) @binding(0) var base_color_texture: texture_2d<f32>;
 @group(2) @binding(1) var base_color_sampler: sampler;
 struct VertexInput { @location(0) position: vec3<f32>, @location(1) tex_coord: vec2<f32>, };
@@ -8907,9 +8077,10 @@ struct VertexOutput { @builtin(position) clip_position: vec4<f32>, @location(0) 
     return output;
 }
 @fragment fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(base_color_texture, base_color_sampler, input.tex_coord) * instance.color;
+    return apply_alpha(textureSample(base_color_texture, base_color_sampler, input.tex_coord) * instance.color);
 }
-";
+"
+);
 
 /// Renderer lighting parameters for one Lambert opaque phase.
 ///
@@ -9212,6 +8383,7 @@ pub struct GpuLitMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    small_geometry: Option<Box<[u8]>>,
 }
 
 impl GpuLitMesh {
@@ -9236,6 +8408,7 @@ pub struct LitMeshRenderer3d {
     mirrored_double_sided_pipeline: wgpu::RenderPipeline,
     camera_uniforms: CameraUniformRing,
     draw_uniforms: draw_uniforms::DrawUniforms<LitMeshUniform>,
+    instances: instancing::LambertInstances,
 }
 
 impl LitMeshRenderer3d {
@@ -9456,6 +8629,7 @@ impl LitMeshRenderer3d {
             ),
             camera_uniforms,
             draw_uniforms,
+            instances: instancing::LambertInstances::new(&camera_layout),
         }
     }
 
@@ -9511,6 +8685,7 @@ impl LitMeshRenderer3d {
             vertex_buffer,
             index_buffer,
             index_count,
+            small_geometry: instancing::small_geometry(&vertices, primitive.indices()),
         })
     }
 }
@@ -10633,10 +9808,11 @@ mod tests {
     #[test]
     fn base_color_scene_material_marks_blend_for_the_sorted_phase() {
         let material = Material::new().with_alpha_mode(AlphaMode::Blend);
-        assert!(
+        assert_eq!(
             base_color_material(&material)
                 .expect("blend has no extra UV requirement")
-                .transparent
+                .alpha,
+            AlphaMode::Blend
         );
     }
 

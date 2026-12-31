@@ -672,7 +672,7 @@ pub(crate) fn require_nonzero3(value: [f32; 3]) -> Result<[f32; 3], DynamicsBack
 mod rapier_backend;
 
 #[cfg(feature = "rapier")]
-pub use rapier_backend::RapierDynamicsWorld3d;
+pub use rapier_backend::{RapierDynamicsWorld3d, queries3d};
 
 #[cfg(feature = "rapier2d")]
 mod rapier2d_backend;

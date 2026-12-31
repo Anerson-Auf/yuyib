@@ -3,6 +3,7 @@
 //! [`Game3dProfile`] owns the repeated playable wiring: shared [`TaskPool`],
 //! [`Game3dScene`], and one [`GltfSceneLoad`] / [`LoadedGltfScene`] lifecycle.
 //! [`CharacterGame3d`] is an opt-in adapter for mesh character spawn/step.
+//! [`RapierCharacter3d`] uses the caller's live physics world for fixed ticks.
 //! [`AnimatedCharacter3d`] is an opt-in skeletal presenter (load + animate +
 //! GPU). [`DynamicsOverlay3d`] is an opt-in Rapier props overlay (feature
 //! `rapier`) that stays side-by-side with mesh character collision. Genre
@@ -18,6 +19,7 @@ mod dynamics_overlay;
 mod environment;
 mod playable_load;
 mod playable_loop;
+pub mod rapier_character;
 
 pub use animated_character::{
     AnimatedCharacter3d, AnimatedCharacterError, AnimatedCharacterLoad3d, AnimatedCharacterStatus,
@@ -30,6 +32,12 @@ pub use playable_load::{Game3dPlayableLoad, Game3dPlayableLoadError, Game3dPlaya
 pub use playable_loop::{
     PlayableDrawStatus, PlayableLoop3d, PlayableLoopDesc3d, PlayableLoopError3d,
 };
+#[cfg(feature = "rapier")]
+pub use rapier_character::{
+    RapierCcdTick3d, RapierCharacterStep3d, RapierContactConfig3d, RapierContactStep3d,
+    RapierContinuousStep3d, RapierImpulseConfig3d, RapierImpulseStep3d,
+};
+pub use rapier_character::{RapierCharacter3d, RapierCharacterConfig3d, RapierCharacterError3d};
 
 use std::{
     error::Error,
@@ -44,6 +52,7 @@ use yuyib_character_3d::{
     CharacterControllerStep3d, CharacterInput3d, CharacterSpawnOptions3d, CharacterSpawnReport3d,
 };
 use yuyib_game_3d::StaticSceneCollider3d;
+use yuyib_gltf::{MeshSplitLimits, MeshSplitReport};
 use yuyib_model_assets::ModelTextureLoaderInitError;
 use yuyib_physics::TriangleMesh3d;
 use yuyib_render::RenderFrame;
@@ -99,6 +108,42 @@ impl Game3dProfileConfig {
         self
     }
 
+    /// Включает [разбиение статических мешей](GltfSceneLoadConfig::with_static_mesh_split)
+    /// в текущей конфигурации загрузчика. Если нужна собственная конфигурация,
+    /// передайте её через [`Self::with_load`] перед этим вызовом.
+    ///
+    /// ```no_run
+    /// use std::{path::Path, time::Duration};
+    /// use yuyib_gltf::MeshSplitLimits;
+    /// use yuyib_model::MeshPrimitiveRef;
+    /// use yuyib_profile_3d::{Game3dProfile, Game3dProfileConfig};
+    ///
+    /// # fn load(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = Game3dProfileConfig::new(root).with_static_mesh_split(MeshSplitLimits {
+    ///     max_bytes_per_part: 1024 * 1024,
+    ///     ..Default::default()
+    /// });
+    /// let mut profile = Game3dProfile::new(config)?;
+    /// profile.start_gltf(root.join("grid.glb"))?;
+    /// profile.wait_ready(Duration::from_secs(30))?;
+    /// if let Some(report) = profile.static_mesh_split() {
+    ///     for part in report.parts_for(MeshPrimitiveRef::mesh(0)) {
+    ///         println!("{:?} {:?} {} bytes", part.output, part.triangles, part.bytes);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// В цикле приложения проверяйте [`Game3dProfile::poll`] вместо ожидания.
+    /// После загрузки задайте бюджет в [`Game3dProfile::prepare_for_frame`].
+    /// Пример `streamed_split` сверяет загрузку из файла и кэша с отрисовкой.
+    #[must_use]
+    pub fn with_static_mesh_split(mut self, limits: MeshSplitLimits) -> Self {
+        self.load = self.load.with_static_mesh_split(limits);
+        self
+    }
+
     /// Replaces the shared task-pool configuration.
     #[must_use]
     pub fn with_task_pool(mut self, task_pool: TaskPoolConfig) -> Self {
@@ -141,6 +186,7 @@ pub struct Game3dProfile {
     loading: Option<GltfSceneLoad>,
     loaded: Option<LoadedGltfScene>,
     last_failure: Option<String>,
+    last_scene_split: bool,
 }
 
 impl Game3dProfile {
@@ -155,9 +201,8 @@ impl Game3dProfile {
     /// Returns [`Game3dProfileError`] when the task pool, environment, or scene
     /// cannot be created.
     pub fn new(config: Game3dProfileConfig) -> Result<Self, Game3dProfileError> {
-        let task_pool = Arc::new(
-            TaskPool::new(config.task_pool).map_err(Game3dProfileError::TaskPool)?,
-        );
+        let task_pool =
+            Arc::new(TaskPool::new(config.task_pool).map_err(Game3dProfileError::TaskPool)?);
         // `task_pool` is Copy; config is still fully usable below.
         Self::with_shared_pool(task_pool, config)
     }
@@ -206,6 +251,7 @@ impl Game3dProfile {
             loading: None,
             loaded: None,
             last_failure: None,
+            last_scene_split: false,
         })
     }
 
@@ -237,12 +283,37 @@ impl Game3dProfile {
     ///
     /// Returns [`Game3dProfileError`] when the load cannot be started.
     pub fn start_gltf(&mut self, path: impl AsRef<Path>) -> Result<(), Game3dProfileError> {
+        let loading =
+            GltfSceneLoad::start_on(path, self.load_config.clone(), Arc::clone(&self.task_pool))?;
+        self.begin(loading);
+        Ok(())
+    }
+
+    /// Читает [готовую статическую сцену](GltfSceneLoad::start_cooked_static)
+    /// на общем пуле. Исходный GLB и кэш импорта при этом не открываются.
+    /// Для ожидания и публикации используйте [`Self::poll`] и [`Self::prepare_for_frame`].
+    ///
+    /// # Errors
+    ///
+    /// [`GltfSceneLoadStartError`] при неверных настройках или отказе
+    /// очереди. В этом случае предыдущая сцена остаётся доступной.
+    pub fn start_cooked_static(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<(), GltfSceneLoadStartError> {
+        let loading = GltfSceneLoad::start_cooked_static_on(
+            path,
+            self.load_config.clone(),
+            Arc::clone(&self.task_pool),
+        )?;
+        self.begin(loading);
+        Ok(())
+    }
+
+    fn begin(&mut self, loading: GltfSceneLoad) {
         self.loaded = None;
         self.last_failure = None;
-        let loading = GltfSceneLoad::start_on(path, self.load_config.clone(), Arc::clone(&self.task_pool))
-            .map_err(Game3dProfileError::LoadStart)?;
         self.loading = Some(loading);
-        Ok(())
     }
 
     /// Polls the active load and returns the current status.
@@ -262,6 +333,13 @@ impl Game3dProfile {
         match progress.stage {
             GltfSceneLoadStage::Ready => match loading.take_ready() {
                 Ok(scene) => {
+                    // Дескриптор из нового хранилища может совпасть со старым,
+                    // даже если предыдущую сцену уже забрали через take_loaded.
+                    let split = scene.static_mesh_split().is_some();
+                    if split || self.last_scene_split {
+                        self.scene.invalidate_model(scene.model());
+                    }
+                    self.last_scene_split = split;
                     self.loaded = Some(scene);
                     self.loading = None;
                     Game3dProfileStatus::Ready
@@ -274,17 +352,16 @@ impl Game3dProfile {
                 }
             },
             GltfSceneLoadStage::Failed => {
-                let message = loading.failure().map_or_else(
-                    || "glTF scene load failed".to_owned(),
-                    ToString::to_string,
-                );
+                let message = loading
+                    .failure()
+                    .map_or_else(|| "glTF scene load failed".to_owned(), ToString::to_string);
                 self.last_failure = Some(message.clone());
                 self.loading = None;
                 Game3dProfileStatus::Failed { message }
             }
-            GltfSceneLoadStage::Queued | GltfSceneLoadStage::Reading | GltfSceneLoadStage::Processing => {
-                Game3dProfileStatus::Loading { progress }
-            }
+            GltfSceneLoadStage::Queued
+            | GltfSceneLoadStage::Reading
+            | GltfSceneLoadStage::Processing => Game3dProfileStatus::Loading { progress },
             GltfSceneLoadStage::Taken => Game3dProfileStatus::Idle,
         }
     }
@@ -302,10 +379,7 @@ impl Game3dProfile {
         loop {
             match self.poll() {
                 Game3dProfileStatus::Ready => {
-                    return self
-                        .loaded
-                        .as_ref()
-                        .ok_or(Game3dProfileError::NotReady);
+                    return self.loaded.as_ref().ok_or(Game3dProfileError::NotReady);
                 }
                 Game3dProfileStatus::Failed { message } => {
                     return Err(Game3dProfileError::LoadFailed { message });
@@ -352,6 +426,13 @@ impl Game3dProfile {
     /// Takes ownership of the loaded scene, leaving the profile Idle.
     pub fn take_loaded(&mut self) -> Option<LoadedGltfScene> {
         self.loaded.take()
+    }
+
+    /// Сводка и соответствие частей исходным примитивам готовой сцены.
+    /// Возвращает `None` до завершения загрузки и без разбиения.
+    #[must_use]
+    pub fn static_mesh_split(&self) -> Option<&MeshSplitReport> {
+        self.loaded()?.static_mesh_split()
     }
 
     /// Looks up a semantic collider layer on the loaded scene.
@@ -527,6 +608,12 @@ impl fmt::Display for Game3dProfileError {
 }
 
 impl Error for Game3dProfileError {}
+
+impl From<GltfSceneLoadStartError> for Game3dProfileError {
+    fn from(error: GltfSceneLoadStartError) -> Self {
+        Self::LoadStart(error)
+    }
+}
 
 #[cfg(test)]
 mod tests {

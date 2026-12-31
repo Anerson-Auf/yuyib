@@ -1594,8 +1594,10 @@ mod tests {
             ],
             &[0, 1, 2],
         );
-        let mut limits = WalkableSurfaceBuildLimits3d::default();
-        limits.maximum_source_triangles = 0;
+        let limits = WalkableSurfaceBuildLimits3d {
+            maximum_source_triangles: 0,
+            ..Default::default()
+        };
         assert!(matches!(
             WalkableSurface3d::from_triangle_mesh(&source, config().with_limits(limits)),
             Err(WalkableSurfaceBuildError3d::Config(
