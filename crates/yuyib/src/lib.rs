@@ -117,7 +117,8 @@ pub mod prelude {
     #[cfg(feature = "ui")]
     pub use crate::app::{
         ApplicationUi, ComponentRefresh, NativeTextInput, NativeUiTextConfig, NativeUiTextError,
-        NativeUiTextInitError, TextInputResponse, UiDrawList, UiVisualStyle, pause_overlay_tree,
+        NativeUiTextInitError, NativeUiTooltip, TextInputResponse, UiDrawList, UiVisualStyle,
+        pause_overlay_tree,
     };
     #[cfg(all(windows, feature = "windows-accessibility"))]
     pub use crate::app::{NativeTextGroup, TextFieldState, WindowsTextAccess};
@@ -198,7 +199,8 @@ pub mod prelude {
         KinematicSpriteMove2d, SceneSnapshot2d, Sprite2d, SpriteAnimationEvent2d, SpriteAnimator2d,
         SpriteAnimatorError2d, SpriteExtractionLimits2d, SpriteFacing2d, SpriteMoveInput2d,
         SpriteViewport2d, TextureCacheConfig2d, TextureQueueError2d, TileAnimFrame2d, TileCollision2d,
-        TileFog2d, TileFogError2d, TileFogLimits2d, TileFogStats2d, TileVisibility2d, TileVision2d,
+        TileFog2d, TileFogError2d, TileFogLimits2d, TileFogSaveError2d, TileFogStats2d,
+        TileVisibility2d, TileVision2d,
         TileNavGrid2d, TileNavOutcome2d, TileNavStats2d, TileRegionAnimation2d,
         TileKinematicAabbContact2d, TileKinematicAabbLimits2d, TileKinematicAabbMove2d, TileMap2d,
         TileMapComposer2d, TileMapComposerError2d, TileStamp2d, TileViewport2d, TileFlip2d,
@@ -392,7 +394,9 @@ pub mod prelude {
         UiTokens, layout_with_measurer,
     };
     #[cfg(feature = "ui")]
-    pub use crate::ui::components::{Minimap, MinimapAction, MinimapProjection};
+    pub use crate::ui::components::{
+        Minimap, MinimapAction, MinimapProjection, Tooltip, TooltipPlacement,
+    };
     #[cfg(feature = "ui")]
     pub use crate::ui_text::{FontSource, TextEngine, TextLayoutOptions, TextLimits};
     #[cfg(feature = "ui")]

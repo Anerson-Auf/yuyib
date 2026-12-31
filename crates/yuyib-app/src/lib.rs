@@ -90,10 +90,14 @@ pub use yuyib_ui_render::{
 mod caption;
 #[cfg(feature = "ui-text")]
 mod text_input;
+#[cfg(feature = "ui-text")]
+mod tooltip;
 #[cfg(all(windows, feature = "windows-accessibility"))]
 pub use text_input::{NativeTextGroup, TextFieldState, TextGroupError};
 #[cfg(feature = "ui-text")]
 pub use text_input::{NativeTextInput, TextInputResponse};
+#[cfg(feature = "ui-text")]
+pub use tooltip::NativeUiTooltip;
 #[cfg(all(windows, feature = "windows-accessibility"))]
 #[path = "text_input/windows.rs"]
 mod windows_text;
@@ -1026,6 +1030,7 @@ struct ApplicationUiText {
     uploaded_glyph_count: usize,
     /// Retained per-widget glyphs. Actual draw runs depend on interleaved geometry.
     batches_cache: Option<ApplicationUiTextCache>,
+    tooltip_cache: Option<tooltip::CachedLine>,
 }
 
 #[cfg(feature = "ui-text")]
@@ -1043,6 +1048,7 @@ impl ApplicationUiText {
             gpu_atlas: None,
             uploaded_glyph_count: 0,
             batches_cache: None,
+            tooltip_cache: None,
         })
     }
 
@@ -1080,6 +1086,7 @@ impl ApplicationUiText {
         layout: &UiLayout,
         tokens: UiTokens,
         scale: UiScale,
+        overlay_quads: usize,
     ) -> Result<(), NativeUiTextError> {
         if self
             .batches_cache
@@ -1094,11 +1101,19 @@ impl ApplicationUiText {
             self.collect_text(root, layout, &mut cache)?;
             self.batches_cache = Some(cache);
         }
-        if self
+        let total = self
             .batches_cache
             .as_ref()
-            .is_none_or(|cache| cache.quads == 0)
-        {
+            .map_or(0, |cache| cache.quads)
+            .saturating_add(overlay_quads);
+        let limit = self.config.gpu_limits.max_quads;
+        if total > limit {
+            return Err(NativeUiTextError::Gpu(TextGpuRenderError::TooManyQuads {
+                actual: total,
+                limit,
+            }));
+        }
+        if total == 0 {
             return Ok(());
         }
         let renderer = self
@@ -1130,6 +1145,7 @@ impl ApplicationUiText {
         &mut self,
         frame: &mut RenderFrame<'_>,
         ids: &[WidgetId],
+        overlay: Option<&ApplicationUiTextBatch>,
     ) -> Result<(), NativeUiTextError> {
         let Some(cache) = &self.batches_cache else {
             return Ok(());
@@ -1137,6 +1153,7 @@ impl ApplicationUiText {
         let mut batches = ids
             .iter()
             .filter_map(|id| cache.widgets.get(id))
+            .chain(overlay)
             .filter(|text| !text.draw_list.quads().is_empty())
             .peekable();
         if batches.peek().is_none() {
@@ -2043,6 +2060,18 @@ impl ApplicationUi {
         &mut self,
         frame: &mut RenderFrame<'_>,
     ) -> Result<UiPaintStats, ApplicationUiError> {
+        self.render_inner(
+            frame,
+            #[cfg(feature = "ui-text")]
+            None,
+        )
+    }
+
+    fn render_inner(
+        &mut self,
+        frame: &mut RenderFrame<'_>,
+        #[cfg(feature = "ui-text")] tooltip: Option<NativeUiTooltip<'_>>,
+    ) -> Result<UiPaintStats, ApplicationUiError> {
         if !self.is_active() {
             self.suspend_input();
             return Ok(UiPaintStats::default());
@@ -2054,7 +2083,8 @@ impl ApplicationUi {
         }
         let [width, height] = frame.surface_size();
         let scale = self.scale();
-        self.layout_for(scale.logical_size(UiSize::new(width, height))?)?;
+        let logical = scale.logical_size(UiSize::new(width, height))?;
+        self.layout_for(logical)?;
         if self
             .renderer
             .as_ref()
@@ -2097,18 +2127,33 @@ impl ApplicationUi {
         if let Some(text) = &mut self.text {
             let mut list = list;
             interaction_overlays(input, layout, &mut list)?;
-            text.prepare(frame, self.tree.root(), layout, self.tokens, scale)
+            let overlay = tooltip
+                .map(|tip| text.place_tooltip(tip, logical, scale))
+                .transpose()
+                .map_err(ApplicationUiError::TextRender)?
+                .flatten();
+            if let Some((fill, _)) = &overlay {
+                list.push_overlay(*fill)?;
+            }
+            let batch = overlay.as_ref().map(|(_, glyphs)| glyphs);
+            let quads = batch.map_or(0, |glyphs| glyphs.draw_list.quads().len());
+            text.prepare(frame, self.tree.root(), layout, self.tokens, scale, quads)
                 .map_err(ApplicationUiError::TextRender)?;
-            return renderer.draw_paint_list_with_text(
+            let stats = renderer.draw_paint_list_with_text(
                 frame,
                 &list,
                 self.images.as_ref(),
                 scale,
                 |frame, ids| {
-                    text.draw_run(frame, ids)
+                    text.draw_run(frame, ids, None)
                         .map_err(ApplicationUiError::TextRender)
                 },
-            );
+            )?;
+            if batch.is_some() {
+                text.draw_run(frame, &[], batch)
+                    .map_err(ApplicationUiError::TextRender)?;
+            }
+            return Ok(stats);
         }
         Ok(renderer.draw_paint_list(frame, &list, self.images.as_ref(), scale)?)
     }
