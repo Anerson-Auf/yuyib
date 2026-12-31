@@ -1,9 +1,10 @@
-//! A* ограничивает временный индекс бюджетом запроса. Допустимость шага задаёт запрос.
+//! A* и BFS ограничивают временный индекс бюджетом запроса. Допустимость шага задаёт запрос.
 
 use std::{cmp::Ordering, collections::BinaryHeap};
 
 use super::{TileNavError2d, TileNavGrid2d};
 
+mod nearest;
 mod routes;
 use routes::Routes;
 
@@ -32,7 +33,7 @@ pub struct TileNavStats2d {
     pub peak_frontier: usize,
 }
 
-/// Результат и измеренная работа A*.
+/// Результат и измеренная работа поиска.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TileNavSearch2d {
     /// Путь или причина остановки.

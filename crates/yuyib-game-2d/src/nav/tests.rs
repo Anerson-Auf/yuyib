@@ -7,6 +7,7 @@ use super::*;
 use crate::{TileFlip2d, TileLevel2d, TileStamp2d};
 
 mod circle;
+mod nearest;
 
 const WALL: TileStamp2d = TileStamp2d {
     tile: None,
